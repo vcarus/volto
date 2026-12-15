@@ -40,6 +40,7 @@ use scripts::{
     Scratch, command_words, loadable_config_text, path_with_stubs, plant_binary_without_the_flag,
     plant_placeholder_certificates, real_binary, real_tool, repo_root, run_within_deadline,
     scratch_tree, shell_function_body, stderr_of, stdout_of, write_executable,
+    write_shared_executable,
 };
 
 fn deploy_script() -> PathBuf {

@@ -6,22 +6,28 @@ use super::*;
 /// Writes, in `dir`, a recorder for each of `tools` that appends the tool's name and arguments to
 /// `dir/argv.log` and then runs it: the stand-in of the same name in `stubs` when there is one, the
 /// host's tool otherwise. Returns `dir`, which a run then uses as its whole `PATH`.
+///
+/// `dir` and `stubs` must be siblings and `stubs` must be called `stubs`. A recorder finds both
+/// from its own path with shell expansions alone, since `PATH` holds nothing but the recorders, so
+/// its text is the same in every test. It runs a stand-in by the path `stubs.join(tool)` names, so
+/// the paths a stand-in hands to a recorded `cat` are the test's own paths.
 pub(crate) fn plant_argv_recorders(dir: &Path, stubs: &Path, tools: &[&str]) -> PathBuf {
+    assert_eq!(
+        Some(stubs),
+        dir.parent().map(|parent| parent.join("stubs")).as_deref(),
+        "the recorders find the stand-ins as their sibling directory `stubs`"
+    );
     fs::create_dir_all(dir).expect("the recorder directory must be creatable");
-    let log = dir.join("argv.log");
     for tool in tools {
-        let stub = stubs.join(tool);
-        let target = if stub.is_file() {
-            stub
+        let target = if stubs.join(tool).is_file() {
+            format!("\"${{0%/*/*}}/stubs/{tool}\"")
         } else {
-            real_tool(tool)
+            format!("'{}'", real_tool(tool).display())
         };
-        write_executable(
+        write_shared_executable(
             &dir.join(tool),
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"{tool} $*\" >> '{}'\nexec '{}' \"$@\"\n",
-                log.display(),
-                target.display()
+                "#!/bin/sh\nprintf '%s\\n' \"{tool} $*\" >> \"${{0%/*}}/argv.log\"\nexec {target} \"$@\"\n"
             ),
         );
     }
@@ -79,29 +85,29 @@ pub(crate) fn record_missing_commands<'a>(command: &'a mut Command, log: &Path) 
 /// and `-g` arguments, which name a user this host does not have, and runs the real `install`. `mv`
 /// counts its calls in `mv-calls` beside it. `sleep` returns at once: the installer waits before
 /// its health check and before its report, and the stand-in `systemctl` answers at once.
+///
+/// Every stand-in here is written with [`write_shared_executable`] and finds its log beside itself
+/// through `${0%/*}`. `fail_at` stays in the text of `mv`: the tests use five values of it.
 pub(crate) fn plant_root_stubs(root: &Path, fail_at: usize, service_status: &str) -> PathBuf {
     let dir = root.join("stubs");
     fs::create_dir_all(&dir).expect("the stub directory must be creatable");
 
-    write_executable(
+    write_shared_executable(
         &dir.join("id"),
         "#!/bin/sh\nif [ \"$#\" -eq 1 ] && [ \"$1\" = -u ]; then echo 0; fi\nexit 0\n",
     );
     plant_systemctl(&dir, Service::steady(service_status));
-    write_executable(&dir.join("sleep"), "#!/bin/sh\nexit 0\n");
-    write_executable(&dir.join("apt-get"), "#!/bin/sh\nexit 0\n");
-    write_executable(
+    write_shared_executable(&dir.join("sleep"), "#!/bin/sh\nexit 0\n");
+    write_shared_executable(&dir.join("apt-get"), "#!/bin/sh\nexit 0\n");
+    write_shared_executable(
         &dir.join("chown"),
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
-            dir.join("chown.log").display()
-        ),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/chown.log\"\n",
     );
-    write_executable(
+    write_shared_executable(
         &dir.join("install"),
         &format!(
             "#!/bin/sh\n\
-             printf '%s\\n' \"$*\" >> '{log}'\n\
+             printf '%s\\n' \"$*\" >> \"${{0%/*}}/install.log\"\n\
              skip=\n\
              for arg do\n\
              \x20 shift\n\
@@ -111,14 +117,13 @@ pub(crate) fn plant_root_stubs(root: &Path, fail_at: usize, service_status: &str
              done\n\
              exec '{}' \"$@\"\n",
             real_tool("install").display(),
-            log = dir.join("install.log").display(),
         ),
     );
-    write_executable(
+    write_shared_executable(
         &dir.join("mv"),
         &format!(
             "#!/bin/sh\n\
-             count_file='{count}'\n\
+             count_file=\"${{0%/*}}/mv-calls\"\n\
              n=$(( $(cat \"$count_file\" 2>/dev/null || echo 0) + 1 ))\n\
              echo \"$n\" >\"$count_file\"\n\
              if [ \"$n\" -eq {fail_at} ]; then\n\
@@ -126,7 +131,6 @@ pub(crate) fn plant_root_stubs(root: &Path, fail_at: usize, service_status: &str
              \x20 exit 1\n\
              fi\n\
              exec '{real}' \"$@\"\n",
-            count = dir.join("mv-calls").display(),
             real = real_tool("mv").display(),
         ),
     );
@@ -171,52 +175,47 @@ impl<'a> Service<'a> {
 /// the tests assert are the sequences of actions. `is-active --quiet` exits 0 when the status is
 /// `active` and 3 otherwise; the plain form prints the status and exits the same way. `start` and
 /// `restart` exit as `service` says, and every other call exits 0.
+///
+/// Its files are named from `${0%/*}`, and what `service` says stays in the text, so a test shares
+/// the file with every other test that plants the same service.
 pub(crate) fn plant_systemctl(stubs: &Path, service: Service<'_>) {
-    let started = stubs.join("systemctl-started");
     let after_start = service.after_start.map_or(String::new(), |status| {
-        format!(
-            "[ -e '{started}' ] && status='{status}'\n",
-            started = started.display()
-        )
+        format!("[ -e \"$dir/systemctl-started\" ] && status='{status}'\n")
     });
     let signal = service
         .signal
         .map_or(String::new(), |(call, signal, once)| {
-            let marker = stubs.join("systemctl-signalled");
             let once = if once {
-                format!("[ ! -e '{m}' ] && : > '{m}' && ", m = marker.display())
+                "[ ! -e \"$dir/systemctl-signalled\" ] && : > \"$dir/systemctl-signalled\" && "
             } else {
-                String::new()
+                ""
             };
             // The stand-in is run by the script's own shell, so `$PPID` is the script.
             format!("[ \"$*\" = '{call}' ] && {once}kill -{signal} \"$PPID\"\n")
         });
-    write_executable(
+    write_shared_executable(
         &stubs.join("systemctl"),
         &format!(
             "#!/bin/sh\n\
+             dir=${{0%/*}}\n\
              if [ \"$1\" = show ]; then\n\
-             \x20 printf '%s\\n' \"$*\" >> '{shown}'\n\
-             \x20 [ \"$3\" = Environment ] && cat '{environment}' 2>/dev/null\n\
+             \x20 printf '%s\\n' \"$*\" >> \"$dir/systemctl-show.log\"\n\
+             \x20 [ \"$3\" = Environment ] && cat \"$dir/unit-environment\" 2>/dev/null\n\
              \x20 exit 0\n\
              fi\n\
-             printf '%s\\n' \"$*\" >> '{log}'\n\
+             printf '%s\\n' \"$*\" >> \"$dir/systemctl.log\"\n\
              {signal}\
              status='{status}'\n\
              {after_start}\
              case \"$1\" in\n\
-             \x20 start) : > '{started}'; exit {start} ;;\n\
-             \x20 restart) : > '{started}'; exit {restart} ;;\n\
+             \x20 start) : > \"$dir/systemctl-started\"; exit {start} ;;\n\
+             \x20 restart) : > \"$dir/systemctl-started\"; exit {restart} ;;\n\
              \x20 is-active)\n\
              \x20   [ \"$2\" = --quiet ] || echo \"$status\"\n\
              \x20   [ \"$status\" = active ] || exit 3\n\
              \x20   exit 0 ;;\n\
              esac\n\
              exit 0\n",
-            log = stubs.join("systemctl.log").display(),
-            shown = stubs.join("systemctl-show.log").display(),
-            environment = stubs.join("unit-environment").display(),
-            started = started.display(),
             status = service.status,
             start = service.start,
             restart = service.restart,

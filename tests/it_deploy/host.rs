@@ -156,30 +156,28 @@ impl Host {
             _base: base,
         };
 
+        // Each stand-in is written with `write_shared_executable` and names the files of this host
+        // from its own path: `${0%/*/*}` is the scratch tree that holds `stubs`, `logs`, `release`
+        // and `root`.
+        //
         // `id -u volto` answers the uid in `logs/volto-uid`, or a uid no file here belongs to, so
         // the ownership migration finds nothing to move unless a test asks for it.
-        write_executable(
+        write_shared_executable(
             &host.stubs.join("id"),
-            &format!(
-                "#!/bin/sh\n\
-                 if [ \"$*\" = '-u volto' ]; then cat '{uid}' 2>/dev/null || echo 2147483646; exit 0; fi\n\
-                 echo 0\n",
-                uid = host.logs.join("volto-uid").display(),
-            ),
+            "#!/bin/sh\n\
+             if [ \"$*\" = '-u volto' ]; then cat \"${0%/*/*}/logs/volto-uid\" 2>/dev/null || echo 2147483646; exit 0; fi\n\
+             echo 0\n",
         );
-        write_executable(
+        write_shared_executable(
             &host.stubs.join("chown"),
-            &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
-                host.logs.join("chown").display()
-            ),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*/*}/logs/chown\"\n",
         );
-        write_executable(
+        write_shared_executable(
             &host.stubs.join("uname"),
             "#!/bin/sh\ncase \"$1\" in -m) echo x86_64 ;; *) echo Linux ;; esac\n",
         );
-        write_executable(&host.stubs.join("sleep"), "#!/bin/sh\nexit 0\n");
-        write_executable(
+        write_shared_executable(&host.stubs.join("sleep"), "#!/bin/sh\nexit 0\n");
+        write_shared_executable(
             &host.stubs.join("sha256sum"),
             "#!/bin/sh\nexec shasum -a 256 \"$@\"\n",
         );
@@ -194,8 +192,7 @@ impl Host {
         // The stand-in is run by the script's own shell, so `$PPID` is the script.
         let interrupt = match service {
             Service::InterruptedBeforeRestart(signal) => format!(
-                "[ \"$*\" = daemon-reload ] && [ ! -e '{marker}' ] && : > '{marker}' && kill -{signal} \"$PPID\"\n",
-                marker = host.logs.join("interrupted").display(),
+                "[ \"$*\" = daemon-reload ] && [ ! -e \"$logs/interrupted\" ] && : > \"$logs/interrupted\" && kill -{signal} \"$PPID\"\n",
             ),
             Service::InterruptedDuringRestart(signal) => {
                 format!("[ \"$*\" = 'restart volto' ] && kill -{signal} \"$PPID\"\n")
@@ -209,23 +206,24 @@ impl Host {
         // text of `logs/load-state` when a test wrote one. Otherwise it is what systemd 255 says of
         // the file under the root: `bad-setting` for a `Type=oneshot` service that sets
         // `RestartForceExitStatus=`, `not-found` for no file, and `loaded` for any other.
-        write_executable(
+        write_shared_executable(
             &host.stubs.join("systemctl"),
             &format!(
                 "#!/bin/sh\n\
+                 logs=${{0%/*/*}}/logs\n\
                  case \"$*\" in\n\
-                 \x20 'show -p Environment --value volto') printf '%s\\n' \"$*\" >> '{shown}'; cat '{environment}' 2>/dev/null; exit 0 ;;\n\
-                 \x20 'show -p EnvironmentFiles --value volto') printf '%s\\n' \"$*\" >> '{shown}'; cat '{files}' 2>/dev/null; exit 0 ;;\n\
+                 \x20 'show -p Environment --value volto') printf '%s\\n' \"$*\" >> \"$logs/systemctl-show\"; cat \"$logs/unit-environment\" 2>/dev/null; exit 0 ;;\n\
+                 \x20 'show -p EnvironmentFiles --value volto') printf '%s\\n' \"$*\" >> \"$logs/systemctl-show\"; cat \"$logs/unit-environment-files\" 2>/dev/null; exit 0 ;;\n\
                  \x20 'show -p LoadState --value '*)\n\
-                 \x20   printf '%s\\n' \"$*\" >> '{shown}'\n\
-                 \x20   [ ! -f '{forced}' ] || {{ cat '{forced}'; exit 0; }}\n\
-                 \x20   file='{units}'/\"$5\"\n\
+                 \x20   printf '%s\\n' \"$*\" >> \"$logs/systemctl-show\"\n\
+                 \x20   [ ! -f \"$logs/load-state\" ] || {{ cat \"$logs/load-state\"; exit 0; }}\n\
+                 \x20   file=\"${{0%/*/*}}/root/etc/systemd/system/$5\"\n\
                  \x20   if [ ! -f \"$file\" ]; then echo not-found\n\
                  \x20   elif grep -qx 'Type=oneshot' \"$file\" && grep -q '^RestartForceExitStatus=' \"$file\"; then echo bad-setting\n\
                  \x20   else echo loaded; fi\n\
                  \x20   exit 0 ;;\n\
                  esac\n\
-                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 printf '%s\\n' \"$*\" >> \"$logs/systemctl\"\n\
                  {interrupt}\
                  case \"$*\" in\n\
                  \x20 'restart volto') exit {restart} ;;\n\
@@ -233,66 +231,54 @@ impl Host {
                  \x20 'is-active volto') [ {active} -eq 0 ] && echo active || echo failed; exit {active} ;;\n\
                  esac\n\
                  exit 0\n",
-                log = host.logs.join("systemctl").display(),
-                shown = host.logs.join("systemctl-show").display(),
-                environment = host.logs.join("unit-environment").display(),
-                files = host.logs.join("unit-environment-files").display(),
-                forced = host.logs.join("load-state").display(),
-                units = host.root.join("etc/systemd/system").display(),
             ),
         );
-        write_executable(
+        write_shared_executable(
             &host.stubs.join("curl"),
-            &format!(
-                "#!/bin/sh\n\
-                 out= write= url= connect= max=\n\
-                 while [ $# -gt 0 ]; do\n\
-                 \x20 case \"$1\" in\n\
-                 \x20   -o) out=\"$2\"; shift 2 ;;\n\
-                 \x20   -w) write=\"$2\"; shift 2 ;;\n\
-                 \x20   --connect-timeout) connect=\"$2\"; shift 2 ;;\n\
-                 \x20   --max-time) max=\"$2\"; shift 2 ;;\n\
-                 \x20   --retry|--retry-max-time) shift 2 ;;\n\
-                 \x20   -*) shift ;;\n\
-                 \x20   *) url=\"$1\"; shift ;;\n\
-                 \x20 esac\n\
-                 done\n\
-                 if [ -z \"$connect\" ] || [ -z \"$max\" ]; then\n\
-                 \x20 printf '%s\\n' \"$url\" >> '{unbounded}'\n\
-                 \x20 echo \"curl stand-in: $url is fetched without --connect-timeout and --max-time\" >&2\n\
-                 \x20 exit 2\n\
-                 fi\n\
-                 printf '%s\\n' \"$url\" >> '{log}'\n\
-                 case \"$url\" in\n\
-                 \x20 */releases/latest) file='{latest}' ;;\n\
-                 \x20 *) tag=\"${{url%/*}}\"; file='{release}'/\"${{tag##*/}}/${{url##*/}}\" ;;\n\
-                 esac\n\
-                 answer=\n\
-                 [ ! -f '{answers}'/\"${{url##*/}}\" ] || answer=\"$(cat '{answers}'/\"${{url##*/}}\")\"\n\
-                 if [ -z \"$answer\" ]; then\n\
-                 \x20 if [ -f \"$file\" ]; then answer=200; else answer=404; fi\n\
-                 fi\n\
-                 effective=\"$url\"\n\
-                 if [ \"$answer\" = 200 ]; then\n\
-                 \x20 case \"$url\" in\n\
-                 \x20   */releases/latest) effective=\"$(cat \"$file\")\" ;;\n\
-                 \x20   *) cp \"$file\" \"$out\" ;;\n\
-                 \x20 esac\n\
-                 fi\n\
-                 code=\"$answer\"\n\
-                 [ \"$answer\" != none ] || code=000\n\
-                 [ -z \"$write\" ] || printf '%s' \"$write\" | sed -e \"s|%{{http_code}}|$code|g\" -e \"s|%{{url_effective}}|$effective|g\"\n\
-                 case \"$answer\" in\n\
-                 \x20 200) exit 0 ;;\n\
-                 \x20 none) echo \"curl: (7) Failed to connect: the stand-in server does not answer\" >&2; exit 7 ;;\n\
-                 \x20 *) echo \"curl: (22) The requested URL returned error: $answer\" >&2; exit 22 ;;\n\
-                 esac\n",
-                log = host.logs.join("curl").display(),
-                unbounded = host.logs.join("curl-unbounded").display(),
-                latest = host.logs.join("latest").display(),
-                release = host.release.display(),
-                answers = host.logs.join("answers").display(),
-            ),
+            "#!/bin/sh\n\
+             base=${0%/*/*}\n\
+             out= write= url= connect= max=\n\
+             while [ $# -gt 0 ]; do\n\
+             \x20 case \"$1\" in\n\
+             \x20   -o) out=\"$2\"; shift 2 ;;\n\
+             \x20   -w) write=\"$2\"; shift 2 ;;\n\
+             \x20   --connect-timeout) connect=\"$2\"; shift 2 ;;\n\
+             \x20   --max-time) max=\"$2\"; shift 2 ;;\n\
+             \x20   --retry|--retry-max-time) shift 2 ;;\n\
+             \x20   -*) shift ;;\n\
+             \x20   *) url=\"$1\"; shift ;;\n\
+             \x20 esac\n\
+             done\n\
+             if [ -z \"$connect\" ] || [ -z \"$max\" ]; then\n\
+             \x20 printf '%s\\n' \"$url\" >> \"$base/logs/curl-unbounded\"\n\
+             \x20 echo \"curl stand-in: $url is fetched without --connect-timeout and --max-time\" >&2\n\
+             \x20 exit 2\n\
+             fi\n\
+             printf '%s\\n' \"$url\" >> \"$base/logs/curl\"\n\
+             case \"$url\" in\n\
+             \x20 */releases/latest) file=\"$base/logs/latest\" ;;\n\
+             \x20 *) tag=\"${url%/*}\"; file=\"$base/release/${tag##*/}/${url##*/}\" ;;\n\
+             esac\n\
+             answer=\n\
+             [ ! -f \"$base/logs/answers/${url##*/}\" ] || answer=\"$(cat \"$base/logs/answers/${url##*/}\")\"\n\
+             if [ -z \"$answer\" ]; then\n\
+             \x20 if [ -f \"$file\" ]; then answer=200; else answer=404; fi\n\
+             fi\n\
+             effective=\"$url\"\n\
+             if [ \"$answer\" = 200 ]; then\n\
+             \x20 case \"$url\" in\n\
+             \x20   */releases/latest) effective=\"$(cat \"$file\")\" ;;\n\
+             \x20   *) cp \"$file\" \"$out\" ;;\n\
+             \x20 esac\n\
+             fi\n\
+             code=\"$answer\"\n\
+             [ \"$answer\" != none ] || code=000\n\
+             [ -z \"$write\" ] || printf '%s' \"$write\" | sed -e \"s|%{http_code}|$code|g\" -e \"s|%{url_effective}|$effective|g\"\n\
+             case \"$answer\" in\n\
+             \x20 200) exit 0 ;;\n\
+             \x20 none) echo \"curl: (7) Failed to connect: the stand-in server does not answer\" >&2; exit 7 ;;\n\
+             \x20 *) echo \"curl: (22) The requested URL returned error: $answer\" >&2; exit 22 ;;\n\
+             esac\n",
         );
         host
     }
@@ -554,7 +540,7 @@ impl Host {
 
     /// Makes `uname -m` answer `machine`.
     pub(crate) fn report_machine(&self, machine: &str) {
-        write_executable(
+        write_shared_executable(
             &self.stubs.join("uname"),
             &format!(
                 "#!/bin/sh

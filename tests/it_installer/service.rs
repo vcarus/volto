@@ -433,11 +433,10 @@ fn the_unit_is_replaced_by_a_rename() {
             host_root(name)
         };
         let stubs = plant_root_stubs(&root, 0, "active");
-        write_executable(
+        write_shared_executable(
             &stubs.join("mv"),
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
-                stubs.join("mv.log").display(),
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${{0%/*}}/mv.log\"\nexec '{}' \"$@\"\n",
                 real_tool("mv").display(),
             ),
         );

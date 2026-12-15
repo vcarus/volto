@@ -22,14 +22,11 @@ fn a_run_on_a_configured_host_opens_and_reports_the_port_of_its_config() {
     listen("\"127.0.0.1:4433\"");
     let stubs = plant_root_stubs(&root, 0, "active");
     let opened = stubs.join("ufw.log");
-    write_executable(
+    write_shared_executable(
         &stubs.join("ufw"),
-        &format!(
-            "#!/bin/sh\n\
-             [ \"$1\" = status ] && echo 'Status: active' && exit 0\n\
-             printf '%s\\n' \"$*\" >> '{}'\n",
-            opened.display()
-        ),
+        "#!/bin/sh\n\
+         [ \"$1\" = status ] && echo 'Status: active' && exit 0\n\
+         printf '%s\\n' \"$*\" >> \"${0%/*}/ufw.log\"\n",
     );
 
     let output = run_full_install_with_stubs(&root, &stubs, &[]);
@@ -81,23 +78,20 @@ fn an_active_ufw_is_found_whatever_the_locale() {
     let root = configured_root("ufw-locale", "");
     let stubs = plant_root_stubs(&root, 0, "active");
     let opened = stubs.join("ufw.log");
-    write_executable(
+    write_shared_executable(
         &stubs.join("ufw"),
-        &format!(
-            "#!/bin/sh\n\
-             if [ \"$1\" = status ]; then\n\
-             \x20 for value in \"$LANGUAGE\" \"$LC_ALL\" \"$LC_MESSAGES\" \"$LANG\"; do\n\
-             \x20   [ -n \"$value\" ] && break\n\
-             \x20 done\n\
-             \x20 case \"$value\" in\n\
-             \x20   ''|C|C.*|POSIX) echo 'Status: active' ;;\n\
-             \x20   *) echo 'Statut : actif' ;;\n\
-             \x20 esac\n\
-             \x20 exit 0\n\
-             fi\n\
-             printf '%s\\n' \"$*\" >> '{}'\n",
-            opened.display()
-        ),
+        "#!/bin/sh\n\
+         if [ \"$1\" = status ]; then\n\
+         \x20 for value in \"$LANGUAGE\" \"$LC_ALL\" \"$LC_MESSAGES\" \"$LANG\"; do\n\
+         \x20   [ -n \"$value\" ] && break\n\
+         \x20 done\n\
+         \x20 case \"$value\" in\n\
+         \x20   ''|C|C.*|POSIX) echo 'Status: active' ;;\n\
+         \x20   *) echo 'Statut : actif' ;;\n\
+         \x20 esac\n\
+         \x20 exit 0\n\
+         fi\n\
+         printf '%s\\n' \"$*\" >> \"${0%/*}/ufw.log\"\n",
     );
 
     let output = run_within_deadline(
@@ -136,18 +130,15 @@ fn an_active_ufw_with_a_long_rule_set_is_found() {
     let root = configured_root("ufw-long", "");
     let stubs = plant_root_stubs(&root, 0, "active");
     let opened = stubs.join("ufw.log");
-    write_executable(
+    write_shared_executable(
         &stubs.join("ufw"),
-        &format!(
-            "#!/bin/sh\n\
-             if [ \"$1\" = status ]; then\n\
-             \x20 echo 'Status: active'\n\
-             \x20 awk 'BEGIN {{ for (i = 0; i < 2500; i++) printf \"%-60s ALLOW IN    Anywhere\\n\", \"10.0.\" i }}' || exit 1\n\
-             \x20 exit 0\n\
-             fi\n\
-             printf '%s\\n' \"$*\" >> '{}'\n",
-            opened.display()
-        ),
+        "#!/bin/sh\n\
+         if [ \"$1\" = status ]; then\n\
+         \x20 echo 'Status: active'\n\
+         \x20 awk 'BEGIN { for (i = 0; i < 2500; i++) printf \"%-60s ALLOW IN    Anywhere\\n\", \"10.0.\" i }' || exit 1\n\
+         \x20 exit 0\n\
+         fi\n\
+         printf '%s\\n' \"$*\" >> \"${0%/*}/ufw.log\"\n",
     );
 
     let output = run_full_install_with_stubs(&root, &stubs, &[]);
@@ -169,17 +160,14 @@ fn an_inactive_ufw_is_left_alone() {
     let root = configured_root("ufw-inactive", "");
     let stubs = plant_root_stubs(&root, 0, "active");
     let calls = stubs.join("ufw.log");
-    write_executable(
+    write_shared_executable(
         &stubs.join("ufw"),
-        &format!(
-            "#!/bin/sh\n\
-             if [ \"$1\" = status ]; then\n\
-             \x20 echo 'Status: inactive'\n\
-             \x20 exit 0\n\
-             fi\n\
-             printf '%s\\n' \"$*\" >> '{}'\n",
-            calls.display()
-        ),
+        "#!/bin/sh\n\
+         if [ \"$1\" = status ]; then\n\
+         \x20 echo 'Status: inactive'\n\
+         \x20 exit 0\n\
+         fi\n\
+         printf '%s\\n' \"$*\" >> \"${0%/*}/ufw.log\"\n",
     );
 
     let output = run_full_install_with_stubs(&root, &stubs, &[]);

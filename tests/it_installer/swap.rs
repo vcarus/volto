@@ -121,18 +121,17 @@ fn a_signal_during_the_certificate_swap_puts_the_previous_pair_back() {
 
         let binary = plant_binary_without_the_flag(&root, "volto-stub");
         let stubs = plant_root_stubs(&root, 0, "active");
-        write_executable(
+        write_shared_executable(
             &stubs.join("mv"),
             &format!(
                 "#!/bin/sh\n\
-                 count_file='{count}'\n\
+                 count_file=\"${{0%/*}}/mv-calls\"\n\
                  n=$(( $(cat \"$count_file\" 2>/dev/null || echo 0) + 1 ))\n\
                  echo \"$n\" >\"$count_file\"\n\
                  '{real}' \"$@\"\n\
                  status=$?\n\
                  [ \"$n\" -ne {signal_at} ] || kill -{signal} \"$PPID\"\n\
                  exit \"$status\"\n",
-                count = stubs.join("mv-calls").display(),
                 real = real_tool("mv").display(),
             ),
         );
@@ -201,7 +200,7 @@ fn a_failed_ownership_change_restores_the_previous_certificate_pair() {
     let old_key = fs::read(&key).expect("the old key must be readable");
 
     let stubs = plant_root_stubs(&root, 0, "active");
-    write_executable(&stubs.join("chown"), CHOWN_FAILS_ON_THE_PAIR);
+    write_shared_executable(&stubs.join("chown"), CHOWN_FAILS_ON_THE_PAIR);
 
     let output = run_full_install_with_stubs(&root, &stubs, &["--force", "--sni", "volto.test"]);
     let stderr = stderr_of(&output);
@@ -253,7 +252,7 @@ fn a_failed_ownership_change_removes_a_new_key_with_no_previous_one() {
         }
 
         let stubs = plant_root_stubs(&root, 0, "active");
-        write_executable(&stubs.join("chown"), CHOWN_FAILS_ON_THE_PAIR);
+        write_shared_executable(&stubs.join("chown"), CHOWN_FAILS_ON_THE_PAIR);
 
         let output = run_full_install_with_stubs(&root, &stubs, &[]);
         let stderr = stderr_of(&output);
@@ -376,7 +375,7 @@ fn a_backup_name_that_is_taken_is_refused() {
     for file in ["cert.pem", "key.pem"] {
         let root = configured_root(&format!("backup-taken-{file}"), "");
         let stubs = plant_root_stubs(&root, 0, "active");
-        write_executable(
+        write_shared_executable(
             &stubs.join("date"),
             &format!(
                 "#!/bin/sh\n\
@@ -449,7 +448,7 @@ fn a_rollback_on_a_host_with_a_key_and_no_certificate_puts_the_old_key_back() {
         let binary = plant_binary_without_the_flag(&root, "volto-stub");
         let stubs = plant_root_stubs(&root, 0, "active");
         let real = real_tool("mv");
-        write_executable(
+        write_shared_executable(
             &stubs.join("mv"),
             &format!(
                 "#!/bin/sh\n\

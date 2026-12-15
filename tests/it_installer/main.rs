@@ -43,7 +43,7 @@ use std::process::{Command, Output, Stdio};
 use scripts::{
     Scratch, command_words, loadable_config_text, path_with_stubs, plant_binary_without_the_flag,
     plant_placeholder_certificates, real_binary, real_tool, repo_root, run_within_deadline,
-    scratch_tree, stderr_of, stdout_of, write_executable,
+    scratch_tree, stderr_of, stdout_of, write_executable, write_shared_executable,
 };
 use volto::config::{Config, EXAMPLE_PLACEHOLDER_PASSWORD};
 
@@ -358,6 +358,74 @@ fn a_background_process_holding_the_output_is_killed_at_the_deadline() {
             "the background process {pid} outlived the deadline's kill"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Two paths written with one text by [`write_shared_executable`] are one file. Writing another
+/// text to the first replaces its name and leaves the second as it was, and a stored file whose
+/// bytes were damaged is replaced on the next write rather than linked.
+///
+/// The stand-ins of every test that plants them are written this way, so a write through one name
+/// would change the stand-in of tests running at the same time.
+#[test]
+fn a_shared_script_is_one_file_and_is_never_written_through() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = scratch_tree("install", "shared-scripts", &[]);
+    let (first, second, third) = (root.join("first"), root.join("second"), root.join("third"));
+    let file = |path: &Path| fs::metadata(path).expect("the script must be there");
+    let text_of = |path: &Path| fs::read_to_string(path).expect("the script must be readable");
+    // A text of this process's own, so the damage below reaches no file that another test linked.
+    let text = format!("#!/bin/sh\necho 'shared {}'\n", std::process::id());
+    let other = "#!/bin/sh\necho 'another text'\n";
+
+    write_shared_executable(&first, &text);
+    write_shared_executable(&second, &text);
+    assert_eq!(
+        file(&first).ino(),
+        file(&second).ino(),
+        "one text is one file"
+    );
+    assert_eq!(file(&first).mode() & 0o7777, 0o755);
+
+    write_shared_executable(&first, other);
+    assert_eq!(text_of(&first), other);
+    assert_eq!(
+        text_of(&second),
+        text,
+        "a new text at the first path reached the second"
+    );
+    assert_eq!(file(&second).mode() & 0o7777, 0o755);
+
+    // The plain writer replaces a shared name too, rather than writing into the stored file.
+    write_shared_executable(&first, &text);
+    write_executable(&first, other);
+    assert_eq!(
+        text_of(&second),
+        text,
+        "the plain writer wrote through a shared file"
+    );
+    assert_ne!(file(&first).ino(), file(&second).ino());
+
+    // `second` is still the stored file, so this damages the store itself.
+    fs::write(&second, "damaged\n").expect("the linked file must be writable");
+    write_shared_executable(&third, &text);
+    assert_eq!(
+        text_of(&third),
+        text,
+        "a damaged stored file must not be linked"
+    );
+    assert_ne!(file(&third).ino(), file(&second).ino());
+    assert_eq!(file(&third).mode() & 0o7777, 0o755);
+
+    // The text names this process, so its stored file would only accumulate.
+    let stored = std::env::temp_dir().join(scripts::SHARED_SCRIPTS);
+    let repaired = file(&third).ino();
+    for entry in fs::read_dir(&stored).expect("the store must be readable") {
+        let entry = entry.expect("a directory entry");
+        if entry.metadata().is_ok_and(|found| found.ino() == repaired) {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 

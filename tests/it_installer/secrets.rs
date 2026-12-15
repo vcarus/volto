@@ -17,7 +17,7 @@ fn the_password_is_on_no_command_line_the_installer_runs() {
     let root = host_root("argv");
     let stubs = plant_root_stubs(&root, 0, "active");
     // An active firewall, so the run takes the branch that opens the port.
-    write_executable(
+    write_shared_executable(
         &stubs.join("ufw"),
         "#!/bin/sh\n[ \"$1\" = status ] && echo 'Status: active'\nexit 0\n",
     );

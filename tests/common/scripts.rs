@@ -273,8 +273,15 @@ pub fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// How long one run of a script may take before [`run_within_deadline`] kills it. The slowest run
-/// in these tests, a full install with its sleeps, takes a few seconds.
+/// How long one run of a script may take before [`run_within_deadline`] kills it.
+///
+/// On Linux the slowest run in these tests, a full install, takes a few seconds. On macOS the first
+/// run of each new executable file waits for the system's malware scan, measured at 0.4 to 0.8 s
+/// on the dev host, and the scans of all processes are taken one at a time. A run there also waits
+/// behind the scans of every test running beside it, so its time grows with the load of the whole
+/// suite. Stand-ins written with [`write_shared_executable`] are scanned once per text, which
+/// leaves the binaries a run copies and the files a test writes for itself. The limit is far above
+/// both, so that only a run that hangs reaches it.
 pub const SCRIPT_DEADLINE: Duration = Duration::from_secs(120);
 
 /// [`run_within`] with [`SCRIPT_DEADLINE`].
@@ -459,12 +466,109 @@ pub fn scratch_tree(tag: &str, name: &str, dirs: &[&str]) -> Scratch {
 
 /// Writes `text` to `path` with mode 0755.
 ///
-/// The stand-ins `it_deploy` and `it_installer` put in front of `PATH` are written this way, and so
-/// are the binaries a script is handed.
+/// A stand-in whose text names files of its test's own is written this way, and so is a binary a
+/// script is handed or replaces. A text that is the same in every test goes through
+/// [`write_shared_executable`]. A file already at `path` is removed first, so this replaces the
+/// name and never writes through it: the path may be a hard link to a file that other tests run.
 pub fn write_executable(path: &Path, text: &str) {
+    remove_if_present(path);
     fs::write(path, text).expect("the stub must be writable");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
         .expect("the stub must be executable");
+}
+
+/// Removes the file or link at `path`, and does nothing when there is none.
+fn remove_if_present(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("{} must be removable: {error}", path.display()),
+    }
+}
+
+/// Makes `path` a script holding `text` with mode 0755, as [`write_executable`] does, for a text
+/// that names nothing of one test's own, so that every test with that text runs one file.
+///
+/// macOS scans an executable file at its first run, for 0.4 s or more each, one file at a time
+/// across the machine, and does not scan it again when it is run through another hard link. So
+/// each distinct text is kept once in [`SHARED_SCRIPTS`] under the system temp directory, and
+/// `path` becomes a hard link to that file. Where no hard link can be made, `path` is written as
+/// [`write_executable`] writes it.
+///
+/// The file behind `path` is shared with other tests, and other test processes, that use the same
+/// text. Nothing may write into it, append to it or change its mode. A caller that wants another
+/// text at `path` calls this or [`write_executable`] again: both remove an existing `path` first
+/// and never write through it. A script that has to find a file of its test's own takes its
+/// directory from `${0%/*}`, which is the path it was run by.
+pub fn write_shared_executable(path: &Path, text: &str) {
+    remove_if_present(path);
+    if let Some(stored) = stored_script(text)
+        && fs::hard_link(&stored, path).is_ok()
+    {
+        return;
+    }
+    write_executable(path, text);
+}
+
+/// The name of the directory under the system temp directory that [`write_shared_executable`]
+/// keeps its files in. It is the same in every process, so that a file outlives the run that made
+/// it and a later run starts with nothing to scan.
+pub const SHARED_SCRIPTS: &str = "volto-shared-scripts";
+
+/// The file in [`SHARED_SCRIPTS`] that holds exactly `text` with mode 0755, made or remade as
+/// needed, or `None` when the store cannot be used.
+///
+/// The file is named by a hash of `text` and is trusted only after its bytes and mode are read
+/// back, so a damaged file or a collision costs a rewrite and never a wrong script. A new file is
+/// written under a name of its own and renamed into place, so another process never runs half a
+/// file, and a test that already linked the old file keeps the inode it linked.
+fn stored_script(text: &str) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let store = std::env::temp_dir().join(SHARED_SCRIPTS);
+    let _ = fs::DirBuilder::new().mode(0o700).create(&store);
+    // Every test that links a file here runs it, so the directory must be this user's and closed
+    // to everyone else, or another user on a shared temp directory could change the file.
+    let directory = fs::symlink_metadata(&store).ok()?;
+    if !directory.is_dir()
+        || directory.uid() != rustix::process::geteuid().as_raw()
+        || directory.mode() & 0o077 != 0
+    {
+        return None;
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let stored = store.join(format!("{:016x}", hasher.finish()));
+    let holds_text = |file: &Path| {
+        fs::symlink_metadata(file)
+            .is_ok_and(|found| found.is_file() && found.mode() & 0o7777 == 0o755)
+            && fs::read(file).is_ok_and(|bytes| bytes == text.as_bytes())
+    };
+    if holds_text(&stored) {
+        return Some(stored);
+    }
+
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    let temporary = store.join(format!(
+        ".{}-{}",
+        std::process::id(),
+        WRITTEN.fetch_add(1, Ordering::Relaxed)
+    ));
+    let renamed = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
+        .and_then(|()| fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)))
+        .and_then(|()| fs::rename(&temporary, &stored));
+    if renamed.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return None;
+    }
+    Some(stored)
 }
 
 /// The inherited `PATH` with `dir` in front of it, so a script run under it finds the stand-ins in

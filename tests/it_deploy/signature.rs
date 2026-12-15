@@ -186,7 +186,7 @@ fn download(name: &str, sums: impl Fn(&str) -> String, signer: Option<&str>) -> 
     }
 
     // The script asks for `sha256sum`, which a macOS host does not always have.
-    write_executable(
+    write_shared_executable(
         &dir.join("stubs/sha256sum"),
         "#!/bin/sh\nexec shasum -a 256 \"$@\"\n",
     );

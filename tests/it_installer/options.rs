@@ -459,7 +459,7 @@ fn the_obfuscation_key_is_on_no_command_line_the_installer_runs() {
     let root = host_root("options-argv");
     let stubs = plant_root_stubs(&root, 0, "active");
     // A firewall that is not active, so a host without ufw can run the recorders too.
-    write_executable(&stubs.join("ufw"), "#!/bin/sh\nexit 0\n");
+    write_shared_executable(&stubs.join("ufw"), "#!/bin/sh\nexit 0\n");
     let planted: Vec<&str> = INSTALLER_TOOLS
         .iter()
         .chain(LOOKED_UP_ONLY)
