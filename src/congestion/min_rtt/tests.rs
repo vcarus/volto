@@ -318,19 +318,64 @@ fn a_sample_above_the_minimum_by_more_than_the_gap_is_a_reading() {
     assert_eq!(c.record.silence_samples, 0);
 }
 
-/// A packet sent after the silence began did not wait it out, so its sample is a reading,
-/// whatever its length. Here the sender was idle for 15 s and the path's RTT rose to 300 ms in
-/// that time, and the first sample after the idle span starts the probe as it did before the rule.
-/// The rule does not ask whether the flight was empty: a sender whose last packets were lost before
-/// it went idle still had them in flight.
+/// One ACK batch at `at` with one sample of `rtt`, with quinn's smoothed RTT at 60 ms, the path of
+/// the outage below.
+fn batch_at_60_ms(c: &mut Bbr, at: Instant, rtt: Duration) {
+    c.record_ack(at, at - rtt, 0, false, MIN_RTT);
+}
+
+/// An outage of 15 s on a path of 60 ms whose ACKs come 8 ms apart, so the limit is 69 ms. The bulk
+/// sent before it was lost, and one of quinn's probe-timeout packets, sent 0.71 s after the last
+/// batch, got through. The first ACK after the outage acknowledges that packet with a sample of
+/// 14.29 s. It waited for most of the silence, so it is no reading and starts no probe. A probe
+/// started on it would hold the window at half the bandwidth-delay product while quinn, with a loss
+/// delay of 1.25 times that sample, still counts the lost bulk in flight.
 #[test]
-fn a_packet_sent_after_the_silence_began_is_a_reading() {
+fn a_packet_sent_early_in_the_silence_and_acknowledged_at_its_end_is_no_reading() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    let mut last = t0 + ms(8_000);
+    while last < t0 + ms(9_400) {
+        last += ms(8);
+        batch_at_60_ms(&mut c, last, MIN_RTT + ms(1));
+    }
+    assert!(c.probe.is_none());
+
+    let back = last + ms(15_000);
+    batch_at_60_ms(&mut c, back, ms(15_000) + MIN_RTT);
+    batch_at_60_ms(&mut c, back, ms(14_288));
+    assert!(
+        c.probe.is_none(),
+        "a sample of 14.29 s across the silence starts no probe"
+    );
+    assert_eq!(c.record.silence_samples, 2);
+    assert_eq!(c.min_rtt, Some((MIN_RTT, t0)));
+
+    batch_at_60_ms(&mut c, back + ms(8), MIN_RTT + ms(1));
+    assert!(c.probe.is_some(), "the next batch is a reading");
+}
+
+/// After an idle span the first batch is a silence too. When the path got slower by more than the
+/// limit meanwhile, here from 60 to 300 ms during 15 s idle, the first batch gives no reading and
+/// the next batch, 2 ms later, starts the probe that the expired minimum calls for. When the path
+/// did not get slower, the first batch after the idle span is a reading and starts it.
+#[test]
+fn the_first_batch_after_an_idle_span_is_no_reading_only_when_the_path_got_slower() {
     let t0 = Instant::now();
     let mut c = estimated(t0);
     let last = batches(&mut c, t0 + ms(9_000), t0 + ms(9_400), MIN_RTT + ms(1));
     let resumed = last + ms(15_000);
-
     ack(&mut c, resumed + ms(300), ms(300), 1200, false);
+    assert_eq!(c.record.silence_samples, 1);
+    assert!(c.probe.is_none());
+    ack(&mut c, resumed + ms(302), ms(300), 1200, false);
+    assert_eq!(c.record.silence_samples, 1);
+    assert!(c.probe.is_some(), "the second batch is a reading");
+
+    let mut c = estimated(t0);
+    let last = batches(&mut c, t0 + ms(9_000), t0 + ms(9_400), MIN_RTT + ms(1));
+    let resumed = last + ms(15_000);
+    ack(&mut c, resumed + ms(61), MIN_RTT + ms(1), 1200, false);
     assert_eq!(c.record.silence_samples, 0);
     assert!(c.probe.is_some());
 }

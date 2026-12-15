@@ -137,6 +137,7 @@ impl Sim {
                 probe_seen: 0,
                 stopped: None,
                 arrived: 0,
+                passed: 0,
                 transferred: None,
                 resumed_arrived: 0,
                 resumed: [0; 3],
@@ -306,6 +307,12 @@ impl Sim {
                         self.obs.transferred = Some(arrived);
                     }
                     self.count_resumed(arrived, size);
+                    if let (Some(o), Some(from)) = (self.sc.outage, self.path.outage_from)
+                        && now >= from
+                        && now < from + nanos(o.length)
+                    {
+                        self.obs.passed += 1;
+                    }
                     let back = self.batch_time(arrived + self.sc.path_rtt(now) / 2);
                     self.sender.pending.push_back((packet, back));
                 }

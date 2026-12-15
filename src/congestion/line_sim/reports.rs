@@ -124,6 +124,7 @@ fn an_outage_of_150_ms() {
                 length: Duration::from_millis(150),
                 in_probe,
                 both: false,
+                pass: None,
             });
             let name = if in_probe { "V9 in a probe" } else { "V9" };
             both(name, sc, seed == 1);
@@ -172,6 +173,7 @@ fn an_outage_in_a_probe_behind_60_mbit_s() {
             length: Duration::from_millis(150),
             in_probe: true,
             both: false,
+            pass: None,
         });
         both("outage in a probe", sc, seed == 1);
     }
@@ -415,6 +417,7 @@ fn a_scenario_from_the_environment() {
             length: Duration::from_millis(env("LINE_SIM_OUTAGE_LEN_MS", 150)),
             in_probe: std::env::var_os("LINE_SIM_OUTAGE_IN_PROBE").is_some(),
             both: false,
+            pass: None,
         });
     }
     let step_at: u64 = env("LINE_SIM_STEP_AT", 0);

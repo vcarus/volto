@@ -441,8 +441,8 @@ fn an_idle_gap_between_two_transfers() {
                     "{name} seed {seed}: the last 10 s delivered {:.1} of {carried:.1}",
                     r.delivered_end
                 );
-                // Over the minimum RTT's lifetime, the first ACK after the gap starts a probe, and
-                // the probe takes a raised RTT at once.
+                // Over the minimum RTT's lifetime, the first ACK after the gap that is a reading
+                // starts a probe, and the probe takes a raised RTT at once.
                 let resumed = to_f64(10 + gap);
                 if gap > MIN_RTT_LIFETIME.as_secs() {
                     assert!(
@@ -496,6 +496,7 @@ fn outage(mbps: f64, depth: f64, length: u64, step_ms: Option<u64>, seed: u64) -
         length: Duration::from_secs(length),
         in_probe: false,
         both: true,
+        pass: None,
     });
     if let Some(ms) = step_ms {
         sc.rtt_steps = Box::leak(vec![(12 + length, Duration::from_millis(ms))].into_boxed_slice());
@@ -535,6 +536,47 @@ fn an_outage_in_both_directions_does_not_hold_the_sender_after_it() {
                 assert!(
                     back.is_some_and(|b| b < 2.0),
                     "{length} s at {mbps} Mbit/s seed {seed}: half rate after {back:?} s"
+                );
+            }
+        }
+    }
+}
+
+/// Outages of 15 and 30 s in both directions at 13 and 1 Mbit/s in which the packets sent from 0.5
+/// to 1 s into the outage get through: a pair of probe-timeout packets. The run checks that one
+/// did. The ACK direction stays dead, so the first ACK after the outage acknowledges that pair with
+/// a sample of nearly the outage's length. The simulator drops a packet by its send time, so the
+/// packets the path carried before the outage are delivered and acknowledged after it. What stays
+/// in flight is what was lost and not yet declared lost: the packets the queue dropped just before
+/// the outage and the other probe-timeout packets of the outage. quinn's loss delay of 1.25 times
+/// that sample keeps them there. The sample is no reading, so no probe starts on it. With the
+/// sample read as a reading, the probe started on it and held the window below them: at 13 Mbit/s,
+/// 107 packets and 154 kB in flight against a window of 26 kB, until quinn declared the first of
+/// them lost 2.9 s after the outage. Half the rate came back 4.1 to 4.3 s after an outage of 15 s
+/// and 8.2 to 8.8 s after one of 30 s at 13 Mbit/s, and 14.5 to 30.4 s at 1 Mbit/s.
+#[test]
+fn an_outage_that_lets_an_early_probe_timeout_pair_through_does_not_hold_the_sender_after_it() {
+    for (mbps, depth) in [(13.0, 50e3), (1.0, 20e3)] {
+        for length in [15, 30] {
+            for seed in SEEDS {
+                let mut sc = outage(mbps, depth, length, None, seed);
+                if let Some(o) = &mut sc.outage {
+                    o.pass = Some((Duration::from_millis(500), Duration::from_secs(1)));
+                }
+                let r = run(
+                    &format!("outage {length} s at {mbps} Mbit/s, a pair through"),
+                    sc,
+                    false,
+                );
+                assert!(
+                    r.passed > 0,
+                    "{length} s at {mbps} Mbit/s seed {seed}: no packet got through the outage"
+                );
+                let back = back_after(&r, 12 + length, mbps);
+                assert!(
+                    back.is_some_and(|b| b < 2.0),
+                    "{length} s at {mbps} Mbit/s, a pair through, seed {seed}: half rate after \
+                     {back:?} s"
                 );
             }
         }
@@ -584,12 +626,12 @@ fn a_path_slower_after_an_outage_is_measured_soon() {
     }
 }
 
-/// The cases in which the rule must read nothing as a silence. A sender idle for 20 s: the packets
-/// it sends after the idle span were sent after the silence began, so their samples are readings.
-/// ACKs 25 ms apart behind a queue of 5 ms:
-/// every sample is above the minimum by more than the gap before it, which a test on the sample's
-/// excess would read as a silence. A reverse direction that drops 30 percent of the ACK batches
-/// when they are 2 ms apart: no run of lost batches spans the smoothed RTT.
+/// The cases in which the rule must read nothing as a silence. A sender idle for 20 s on a path
+/// that did not get slower: the first batch after the idle span ends a silence, but its samples are
+/// no longer than the limit, so they are readings. ACKs 25 ms apart behind a queue of 5 ms: every
+/// sample is above the minimum by more than the gap before it, which a test on the sample's excess
+/// would read as a silence. A reverse direction that drops 30 percent of the ACK batches when they
+/// are 2 ms apart: no run of lost batches spans the smoothed RTT.
 #[test]
 fn an_idle_sender_sparse_acks_and_lost_acks_are_no_silence() {
     for seed in SEEDS {

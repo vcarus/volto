@@ -73,6 +73,8 @@ pub(super) struct Report {
     pub(super) resumed_transfer: Option<f64>,
     /// How many times the probe timeout fired.
     pub(super) timeouts: u32,
+    /// Packets sent during the outage that reached the receiver.
+    pub(super) passed: u64,
     /// The share of 100 ms spans with packets sent in which the path's drop stages dropped none,
     /// and the mean packets an episode dropped.
     pub(super) clean_spans: f64,
@@ -263,6 +265,7 @@ impl Sim {
             resumed: self.obs.resumed.map(|bytes| to_f64(bytes) / 1e6),
             resumed_transfer: self.obs.resumed_transferred.map(seconds_of),
             timeouts: self.obs.timeouts,
+            passed: self.obs.passed,
             clean_spans: to_f64(u64::try_from(clean).unwrap_or(0))
                 / to_f64(u64::try_from(used.len()).unwrap_or(0)).max(1.0),
             per_episode: to_f64(self.path.episode_drops) / to_f64(self.path.episodes.max(1)),
@@ -445,6 +448,9 @@ pub(super) struct Observations {
     pub(super) stopped: Option<u64>,
     /// Bytes that have arrived at the receiver, and when they first reached `Scenario::transfer`.
     pub(super) arrived: u64,
+    /// Packets sent during the outage that reached the receiver, which only `Outage::pass` lets
+    /// through.
+    pub(super) passed: u64,
     pub(super) transferred: Option<u64>,
     /// Bytes that have arrived after the idle span, in all and in its first 1, 2 and 5 s, and when
     /// they first reached `Scenario::resumed_transfer`.

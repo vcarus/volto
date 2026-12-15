@@ -59,41 +59,69 @@
 //! probe's samples, and it leaves the minimum, its age and `probe_due` as they are, so the next
 //! sample that is a reading starts the probe if one is due. A sample set aside is longer than
 //! quinn's smoothed RTT and than the lowest sample of the batch before, each by the smoothed time
-//! between batches, but it can be below a minimum that is stale and high. Without the rule the
-//! probe started on that ACK and cut the window to half the bandwidth-delay product while the
-//! packets lost in the outage still counted as in flight, so nothing could be sent until quinn's
-//! probe timeout fired, 13 s after an outage of 15 s in the lab.
+//! between batches, but it can be below a minimum that is stale and high. A probe started on that
+//! ACK cuts the window to half the bandwidth-delay product while the packets lost in the outage
+//! still count as in flight, so nothing can be sent until quinn's probe timeout fires: 13 s after
+//! an outage of 15 s in the lab.
 //!
 //! The rule: an ACK batch ends a silence when the time since the batch before it is longer than a
 //! limit, the round trip plus the smoothed time between batches. The round trip is the larger of
 //! quinn's smoothed RTT and the lowest sample of the batch before, both as they were before this
 //! batch. The lowest sample is that of the packets sent last, and it follows a rise of the path's
-//! delay at once, which the smoothed RTT does only over several batches. The silence begins one
-//! limit after the batch before: a packet in flight then was sent before that batch, so its ACK
-//! was due within a round trip, and the receiver may hold it for one interval between batches. A
-//! sample of the batch that ends the silence is no reading when its packet was sent before the
-//! silence began and waited longer than the limit. Such a packet waited out the silence with no ACK
-//! arriving. A packet sent after the silence began, one limit after the batch before, is a reading
-//! whatever its length, and so is the first sample after an idle span longer than the limit.
+//! delay at once, which the smoothed RTT does only over several batches. A packet in flight at the
+//! batch before had its ACK due within a round trip, and the receiver may hold it for one interval
+//! between batches, so the silence begins one limit after the batch before. A sample of the batch
+//! that ends the silence is no reading when it is longer than the limit, wherever in the silence
+//! its packet was sent.
 //!
-//! That leaves an outage the rule does not cover. A packet sent early in the outage, such as one of
-//! quinn's probe-timeout packets, and acknowledged at its end is a reading of nearly the outage's
-//! length, and it starts the probe. quinn's loss delay is then 1.25 times that sample, so the
-//! packets lost in the outage stay in flight until quinn's loss timer fires, which by arithmetic,
-//! not measured, is about 3 s after an outage of 15 s. The code before this rule stalls the same
-//! way.
+//! Such a sample is of two kinds, and the rule cannot tell them apart and does not try. One kind
+//! did not measure the path: its packet waited out the silence in whole or in part. It was sent
+//! before the silence began, or it was sent during the silence while the ACK direction was dead in
+//! an outage, while a run of ACKs was lost, or while the receiver lengthened its interval between
+//! ACKs. The other kind did measure the path. After an idle span these are the first packets on a
+//! path that got slower meanwhile, a lone packet whose ACK the peer delays, the ACK of a keep-alive
+//! PING, and first packets delayed by a radio that wakes up or by the burst they are sent in. On a
+//! path of 30 ms with ACK batches 2 ms apart the limit is about 32 ms, so after 1 s idle a packet
+//! whose ACK the peer holds for 25 ms gives a sample of 55 ms, and it is set aside. Such a flow is
+//! app-limited and starts no probe in any case, so only the count grows, on any round trip. The
+//! cost of setting aside a sample of the second kind is at most one batch, as the premise below
+//! says.
+//!
+//! The rule sets aside samples of packets sent during the silence for one outage in particular: the
+//! data direction lets one of quinn's probe-timeout packets through early while the ACK direction
+//! stays dead. The first ACK after the outage acknowledges that packet with a sample of nearly the
+//! outage's length. quinn's loss delay is 1.25 times that sample, so the packets lost in the outage
+//! stay in flight until quinn's loss timer fires. A probe started on that sample holds the window
+//! at half the bandwidth-delay product below them. In the quinn simulation on a path of 60 ms, with
+//! a probe-timeout packet sent 0.74 s into the outage delivered, a probe started on that sample
+//! left the sender with nothing sent for 2.98 s after an outage of 15 s and for 6.73 s after one of
+//! 30 s. With the sample set aside the window had room, quinn declared the outage's packets lost at
+//! the next batch, and sending resumed 0.03 s after the outage in both.
+//!
+//! The rule needs room in the window for one packet after the batch that ends the silence. In the
+//! quinn simulation on a path of 30 ms at 13 Mbit/s the window had none after an outage of 15 s,
+//! and nothing was sent until quinn's probe timeout fired, 16.34 to 16.35 s after the outage. No
+//! probe had started there, so setting samples aside does not shorten that wait. quinn sends no ACK
+//! while its window is full and stream data waits, and that half is quinn's to change.
 //!
 //! This is right only if no batch that ends such a silence carries the only reading of a change of
-//! the path. That is false in two cases. The path's delay can rise by more than the limit at once:
-//! the first batch after the rise is then a silence and gives no reading, and the next batch, which
-//! comes one interval later, gives it. And the receiver can lengthen its interval between ACKs at
-//! once to more than the limit: each batch is then a silence until the smoothed interval and the
-//! lowest sample of the batch before have grown to the new gap, and the packets each such batch
-//! acknowledges last are still readings. In the line simulator a step from 2 to 200 ms at 13 and
-//! at 150 Mbit/s gave 2 or 3 such batches in a row, and no probe start, minimum or rate changed
-//! against the rule switched off. Lost ACKs make a silence too when the batches lost in a row span
-//! more than the limit; the samples that waited them out measure the loss and not the path, and
-//! the later packets of the same batch are readings.
+//! the path. That is false in three cases. The path's delay can rise by more than the limit at
+//! once: the first batch after the rise is then a silence and gives no reading, and the next batch,
+//! which comes one interval later, gives it. The path's delay can rise by more than the limit
+//! during a span with no ACK while the sender sent nothing or little, such as an idle span: the
+//! first batch after it gives no reading and the next batch gives it. In the line simulator, idle
+//! spans of 5 to 30 s after which the path was 65 to 200 ms slower set aside 2 to 68 samples. The
+//! probe started on the second batch, 2 ms after the first, which delayed the new minimum by at
+//! most 4 ms. And the receiver can lengthen its interval between ACKs at once to more than the
+//! limit: each batch is then a silence until the smoothed interval and the lowest sample of the
+//! batch before have grown to the new gap. The packets such a batch acknowledges last are readings
+//! when their samples are within the limit. A window-limited sender that sent its newest packet
+//! more than one limit before the batch has the whole batch set aside, as in the first batch after
+//! a step from 2 to 200 ms. In the line simulator that step at 13 and at 150 Mbit/s gave 2 or 3
+//! such batches in a row, and no probe start, minimum or rate changed against the rule switched
+//! off. Lost ACKs make a silence too when the batches lost in a row span more than the limit; the
+//! samples that waited them out measure the loss and not the path, and the later packets of the
+//! same batch are readings when their samples are within the limit.
 //!
 //! The rule compares the gap with the round trip, not with the sample's excess over the minimum.
 //! The excess is no test of a silence: on a path without a queue, every sample above the minimum
@@ -169,8 +197,8 @@ pub(super) struct Arrivals {
     lowest: Option<Duration>,
     /// The time between ACK batches, smoothed by an eighth per batch as RFC 6298 smooths the RTT.
     interval: Option<Duration>,
-    /// When the latest batch ended a silence: the limit, and the gap since the batch before.
-    silence: Option<(Duration, Duration)>,
+    /// When the latest batch ended a silence: the limit.
+    silence: Option<Duration>,
 }
 
 impl Arrivals {
@@ -187,18 +215,16 @@ impl Arrivals {
         self.silence = self
             .interval
             .map(|interval| round_trip + interval)
-            .filter(|&limit| gap > limit)
-            .map(|limit| (limit, gap));
+            .filter(|&limit| gap > limit);
         self.interval = Some(self.interval.map_or(gap, |i| (i * 7 + gap) / 8));
         self.latest = Some(now);
         self.lowest = Some(rtt);
     }
 
-    /// Whether `rtt`, a sample of the latest batch, waited out a silence: its packet waited longer
-    /// than the limit, and it was sent before the silence began, one limit after the batch before.
+    /// Whether `rtt`, a sample of the latest batch, waited out a silence: the batch ended one, and
+    /// the packet waited longer than the limit.
     pub(super) fn silent(&self, rtt: Duration) -> bool {
-        self.silence
-            .is_some_and(|(limit, gap)| rtt > limit.max(gap - limit))
+        self.silence.is_some_and(|limit| rtt > limit)
     }
 }
 

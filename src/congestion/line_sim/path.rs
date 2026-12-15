@@ -58,6 +58,10 @@ pub(super) struct Outage {
     /// packets it covers are acknowledged by the receiver's first ACK after the span, which it
     /// sends at the span's end with data of its own. Only with `in_probe` unset.
     pub(super) both: bool,
+    /// With `both`, a part of the span, counted from its start, in which the packets sent still
+    /// reach the receiver while their ACKs die with the rest: a probe-timeout packet that gets
+    /// through early in an outage and is acknowledged only at its end.
+    pub(super) pass: Option<(Duration, Duration)>,
 }
 
 /// One simulated run.
@@ -353,7 +357,12 @@ impl Path {
             self.queue_free_at = left;
         }
         let outage = match (sc.outage, self.outage_from) {
-            (Some(o), Some(from)) => now >= from && now < from + nanos(o.length),
+            (Some(o), Some(from)) => {
+                let passes = o.pass.is_some_and(|(start, end)| {
+                    now >= from + nanos(start) && now < from + nanos(end)
+                });
+                now >= from && now < from + nanos(o.length) && !passes
+            }
             _ => false,
         };
         let traced = sc.traced_drop(self.trace_at);
