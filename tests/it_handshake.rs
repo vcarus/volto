@@ -1107,7 +1107,10 @@ async fn a_connection_closed_for_its_budget_is_forgotten_within_the_period() {
     peer.fill(UNAUTHENTICATED_RECEIVE_BUDGET / 8 * 7).await;
     tokio::join!(peer.acknowledge_late(), control.acknowledge_late());
 
-    peer.fill(UNAUTHENTICATED_RECEIVE_BUDGET / 4).await;
+    // A whole budget more, and the sending stops at the server's close. A datagram lost on the way
+    // is not sent again and is not counted, so a second part that only just passes the budget
+    // leaves a slow run, such as the sanitizer's, under it and the connection open.
+    peer.fill(UNAUTHENTICATED_RECEIVE_BUDGET).await;
     // The server's CONNECTION_CLOSE has reached the client, which a driver ended at once could
     // prevent; the period is then measured from here.
     let reason = close_reason(&peer.connection, H3_NO_ERROR, TIMEOUT).await;
