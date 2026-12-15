@@ -173,7 +173,9 @@ users = [
 #
 # The cost is the answer to a connect that fails. With true the client gets a
 # stream reset with H3_CONNECT_ERROR after the 200, in place of a 502, 503 or
-# 504 with Proxy-Status. Refusals before the connect (a denied port, a
+# 504 with Proxy-Status. A connect that fails for want of a descriptor, source
+# port or memory on this host gets a reset with H3_INTERNAL_ERROR, in place of
+# a 500. Refusals before the connect (a denied port, a
 # prohibited address, a name that does not resolve) keep their status either
 # way. false is the order RFC 9114 §4.4 describes: the 200 is sent once
 # the target connection is established. Set false for a client that needs the
@@ -224,13 +226,13 @@ users = [
 # Default: 20
 #keep_alive_interval = 20
 
-# Size of the first QUIC packets, in bytes, at least 1200 (RFC 9000 §14); a
-# smaller value is refused. The program default is the conservative 1200. This
-# file ships 1242, which keeps the handshake inside a 1270-byte IPv4 packet,
-# under the 1280 bytes any practical path carries. Over IPv6 the same packets
-# are 1290 bytes, so prefer 1200 if clients reach you over IPv6. This size is
-# sent without probing, and a size the path cannot carry fails the connection,
-# so raise it further only from a measurement.
+# Size of the first QUIC packets, in bytes, at least 1200 (RFC 9000 §14) and at
+# most 1452; a value outside that range is refused. The program default is the
+# conservative 1200. This file ships 1242, which keeps the handshake inside a
+# 1270-byte IPv4 packet, under the 1280 bytes any practical path carries. Over
+# IPv6 the same packets are 1290 bytes, so prefer 1200 if clients reach you over
+# IPv6. This size is sent without probing, and a size the path cannot carry
+# fails the connection, so raise it further only from a measurement.
 # docs/configuration.md#notes-that-matter-in-practice
 # Default: 1200
 initial_mtu = 1242

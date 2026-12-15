@@ -3,16 +3,18 @@
 MASQUE is not one protocol but a set of IETF specifications that put proxy tunnels on top of HTTP/3. A classic HTTP proxy gives you one TCP tunnel per connection; here one QUIC connection multiplexes arbitrarily many TCP and UDP tunnels, and looks like ordinary HTTP/3 traffic from the outside.
 
 ```
-CONNECT-UDP (RFC 9298)          UDP proxying semantics
-classic CONNECT (RFC 9114 §4.4) TCP proxying semantics
-HTTP Datagrams + Capsules (RFC 9297)
-Extended CONNECT (RFC 9220)
+CONNECT-UDP (RFC 9298)                    UDP proxying semantics
+├── Extended CONNECT (RFC 9220)
+└── HTTP Datagrams + Capsules (RFC 9297)
+    └── QUIC DATAGRAM frames (RFC 9221)
+classic CONNECT (RFC 9114 §4.4)           TCP proxying semantics
+
 HTTP/3 (RFC 9114) + QPACK (RFC 9204)
-QUIC (RFC 9000) + DATAGRAM frames (RFC 9221)
-TLS 1.3 (RFC 8446 / RFC 9001) over UDP
+QUIC (RFC 9000), secured by TLS 1.3 (RFC 9001 / RFC 8446)
+UDP
 ```
 
-RFC 9298 stands on 9297 and 9220; 9297 stands on 9221. The TCP path needs none of them, only RFC 9114 itself.
+Above the blank line, RFC 9298 stands on 9220 and 9297, and 9297 stands on 9221. The TCP path needs none of them, only RFC 9114 itself. Below the blank line, each line runs on the line under it, and every request uses all three.
 
 ## The path of a request
 
@@ -52,7 +54,7 @@ With `server.obfuscation_key` set, `quic/obfuscation.rs` is a second `AsyncUdpSo
 
 The layer judges each datagram by its first packet and keeps no memory of addresses. A received datagram that starts with a version 1 long header, or with a short header addressed to a connection ID the server's own generator made, goes up as it is. Otherwise the first 32 bytes are unmasked into a copy and the same test is applied to the copy. When it passes, the datagram is unmasked in place, and no byte goes through AES twice. Anything else goes up byte for byte, so the gate and quinn treat a plain client as they do without the key. On the way out, a datagram is masked when its first packet is addressed to a connection ID that `bauta`'s generator made, which the server recognises by a key derived from the shared one. The server's own generator is keyed with a random value the layer holds, inside the wrapper of `quic/cid.rs` that refuses every Stateless Reset.
 
-A masked datagram that unmasks to a version 1 Initial addressed to a connection ID the server did not make is the first packet of a `bauta`. `bauta` chose that connection ID: 16 bytes, the Unix time in seconds, 4 random bytes and 8 bytes of HMAC-SHA256 over them under a third derived key. The layer admits the datagram only if the tag verifies, the time is within 120 seconds of the server's clock, and its last 16 bytes are not in the set of tails it admitted and still holds. It passes anything else up as it arrived, as it passes any datagram it cannot identify, so the gate and quinn treat it as they treat noise and it never draws the handshake. It writes one `debug` line with the reason. The tail tells a replay from a retransmission, because an Initial sent again carries a new packet number and so ends in another tail. A tail leaves the set once the time in its datagram is out of the window, and while the set is full a new first datagram is refused. The set is touched only for first packets whose tag and time pass. The time is the one reading of the wall clock in `src/`, and `tests/it_clock.rs` allows that line alone.
+A masked datagram that unmasks to a version 1 Initial addressed to a connection ID the server did not make is the first packet of a `bauta`. `bauta` chose that connection ID: 16 bytes, the Unix time in seconds, 4 random bytes and 8 bytes of HMAC-SHA256 over them under a third derived key. The layer admits the datagram only if the tag verifies, the time is within 120 seconds of the server's clock, and its last 16 bytes are not in the set of tails it admitted and still holds. It passes anything else up as it arrived, as it passes any datagram it cannot identify, so the gate and quinn treat it as they treat noise and it never draws the handshake. It writes one `debug` line with the reason. The tail tells a replay from a retransmission, because an Initial sent again carries a new packet number and so ends in another tail. A tail leaves the set once the time in its datagram is out of the window, and while the set is full a new first datagram is refused. The set is touched only for first packets whose tag and time pass. The time is the one reading of the wall clock in `src/`. `tests/it_clock.rs` allows that line, and besides it only the two `clock_gettime` readings in `quic/clocks.rs`, which read a clock that counts the machine's sleep and is no wall clock.
 
 Each accepted connection is handed to `h3api::Connection::handshake`, which must advertise **both** `SETTINGS_ENABLE_CONNECT_PROTOCOL` (0x08) and `SETTINGS_H3_DATAGRAM` (0x33). Surge checks for both and disconnects if either is missing; this is the first thing to suspect when a client drops immediately after a successful TLS handshake. The frame also carries `SETTINGS_MAX_FIELD_SECTION_SIZE` (`MAX_FIELD_SECTION_SIZE` = 64 KiB), both QPACK settings as zero, and one reserved "grease" identifier of RFC 9114 §7.2.4.1's `0x1f * N + 0x21` form, which that section says endpoints SHOULD send so peers keep exercising the rule that unknown identifiers are ignored.
 
@@ -62,7 +64,7 @@ Each accepted connection is handed to `h3api::Connection::handshake`, which must
 - **`connect-udp`** → `tunnel/udp.rs`
 - **anything else** → 501
 
-Authentication deliberately runs *before* routing, so an unauthenticated client gets 407 rather than learning from a 501 which `:protocol` values this server implements, but *after* the connection-specific-field check described below, so a peer that sends one of those fields gets 400 whether or not it has credentials.
+Authentication deliberately runs *before* routing, so an unauthenticated client gets 407 rather than learning from a 501 which `:protocol` values this server implements, but *after* the two checks on the message that answer 400. One is the connection-specific-field check described below. The other refuses a request that carries more credential values than `auth::MAX_CREDENTIAL_VALUES`, one per accepted field name, before any of them is tried, so that one request cannot carry a batch of guesses. A peer that sends either gets 400 whether or not it has credentials.
 
 That 501 is a real one for every `:protocol` value, not only the ones this server has heard of. The token is carried through as the bytes that arrived, so `connect-ip`, `webtransport` and anything else are answered with the status RFC 9220 asks for and logged under the name the client actually sent, rather than being refused as malformed before anything can look at them.
 
@@ -169,7 +171,7 @@ https://$PROXY_HOST:$PROXY_PORT/.well-known/masque/udp/{target_host}/{target_por
 
 Parsing is deliberately lenient: percent-decoding, an optional trailing slash, a port in 1..=65535 and an empty query. The port is digits only, with no sign and no leading zero, on this route and on the CONNECT route alike, so that one port has one spelling. IPv6 literals arrive **without** brackets, with the colons escaped (`2001:db8::42` → `2001%3Adb8%3A%3A42`) per RFC 9298 §3; the bracketed form is also accepted.
 
-The decoded host meets the rule a CONNECT authority's host meets (`tunnel::parse_host`), so the two routes give one host one answer. It is an IPv6 address, or a name or IPv4 address made of RFC 3986's `unreserved` and `sub-delims` characters. Brackets hold an IPv6 address only, a zone index is refused (RFC 9298 §3 does not support one), and so is a host with a colon that is not an IPv6 address or with a `%` left after decoding. Each is a 400.
+The decoded host meets the rule a CONNECT authority's host meets (`tunnel::parse_host`), so the two routes give one host one answer. It is an IPv6 address, or a name or IPv4 address made of RFC 3986's `unreserved` and `sub-delims` characters. A host longer than 255 bytes (`tunnel::MAX_HOST_LEN`), not counting the brackets of an IPv6 literal, is refused, because no DNS name or address is that long. Brackets hold an IPv6 address only, a zone index is refused (RFC 9298 §3 does not support one), and so is a host with a colon that is not an IPv6 address or with a `%` left after decoding. Each is a 400.
 
 Two ordering rules that are easy to get wrong:
 
@@ -273,7 +275,7 @@ Two modules outside `src/client/` carry its datagrams:
 
 The Network.framework datapath has a supervisor, a task that receives every flow's events: ready, waiting, viable or not, a better path, failed, and a flow's first datagram. When the current flow is not usable or a better path is offered, it opens one candidate flow to the same address. When the candidate is ready, it takes over through quinn's `rebind_abstract`, unless it was opened for a better path and is on the current flow's interface and address. The takeover moves the connection to a new connection ID and validates the new path, while the old flow is still read until the new one carries. A failed flow that received no datagram makes the next one wait 1 s, doubling to 8 s. After five failed flows in a row with no datagram between them, the supervisor moves the endpoint to a plain UDP socket for good, and from then on a retarget moves that socket. The supervisor also carries out the link's retargets, so one task decides which flow or socket the endpoint uses.
 
-The client's QUIC settings are the server's defaults with four changes: an idle timeout of 30 s, a keep-alive every 10 s, no bidirectional stream for the server to open, and receive windows of 16 MiB per stream and 64 MiB per connection.
+The client's QUIC settings are the server's defaults with five changes: an idle timeout of 30 s, a keep-alive every 10 s, no bidirectional stream for the server to open, receive windows of 16 MiB per stream and 64 MiB per connection, and the initial RTT, which is the client's own `server.initial_rtt_ms`. With `server.fec` the MTU values are also 14 bytes lower, the trailer's length, so that a protected datagram is no larger than an unprotected one: the upper bound of the MTU search is 1422, and the initial MTU is lowered by the same 14 bytes but not below 1200, so at the default of 1200 it does not change.
 
 ### One SOCKS5 connection
 

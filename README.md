@@ -72,7 +72,7 @@ Do not connect: sing-box's `masque-client` and Xray's `masque` (both speak CONNE
 
 ## Deploy
 
-The server needs a Linux host (`x86_64` or `aarch64`) with systemd and one open UDP port. It has no TCP listener.
+The server runs on a Linux host (`x86_64` or `aarch64`) with systemd and needs one open UDP port. It has no TCP listener. The installer needs `apt-get`, so it installs on Debian and Ubuntu; on another distribution, follow the manual steps under [systemd](docs/deployment.md#systemd).
 
 ### Install
 
