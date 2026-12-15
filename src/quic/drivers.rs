@@ -8,10 +8,11 @@
 //! the connection has drained, three probe timeouts after the close (quinn-proto 0.11.19
 //! `Connection::close_inner` and `set_close_timer`). The probe timeout follows the RTT estimate
 //! without a cap, and adds the peer's `max_ack_delay`: a peer lengthens it by acknowledging late
-//! and by the transport parameter it sends. The connection's share of
-//! the total and its slot under `max_connections` are given up when its task ends, so neither sees
-//! what quinn still holds. Measured on the real server: a filled connection whose peer had made the
-//! estimate 30 s kept 9.7 MB for 225 s after the close (D153).
+//! and by the transport parameter it sends. The connection's share of the total is given up when
+//! its task ends, so the total does not see what quinn still holds. Measured on the real server: a
+//! filled connection whose peer had made the estimate 30 s kept 9.7 MB for 225 s after the close
+//! (D153). The connection's slot under `max_connections` is kept as a closing slot until this task
+//! ends (`super::roster`), so the slots count what quinn holds of such connections.
 //!
 //! quinn drops a connection's state when the last reference to it goes, and the task that drives
 //! the connection holds one until it has drained (`ConnectionDriver`). Ending that task early drops
@@ -60,7 +61,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::quicapi;
 
@@ -86,7 +87,7 @@ impl fmt::Debug for Runtime {
 /// The spawns made on this thread during an [`accepting`] call, when one is under way.
 struct Spawns {
     count: usize,
-    task: Option<AbortHandle>,
+    task: Option<JoinHandle<()>>,
 }
 
 thread_local! {
@@ -105,7 +106,7 @@ impl quicapi::Runtime for Runtime {
         if ACCEPTING.with_borrow(Option::is_none) {
             return self.0.spawn(future);
         }
-        let task = tokio::spawn(future).abort_handle();
+        let task = tokio::spawn(future);
         ACCEPTING.with_borrow_mut(|accepting| {
             if let Some(spawns) = accepting.as_mut() {
                 spawns.count += 1;
@@ -128,21 +129,34 @@ impl quicapi::Runtime for Runtime {
 
 /// The task that drives one accepted connection.
 #[derive(Debug)]
-pub(super) struct Driver(AbortHandle);
+pub(super) struct Driver(JoinHandle<()>);
 
 impl Driver {
-    /// Ends the task `period` from now, unless it has ended by then. Needs a Tokio runtime; without
-    /// one, as in a runtime that is shutting down, the task is left to end on its own.
-    pub(super) fn end_after(self, period: Duration) {
-        if self.0.is_finished() {
+    /// Whether the task has ended.
+    pub(super) fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+
+    /// A handle that ends the task, for the roster's closing slot.
+    pub(super) fn abort_handle(&self) -> AbortHandle {
+        self.0.abort_handle()
+    }
+
+    /// Ends the task `period` from now, unless it has ended by then, and calls `ended` once it has
+    /// ended either way or been ended. Needs a Tokio runtime; without one, as in a runtime that is
+    /// shutting down, the task is left to end on its own and `ended` is called at once.
+    pub(super) fn end_after(self, period: Duration, ended: impl FnOnce() + Send + 'static) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            ended();
             return;
-        }
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                tokio::time::sleep(period).await;
-                self.0.abort();
-            });
-        }
+        };
+        let mut task = self.0;
+        runtime.spawn(async move {
+            if tokio::time::timeout(period, &mut task).await.is_err() {
+                task.abort();
+            }
+            ended();
+        });
     }
 }
 

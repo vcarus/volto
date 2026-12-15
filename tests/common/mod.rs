@@ -14,6 +14,7 @@
 // scaffolding counts numbers these binaries chose themselves.
 #![allow(clippy::as_conversions)]
 
+pub mod attempts;
 pub mod bauta;
 mod exchange;
 pub mod forwarder;

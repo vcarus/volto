@@ -1186,8 +1186,9 @@ async fn an_authenticated_connection_keeps_quinns_closing_period() {
 /// authenticated, and a connection still in its handshake is one of those
 /// (`a_connection_still_handshaking_hears_about_its_eviction`). So the second client connects
 /// through a relay that counts Retries, once the server's endpoint has forgotten the stalled
-/// connection, and must draw none. The server sends a Retry only when it is full, so zero Retries
-/// means the slot was already free when the newcomer arrived.
+/// connection, and must draw none. The server sends a Retry only when living connections fill the
+/// cap, so zero Retries means the stalled connection held no living slot when the newcomer arrived:
+/// its slot was free, or a closing slot, which a newcomer takes without a Retry.
 #[tokio::test]
 async fn a_quic_handshake_that_never_completes_gives_its_slot_back() {
     let server = TestServer::start_with(&format!("{IMPATIENT}{ONE_SLOT}")).await;
@@ -1209,15 +1210,16 @@ async fn a_quic_handshake_that_never_completes_gives_its_slot_back() {
         .expect("start a handshake that cannot finish");
 
     // The server's endpoint holds the connection, and then forgets it. The deadline drops the
-    // half-built connection at 1 s, which frees the slot and closes the connection, and quinn
-    // forgets a closed connection three probe timeouts later; with no RTT sample a probe timeout is
-    // about 1 s (`initial_rtt_ms = 333`), so the count reads zero at about 4 s. Without the
-    // deadline the next thing to end the connection is its idle timeout, which the client's
-    // retransmissions push out to about 13 s.
+    // half-built connection at 1 s, which closes the connection and turns its slot into a closing
+    // slot, and quinn forgets a closed connection three probe timeouts later; with no RTT sample a
+    // probe timeout is about 1 s (`initial_rtt_ms = 333`), and the server ends the closing period
+    // 3 s after the task, so the count reads zero at about 4 s. Without the deadline the next thing
+    // to end the connection is its idle timeout, which the client's retransmissions push out to
+    // about 13 s.
     //
-    // So the 7 s bound tells that a handshake deadline exists, that it frees the slot, and that it
-    // is under about 4 s; it does not tell a 1 s deadline from a 2 s or 3 s one. The deadline's
-    // value, one configured idle timeout, is held by the unit test
+    // So the 7 s bound tells that a handshake deadline exists, that it gives the living slot back,
+    // and that it is under about 4 s; it does not tell a 1 s deadline from a 2 s or 3 s one. The
+    // deadline's value, one configured idle timeout, is held by the unit test
     // `the_handshake_deadline_is_the_configured_idle_timeout` in `src/quic/server/tests.rs`. The
     // bound also ends before the client's retransmission at about 7.6 s, which would open a new
     // connection under the same connection ID once the first is forgotten.
@@ -1262,6 +1264,127 @@ async fn a_quic_handshake_that_never_completes_gives_its_slot_back() {
         0,
         "the second client must find the slot free rather than take it by eviction"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Closing slots: what quinn holds of an ended connection counts under the cap
+// ---------------------------------------------------------------------------
+
+/// Room for eight connections, the cap the flood below is measured against.
+const EIGHT_SLOTS: &str = "max_connections = 8\n";
+
+/// Sends one attempt that its peer ends with a CONNECTION_CLOSE right behind its first flight, and
+/// waits until the server's endpoint holds `held` connections.
+async fn one_ended_attempt(server: &TestServer, held: usize) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("a socket");
+    common::attempts::Attempts::new(&server.ca)
+        .send_ended(&socket, server.addr, 1)
+        .await;
+    let until = tokio::time::Instant::now() + TIMEOUT;
+    while server.open_connections() != held {
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the server holds {} connections, not {held}",
+            server.open_connections()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The attempt's task ends a moment after quinn holds the connection, and only then is its slot
+    // a closing one. A tenth of the period is time enough for that on the loopback.
+    tokio::time::sleep(UNAUTHENTICATED_CLOSING_PERIOD / 10).await;
+}
+
+/// Waits until the server's endpoint holds `held` connections, for less than half
+/// [`UNAUTHENTICATED_CLOSING_PERIOD`]: a closing state the newcomer took is gone well before its
+/// period would have ended it.
+async fn cut_to(server: &TestServer, held: usize) {
+    let until = tokio::time::Instant::now() + UNAUTHENTICATED_CLOSING_PERIOD / 2;
+    while server.open_connections() != held {
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the server still holds {} connections: the closing state was not taken",
+            server.open_connections()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A flood of attempts that their peer ends itself makes quinn hold no more connections than the
+/// roster has slots.
+///
+/// Each attempt's peer sends a CONNECTION_CLOSE before it acknowledges anything, so quinn keeps
+/// each one for about 3 s with no RTT sample. Before closing slots, each attempt gave its slot back
+/// when its task ended, and quinn's count reached the rate of attempts times 3 s: lab a29 measured
+/// 3,000 to 5,000 such states at the default cap of 256. Here 400 attempts in about a second
+/// against a cap of eight would leave hundreds.
+///
+/// The bound allows one batch of attempts above the cap: the accept loop can accept a batch, each
+/// arrival ending a closing slot's driver, before the runtime runs those drivers and quinn drops
+/// their states.
+#[tokio::test]
+async fn a_flood_of_ended_attempts_holds_no_more_states_than_the_slots() {
+    const BATCH: usize = 10;
+    let server = TestServer::start_with(&format!("[limits]\n{EIGHT_SLOTS}")).await;
+    let attempts = common::attempts::Attempts::new(&server.ca);
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("a socket");
+
+    let mut peak = 0;
+    for _ in 0..40 {
+        attempts.send_ended(&socket, server.addr, BATCH).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        peak = peak.max(server.open_connections());
+    }
+    assert!(
+        peak >= 8,
+        "the flood never filled the slots ({peak}), so it shows nothing"
+    );
+    assert!(
+        peak <= 8 + BATCH,
+        "quinn held {peak} connections against a cap of eight"
+    );
+}
+
+/// A newcomer that finds the roster full of closing slots only takes one at once: no Retry, and
+/// quinn's state of the ended connection is gone well within its period.
+#[tokio::test]
+async fn a_newcomer_takes_a_closing_slot_at_once() {
+    let server = TestServer::start_with(&format!("[limits]\n{ONE_SLOT}")).await;
+    one_ended_attempt(&server, 1).await;
+
+    let (counted, retries, _) = retry_counting_relay(server.addr).await;
+    let endpoint = client_endpoint(&server.ca, &["h3"]);
+    let _connection = finish_connect(&endpoint, counted)
+        .await
+        .expect("the newcomer takes the closing slot");
+    assert_eq!(
+        retries.load(Ordering::Relaxed),
+        0,
+        "a closing slot is taken without a Retry"
+    );
+    cut_to(&server, 1).await;
+}
+
+/// A newcomer that takes a closing slot never takes an authenticated connection's.
+#[tokio::test]
+async fn a_newcomer_takes_a_closing_slot_and_not_an_authenticated_one() {
+    let server = TestServer::start_with(&format!("[limits]\n{TWO_SLOTS}")).await;
+    let (_holder_endpoint, holder) = silent_peer(&server).await;
+    // No `[auth]` section, so any completed request authenticates.
+    authenticate(&holder, None).await;
+    one_ended_attempt(&server, 2).await;
+
+    let (counted, retries, _) = retry_counting_relay(server.addr).await;
+    let endpoint = client_endpoint(&server.ca, &["h3"]);
+    let _connection = finish_connect(&endpoint, counted)
+        .await
+        .expect("the newcomer takes the closing slot");
+    assert_eq!(retries.load(Ordering::Relaxed), 0, "no Retry");
+    cut_to(&server, 2).await;
+    still_serving(&holder).await;
 }
 
 // ---------------------------------------------------------------------------

@@ -96,7 +96,8 @@ impl Counts {
 /// request that is still resolving its target or connecting to it watches neither the stream nor
 /// the connection, so without this it would hold its socket, its tunnel slot and the connection's
 /// [`Context`] until the connect budget ran out. None of those would then count against
-/// `max_connections`, because the connection's slot is released when this returns.
+/// `max_connections`, because the connection's slot is released when this returns, or kept only as
+/// a closing slot, which ends with quinn's state of the connection and not with these tasks.
 ///
 /// Nothing needs a request task to outlive this function. Every return drops the HTTP/3 connection,
 /// which closes the QUIC connection. The drain returns `Ok` only once no request is pending. A
@@ -222,7 +223,17 @@ pub(crate) async fn handle(
             () = shutdown.fired(), if !going_away => {
                 going_away = true;
 
-                match announce_goaway(&mut connection, &context, goaway_within).await {
+                // While nothing has authenticated, the write ends by the silence deadline as well:
+                // `next_request` is not polled during it, and the deadline is what bounds such a
+                // connection at four idle timeouts in all (D76). A write cut so is a GOAWAY not
+                // taken, and the next pass meets the deadline.
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let within = if context.is_authenticated() {
+                    goaway_within
+                } else {
+                    goaway_within.min(left)
+                };
+                match announce_goaway(&mut connection, &context, within).await {
                     Ok(Drain::Pending) => {}
                     Ok(Drain::Finished) => break Ok(()),
                     Err(error) => break Err(error),
@@ -545,8 +556,26 @@ fn judge(
                 auth::challenge_fields(),
             )
         }
-        Verdict::Closed => Next::Done,
+        Verdict::Closed => {
+            reject(stream);
+            Next::Done
+        }
     }
+}
+
+/// Abandons a request that must not be answered, in both directions, with H3_REQUEST_REJECTED.
+///
+/// Dropped as it is, the stream would be finished: quinn ends a send stream that is dropped with a
+/// FIN, an empty and clean end of a response, while the connection is still open. RFC 9114 §4.1.1:
+/// "Implementations SHOULD cancel requests by abruptly terminating any directions of a stream that
+/// are still open." and "When the server cancels a request without performing any application
+/// processing, the request is considered "rejected". The server SHOULD abort its response stream
+/// with the error code H3_REQUEST_REJECTED." Nothing of the request was routed, so the client may
+/// send it again on another connection. On a connection the failure limit has closed already, the
+/// reset has nothing left to reach.
+fn reject(mut stream: h3api::Stream) {
+    stream.reset(h3api::Code::H3_REQUEST_REJECTED);
+    stream.stop_receiving(h3api::Code::H3_REQUEST_REJECTED);
 }
 
 /// Decides what a request that passed [`authenticate`] gets: a flow, a refusal from the route or
@@ -713,7 +742,7 @@ enum Verdict {
     /// dropped the request.
     Refuse,
     /// The request must not be answered: an eviction claimed the connection, or this failure spent
-    /// the connection's allowance and closed it.
+    /// the connection's allowance and closed it. The caller resets the stream ([`reject`]).
     Closed,
 }
 
@@ -798,6 +827,11 @@ fn authenticate(req: &Request, context: &Context, stream: &h3api::Stream) -> Ver
                     h3api::AUTH_FAILURE_LIMIT_CODE,
                     "too many authentication failures",
                 );
+                // The caller's `reject` then puts nothing on the wire: the connection closed on the
+                // line above, and a closed connection sends no more stream frames. That matters,
+                // because this request was processed, and RFC 9114 §4.1.1 says "Servers MUST NOT
+                // use the H3_REQUEST_REJECTED error code for requests that were partially or fully
+                // processed." So `close_connection` must stay before this return.
                 return Verdict::Closed;
             }
 

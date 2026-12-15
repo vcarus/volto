@@ -11,15 +11,13 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::close::{CloseReason, cut_by_the_grace, graded, log_connection_closed};
-use super::drivers::{self, Driver};
+use super::drivers;
 use super::fec::Flows;
 use super::reload::{Built, Live, LiveSlot, server_config};
 use super::roster::Roster;
 use super::socket::{SocketBuffers, warn_if_fd_budget_is_tight};
 use super::unauthenticated::UnauthenticatedTotal;
-use super::{
-    AuthGate, ReloadHandle, Stopped, UNAUTHENTICATED_CLOSING_PERIOD, cid, obfuscation, unbatch,
-};
+use super::{AuthGate, ReloadHandle, Stopped, cid, obfuscation, unbatch};
 use crate::config::{Config, Limits};
 use crate::conn;
 use crate::gate::{Expected, Gate};
@@ -387,11 +385,28 @@ impl Server {
     /// # The count
     ///
     /// The roster rather than the `JoinSet`: a slot is entered before the QUIC handshake starts and
-    /// given up by a guard, so the roster counts exactly the connections that hold one. The set is
-    /// kept for draining, and its length *leads* the roster rather than trailing it. A task that
-    /// has finished but not been reaped has already dropped its registration, and an evicted one
-    /// leaves the roster before its task ends, so the set holds everything the roster does and
-    /// sometimes more.
+    /// given up by a guard, so the roster counts exactly the connections that hold one, and the
+    /// connections that ended without authenticating while quinn still holds them ([`Roster`],
+    /// "Closing slots"). The set is kept for draining and counts tasks only.
+    ///
+    /// # Closing slots first
+    ///
+    /// When the closing slots alone stand between the living connections and the cap, the newcomer
+    /// takes closing slots and no address validation is asked for: a closing slot is a connection
+    /// that has already ended, so nobody loses a slot to the newcomer. Only when the living
+    /// connections fill the cap do the rules for taking a living connection's slot apply.
+    ///
+    /// # Why the eviction comes before the accept
+    ///
+    /// A victim is evicted here, before `Incoming::accept_with` in [`Self::serve`], so a newcomer
+    /// whose accept then fails has cost a victim its slot and holds none itself. Evicting after the
+    /// accept would leave a moment where the roster holds more than `max_connections`: the
+    /// candidate found here can authenticate before the eviction runs, and the newcomer, already
+    /// accepted, would then take a slot with nobody to give one up. A claim that held the victim's
+    /// gate across the accept and released it on a failure would refuse a request that
+    /// authenticated in between on a connection that then lives on. An accept fails only on a first
+    /// packet quinn refuses, and a peer that could send one could as well connect, so the order
+    /// stays.
     fn admit(&self, incoming: quicapi::Incoming) -> Option<quicapi::Incoming> {
         // Read per accepted connection rather than snapshotted before the loop:
         // `docs/deployment.md#reloading` promises a reload applies to connections accepted from
@@ -409,10 +424,18 @@ impl Server {
         // saturation is never reached.
         let ceiling = usize::try_from(max_connections).unwrap_or(usize::MAX);
 
-        // The roster counts exactly the connections that hold a slot; "The count" above says why
-        // the `JoinSet` is not asked.
-        let live = self.roster.len();
+        // The roster counts exactly the slots held, living and closing; "The count" above says
+        // why the `JoinSet` is not asked. Both from one read.
+        let (living, live) = self.roster.counts();
         if live < ceiling {
+            return Some(incoming);
+        }
+
+        // Closing slots alone are over the cap, so taking them makes room; "Closing slots first"
+        // above. Living connections are added only by this loop, so the count read above cannot
+        // grow before the call.
+        if living < ceiling {
+            self.roster.evict_until_below(ceiling);
             return Some(incoming);
         }
 
@@ -428,8 +451,9 @@ impl Server {
         // peer.
         let remote = incoming.remote_address();
 
-        // Evict the oldest connections that have never authenticated; [`Roster::evict_until_below`]
-        // says why it loops.
+        // Take every closing slot, then evict the oldest connections that have never
+        // authenticated; [`Roster::evict_until_below`] says why it loops, and "Why the eviction
+        // comes before the accept" above why it is here.
         let (victims, remaining) = self.roster.evict_until_below(ceiling);
         for victim in victims {
             // DEBUG: once per arrival during a flood. The victim's own closing line is INFO.
@@ -492,7 +516,8 @@ impl Server {
     ///
     /// One idle timeout bounds it, for the same reason it bounds the HTTP/3 handshake: a peer that
     /// cannot finish a handshake in the time it is allowed to say nothing at all is not going to
-    /// finish it. The task then ends, and dropping the connection ends it and frees the slot.
+    /// finish it. The task then ends, and dropping the connection ends it. The slot is then a
+    /// closing one until quinn has let the connection go ([`Roster`]).
     ///
     /// The drop is not a refusal: by then quinn has answered the Initial (the accept below is
     /// eager), so dropping the half-built connection sends CONNECTION_CLOSE with APPLICATION_ERROR
@@ -502,10 +527,13 @@ impl Server {
     ///
     /// The same drop is what an eviction uses. A connection that has never authenticated may have
     /// its slot taken by a newcomer once the server is full ([`Roster`]), and the signal reaches it
-    /// here: whichever stage it is in, its work is dropped. Before the handshake completes that is
-    /// the close of the half-built connection described above; after it, dropping `conn::handle`'s
-    /// future drops the HTTP/3 connection, whose own `Drop` closes the QUIC connection with
-    /// H3_NO_ERROR. Nothing went wrong; the slot was owed to somebody else.
+    /// here: whichever stage it is in, its work is dropped. Before the QUIC handshake completes
+    /// that is the close of the half-built connection described above. After it and before the
+    /// HTTP/3 handshake has completed, there is no HTTP/3 connection yet, and the close is quinn's
+    /// own when this task lets go of the connection: application code 0 with an empty reason. Once
+    /// the HTTP/3 handshake has completed, dropping `conn::handle`'s future drops the HTTP/3
+    /// connection, whose own `Drop` closes the QUIC connection with H3_NO_ERROR. Nothing went
+    /// wrong; the slot was owed to somebody else.
     ///
     /// # The receive budget
     ///
@@ -561,7 +589,10 @@ impl Server {
         // length, and a slot that only appeared when the task was first polled would let a burst of
         // accepts all pass the same check and overshoot the cap.
         let gate = AuthGate::counted_in(&self.unauthenticated);
-        let registration = self.roster.register(remote, gate.clone());
+        // It also keeps the slot as a closing one once the task ends, while quinn holds a
+        // connection on which no request authenticated, and ends quinn's task for it a period
+        // after this one ended (`Roster`).
+        let registration = self.roster.register_driven(remote, gate.clone(), driver);
 
         let shares = tunnel::Shares {
             generation,
@@ -570,19 +601,10 @@ impl Server {
             authenticated: gate.clone(),
         };
 
-        let forget = Forget {
-            driver,
-            gate: gate.clone(),
-        };
-
         async move {
-            // The task's first local, so dropped after the task's other locals: it ends quinn's
-            // task for a connection that never authenticated, a period after this one ended,
-            // however this one ends.
-            let _forget = forget;
-
-            // Held for the whole connection: dropping it takes the slot off the roster, however
-            // this task ends.
+            // The task's first local, so dropped after the task's other locals. Held for the whole
+            // connection: dropping it takes the slot off the roster or makes it a closing one,
+            // however this task ends.
             let _registration = registration;
 
             // The connection from the accept on, so that its received bytes are counted during the
@@ -609,10 +631,12 @@ impl Server {
             // borrow of `established` has ended there.
             let closed = tokio::select! {
                 // The newcomer that took this slot is already being served; all that is left here
-                // is to stop. Before the handshake completes, dropping the half-built connection
-                // ends it with the `CONNECTION_CLOSE(APPLICATION_ERROR)` this function's
-                // documentation describes. After it, the close is graded with the idle endings
-                // rather than as an error, because nothing about this connection failed.
+                // is to stop. Before the QUIC handshake completes, dropping the half-built
+                // connection ends it with the `CONNECTION_CLOSE(APPLICATION_ERROR)` this function's
+                // documentation describes; before the HTTP/3 handshake completes, with quinn's
+                // close of code 0; after it, with H3_NO_ERROR. Once the QUIC handshake has
+                // completed, the close is graded with the idle endings rather than as an error,
+                // because nothing about this connection failed.
                 () = gate.evicted() => Some(Ok(CloseReason::Evicted)),
 
                 // During the handshake there is no connection to report on, and the line
@@ -742,34 +766,6 @@ impl Server {
             self.endpoint.wait_idle().await;
         })
         .await;
-    }
-}
-
-/// What ends quinn's state of a connection that never authenticated, once the connection's task
-/// has ended: [`UNAUTHENTICATED_CLOSING_PERIOD`] later, the task quinn drives the connection with
-/// is ended (`super::drivers`). A connection on which a request authenticated keeps quinn's own
-/// closing period, and so does one whose driver `drivers::accepting` did not find.
-///
-/// The gate is read once, as the guard drops. A request task that `conn::handle` asked to abort as
-/// it returned can still be inside a poll on another thread, and can mark the gate open after that
-/// read; that connection then loses quinn's period after the bound, as if it had not authenticated.
-/// Every close that can race so is one the server made because the connection had not
-/// authenticated: its budget, the total, the silence bound or the handshake deadline. An eviction
-/// cannot, because it and the authentication take the gate by one compare-and-swap. So the
-/// connection was closed already, and only its closing period is cut.
-struct Forget {
-    driver: Option<Driver>,
-    gate: AuthGate,
-}
-
-impl Drop for Forget {
-    fn drop(&mut self) {
-        if self.gate.is_open() {
-            return;
-        }
-        if let Some(driver) = self.driver.take() {
-            driver.end_after(UNAUTHENTICATED_CLOSING_PERIOD);
-        }
     }
 }
 

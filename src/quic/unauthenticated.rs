@@ -525,7 +525,8 @@ pub const UNAUTHENTICATED_RECEIVE_BUDGET: u64 = 9 * 1024 * 1024;
 /// previous path, with a copy of its congestion controller, a small constant.
 ///
 /// What quinn still holds of a connection that has ended is not in the sum. For one that never
-/// authenticated it is gone [`UNAUTHENTICATED_CLOSING_PERIOD`] after the connection's task ended.
+/// authenticated it is gone [`UNAUTHENTICATED_CLOSING_PERIOD`] after the connection's task ended,
+/// and until then its slot counts under `max_connections`.
 pub const UNAUTHENTICATED_RECEIVE_TOTAL: u64 = 16 * 1024 * 1024;
 
 /// What a connection that has not authenticated may receive whatever the other such connections
@@ -639,8 +640,10 @@ pub const UNAUTHENTICATED_DATAGRAM_CHARGE: u64 = 1024;
 /// close. A peer makes the probe timeout as long as it likes in two ways: by acknowledging late,
 /// which raises the RTT estimate, and by its own `max_ack_delay` transport parameter, which quinn
 /// adds to the probe timeout and which may be up to 16383 ms. The connection's share of
-/// [`UNAUTHENTICATED_RECEIVE_TOTAL`] and its slot are given up when its task ends. So the server
-/// ends quinn's task for the connection this long after its own task ended (`super::drivers`).
+/// [`UNAUTHENTICATED_RECEIVE_TOTAL`] is given up when its task ends, and its slot under
+/// `max_connections` is kept as a closing slot until quinn's state of it is gone. So the server
+/// ends quinn's task for the connection this long after its own task ended (`super::drivers`), and
+/// a newcomer that needs the slot ends it at once (`super::roster`).
 ///
 /// RFC 9000 §10.2: "Disposing of connection state prior to exiting the closing or draining state
 /// could result in an endpoint generating a Stateless Reset unnecessarily when it receives a
