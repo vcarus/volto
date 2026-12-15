@@ -21,7 +21,7 @@
 //! loss was its own; either ends the repeat, and the bytes stay carried for the regular probes. An
 //! unverified or a cleared reading ends it too, because arrivals that did not fall mean that the
 //! startup's loss was a limit's. On a path with a clean limit the rule therefore costs one probe
-//! about a second into the connection: half the window for 200 ms or one smoothed RTT.
+//! about a second into the connection: half the window for 200 ms or one round trip.
 //!
 //! The first reading can be an episode's or an outage's. So a reading that brings the base loss
 //! from zero to [`EARLY_PROBE_PPM`](super::base_loss::EARLY_PROBE_PPM) or more acts at once and is
@@ -169,7 +169,8 @@ mod tests {
     fn reading(c: &mut Bbr, t: Instant, acked: u64, lost: u64) -> Instant {
         c.base.enter(t, ms(100));
         c.base.on_ack(t - ms(50), 150_000);
-        c.base.begin(t + ms(10), t + ms(210));
+        c.base.begin(t + ms(10));
+        c.base.span_ends(t + ms(210));
         c.base.on_ack(t + ms(10), acked);
         c.base.on_loss(t + ms(10), lost);
         let closed = t + ms(210) + SRTT * 2;
@@ -232,7 +233,7 @@ mod tests {
             ack(&mut c, t1, ms(70), 0, false);
             c.on_end_acks(t1, 0, false, None);
             assert!(
-                c.probe.as_ref().is_some_and(|p| p.ends.is_some()),
+                c.probe.as_ref().is_some_and(|p| p.clock.is_some()),
                 "drained"
             );
             assert!(!c.probe_due);

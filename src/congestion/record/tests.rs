@@ -346,7 +346,8 @@ fn the_record_leaves_out_a_startup_and_a_probe() {
     let before = c.record();
     c.probe = Some(Probe {
         min: MIN_RTT,
-        ends: None,
+        clock: None,
+        round: None,
     });
     interval(&mut c, t, 2_000_000, false);
     assert_eq!(c.record(), before);

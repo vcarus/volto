@@ -26,7 +26,8 @@ fn a_reading_counts_the_packets_sent_while_the_probe_held_its_window() {
     // The round trip before the probe, from 110 to 10 ms before it.
     b.enter(t0 - ms(10), ms(100));
     b.on_ack(t0 - ms(50), 400_000);
-    b.begin(t0, t0 + ms(200));
+    b.begin(t0);
+    b.span_ends(t0 + ms(200));
     b.on_ack(t0 - ms(1), 1_000_000);
     b.on_loss(t0 - ms(1), 1_000_000);
     b.on_ack(t0, 150_000);
@@ -57,7 +58,8 @@ fn a_reading_counts_the_packets_sent_while_the_probe_held_its_window() {
 fn probe_after(b: &mut BaseLoss, t: Instant, before: u64, acked: u64, lost: u64) -> Closed {
     b.enter(t, ms(100));
     b.on_ack(t - ms(50), before);
-    b.begin(t + ms(10), t + ms(210));
+    b.begin(t + ms(10));
+    b.span_ends(t + ms(210));
     b.on_ack(t + ms(10), acked);
     b.on_loss(t + ms(10), lost);
     b.close(t + ms(410), SRTT, 120_000)
@@ -108,7 +110,8 @@ fn probe_sent(b: &mut BaseLoss, t: Instant, before: (u64, u64), acked: u64, lost
     b.enter(t, ms(100));
     b.on_ack(t - ms(50), before.0);
     b.on_loss(t - ms(50), before.1);
-    b.begin(t + ms(10), t + ms(210));
+    b.begin(t + ms(10));
+    b.span_ends(t + ms(210));
     b.on_ack(t + ms(10), acked);
     b.on_loss(t + ms(10), lost);
     b.close(t + ms(410), SRTT, 120_000)
@@ -358,7 +361,7 @@ fn a_probe_reads_the_base_loss_of_the_packets_sent_while_it_held_its_window() {
     ack(&mut c, t1, ms(120), 0, false);
     c.on_end_acks(t1, 0, false, None);
     assert!(
-        c.probe.as_ref().is_some_and(|p| p.ends.is_some()),
+        c.probe.as_ref().is_some_and(|p| p.clock.is_some()),
         "drained"
     );
 
@@ -381,11 +384,11 @@ fn a_probe_reads_the_base_loss_of_the_packets_sent_while_it_held_its_window() {
     assert_eq!(c.cap, Some(cap * 21 / 16), "(1 + 0.25 x 0.2) / (1 - 0.2)");
 }
 
-/// A sender that goes idle in a probe ends it at the next ACK batch, long after its scheduled end.
-/// The reading still spans the probe's own time, so it is judged by the arrivals of that time. It
-/// closes two smoothed RTTs after that batch.
+/// A sender that goes idle in a probe ends it at the next ACK batch, long after the end of its
+/// span. The reading still spans the probe's own time, so it is judged by the arrivals of that
+/// time. It closes two smoothed RTTs after that batch.
 #[test]
-fn a_probe_that_outlasts_its_acks_is_read_over_its_scheduled_span() {
+fn a_probe_that_outlasts_its_acks_is_read_over_its_own_span() {
     let t0 = Instant::now();
     let mut c = estimated(t0);
     let t1 = t0 + ms(10_001);
@@ -396,10 +399,10 @@ fn a_probe_that_outlasts_its_acks_is_read_over_its_scheduled_span() {
     ack(&mut c, t1 + ms(150), MIN_RTT, 90_000, false);
     ack(&mut c, t1 + ms(190), MIN_RTT, 110_000, false);
     end_acks(&mut c, t1 + ms(190), false);
-    assert!(c.probe.is_some(), "the last batch before the scheduled end");
+    assert!(c.probe.is_some(), "the last batch before the span's end");
 
-    // The sender resumes 30 s later. The batch that ends the probe acknowledges a packet sent
-    // after the scheduled end, which the reading does not count.
+    // The sender resumes 30 s later. The batch that ends the probe acknowledges a packet sent after
+    // the span's end, which the reading does not count.
     let late = t1 + ms(30_000);
     ack(&mut c, late, MIN_RTT, 1_000_000, false);
     end_acks(&mut c, late, false);
@@ -465,4 +468,89 @@ fn the_time_threshold_the_window_covers_is_quinns() {
         LOSS_DELAY_EXTRA_PERMILLE, 250,
         "LOSS_TIME_THRESHOLD is 1.25"
     );
+}
+
+/// A probe whose sender had nothing to send from the clock's start and resumed 10 s later. The
+/// first batch after the idle span is set aside, so the bound ends the probe there without its
+/// round trip. The reading spans the probe's first 200 ms, in which nothing was sent: it counts
+/// neither that batch nor the flight sent after the idle span. The minimum is the probe's entering
+/// sample, since no reading was taken in the probe.
+#[test]
+fn a_probe_ended_by_the_bound_after_an_idle_span_reads_only_its_first_200_ms() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    // Batches 2 ms apart, so that the time between batches is short and the batch after the idle
+    // span ends a silence.
+    let mut at = t0 + ms(9_600);
+    while at + ms(2) <= t0 + ms(10_000) {
+        at += ms(2);
+        ack(&mut c, at, MIN_RTT + ms(1), 0, false);
+    }
+    let entry = at + ms(2);
+    ack(&mut c, entry, ms(120), 0, false);
+    c.on_end_acks(entry, 0, false, None);
+    assert!(c.probe.as_ref().is_some_and(|p| p.clock == Some(entry)));
+
+    // The sender resumes 10.1 s after the clock's start. The first batch acknowledges 30 kB of it
+    // with samples above the limit: they are set aside.
+    let resumed = entry + ms(10_100);
+    let back = resumed + ms(150);
+    c.record_ack(back, resumed, 30_000, false, SRTT);
+    end_acks(&mut c, back, false);
+    assert_eq!(c.record.silence_samples, 1);
+    assert!(c.probe.is_none(), "the bound ends the probe");
+    assert_eq!(c.min_rtt, Some((ms(120), back)), "the entering sample");
+    let reading = c.base.reading.expect("a reading");
+    assert_eq!(reading.until, Some(entry + PROBE_TIME));
+    assert_eq!(
+        (reading.acked, reading.lost),
+        (0, 0),
+        "nothing sent in the first 200 ms"
+    );
+
+    // The rest of the flight sent after the idle span.
+    c.record_ack(back + ms(10), resumed + ms(5), 60_000, false, SRTT);
+    c.on_congestion_event(back + ms(20), resumed + ms(10), false, 20_000);
+    end_acks(&mut c, back + ms(20), false);
+    let reading = c.base.reading.expect("a reading");
+    assert_eq!((reading.acked, reading.lost), (0, 0), "sent after the span");
+}
+
+/// A probe that ends without its round trip has a span of 200 ms from its clock's start, however
+/// late the batch that ends it.
+#[test]
+fn a_probe_ended_without_its_round_trip_spans_200_ms() {
+    let t0 = Instant::now();
+    let mut b = BaseLoss::default();
+    b.enter(t0 - ms(10), ms(100));
+    b.begin(t0);
+    b.on_ack(t0 + ms(100), 50_000);
+    b.on_ack(t0 + ms(300), 70_000);
+    b.on_loss(t0 + ms(300), 70_000);
+    b.probe_ended(t0 + ms(10_000));
+    let reading = b.reading.expect("a reading");
+    assert_eq!(reading.until, Some(t0 + PROBE_TIME));
+    assert_eq!(reading.ended, Some(t0 + ms(10_000)));
+    assert_eq!(
+        (reading.acked, reading.lost),
+        (50_000, 0),
+        "sent in the first 200 ms"
+    );
+}
+
+/// While the probe does not know its round trip, a set-aside ACK and a loss pass of packets sent
+/// after the span's eventual end are not counted. The round trip that comes later ends the span at
+/// 200 ms, before they were sent.
+#[test]
+fn an_open_span_counts_no_packet_sent_after_its_eventual_end() {
+    let t0 = Instant::now();
+    let mut b = BaseLoss::default();
+    b.enter(t0 - ms(10), ms(100));
+    b.begin(t0);
+    b.on_ack(t0 + ms(150), 40_000);
+    b.on_ack(t0 + ms(250), 60_000);
+    b.on_loss(t0 + ms(260), 500_000);
+    b.span_ends(t0 + PROBE_TIME.max(ms(120)));
+    let reading = b.reading.expect("a reading");
+    assert_eq!((reading.acked, reading.lost), (40_000, 0));
 }

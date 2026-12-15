@@ -507,10 +507,16 @@ fn outage(mbps: f64, depth: f64, length: u64, step_ms: Option<u64>, seed: u64) -
 /// How long after `from` seconds the sender first sent half of what `mbps` carries in a span of 100
 /// ms, in seconds.
 fn back_after(r: &Report, from: u64, mbps: f64) -> Option<f64> {
-    let half = mbps * 1e6 / 8.0 / 1436.0 / 10.0 / 2.0;
+    share_after(r, from, mbps, 0.5)
+}
+
+/// How long after `from` seconds the sender first sent `share` of what `mbps` carries in a span of
+/// 100 ms, in seconds.
+fn share_after(r: &Report, from: u64, mbps: f64, share: f64) -> Option<f64> {
+    let packets = mbps * 1e6 / 8.0 / 1436.0 / 10.0 * share;
     r.spans[usize::try_from(from * 10).unwrap_or(usize::MAX)..]
         .iter()
-        .position(|s| f64::from(s.0) >= half.max(2.0))
+        .position(|s| f64::from(s.0) >= packets.max(2.0))
         .map(|i| to_f64(u64::try_from(i).unwrap_or(u64::MAX)) / 10.0)
 }
 
@@ -577,6 +583,37 @@ fn an_outage_that_lets_an_early_probe_timeout_pair_through_does_not_hold_the_sen
                     back.is_some_and(|b| b < 2.0),
                     "{length} s at {mbps} Mbit/s, a pair through, seed {seed}: half rate after \
                      {back:?} s"
+                );
+            }
+        }
+    }
+}
+
+/// Outages of 15 and 30 s in both directions at 13 Mbit/s, on paths of 30 and 60 ms. The probe due
+/// after the outage starts at the second batch after it, and quinn's smoothed RTT then holds an
+/// eighth of the outage. A probe timed by it held the window at half for 1.7 s after 15 s and 3.3 s
+/// after 30 s, and the full rate came back only when it ended. Ended by its round trip, the probe
+/// lasts 200 ms or more as the ACKs come, and the full rate comes back 0.4 to 1.0 s after the
+/// outage. These cells are where the probe's length was most of the wait for the full rate, about
+/// 70 percent, and no recovery after a loss held the sender. What is left is quinn's pacer, which
+/// paces at the inflated smoothed RTT. A probe of a fixed 200 ms passes this test too; the unit
+/// tests of `min_rtt` hold the round trip.
+#[test]
+fn a_probe_after_an_outage_does_not_last_the_smoothed_rtt() {
+    for rtt in [30, 60] {
+        for length in [15, 30] {
+            for seed in SEEDS {
+                let mut sc = outage(13.0, 50e3, length, None, seed);
+                sc.rtt = Duration::from_millis(rtt);
+                let r = run(
+                    &format!("outage {length} s at 13 Mbit/s and {rtt} ms"),
+                    sc,
+                    false,
+                );
+                let full = share_after(&r, 12 + length, 13.0, 0.9);
+                assert!(
+                    full.is_some_and(|t| t <= 1.5),
+                    "{length} s at {rtt} ms seed {seed}: the full rate after {full:?} s"
                 );
             }
         }

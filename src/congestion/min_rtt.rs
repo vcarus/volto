@@ -34,15 +34,19 @@
 //! the lifetime ends whose sample is above the minimum and that does not find the sender
 //! app-limited starts a probe (a sample under the minimum goes to the rule above instead): the
 //! window is held at half the estimated bandwidth-delay product, the target of BBRv2's ProbeRTT,
-//! and at least four packets. Once in-flight data has fallen to that window, the probe lasts 200 ms
-//! or one smoothed RTT, whichever is longer. The new minimum is then taken from the samples since
-//! the probe started: the highest of the lowest samples of the three values of `now` that gave the
-//! lowest ones, without the limit of a second, or the lowest sample when the probe saw fewer than
-//! three values of `now`. While the sender is app-limited the probe does not start, because the
-//! window does not limit an app-limited sender. Nor does it start while the base-loss reading of
-//! the previous probe is still open. ACKs that arrive during a probe count as app-limited for the
-//! delivery rate, so the probe's own low samples do not lower the estimate. Linux BBR does the same
-//! during ProbeRTT (`bbr_update_min_rtt` in `net/ipv4/tcp_bbr.c`).
+//! and at least four packets. Its clock starts once in-flight data has fallen to that window. The
+//! new minimum is then taken from the samples since the probe started: the highest of the lowest
+//! samples of the three values of `now` that gave the lowest ones, without the limit of a second,
+//! or the lowest sample when the probe saw fewer than three values of `now`. On a round trip longer
+//! than 200 ms the probe ends at the first ACK batch that acknowledges a packet sent since its
+//! clock started (the end below), so the minimum it takes can come from batches that still carry
+//! the queue the probe drained, and it is then too high. The rule for a lower sample corrects it
+//! from the ACKs that follow: in the line simulator on a path of 200 ms, 229.92 ms became 202 ms 6
+//! ms later. While the sender is app-limited the probe does not start, because the window does not
+//! limit an app-limited sender. Nor does it start while the base-loss reading of the previous probe
+//! is still open. ACKs that arrive during a probe count as app-limited for the delivery rate, so
+//! the probe's own low samples do not lower the estimate. Linux BBR does the same during ProbeRTT
+//! (`bbr_update_min_rtt` in `net/ipv4/tcp_bbr.c`).
 //!
 //! A lasting RTT rise therefore lowers throughput until the next probe, which starts 10 s after the
 //! minimum was last taken, or later while the sender is app-limited. By then the estimate has
@@ -50,6 +54,48 @@
 //! the new bandwidth-delay product brings the startup gain back. A fall in RTT takes effect with
 //! the third arrival that shows it. Each probe holds the window low for about a quarter of a
 //! second.
+//!
+//! # The probe's end
+//!
+//! The probe ends at the first ACK batch at which [`PROBE_TIME`] has passed since its clock started
+//! and a packet sent at or after that start has been acknowledged with a sample that is a reading.
+//! That is BBR's exit condition, which draft-ietf-ccwg-bbr-07 section 5.3.4.1 states as "After
+//! holding C.inflight to at most ProbeRTTCwnd() for at least BBR.ProbeRTTDuration (200 ms) and at
+//! least one packet-timed round trip, BBR leaves ProbeRTT". The round trip is what the probe needs:
+//! the queue this sender built has drained once a packet sent under the low window has come back,
+//! and that packet's sample is one of the drained path.
+//!
+//! A timer of one smoothed RTT would stand for that round trip and does not measure it. quinn's
+//! smoothed RTT takes an eighth of each new sample. After an outage of D seconds the first sample
+//! is about D, the smoothed RTT about D/8, and its excess over the path's round trip then halves
+//! about every 5 ACK frames: after an outage of 15 s on a path of 30 ms it stays above 200 ms for
+//! about 18 frames. In the line simulator, on a path of 30 ms at 13 Mbit/s, a probe timed by it
+//! held the window at half for 1.7 s after an outage of 15 s and 3.3 s after one of 30 s. Ended by
+//! the round trip, the probe let the full rate back 0.4 to 0.6 s and 1.0 s after the outage.
+//!
+//! This end is the timer's, the first ACK batch at least 200 ms after the clock's start, when the
+//! smoothed RTT is under 200 ms and a packet sent since the start has come back by then. It is
+//! earlier where quinn's smoothed RTT is longer than both 200 ms and the round trip: after an
+//! outage, and on a path of about 200 ms or more, whose smoothed RTT still holds the queue the
+//! probe drains, by that queue's delay. It is later where the round trip comes back after both:
+//! when the first samples since the start are set aside, when the path's delay has risen above the
+//! smoothed RTT, and for an idle sender when ACKs of packets sent before the start still arrive
+//! after the timer's time.
+//!
+//! The sample has to be a reading. A sample set aside after a silence is not taken into the probe's
+//! samples, so a probe that ended on one would end without the sample it exists for. This costs the
+//! batches until one carries a reading: one after an outage or an idle span, and two or three after
+//! the receiver lengthens its interval between ACKs at once (the silence below).
+//!
+//! A sender with nothing to send receives no new ACKs, and its probe waits. The window limits
+//! nothing while it waits, and the first reading of what the sender sends next ends the probe. When
+//! no ACK arrived while the sender was idle, that ACK batch is also the first one after a timer
+//! that ran out meanwhile, so it is the batch a timer ended the probe at too, unless its samples
+//! are set aside. A probe whose round trip has not come back within [`MIN_RTT_LIFETIME`] of its
+//! clock's start ends at the next ACK batch without it, set aside or not, and its base-loss reading
+//! spans 200 ms (`base_loss.rs`). That bound is ours. A probe whose own packets do not come back
+//! for that long has measured nothing, and a probe that holds the window low for longer than the
+//! time between probes is outside the design.
 //!
 //! # A silence
 //!
@@ -143,7 +189,7 @@ pub(super) const MIN_RTT_LIFETIME: Duration = Duration::from_secs(10);
 
 /// The shortest time a probe holds its window once in-flight data has fallen to it: BBR's
 /// ProbeRTTDuration.
-const PROBE_TIME: Duration = Duration::from_millis(200);
+pub(super) const PROBE_TIME: Duration = Duration::from_millis(200);
 
 /// How many ACK batches with different arrival times have to give an RTT sample under the minimum
 /// before the minimum comes down, to the highest of their lowest samples.
@@ -233,14 +279,23 @@ impl Arrivals {
 pub(super) struct Probe {
     /// The lowest RTT sample since the probe started.
     pub(super) min: Duration,
-    /// When the probe is due to end; `None` until in-flight data has fallen to the probe window.
-    pub(super) ends: Option<Instant>,
+    /// When the probe's clock started: when in-flight data had fallen to the probe window.
+    pub(super) clock: Option<Instant>,
+    /// The sample of the first packet sent at or after `clock` that was acknowledged and is a
+    /// reading: the probe's round trip.
+    pub(super) round: Option<Duration>,
 }
 
 impl Bbr {
-    /// The rules above for the RTT sample `rtt` of a packet acknowledged at `now`, once
-    /// [`Bbr::record_ack`] has counted it.
-    pub(super) fn on_rtt_sample(&mut self, now: Instant, rtt: Duration, app_limited: bool) {
+    /// The rules above for the RTT sample `rtt` of a packet sent at `sent` and acknowledged at
+    /// `now`, once [`Bbr::record_ack`] has counted it.
+    pub(super) fn on_rtt_sample(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        rtt: Duration,
+        app_limited: bool,
+    ) {
         if self.acks.silent(rtt) {
             self.record.silence_samples = self.record.silence_samples.saturating_add(1);
             return;
@@ -248,6 +303,23 @@ impl Bbr {
         if let Some(probe) = &mut self.probe {
             probe.min = probe.min.min(rtt);
             self.low.add(now, rtt, None);
+            // `clock` is the `now` the endpoint read for an earlier batch, and `sent` the time the
+            // connection task read when it sent the packet, so the two can be out of order by a
+            // batch. Either order is safe. A packet sent after the endpoint read `now` but before
+            // that batch was handled compares as sent since the start, and quinn sent it under the
+            // probe window or as a probe-timeout packet. A packet sent once in-flight data had
+            // fallen through a loss pass or the loss timer, before the next batch starts the clock,
+            // compares as sent before it, and the probe ends at most one batch later.
+            if let Some(clock) = probe.clock
+                && probe.round.is_none()
+                && sent >= clock
+            {
+                probe.round = Some(rtt);
+                // The reading counts the packets sent from the clock's start for as long as the
+                // probe's time or its round trip, whichever is longer, as a timer of one round trip
+                // would have.
+                self.base.span_ends(clock + PROBE_TIME.max(rtt));
+            }
             return;
         }
         match self.min_rtt {
@@ -264,7 +336,8 @@ impl Bbr {
                     self.before_probe = Some((self.cap, self.window));
                     self.probe = Some(Probe {
                         min: rtt,
-                        ends: None,
+                        clock: None,
+                        round: None,
                     });
                     self.low = LowSamples::default();
                     self.low.add(now, rtt, None);
@@ -290,19 +363,21 @@ impl Bbr {
     }
 
     /// Starts the probe's clock once in-flight data has fallen to the probe window, and ends the
-    /// probe when that time is up. Returns whether the probe ended.
+    /// probe by the rule of the module documentation. Returns whether the probe ended.
     pub(super) fn update_probe(&mut self, now: Instant, in_flight: u64) -> bool {
         let cap = self.cap;
         let Some(probe) = &mut self.probe else {
             return false;
         };
-        match probe.ends {
+        match probe.clock {
             None if cap.is_none_or(|cap| in_flight <= cap) => {
-                let ends = now + PROBE_TIME.max(self.srtt);
-                probe.ends = Some(ends);
-                self.base.begin(now, ends);
+                probe.clock = Some(now);
+                self.base.begin(now);
             }
-            Some(ends) if now >= ends => {
+            Some(clock)
+                if (now >= clock + PROBE_TIME && probe.round.is_some())
+                    || now >= clock + MIN_RTT_LIFETIME =>
+            {
                 // A probe too short for the confirmations takes its lowest sample.
                 let min = self.low.confirmed().unwrap_or(probe.min);
                 self.min_rtt = Some((min, now));

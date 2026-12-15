@@ -185,6 +185,8 @@ fn the_stored_window_follows_the_start_and_the_end_of_a_probe() {
 
     c.on_end_acks(t1, 0, false, None);
     assert_eq!(c.window(), 450_000, "in-flight data has fallen to it");
+    // A packet sent at the clock's start comes back: the probe's round trip.
+    ack(&mut c, t1 + ms(120), ms(120), 0, false);
     c.on_end_acks(t1 + ms(200), 0, false, None);
     assert!(c.probe.is_none());
     assert_eq!(

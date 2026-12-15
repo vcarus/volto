@@ -269,7 +269,6 @@ impl Bbr {
             .saturating_add(u128::from(bytes) * rtt.as_micros());
         self.acked = self.acked.saturating_add(bytes);
         self.startup.on_ack(bytes);
-        self.base.on_ack(sent, bytes);
         if let Some(limit) = &mut self.slow_start {
             *limit = limit.saturating_add(bytes);
         }
@@ -278,7 +277,9 @@ impl Bbr {
         let probing = self.probe.is_some();
         self.rate.on_ack(sent, bytes, app_limited || probing);
         self.acks.on_ack(now, srtt, rtt);
-        self.on_rtt_sample(now, rtt, app_limited);
+        self.on_rtt_sample(now, sent, rtt, app_limited);
+        // After the sample, which can end the reading's span before this packet is counted.
+        self.base.on_ack(sent, bytes);
     }
 
     /// The packets of the current MTU a startup counts before one interval can end it:

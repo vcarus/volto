@@ -50,6 +50,7 @@ fn a_probe_waits_for_the_previous_reading_to_close() {
     let t1 = t0 + ms(10_001);
     ack(&mut c, t1, ms(120), 0, false);
     c.on_end_acks(t1, 0, false, None);
+    ack(&mut c, t1 + MIN_RTT, MIN_RTT, 0, false);
     let ended = t1 + ms(200);
     c.on_end_acks(ended, 0, false, None);
     assert!(c.probe.is_none(), "the probe ended");
@@ -94,34 +95,90 @@ fn a_probe_holds_the_window_at_half_the_bdp_and_at_least_four_packets() {
     assert_eq!(c.window(), 4 * 1452);
 }
 
+/// A probe ends at the first ACK batch at which 200 ms have passed since in-flight data fell to its
+/// window and a packet sent since then has been acknowledged with a sample that is a reading.
 #[test]
-fn a_probe_ends_200_ms_or_one_srtt_after_in_flight_falls_to_its_window() {
+fn a_probe_ends_200_ms_and_one_round_trip_after_in_flight_falls_to_its_window() {
     let t0 = Instant::now();
-    let mut c = estimated(t0);
+    let probing = |t1: Instant| {
+        let mut c = estimated(t0);
+        ack(&mut c, t1, ms(120), 0, false);
+        c.on_end_acks(t1 + ms(5_000), 450_001, false, None);
+        assert!(
+            c.probe.as_ref().is_some_and(|p| p.clock.is_none()),
+            "not drained yet"
+        );
+        c.on_end_acks(t1 + ms(5_001), 450_000, false, None);
+        c
+    };
     let t1 = t0 + ms(10_001);
-    ack(&mut c, t1, ms(120), 0, false);
-
-    c.on_end_acks(t1 + ms(5_000), 450_001, false, None);
-    assert!(
-        c.probe.as_ref().is_some_and(|p| p.ends.is_none()),
-        "not drained yet"
-    );
     let drained = t1 + ms(5_001);
-    c.on_end_acks(drained, 450_000, false, None);
-    c.on_end_acks(drained + ms(199), 0, false, None);
-    assert_eq!(c.cap, Some(450_000), "200 ms, since SRTT is 100 ms");
-    c.on_end_acks(drained + ms(200), 0, false, None);
+
+    // A packet sent at the clock's start comes back after 120 ms; the time is up 80 ms later.
+    let mut c = probing(t1);
+    ack(&mut c, drained + ms(120), ms(120), 0, false);
+    end_acks(&mut c, drained + ms(199), false);
+    assert_eq!(c.cap, Some(450_000), "200 ms have not passed");
+    end_acks(&mut c, drained + ms(200), false);
     assert!(c.probe.is_none());
     assert_eq!(c.cap, Some(2_250_000), "1.25 x 15 MB/s x 120 ms");
 
-    // With a smoothed RTT of 300 ms the probe lasts 300 ms.
-    let mut c = estimated(t0);
-    c.record_ack(t1, t1 - ms(120), 0, false, ms(300));
-    c.on_end_acks(drained, 0, false, None);
-    c.on_end_acks(drained + ms(299), 0, false, None);
+    // A smoothed RTT of 300 ms does not lengthen it.
+    let mut c = probing(t1);
+    c.record_ack(drained + ms(60), drained, 0, false, ms(300));
+    end_acks(&mut c, drained + ms(200), false);
+    assert!(c.probe.is_none(), "the smoothed RTT sets no length");
+
+    // Packets sent before the clock's start complete no round trip, however late they come.
+    let mut c = probing(t1);
+    ack(&mut c, drained + ms(150), ms(160), 0, false);
+    end_acks(&mut c, drained + ms(300), false);
+    assert!(c.probe.is_some(), "no packet sent since the start is back");
+    // A round trip of 400 ms ends the probe when it comes back.
+    ack(&mut c, drained + ms(400), ms(400), 0, false);
+    end_acks(&mut c, drained + ms(400), false);
+    assert!(c.probe.is_none(), "200 ms and a round trip");
+
+    // A sender with nothing to send: the first ACK of what it sends 5 s later ends the probe.
+    let mut c = probing(t1);
+    end_acks(&mut c, drained + ms(1_000), false);
     assert!(c.probe.is_some());
-    c.on_end_acks(drained + ms(300), 0, false, None);
-    assert!(c.probe.is_none());
+    let resumed = drained + ms(5_000);
+    ack(&mut c, resumed + MIN_RTT, MIN_RTT, 0, false);
+    end_acks(&mut c, resumed + MIN_RTT, false);
+    assert!(c.probe.is_none(), "the first ACK after the idle span");
+
+    // A probe whose packets do not come back ends at the first batch 10 s after its start.
+    let mut c = probing(t1);
+    end_acks(&mut c, drained + MIN_RTT_LIFETIME - ms(1), false);
+    assert!(c.probe.is_some());
+    end_acks(&mut c, drained + MIN_RTT_LIFETIME, false);
+    assert!(c.probe.is_none(), "the bound");
+}
+
+/// A packet sent at the probe's clock start whose ACK waits out a silence is acknowledged, but its
+/// sample is set aside, so it completes no round trip. The next batch's reading does.
+#[test]
+fn a_sample_set_aside_after_a_silence_completes_no_round_trip_of_the_probe() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    let last = batches(&mut c, t0 + ms(9_600), t0 + ms(10_000), MIN_RTT + ms(1));
+    ack(&mut c, last + ms(2), ms(120), 0, false);
+    let clock = last + ms(2);
+    c.on_end_acks(clock, 0, false, None);
+    assert!(c.probe.as_ref().is_some_and(|p| p.clock.is_some()));
+
+    let back = clock + ms(3_000);
+    c.record_ack(back, clock, 0, false, SRTT);
+    end_acks(&mut c, back, false);
+    assert_eq!(c.record.silence_samples, 1);
+    assert!(
+        c.probe.as_ref().is_some_and(|p| p.round.is_none()),
+        "set aside: no round trip"
+    );
+    ack(&mut c, back + ms(2), MIN_RTT, 0, false);
+    end_acks(&mut c, back + ms(2), false);
+    assert!(c.probe.is_none(), "the next batch is a reading");
 }
 
 #[test]
@@ -140,13 +197,15 @@ fn the_new_minimum_is_the_third_lowest_arrival_of_the_probe_even_above_the_old_o
         Some(450_000),
         "the probe window uses the old minimum"
     );
+    // A packet sent after the clock's start at t1 + 20 ms comes back: the probe's round trip.
+    ack(&mut c, t1 + ms(215), ms(156), 0, false);
     end_acks(&mut c, t1 + ms(220), false);
 
     assert!(c.probe.is_none());
     assert_eq!(
         c.min_rtt,
         Some((ms(155), t1 + ms(220))),
-        "of 160, 150, 155 and 152"
+        "of 160, 150, 155, 152 and 156"
     );
     assert_eq!(c.cap, Some(2_906_250), "1.25 x 15 MB/s x 155 ms");
 }
@@ -157,8 +216,9 @@ fn a_probe_with_under_three_arrivals_takes_its_lowest_sample() {
     let mut c = estimated(t0);
     let t1 = t0 + ms(10_001);
     ack(&mut c, t1, ms(160), 0, false);
-    ack(&mut c, t1 + ms(10), ms(150), 0, false);
-    end_acks(&mut c, t1 + ms(10), false);
+    end_acks(&mut c, t1, false);
+    // A packet sent after the clock's start, the second arrival and the probe's round trip.
+    ack(&mut c, t1 + ms(210), ms(150), 0, false);
     end_acks(&mut c, t1 + ms(210), false);
     assert!(c.probe.is_none());
     assert_eq!(c.min_rtt, Some((ms(150), t1 + ms(210))));
@@ -232,7 +292,7 @@ fn samples_taken_during_a_probe_do_not_lower_the_estimate() {
         c.on_end_acks(t, 10_000_000, false, None);
     }
     assert!(
-        c.probe.as_ref().is_some_and(|p| p.ends.is_none()),
+        c.probe.as_ref().is_some_and(|p| p.clock.is_none()),
         "still probing"
     );
     assert_eq!(c.rate.max(), Some(BANDWIDTH));
@@ -240,6 +300,7 @@ fn samples_taken_during_a_probe_do_not_lower_the_estimate() {
     // After the probe the same samples count.
     c.on_end_acks(t, 0, false, None);
     t += ms(200);
+    ack(&mut c, t, MIN_RTT, 0, false);
     c.on_end_acks(t, 0, false, None);
     assert!(c.probe.is_none());
     for _ in 0..SAMPLES {

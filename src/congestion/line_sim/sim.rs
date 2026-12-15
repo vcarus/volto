@@ -277,7 +277,7 @@ impl Sim {
                 size,
             };
             self.sender.next_number += 1;
-            if self.c.probe.as_ref().is_some_and(|p| p.ends.is_some())
+            if self.c.probe.as_ref().is_some_and(|p| p.clock.is_some())
                 && let Some(count) = self.obs.probe_packets.last_mut()
             {
                 *count += 1;
@@ -586,7 +586,7 @@ impl Sim {
         if let Some(o) = self.sc.outage
             && self.path.outage_from.is_none()
             && now >= nanos(o.at)
-            && (!o.in_probe || self.c.probe.as_ref().is_some_and(|p| p.ends.is_some()))
+            && (!o.in_probe || self.c.probe.as_ref().is_some_and(|p| p.clock.is_some()))
         {
             self.path.outage_from = Some(now);
         }

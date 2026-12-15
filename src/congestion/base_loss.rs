@@ -21,19 +21,32 @@
 //! under ten packets the probe's own sending causes loss too, because quinn's pacer sends at least
 //! ten packets at once and those bursts overflow such a buffer at any rate. This is a known limit.
 //!
-//! A reading counts the bytes acknowledged and the bytes lost of the packets sent from the moment
-//! in-flight data has fallen to the probe window until the probe is due to end. The probe ends at
-//! the next ACK batch, which comes long after when the sender has gone idle, and a span that ended
-//! there would take in the idle time and the first flight after it and pass the arrival test below
-//! whatever the path did. quinn reports a loss detection pass as one congestion event with the send
-//! time of the newest packet it found lost, so a pass counts whole when that packet was sent in the
-//! span. The reading closes [`CLOSE_RTTS`] smoothed RTTs after the later of the span's end and the
-//! ACK batch that ended the probe, for the reason [`BaseLoss::close`] gives, and the next probe
-//! waits for it to close. [`Closed`] lists what a closed reading can come to.
+//! A reading counts the bytes acknowledged and the bytes lost of the packets sent in a span that
+//! starts when in-flight data has fallen to the probe window and lasts 200 ms or the probe's round
+//! trip, whichever is longer. The round trip is the sample of the first packet sent in that span
+//! whose ACK is a reading (`min_rtt.rs`). A probe that ends without one, at the bound of
+//! `min_rtt.rs`, has a span of 200 ms. No span ends at the ACK batch that ends the probe. That
+//! batch comes long after when the sender has gone idle, and a span that ended there would take in
+//! the idle time and the first flight after it and pass the arrival test below whatever the path
+//! did. The span's end is not known until the round trip is, and until then only packets sent in
+//! its first 200 ms count, since the end is never earlier. A packet sent later and acknowledged or
+//! declared lost before the round trip is known is not counted, even when the end later falls after
+//! it. On a path whose round trip is longer than 200 ms the round trip of a probe that holds the
+//! sender comes back about one round trip after the span's start, before any packet sent after its
+//! first 200 ms is acknowledged or declared lost, unless the path's delay falls by more than 200 ms
+//! within the probe. So such a reading still counts one round trip of the sending under the probe
+//! window. After an idle span longer than 200 ms and than the round trip of the first packet sent
+//! after it, the span ends before that packet; after a shorter one the span takes in the idle time
+//! and the start of the sending after it, as a span of 200 ms always did. quinn reports a loss
+//! detection pass as one congestion event with the send time of the newest packet it found lost, so
+//! a pass counts whole when that packet was sent in the span. The reading closes [`CLOSE_RTTS`]
+//! smoothed RTTs after the later of the span's end and the ACK batch that ended the probe, for the
+//! reason [`BaseLoss::close`] gives, and the next probe waits for it to close. [`Closed`] lists
+//! what a closed reading can come to.
 //!
 //! A probe that counted fewer than [`READING_PACKETS`] is not dropped: its bytes are carried into
 //! the next probe's, and the reading completes at the probe where the sum reaches them. A probe at
-//! half the window counts about the estimate times 200 ms or one smoothed RTT, whichever is longer,
+//! half the window counts about the estimate times 200 ms or one round trip, whichever is longer,
 //! over 2 (1 + p / 4), so a sender at the 240 kB floor on an RTT of 200 ms or more counts under 100
 //! packets in one probe. A probe or a completed reading that lost [`OUTAGE_PPM`] or more fell
 //! mostly into an outage and is dropped. A partial outage in the only reading can still raise the
@@ -75,6 +88,8 @@
 //! pass; `line_sim` did not reproduce that case.
 
 use std::time::{Duration, Instant};
+
+use super::min_rtt::PROBE_TIME;
 
 /// How many readings the base loss is the lowest of. Our own value.
 pub(super) const READINGS: usize = 4;
@@ -217,10 +232,13 @@ pub(super) enum Closed {
 struct Reading {
     /// When in-flight data had fallen to the probe window.
     from: Instant,
-    /// When the probe was due to end, however late the ACK batch that ends it.
-    until: Instant,
+    /// The end of the span, however late the ACK batch that ends the probe; `None` while the probe
+    /// does not know its round trip yet. The end is then at least [`PROBE_TIME`] after `from`, and
+    /// only the packets sent before that count.
+    until: Option<Instant>,
     /// What the close counts from: `until`, or the ACK batch that ended the probe when it is later.
-    ended: Instant,
+    /// `None` until the probe has ended.
+    ended: Option<Instant>,
     /// Bytes acknowledged of the packets sent in between.
     acked: u64,
     /// Bytes lost of the packets sent in between.
@@ -229,11 +247,13 @@ struct Reading {
 
 impl Reading {
     fn covers(&self, sent: Instant) -> bool {
-        (self.from..self.until).contains(&sent)
+        sent >= self.from && sent < self.until.unwrap_or(self.from + PROBE_TIME)
     }
 
     fn nanos(&self) -> u128 {
-        self.until.saturating_duration_since(self.from).as_nanos()
+        self.until.map_or(0, |until| {
+            until.saturating_duration_since(self.from).as_nanos()
+        })
     }
 }
 
@@ -305,29 +325,41 @@ impl BaseLoss {
     pub(super) fn enter(&mut self, now: Instant, span: Duration) {
         self.before = Some(Reading {
             from: now.checked_sub(span).unwrap_or(now),
-            until: now,
-            ended: now,
+            until: Some(now),
+            ended: Some(now),
             acked: 0,
             lost: 0,
         });
     }
 
     /// Starts a reading of the packets sent from `from`, when in-flight data has fallen to the
-    /// probe window, until `until`, when the probe is due to end.
-    pub(super) fn begin(&mut self, from: Instant, until: Instant) {
+    /// probe window. Its span ends at [`Self::span_ends`].
+    pub(super) fn begin(&mut self, from: Instant) {
         self.reading = Some(Reading {
             from,
-            until,
-            ended: until,
+            until: None,
+            ended: None,
             acked: 0,
             lost: 0,
         });
     }
 
-    /// Records that the ACK batch at `now` ended the probe of the reading in progress.
+    /// Ends the span of the reading in progress at `until`, once the probe knows its round trip.
+    /// `until` is at least [`PROBE_TIME`] after `from`, so nothing counted before the call was sent
+    /// after it. The close counts from `until` until the probe has ended.
+    pub(super) fn span_ends(&mut self, until: Instant) {
+        if let Some(reading) = &mut self.reading {
+            reading.until = Some(until);
+            reading.ended = Some(until);
+        }
+    }
+
+    /// Records that the ACK batch at `now` ended the probe of the reading in progress. A probe that
+    /// ended without its round trip has a span of [`PROBE_TIME`].
     pub(super) fn probe_ended(&mut self, now: Instant) {
         if let Some(reading) = &mut self.reading {
-            reading.ended = reading.until.max(now);
+            let until = *reading.until.get_or_insert(reading.from + PROBE_TIME);
+            reading.ended = Some(until.max(now));
         }
     }
 
@@ -363,8 +395,8 @@ impl BaseLoss {
         }
     }
 
-    /// Closes the reading [`CLOSE_RTTS`] smoothed RTTs after the later of the probe's scheduled end
-    /// and the ACK batch that ended the probe ([`Self::probe_ended`]). quinn-proto calls
+    /// Closes the reading [`CLOSE_RTTS`] smoothed RTTs after the later of the span's end and the
+    /// ACK batch that ended the probe ([`Self::probe_ended`]). quinn-proto calls
     /// `Controller::on_end_acks` for an ACK frame before it runs the loss detection that frame
     /// triggers (`Connection::on_ack_received`), so the losses of a span that an outage outlasted
     /// arrive after the batch that ends its probe. A reading completes at `least` bytes. [`Closed`]
@@ -373,7 +405,10 @@ impl BaseLoss {
         let Some(reading) = self.reading else {
             return Closed::No;
         };
-        if now < reading.ended + srtt * CLOSE_RTTS {
+        let Some(ended) = reading.ended else {
+            return Closed::No;
+        };
+        if now < ended + srtt * CLOSE_RTTS {
             return Closed::No;
         }
         self.reading = None;
