@@ -1,0 +1,355 @@
+//! The QUIC handshake of an attempt: the first flights it sends, and its looks at the clocks for a
+//! sleep. It needs the endpoint and the SNI, and nothing else of the link.
+//!
+//! An attempt sends one QUIC first flight, and more on two occasions, up to [`MAX_FLIGHTS`] in all.
+//! While no datagram has come back from the server, it sends another at each of
+//! [`SILENT_FLIGHTS_AT`]. On a path event it sends another, at most [`EVENT_FLIGHTS`] times and
+//! [`EVENT_FLIGHT_SPACING`] after the flight before. Each flight is a whole new QUIC connection
+//! attempt, like the first, and a separate connection at the server. The first flight whose
+//! handshake completes ends the attempt with its connection, and the others are closed. A flight
+//! whose handshake fails is dropped while another is in progress, and the attempt fails with the
+//! error of the last flight to fail.
+
+use std::net::SocketAddr;
+use std::sync::MutexGuard;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use super::{HANDSHAKE_TIMEOUT, Progress, Step};
+use crate::quic::ClientEndpoint;
+use crate::quic::clocks::Reading;
+use crate::quicapi;
+
+/// When an attempt sends another first flight, counted from its first flight, if it has received
+/// no datagram from the server by then ([`ClientEndpoint::handshake_datagrams`]).
+///
+/// With the default `initial_rtt_ms` of 333, quinn sends a first flight again at about 1, 3 and 7
+/// s after it: its probe timeout starts near 1 s and doubles each time. A path that was dead when
+/// the attempt began and returns between two of those is otherwise used only at the next. Each
+/// offset sits between two of them: 1.8 s between 1 and 3 s, and 5.5 s between 3 and 7 s.
+///
+/// On a path that stays dead for the whole attempt, quinn sends each of the three flights again on
+/// its own schedule: the first at 0, 1, 3 and 7 s, the second at 1.8, 2.8, 4.8 and 8.8 s, and the
+/// third at 5.5, 6.5 and 8.5 s. That is about 11 sends of a first flight in the 10 s of the
+/// attempt, where one flight made 4, each of at least two datagrams of 1200 bytes, and one padded
+/// CONNECTION_CLOSE for each flight closed at the end.
+///
+/// Measured on the plain socket datapath with a loopback forwarder that lost every datagram for
+/// the first d seconds of the attempt: the seconds from the return to the connection, without
+/// these flights and with them, and the flights of the attempt that connected (2026-12-14, load
+/// averages 15 to 6 and 8 to 4). At 8 s the attempt without them ran out of its 10 s, and the 50
+/// requests that had waited for it were refused. At 12 s the first attempt ran out of its 10 s with
+/// them or without, and so were its 50 requests.
+///
+/// | d (s) | without | with | flights sent |
+/// |---|---|---|---|
+/// | 0.5 | 0.62 | 0.62 | 1 |
+/// | 1 | 0.21 | 0.12 | 1 |
+/// | 2 | 1.12 | 0.92 | 2 |
+/// | 3 | 4.11 | 0.12 | 2 |
+/// | 5 | 2.11 | 0.62 | 3 |
+/// | 8 | 2.12, after a failed attempt | 0.62 | 3 |
+/// | 12 | 1.18, after a failed attempt | 0.99, after a failed attempt | 2 |
+///
+/// While nothing has come back, no server holds state for the flights that are lost, and a flight
+/// that arrives costs the server one accept. After a datagram has come back the path works, and a
+/// second flight would only add a second handshake on the server.
+const SILENT_FLIGHTS_AT: [Duration; 2] = [Duration::from_millis(1800), Duration::from_millis(5500)];
+
+/// The most first flights an attempt sends on path events ([`ClientEndpoint::path_events`]). A
+/// path event on the Network.framework datapath says that a flow is ready or viable again, so a
+/// flight sent at once takes the path that has just come back. None come on a plain socket.
+const EVENT_FLIGHTS: usize = 2;
+
+/// The least time from one flight of an attempt to a flight sent on a path event. A flow reports
+/// ready and viable in two reports when its path comes back, and one flight serves both. An event
+/// inside the spacing has the flight sent when the spacing ends.
+const EVENT_FLIGHT_SPACING: Duration = Duration::from_millis(500);
+
+/// The most first flights one attempt sends: the first, the two of [`SILENT_FLIGHTS_AT`], and one
+/// of the [`EVENT_FLIGHTS`]; or the first and three of the others in any mix.
+pub(super) const MAX_FLIGHTS: usize = 4;
+
+/// The time slept since an attempt began after which the attempt fails.
+///
+/// The server ends a handshake in progress once it has heard nothing for the idle timeout the two
+/// ends agree on. quinn takes the client's transport parameters from its first Initial, so that is
+/// at most the client's [`crate::quic::CLIENT_IDLE_TIMEOUT`] of 30 s, and less on a server whose
+/// `max_idle_timeout` is lower. During an attempt the client sends a few seconds apart at most:
+/// quinn resends a first flight at its probe timeouts, about 1, 3 and 7 s after it, and on a dead
+/// path the flights of [`SILENT_FLIGHTS_AT`] come between those. So a sleep under 20 s most likely
+/// leaves the server holding the flights it received. The 20 s is 30 s less the attempt's
+/// [`HANDSHAKE_TIMEOUT`] of 10 s: a margin of our choosing, wider than the gaps between sends.
+///
+/// After a longer sleep the server may have dropped every flight, and every probe timeout of
+/// quinn's flights stood still for the sleep. The SOCKS5 clients of the requests waiting behind the
+/// attempt have most likely given up during the sleep, so the attempt fails, and they are refused.
+/// Their connection, opened after the wake, would only carry requests that nobody waits for. The
+/// wait after the failure holds no request back, because the machine slept since the attempt began
+/// ([`FIRST_RETRY_DELAY`](super::FIRST_RETRY_DELAY)): the next request starts an attempt at once.
+///
+/// The sleep counts from the attempt's start, the reading [`Retry`](super::Retry) keeps, before the
+/// lookup, so shorter sleeps add up. The attempt's [`HANDSHAKE_TIMEOUT`] runs on tokio's clock,
+/// which stops during a sleep. The attempt looks at the clocks when its flights begin, at each
+/// event of its flights, a completed handshake included, and at least every
+/// [`ATTEMPT_CLOCK_CHECK`] of awake time. So an attempt lasts at most 10 s of awake time and under
+/// 20 s of sleep, plus at most [`ATTEMPT_CLOCK_CHECK`] of awake time after the wake that reaches 20
+/// s. A sleep during the lookup is seen before the first flight is sent, and a sleep during the
+/// HTTP/3 step, which waits for nothing from the server, is not looked for.
+pub(super) const ATTEMPT_SLEEP: Duration =
+    crate::quic::CLIENT_IDLE_TIMEOUT.saturating_sub(HANDSHAKE_TIMEOUT);
+
+/// How often an attempt reads the clocks for [`ATTEMPT_SLEEP`] when nothing else wakes it. After a
+/// wake during its flights, the attempt fails within this much awake time.
+pub(super) const ATTEMPT_CLOCK_CHECK: Duration = Duration::from_secs(1);
+
+/// Where a first flight of an attempt has got to.
+enum Flight {
+    /// The server's answer has been read: its TLS ServerHello and the extensions after it.
+    Answered(quicapi::Connecting),
+    /// The QUIC handshake has ended.
+    Done(Result<quicapi::Connection, quicapi::ConnectionError>),
+}
+
+/// When an attempt sends its first flights after the first, by the rules of the module
+/// documentation.
+#[derive(Debug)]
+struct Plan {
+    /// When the first flight was sent.
+    started: Instant,
+    /// When the last flight was sent.
+    last: Instant,
+    /// The flights sent.
+    sent: usize,
+    /// The offsets of [`SILENT_FLIGHTS_AT`] that have passed.
+    passed: usize,
+    /// The flights sent on path events.
+    on_events: usize,
+    /// Whether a path event waits for the spacing to end.
+    waiting: bool,
+}
+
+impl Plan {
+    /// The plan of an attempt whose first flight was sent at `now`.
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            last: now,
+            sent: 1,
+            passed: 0,
+            on_events: 0,
+            waiting: false,
+        }
+    }
+
+    /// When the next offset of [`SILENT_FLIGHTS_AT`] passes, while one is left and a flight may
+    /// still be sent.
+    fn next_offset(&self) -> Option<Instant> {
+        let offset = SILENT_FLIGHTS_AT.get(self.passed)?;
+        (self.sent < MAX_FLIGHTS).then(|| self.started + *offset)
+    }
+
+    /// The next offset has passed. Whether to send a flight: only when the attempt has received
+    /// nothing, as `silent` says.
+    fn offset_passed(&mut self, silent: bool) -> bool {
+        self.passed += 1;
+        silent && self.sent < MAX_FLIGHTS
+    }
+
+    /// Whether a path event may lead to a flight.
+    fn takes_events(&self) -> bool {
+        !self.waiting && self.on_events < EVENT_FLIGHTS && self.sent < MAX_FLIGHTS
+    }
+
+    /// A path event has come.
+    fn event(&mut self) {
+        self.waiting = true;
+    }
+
+    /// When the flight of a path event is sent: at once, or when the spacing after the last flight
+    /// ends.
+    fn event_flight_at(&self) -> Option<Instant> {
+        self.waiting.then(|| self.last + EVENT_FLIGHT_SPACING)
+    }
+
+    /// A flight was sent at `now`, on a path event when `on_event`. It goes on the path as it is
+    /// now, so a path event that waits is served by it.
+    fn sent(&mut self, now: Instant, on_event: bool) {
+        self.sent += 1;
+        self.last = now;
+        if on_event {
+            self.on_events += 1;
+        }
+        self.waiting = false;
+    }
+}
+
+/// The QUIC handshake of an attempt to `remote` on `endpoint`, with `sni`: its first flights, as
+/// the module documentation says, until one of them completes, the last in progress fails, or the
+/// machine has slept for [`ATTEMPT_SLEEP`] since the attempt began, at `began`. It records in
+/// `progress` the step it is in and the flights it has sent. The other flights are closed before it
+/// returns, and so they are when the attempt is dropped at its deadline: each is a task of a set
+/// that aborts its tasks when it is dropped, and quinn closes a connection whose handle is dropped.
+pub(super) async fn quic_handshake<'p>(
+    endpoint: &ClientEndpoint,
+    sni: &str,
+    remote: SocketAddr,
+    progress: &impl Fn() -> MutexGuard<'p, Progress>,
+    began: Reading,
+) -> Result<quicapi::Connection> {
+    let received = endpoint.received();
+    // [`ATTEMPT_SLEEP`] says why the attempt fails.
+    let slept = || began.slept_until(received.now()) >= ATTEMPT_SLEEP;
+    let failed_by_sleep = || anyhow::anyhow!("the machine slept during the attempt");
+    let mut events = endpoint.path_event_receiver();
+    let mut flights = JoinSet::new();
+    if slept() {
+        return Err(failed_by_sleep());
+    }
+    let heard = endpoint.handshake_datagrams();
+    events.mark_unchanged();
+    send_flight(endpoint, sni, &mut flights, remote)?;
+    let mut plan = Plan::new(Instant::now());
+    progress().flights = 1;
+    let ended = loop {
+        if slept() {
+            break Err(failed_by_sleep());
+        }
+        let offset = plan.next_offset();
+        let event_flight = plan.event_flight_at();
+        let on_event = tokio::select! {
+            biased;
+            joined = flights.join_next() => {
+                let failed = match joined.context("no flight of the attempt is left")? {
+                    Ok(Flight::Answered(connecting)) => {
+                        progress().step = Step::Handshake;
+                        flights.spawn(async move { Flight::Done(connecting.await) });
+                        continue;
+                    }
+                    // A handshake that completed on datagrams held through such a sleep is one
+                    // the server has most likely dropped. Its connection is closed with the
+                    // other flights: dropping its only handle closes it.
+                    Ok(Flight::Done(Ok(_))) if slept() => break Err(failed_by_sleep()),
+                    Ok(Flight::Done(Ok(quic))) => break Ok(quic),
+                    Ok(Flight::Done(Err(error))) => anyhow::Error::from(error),
+                    Err(error) => anyhow::Error::from(error),
+                };
+                if flights.is_empty() {
+                    break Err(failed);
+                }
+                continue;
+            }
+            changed = events.changed(), if plan.takes_events() => {
+                // The sender lives as long as the endpoint, which outlives the attempt.
+                if changed.is_ok() {
+                    plan.event();
+                }
+                continue;
+            }
+            // Wakes the loop, whose top reads the clocks.
+            () = tokio::time::sleep(ATTEMPT_CLOCK_CHECK) => continue,
+            () = sleep_until_some(event_flight), if event_flight.is_some() => true,
+            () = sleep_until_some(offset), if offset.is_some() => {
+                let silent = endpoint.handshake_datagrams() == heard;
+                if !plan.offset_passed(silent) {
+                    continue;
+                }
+                false
+            }
+        };
+        send_flight(endpoint, sni, &mut flights, remote)?;
+        plan.sent(Instant::now(), on_event);
+        // The flight goes on the path as it is now, so an event before it needs no other.
+        events.mark_unchanged();
+        progress().flights = plan.sent;
+    };
+    flights.shutdown().await;
+    ended
+}
+
+/// Sends a first flight to `remote` on `endpoint`, with `sni`: starts a QUIC connection attempt,
+/// in a task of `flights` that ends when the server's answer has been read.
+fn send_flight(
+    endpoint: &ClientEndpoint,
+    sni: &str,
+    flights: &mut JoinSet<Flight>,
+    remote: SocketAddr,
+) -> Result<()> {
+    let mut connecting = endpoint.connect(remote, sni)?;
+    flights.spawn(async move {
+        // Ready once the server's answer has been read, or once the handshake has failed,
+        // whose error the handshake's own result then gives.
+        let _ = connecting.handshake_data().await;
+        Flight::Answered(connecting)
+    });
+    Ok(())
+}
+
+/// Waits until `at`, which the caller has checked is `Some`.
+async fn sleep_until_some(at: Option<Instant>) {
+    if let Some(at) = at {
+        tokio::time::sleep_until(at).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The plan of an attempt's flights: one at each offset while the attempt has heard nothing,
+    /// one for each of two path events at least the spacing after the flight before, and four in
+    /// all.
+    #[test]
+    fn the_flights_of_an_attempt_follow_their_rules() {
+        let start = Instant::now();
+        let mut plan = Plan::new(start);
+        assert_eq!(plan.next_offset(), Some(start + SILENT_FLIGHTS_AT[0]));
+        // A datagram came back: the offset passes with no flight.
+        assert!(!plan.offset_passed(false));
+        assert_eq!(plan.next_offset(), Some(start + SILENT_FLIGHTS_AT[1]));
+
+        // An event right after the first flight waits for the spacing.
+        assert!(plan.takes_events());
+        plan.event();
+        assert!(
+            !plan.takes_events(),
+            "a second event joins the one that waits"
+        );
+        assert_eq!(plan.event_flight_at(), Some(start + EVENT_FLIGHT_SPACING));
+        plan.sent(start + EVENT_FLIGHT_SPACING, true);
+        assert_eq!(plan.event_flight_at(), None);
+
+        // An event long after the last flight is sent at once.
+        let later = start + Duration::from_secs(3);
+        plan.event();
+        assert!(plan.event_flight_at().is_some_and(|at| at <= later));
+        plan.sent(later, true);
+        assert!(!plan.takes_events(), "two flights on events at most");
+
+        assert!(plan.offset_passed(true));
+        plan.sent(start + SILENT_FLIGHTS_AT[1], false);
+        assert_eq!(plan.sent, MAX_FLIGHTS);
+        assert_eq!(plan.next_offset(), None);
+    }
+
+    /// With nothing heard and no event, the offsets send the second and third flights, and an event
+    /// then sends the fourth and last.
+    #[test]
+    fn four_flights_at_most() {
+        let start = Instant::now();
+        let mut plan = Plan::new(start);
+        for offset in SILENT_FLIGHTS_AT {
+            assert_eq!(plan.next_offset(), Some(start + offset));
+            assert!(plan.offset_passed(true));
+            plan.sent(start + offset, false);
+        }
+        assert!(plan.takes_events());
+        plan.event();
+        plan.sent(start + Duration::from_secs(6), true);
+        assert_eq!(plan.sent, MAX_FLIGHTS);
+        assert!(!plan.takes_events());
+    }
+}

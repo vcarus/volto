@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::watch;
 
+use super::flights::{ATTEMPT_CLOCK_CHECK, ATTEMPT_SLEEP};
 use super::*;
 use crate::quic::Datapath;
 use crate::quic::clocks::Clocks;
@@ -513,7 +514,7 @@ async fn a_sleep_of_the_idle_timeout_or_longer_ends_the_connection() {
         );
         assert!(second.takes_requests(), "after {slept:?}");
         served.half().await;
-        let rule = link.state.lock().await.rule.clone().expect("the rule");
+        let rule = current_rule(&link).await;
         assert_eq!(
             rule.closed(),
             None,
@@ -686,7 +687,7 @@ async fn an_awake_silence_closes_nothing_by_the_rule() {
     let first = link.connection().await.expect("a connection");
     served.half().await;
     served.cut.store(true, Ordering::Relaxed);
-    let rule = link.state.lock().await.rule.clone().expect("the rule");
+    let rule = current_rule(&link).await;
     clocks.pass(crate::quic::CLIENT_IDLE_TIMEOUT - Duration::from_millis(2500));
     // 30 s of silence and more from here, up to 40 s.
     for _ in 0..5 {
@@ -713,7 +714,7 @@ async fn a_short_sleep_in_a_dead_silence_is_left_to_the_idle_timer() {
     let (link, mut served) = served_link(clocks.clone(), false);
     let first = link.connection().await.expect("a connection");
     served.half().await;
-    let rule = link.state.lock().await.rule.clone().expect("the rule");
+    let rule = current_rule(&link).await;
     served.cut.store(true, Ordering::Relaxed);
     clocks.sleep(Duration::from_secs(2));
     tokio::time::pause();
@@ -745,8 +746,20 @@ async fn short_sleeps_between_receives_keep_the_connection() {
         let again = link.connection().await.expect("the connection");
         assert!(Arc::ptr_eq(&first, &again));
     }
-    let rule = link.state.lock().await.rule.clone().expect("the rule");
+    let rule = current_rule(&link).await;
     assert_eq!(rule.closed(), None);
+}
+
+/// The sleep rule of the connection `link` holds.
+async fn current_rule(link: &Link) -> Arc<SleepRule> {
+    link.state
+        .lock()
+        .await
+        .current
+        .as_ref()
+        .expect("the rule")
+        .rule
+        .clone()
 }
 
 /// Has the server answer `connection`: sends it an HTTP datagram for a stream that does not exist,
@@ -787,8 +800,10 @@ async fn with_no_request_a_wake_closes_the_connection_and_opens_none() {
         .lock()
         .await
         .current
-        .clone()
-        .expect("the first connection");
+        .as_ref()
+        .expect("the first connection")
+        .connection
+        .clone();
     clocks.sleep(crate::quic::CLIENT_IDLE_TIMEOUT);
     served.cut.store(true, Ordering::Relaxed);
     let initials = served.initials.load(Ordering::Relaxed);
@@ -907,57 +922,4 @@ fn the_lines_give_the_flights_and_the_sleep() {
     assert!(has(&ended, "slept_s=35"), "{ended}");
     let failed = line("cannot connect to the server");
     assert!(has(&failed, "flights=1"), "{failed}");
-}
-
-/// The plan of an attempt's flights: one at each offset while the attempt has heard nothing, one
-/// for each of two path events at least the spacing after the flight before, and four in all.
-#[test]
-fn the_flights_of_an_attempt_follow_their_rules() {
-    let start = Instant::now();
-    let mut plan = Flights::new(start);
-    assert_eq!(plan.next_offset(), Some(start + SILENT_FLIGHTS_AT[0]));
-    // A datagram came back: the offset passes with no flight.
-    assert!(!plan.offset_passed(false));
-    assert_eq!(plan.next_offset(), Some(start + SILENT_FLIGHTS_AT[1]));
-
-    // An event right after the first flight waits for the spacing.
-    assert!(plan.takes_events());
-    plan.event();
-    assert!(
-        !plan.takes_events(),
-        "a second event joins the one that waits"
-    );
-    assert_eq!(plan.event_flight_at(), Some(start + EVENT_FLIGHT_SPACING));
-    plan.sent(start + EVENT_FLIGHT_SPACING, true);
-    assert_eq!(plan.event_flight_at(), None);
-
-    // An event long after the last flight is sent at once.
-    let later = start + Duration::from_secs(3);
-    plan.event();
-    assert!(plan.event_flight_at().is_some_and(|at| at <= later));
-    plan.sent(later, true);
-    assert!(!plan.takes_events(), "two flights on events at most");
-
-    assert!(plan.offset_passed(true));
-    plan.sent(start + SILENT_FLIGHTS_AT[1], false);
-    assert_eq!(plan.sent, MAX_FLIGHTS);
-    assert_eq!(plan.next_offset(), None);
-}
-
-/// With nothing heard and no event, the offsets send the second and third flights, and an event
-/// then sends the fourth and last.
-#[test]
-fn four_flights_at_most() {
-    let start = Instant::now();
-    let mut plan = Flights::new(start);
-    for offset in SILENT_FLIGHTS_AT {
-        assert_eq!(plan.next_offset(), Some(start + offset));
-        assert!(plan.offset_passed(true));
-        plan.sent(start + offset, false);
-    }
-    assert!(plan.takes_events());
-    plan.event();
-    plan.sent(start + Duration::from_secs(6), true);
-    assert_eq!(plan.sent, MAX_FLIGHTS);
-    assert!(!plan.takes_events());
 }

@@ -22,32 +22,27 @@
 //! and the interface to send through, and has the endpoint send there. For an IP address each
 //! attempt names that address, which moves the endpoint only after a failed fallback (`quic::nw`).
 //!
-//! An attempt sends one QUIC first flight, and more on two occasions, up to [`MAX_FLIGHTS`] in all.
-//! While no datagram has come back from the server, it sends another at each of
-//! [`SILENT_FLIGHTS_AT`]. On a path event it sends another, at most [`EVENT_FLIGHTS`] times and
-//! [`EVENT_FLIGHT_SPACING`] after the flight before. Each flight is a whole new QUIC connection
-//! attempt, like the first, and a separate connection at the server. The first flight whose
-//! handshake completes ends the attempt with its connection, and the others are closed. A flight
-//! whose handshake fails is dropped while another is in progress, and the attempt fails with the
-//! error of the last flight to fail.
+//! An attempt's QUIC handshake sends one first flight or more, by the rules of [`flights`].
 //!
-//! An attempt sends at most [`MAX_FLIGHTS`] first flights and lasts at most [`HANDSHAKE_TIMEOUT`]
-//! of awake time. When the machine has slept for [`ATTEMPT_SLEEP`] or longer since the attempt
-//! began, the attempt fails at its next look at the clocks after the wake, its flights are closed,
-//! a flight that completed on datagrams held through the sleep among them, and the requests waiting
-//! behind it are refused. No sleep gives an attempt more time or more flights.
+//! An attempt sends at most [`MAX_FLIGHTS`](flights::MAX_FLIGHTS) first flights and lasts at most
+//! [`HANDSHAKE_TIMEOUT`] of awake time. When the machine has slept for
+//! [`ATTEMPT_SLEEP`](flights::ATTEMPT_SLEEP) or longer since the attempt began, the attempt fails
+//! at its next look at the clocks after the wake, its flights are closed, a flight that completed
+//! on datagrams held through the sleep among them, and the requests waiting behind it are refused.
+//! No sleep gives an attempt more time or more flights.
 //!
 //! A connection whose silence of the idle timeout had 10 s of sleep in it is closed
 //! (`sleep::SleepRule`), and nothing is opened then: the next request opens the next connection.
 
+mod flights;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, error, info};
 
@@ -79,93 +74,11 @@ const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
 /// it, and so do a path event and a sleep.
 const LAST_RETRY_DELAY: Duration = Duration::from_secs(10);
 
-/// When an attempt sends another first flight, counted from its first flight, if it has received
-/// no datagram from the server by then ([`ClientEndpoint::handshake_datagrams`]).
-///
-/// With the default `initial_rtt_ms` of 333, quinn sends a first flight again at about 1, 3 and 7
-/// s after it: its probe timeout starts near 1 s and doubles each time. A path that was dead when
-/// the attempt began and returns between two of those is otherwise used only at the next. Each
-/// offset sits between two of them: 1.8 s between 1 and 3 s, and 5.5 s between 3 and 7 s.
-///
-/// On a path that stays dead for the whole attempt, quinn sends each of the three flights again on
-/// its own schedule: the first at 0, 1, 3 and 7 s, the second at 1.8, 2.8, 4.8 and 8.8 s, and the
-/// third at 5.5, 6.5 and 8.5 s. That is about 11 sends of a first flight in the 10 s of the
-/// attempt, where one flight made 4, each of at least two datagrams of 1200 bytes, and one padded
-/// CONNECTION_CLOSE for each flight closed at the end.
-///
-/// Measured on the plain socket datapath with a loopback forwarder that lost every datagram for
-/// the first d seconds of the attempt: the seconds from the return to the connection, without
-/// these flights and with them, and the flights of the attempt that connected (2026-12-14, load
-/// averages 15 to 6 and 8 to 4). At 8 s the attempt without them ran out of its 10 s, and the 50
-/// requests that had waited for it were refused. At 12 s the first attempt ran out of its 10 s with
-/// them or without, and so were its 50 requests.
-///
-/// | d (s) | without | with | flights sent |
-/// |---|---|---|---|
-/// | 0.5 | 0.62 | 0.62 | 1 |
-/// | 1 | 0.21 | 0.12 | 1 |
-/// | 2 | 1.12 | 0.92 | 2 |
-/// | 3 | 4.11 | 0.12 | 2 |
-/// | 5 | 2.11 | 0.62 | 3 |
-/// | 8 | 2.12, after a failed attempt | 0.62 | 3 |
-/// | 12 | 1.18, after a failed attempt | 0.99, after a failed attempt | 2 |
-///
-/// While nothing has come back, no server holds state for the flights that are lost, and a flight
-/// that arrives costs the server one accept. After a datagram has come back the path works, and a
-/// second flight would only add a second handshake on the server.
-const SILENT_FLIGHTS_AT: [Duration; 2] = [Duration::from_millis(1800), Duration::from_millis(5500)];
-
-/// The most first flights an attempt sends on path events ([`ClientEndpoint::path_events`]). A
-/// path event on the Network.framework datapath says that a flow is ready or viable again, so a
-/// flight sent at once takes the path that has just come back. None come on a plain socket.
-const EVENT_FLIGHTS: usize = 2;
-
-/// The least time from one flight of an attempt to a flight sent on a path event. A flow reports
-/// ready and viable in two reports when its path comes back, and one flight serves both. An event
-/// inside the spacing has the flight sent when the spacing ends.
-const EVENT_FLIGHT_SPACING: Duration = Duration::from_millis(500);
-
-/// The most first flights one attempt sends: the first, the two of [`SILENT_FLIGHTS_AT`], and one
-/// of the [`EVENT_FLIGHTS`]; or the first and three of the others in any mix.
-const MAX_FLIGHTS: usize = 4;
-
 /// How often the task that writes a connection's end applies the sleep rule ([`SleepRule`]),
 /// whether requests come or not: the keep-alive's interval. A timer on tokio's clock does not run
 /// while the machine sleeps, so after a wake the check comes within this much awake time. A
 /// request applies the rule at once.
 const SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(10);
-
-/// The time slept since an attempt began after which the attempt fails.
-///
-/// The server ends a handshake in progress once it has heard nothing for the idle timeout the two
-/// ends agree on. quinn takes the client's transport parameters from its first Initial, so that is
-/// at most the client's [`crate::quic::CLIENT_IDLE_TIMEOUT`] of 30 s, and less on a server whose
-/// `max_idle_timeout` is lower. During an attempt the client sends a few seconds apart at most:
-/// quinn resends a first flight at its probe timeouts, about 1, 3 and 7 s after it, and on a dead
-/// path the flights of [`SILENT_FLIGHTS_AT`] come between those. So a sleep under 20 s most likely
-/// leaves the server holding the flights it received. The 20 s is 30 s less the attempt's
-/// [`HANDSHAKE_TIMEOUT`] of 10 s: a margin of our choosing, wider than the gaps between sends.
-///
-/// After a longer sleep the server may have dropped every flight, and every probe timeout of
-/// quinn's flights stood still for the sleep. The SOCKS5 clients of the requests waiting behind the
-/// attempt have most likely given up during the sleep, so the attempt fails, and they are refused.
-/// Their connection, opened after the wake, would only carry requests that nobody waits for. The
-/// wait after the failure holds no request back, because the machine slept since the attempt began
-/// ([`FIRST_RETRY_DELAY`]): the next request starts an attempt at once.
-///
-/// The sleep counts from the attempt's start, the reading [`Retry`] keeps, before the lookup, so
-/// shorter sleeps add up. The attempt's [`HANDSHAKE_TIMEOUT`] runs on tokio's clock, which stops
-/// during a sleep. The attempt looks at the clocks when its flights begin, at each event of its
-/// flights, a completed handshake included, and at least every [`ATTEMPT_CLOCK_CHECK`] of awake
-/// time. So an attempt lasts at most 10 s of awake time and under 20 s of sleep, plus at most
-/// [`ATTEMPT_CLOCK_CHECK`] of awake time after the wake that reaches 20 s. A sleep during the
-/// lookup is seen before the first flight is sent, and a sleep during the HTTP/3 step, which waits
-/// for nothing from the server, is not looked for.
-const ATTEMPT_SLEEP: Duration = crate::quic::CLIENT_IDLE_TIMEOUT.saturating_sub(HANDSHAKE_TIMEOUT);
-
-/// How often an attempt reads the clocks for [`ATTEMPT_SLEEP`] when nothing else wakes it. After a
-/// wake during its flights, the attempt fails within this much awake time.
-const ATTEMPT_CLOCK_CHECK: Duration = Duration::from_secs(1);
 
 /// The connection to the server.
 pub(super) struct Link {
@@ -196,12 +109,10 @@ pub(super) struct Link {
 /// The connection and the record of failed attempts.
 #[derive(Default)]
 struct State {
-    /// The connection new tunnels go to. A GOAWAY clears it, but a request may arrive before that
-    /// has happened, and the connection may also have ended; [`ClientConnection::takes_requests`]
-    /// says whether it takes one.
-    current: Option<Arc<ClientConnection>>,
-    /// The sleep rule of `current`.
-    rule: Option<Arc<SleepRule>>,
+    /// The connection new tunnels go to, with its sleep rule. A GOAWAY clears it, but a request may
+    /// arrive before that has happened, and the connection may also have ended;
+    /// [`ClientConnection::takes_requests`] says whether it takes one.
+    current: Option<Current>,
     /// The wait after a failed attempt.
     retry: Option<Retry>,
     /// The reason of the last failure that was logged. A failure with the same reason is not logged
@@ -224,6 +135,13 @@ impl State {
     }
 }
 
+/// The connection new tunnels go to, and the sleep rule that may close it, stored and cleared
+/// together.
+struct Current {
+    connection: Arc<ClientConnection>,
+    rule: Arc<SleepRule>,
+}
+
 /// The wait after a failed attempt. It holds only while the endpoint's count of path events has
 /// not moved and the machine has not slept since the attempt began, because a failure says nothing
 /// about a path that came after it.
@@ -237,6 +155,29 @@ struct Retry {
     path_events: u64,
     /// The clocks when the failed attempt began.
     began: Reading,
+}
+
+impl Retry {
+    /// The wait after an attempt that began at `began`, with the endpoint's count of path events
+    /// at `path_events`, and has failed now: twice `before`, the wait that held when the attempt
+    /// began, up to [`LAST_RETRY_DELAY`], or [`FIRST_RETRY_DELAY`] when none held.
+    fn after(before: Option<Self>, path_events: u64, began: Reading) -> Self {
+        let delay = before.map_or(FIRST_RETRY_DELAY, |retry| {
+            (retry.delay * 2).min(LAST_RETRY_DELAY)
+        });
+        Self {
+            at: Instant::now() + delay,
+            delay,
+            path_events,
+            began,
+        }
+    }
+
+    /// Whether the wait still holds when the endpoint's count of path events is `path_events` and
+    /// the clocks read `now`.
+    fn holds(&self, path_events: u64, now: Reading) -> bool {
+        self.path_events == path_events && self.began.slept_until(now) < MEASURABLE_SLEEP
+    }
 }
 
 /// What asks the link for a connection.
@@ -317,87 +258,6 @@ struct Failed {
     received: Option<(u64, u64)>,
 }
 
-/// Where a first flight of an attempt has got to.
-enum Flight {
-    /// The server's answer has been read: its TLS ServerHello and the extensions after it.
-    Answered(quicapi::Connecting),
-    /// The QUIC handshake has ended.
-    Done(Result<quicapi::Connection, quicapi::ConnectionError>),
-}
-
-/// When an attempt sends its first flights after the first, by the rules of the module
-/// documentation.
-#[derive(Debug)]
-struct Flights {
-    /// When the first flight was sent.
-    started: Instant,
-    /// When the last flight was sent.
-    last: Instant,
-    /// The flights sent.
-    sent: usize,
-    /// The offsets of [`SILENT_FLIGHTS_AT`] that have passed.
-    passed: usize,
-    /// The flights sent on path events.
-    on_events: usize,
-    /// Whether a path event waits for the spacing to end.
-    waiting: bool,
-}
-
-impl Flights {
-    /// The plan of an attempt whose first flight was sent at `now`.
-    fn new(now: Instant) -> Self {
-        Self {
-            started: now,
-            last: now,
-            sent: 1,
-            passed: 0,
-            on_events: 0,
-            waiting: false,
-        }
-    }
-
-    /// When the next offset of [`SILENT_FLIGHTS_AT`] passes, while one is left and a flight may
-    /// still be sent.
-    fn next_offset(&self) -> Option<Instant> {
-        let offset = SILENT_FLIGHTS_AT.get(self.passed)?;
-        (self.sent < MAX_FLIGHTS).then(|| self.started + *offset)
-    }
-
-    /// The next offset has passed. Whether to send a flight: only when the attempt has received
-    /// nothing, as `silent` says.
-    fn offset_passed(&mut self, silent: bool) -> bool {
-        self.passed += 1;
-        silent && self.sent < MAX_FLIGHTS
-    }
-
-    /// Whether a path event may lead to a flight.
-    fn takes_events(&self) -> bool {
-        !self.waiting && self.on_events < EVENT_FLIGHTS && self.sent < MAX_FLIGHTS
-    }
-
-    /// A path event has come.
-    fn event(&mut self) {
-        self.waiting = true;
-    }
-
-    /// When the flight of a path event is sent: at once, or when the spacing after the last flight
-    /// ends.
-    fn event_flight_at(&self) -> Option<Instant> {
-        self.waiting.then(|| self.last + EVENT_FLIGHT_SPACING)
-    }
-
-    /// A flight was sent at `now`, on a path event when `on_event`. It goes on the path as it is
-    /// now, so a path event that waits is served by it.
-    fn sent(&mut self, now: Instant, on_event: bool) {
-        self.sent += 1;
-        self.last = now;
-        if on_event {
-            self.on_events += 1;
-        }
-        self.waiting = false;
-    }
-}
-
 impl Link {
     /// A link to `server` over `endpoint`, sending `sni`, whose requests carry `credentials`, and
     /// which asks for forward error correction under `fec` when the endpoint protects.
@@ -476,21 +336,20 @@ impl Link {
         let failures = self.failures.load(Ordering::Relaxed);
         let mut state = self.state.lock().await;
         if let Some(current) = &state.current
-            && current.takes_requests()
+            && current.connection.takes_requests()
             // A connection the machine slept through is closed here, and the request goes on to an
             // attempt.
-            && !state.rule.as_ref().is_some_and(|rule| rule.check())
+            && !current.rule.check()
         {
-            return Some(current.clone());
+            return Some(current.connection.clone());
         }
         if self.failures.load(Ordering::Relaxed) != failures {
             return state.refuse(asker);
         }
         let path_events = self.endpoint.path_events();
         let now = self.endpoint.received().now();
-        state.retry = state.retry.filter(|retry| {
-            retry.path_events == path_events && retry.began.slept_until(now) < MEASURABLE_SLEEP
-        });
+        // A wait that no longer holds is dropped, so the wait after the next failure is the first.
+        state.retry = state.retry.filter(|retry| retry.holds(path_events, now));
         if state.retry.is_some_and(|retry| Instant::now() < retry.at) {
             return state.refuse(asker);
         }
@@ -506,8 +365,10 @@ impl Link {
                 let connection = Arc::new(connection);
                 self.protect(&connection);
                 *state = State {
-                    current: Some(connection.clone()),
-                    rule: Some(rule),
+                    current: Some(Current {
+                        connection: connection.clone(),
+                        rule,
+                    }),
                     ..State::default()
                 };
                 Some(connection)
@@ -517,15 +378,7 @@ impl Link {
                 // Surge's first request comes about half a second after the start, inside the
                 // first wait, so a failure at the start leaves it to make its own attempt.
                 if asker == Asker::Request {
-                    let delay = state.retry.map_or(FIRST_RETRY_DELAY, |retry| {
-                        (retry.delay * 2).min(LAST_RETRY_DELAY)
-                    });
-                    state.retry = Some(Retry {
-                        at: Instant::now() + delay,
-                        delay,
-                        path_events,
-                        began: now,
-                    });
+                    state.retry = Some(Retry::after(state.retry, path_events, now));
                 }
                 state
                     .outage
@@ -535,25 +388,31 @@ impl Link {
                         refused: 0,
                     })
                     .attempts += 1;
-                let reason = format!("{:#}", failed.error);
-                if state.logged.as_ref() != Some(&reason) {
-                    let rx_datagrams = failed.received.map(|(datagrams, _)| datagrams);
-                    let rx_bytes = failed.received.map(|(_, bytes)| bytes);
-                    error!(
-                        log_id = "sb751up7",
-                        server = %self.server,
-                        reason = %reason,
-                        step = %failed.step.name(),
-                        flights = failed.flights,
-                        rx_datagrams,
-                        rx_bytes,
-                        "cannot connect to the server; further failures are logged only when \
-                         the reason changes or after a connection succeeds"
-                    );
-                    state.logged = Some(reason);
-                }
+                self.log_failure(&mut state.logged, &failed);
                 state.refuse(asker)
             }
+        }
+    }
+
+    /// Writes the line of the failed attempt `failed`, unless its reason is `logged`, the reason of
+    /// the last failure written, and keeps its reason there.
+    fn log_failure(&self, logged: &mut Option<String>, failed: &Failed) {
+        let reason = format!("{:#}", failed.error);
+        if logged.as_ref() != Some(&reason) {
+            let rx_datagrams = failed.received.map(|(datagrams, _)| datagrams);
+            let rx_bytes = failed.received.map(|(_, bytes)| bytes);
+            error!(
+                log_id = "sb751up7",
+                server = %self.server,
+                reason = %reason,
+                step = %failed.step.name(),
+                flights = failed.flights,
+                rx_datagrams,
+                rx_bytes,
+                "cannot connect to the server; further failures are logged only when \
+                 the reason changes or after a connection succeeds"
+            );
+            *logged = Some(reason);
         }
     }
 
@@ -594,10 +453,9 @@ impl Link {
             if state
                 .current
                 .as_ref()
-                .is_some_and(|current| !current.takes_requests())
+                .is_some_and(|current| !current.connection.takes_requests())
             {
                 state.current = None;
-                state.rule = None;
             }
         });
     }
@@ -744,7 +602,8 @@ impl Link {
         }
         let started = Instant::now();
         progress().step = Step::Answer;
-        let quic = self.flights(remote, &progress, began).await?;
+        let quic =
+            flights::quic_handshake(&self.endpoint, &self.sni, remote, &progress, began).await?;
         let flights = {
             let mut progress = progress();
             progress.step = Step::Http3;
@@ -785,101 +644,6 @@ impl Link {
         Ok(connection)
     }
 
-    /// The QUIC handshake of an attempt to `remote`: its first flights, as the module documentation
-    /// says, until one of them completes, the last in progress fails, or the machine has slept for
-    /// [`ATTEMPT_SLEEP`] since the attempt began, at `began`. It records in `progress` the step it
-    /// is in and the flights it has sent. The other flights are closed before it returns, and so
-    /// they are when the attempt is dropped at its deadline: each is a task of a set that aborts its
-    /// tasks when it is dropped, and quinn closes a connection whose handle is dropped.
-    async fn flights<'p>(
-        &self,
-        remote: SocketAddr,
-        progress: &impl Fn() -> MutexGuard<'p, Progress>,
-        began: Reading,
-    ) -> Result<quicapi::Connection> {
-        let received = self.endpoint.received();
-        // [`ATTEMPT_SLEEP`] says why the attempt fails.
-        let slept = || began.slept_until(received.now()) >= ATTEMPT_SLEEP;
-        let failed_by_sleep = || anyhow::anyhow!("the machine slept during the attempt");
-        let mut events = self.endpoint.path_event_receiver();
-        let mut flights = JoinSet::new();
-        if slept() {
-            return Err(failed_by_sleep());
-        }
-        let heard = self.endpoint.handshake_datagrams();
-        events.mark_unchanged();
-        self.send_flight(&mut flights, remote)?;
-        let mut plan = Flights::new(Instant::now());
-        progress().flights = 1;
-        let ended = loop {
-            if slept() {
-                break Err(failed_by_sleep());
-            }
-            let offset = plan.next_offset();
-            let event_flight = plan.event_flight_at();
-            let on_event = tokio::select! {
-                biased;
-                joined = flights.join_next() => {
-                    let failed = match joined.context("no flight of the attempt is left")? {
-                        Ok(Flight::Answered(connecting)) => {
-                            progress().step = Step::Handshake;
-                            flights.spawn(async move { Flight::Done(connecting.await) });
-                            continue;
-                        }
-                        // A handshake that completed on datagrams held through such a sleep is one
-                        // the server has most likely dropped. Its connection is closed with the
-                        // other flights: dropping its only handle closes it.
-                        Ok(Flight::Done(Ok(_))) if slept() => break Err(failed_by_sleep()),
-                        Ok(Flight::Done(Ok(quic))) => break Ok(quic),
-                        Ok(Flight::Done(Err(error))) => anyhow::Error::from(error),
-                        Err(error) => anyhow::Error::from(error),
-                    };
-                    if flights.is_empty() {
-                        break Err(failed);
-                    }
-                    continue;
-                }
-                changed = events.changed(), if plan.takes_events() => {
-                    // The sender lives as long as the endpoint, which outlives the attempt.
-                    if changed.is_ok() {
-                        plan.event();
-                    }
-                    continue;
-                }
-                // Wakes the loop, whose top reads the clocks.
-                () = tokio::time::sleep(ATTEMPT_CLOCK_CHECK) => continue,
-                () = sleep_until_some(event_flight), if event_flight.is_some() => true,
-                () = sleep_until_some(offset), if offset.is_some() => {
-                    let silent = self.endpoint.handshake_datagrams() == heard;
-                    if !plan.offset_passed(silent) {
-                        continue;
-                    }
-                    false
-                }
-            };
-            self.send_flight(&mut flights, remote)?;
-            plan.sent(Instant::now(), on_event);
-            // The flight goes on the path as it is now, so an event before it needs no other.
-            events.mark_unchanged();
-            progress().flights = plan.sent;
-        };
-        flights.shutdown().await;
-        ended
-    }
-
-    /// Sends a first flight to `remote`: starts a QUIC connection attempt, in a task of `flights`
-    /// that ends when the server's answer has been read.
-    fn send_flight(&self, flights: &mut JoinSet<Flight>, remote: SocketAddr) -> Result<()> {
-        let mut connecting = self.endpoint.connect(remote, &self.sni)?;
-        flights.spawn(async move {
-            // Ready once the server's answer has been read, or once the handshake has failed,
-            // whose error the handshake's own result then gives.
-            let _ = connecting.handshake_data().await;
-            Flight::Answered(connecting)
-        });
-        Ok(())
-    }
-
     /// Closes every connection the link has opened with H3_NO_ERROR: the current one, and any that
     /// received GOAWAY and still carries tunnels.
     ///
@@ -896,13 +660,6 @@ impl Link {
             self.endpoint.wait_idle(),
         )
         .await;
-    }
-}
-
-/// Waits until `at`, which the caller has checked is `Some`.
-async fn sleep_until_some(at: Option<Instant>) {
-    if let Some(at) = at {
-        tokio::time::sleep_until(at).await;
     }
 }
 
