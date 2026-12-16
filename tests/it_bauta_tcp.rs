@@ -28,7 +28,7 @@ use common::{
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use volto::client::VERSION;
-use volto::h3api::{Fields, Status};
+use volto::h3api::{DATA_HEADER_ROOM, Fields, Status};
 
 /// The SOCKS5 reply code for success.
 const SUCCEEDED: u8 = 0;
@@ -547,6 +547,58 @@ async fn after_goaway_the_client_closes_the_connection_no_tunnel_holds() {
     assert_eq!(reply, SUCCEEDED);
     assert_reset(&mut socket).await;
     assert_eq!(server.await.expect("the server task"), H3_NO_ERROR);
+}
+
+/// A CONNECT the server rejects with H3_REQUEST_REJECTED after its GOAWAY, which had not reached
+/// the client, is sent once more on a new connection, with the bytes the SOCKS5 client sent behind
+/// it, and the SOCKS5 client gets its tunnel and not a reset.
+///
+/// The bytes go into the socket after the request, and before the server rejects it, so the client
+/// may send them on the first request or read them after the rejection; either way the second
+/// request must carry them, once and in order. The server's second connection answers 200 and
+/// echoes what it reads.
+#[tokio::test]
+async fn a_connect_rejected_after_goaway_is_sent_again_with_its_bytes() {
+    let log = common::SharedBuffer::shared("volto=debug");
+    let mut server = common::bauta::GoawayUnseen::start().await;
+    let bauta = start_bauta_at(server.relay.addr, &server.ca, "unused").await;
+    let mark = log.mark();
+    server.send_goaway().await;
+
+    let (mut socket, reply) = socks5_connect(bauta.addr, "example.test", 443).await;
+    assert_eq!(reply, SUCCEEDED);
+    socket.write_all(b"first").await.expect("write");
+    server.release_after_rejection(&log, mark).await;
+
+    let echo_server = tokio::spawn(async move {
+        let (request, mut stream, halves) = server.second_request().await;
+        assert_eq!(request.authority.as_deref(), Some("example.test:443"));
+        stream
+            .respond_within(Status::OK, Fields::new())
+            .await
+            .expect("the 200");
+        let (mut writer, mut reader) = stream.split();
+        while let Some(data) = reader.recv_data().await.expect("the tunnel's bytes") {
+            if data.is_empty() {
+                continue;
+            }
+            let mut block = bytes::BytesMut::zeroed(DATA_HEADER_ROOM);
+            block.extend_from_slice(&data);
+            writer.send_data_in_place(block).await.expect("the echo");
+        }
+        writer.finish().expect("the end of the echo");
+        (writer, halves)
+    });
+
+    let mut back = [0; 5];
+    tokio::time::timeout(TIMEOUT * 3, socket.read_exact(&mut back))
+        .await
+        .expect("the echo must arrive")
+        .expect("the tunnel must not be reset");
+    assert_eq!(&back, b"first");
+    assert_eq!(echo(&mut socket, b"then").await, b"then");
+    finish(&mut socket).await;
+    let _halves = echo_server.await.expect("the server's task");
 }
 
 /// The client's line for a connection that ended, from `log` after `mark`, for the server at

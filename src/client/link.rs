@@ -14,6 +14,10 @@
 //! connection with no tunnel would stay open on its keep-alive, and a server that waits for its
 //! clients to close would never finish its drain.
 //!
+//! A request sent before its connection's GOAWAY arrived, on a stream at or past the GOAWAY's
+//! identifier, is reset by the server with H3_REQUEST_REJECTED ([`rejected`]).
+//! [`Link::after_rejection`] gives it a new connection to be sent on once more.
+//!
 //! With `server.fec`, each connection asks the server for forward error correction once the
 //! server's SETTINGS offer it (`crate::quic::fec`). The extension's task ends with the connection,
 //! and the connection does not wait on it.
@@ -42,7 +46,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use anyhow::Result;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, error, info};
 
@@ -50,7 +54,7 @@ use super::as_client::AsClient;
 use super::config::Address;
 use super::sleep::{Silence, SleepRule};
 use super::{surge, udp};
-use crate::h3api::{self, ClientConnection, Code, Fields};
+use crate::h3api::{self, ClientConnection, Code, Fields, StreamError};
 use crate::logfmt::or_dash;
 use crate::quic::clocks::{MEASURABLE_SLEEP, Reading};
 use crate::quic::fec::{self, Ceiling};
@@ -73,6 +77,15 @@ const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
 /// The longest wait between attempts. Each failure doubles the wait up to this. A success resets
 /// it, and so do a path event and a sleep.
 const LAST_RETRY_DELAY: Duration = Duration::from_secs(10);
+
+/// The longest wait, after the server rejected a request with H3_REQUEST_REJECTED, for the GOAWAY
+/// or the end of the connection that rejected it ([`Link::after_rejection`]).
+///
+/// Our choice. A server that rejects a request because of its GOAWAY has written the GOAWAY first,
+/// so it arrives with the reset, or one probe timeout later when its packet was lost: well under a
+/// second on the paths this client serves. A connection that neither sent GOAWAY nor ended within
+/// this time still takes requests, and the request is not sent again.
+const REJECTION_WAIT: Duration = Duration::from_secs(2);
 
 /// How often the task that writes a connection's end applies the sleep rule ([`SleepRule`]),
 /// whether requests come or not: the keep-alive's interval. A timer on tokio's clock does not run
@@ -103,7 +116,7 @@ pub(super) struct Link {
     failures: AtomicU64,
     /// One permit for each UDP flow that may be open, over every association:
     /// [`super::MAX_UDP_FLOWS`].
-    udp_flows: Arc<Semaphore>,
+    udp_flows: Arc<udp::Permits>,
 }
 
 /// The connection and the record of failed attempts.
@@ -278,14 +291,13 @@ impl Link {
             sni,
             state: Arc::default(),
             failures: AtomicU64::new(0),
-            udp_flows: Arc::new(Semaphore::new(super::MAX_UDP_FLOWS)),
+            udp_flows: Arc::new(udp::Permits::new(super::MAX_UDP_FLOWS)),
         }
     }
 
-    /// A permit to open one UDP flow, or `None` when every flow the link allows is open. The flow
-    /// gives it back when the permit is dropped.
-    pub(super) fn udp_flow(&self) -> Option<OwnedSemaphorePermit> {
-        self.udp_flows.clone().try_acquire_owned().ok()
+    /// The permits of the UDP flows, one for each flow the link allows open.
+    pub(super) fn udp_flows(&self) -> &Arc<udp::Permits> {
+        &self.udp_flows
     }
 
     /// The fields of every CONNECT: the credentials.
@@ -672,6 +684,38 @@ impl Link {
         Ok(connection)
     }
 
+    /// A connection for a request that `rejected` reset with H3_REQUEST_REJECTED ([`rejected`]), or
+    /// `None` when the request is not to be sent again.
+    ///
+    /// The request goes to another connection, as RFC 9114 §5.2 says of a request at or past the
+    /// identifier of a GOAWAY:
+    ///
+    //= https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+    //# Clients can safely retry unprocessed requests on a
+    //# different HTTP connection.
+    ///
+    /// So this waits, up to [`REJECTION_WAIT`], until `rejected` has received GOAWAY or has ended,
+    /// either of which stops it taking requests, and then asks for a connection as a new request
+    /// does. The reset and the GOAWAY come on different streams and are read by different tasks, so
+    /// the reset can be read first. A connection that still takes requests after the wait gives
+    /// `None`.
+    pub(super) async fn after_rejection(
+        &self,
+        rejected: &ClientConnection,
+    ) -> Option<Arc<ClientConnection>> {
+        let mut goaway = rejected.goaway();
+        let quic = rejected.quic().clone();
+        let gone = async {
+            tokio::select! {
+                // An error is the sender gone, which only the connection's drop does.
+                _ = goaway.wait_for(Option::is_some) => {}
+                _ = quic.closed() => {}
+            }
+        };
+        tokio::time::timeout(REJECTION_WAIT, gone).await.ok()?;
+        self.connection().await
+    }
+
     /// Closes every connection the link has opened with H3_NO_ERROR: the current one, and any that
     /// received GOAWAY and still carries tunnels.
     ///
@@ -689,6 +733,26 @@ impl Link {
         )
         .await;
     }
+}
+
+/// Whether the server reset a request with H3_REQUEST_REJECTED, which RFC 9114 §8.1 defines as:
+///
+//= https://www.rfc-editor.org/rfc/rfc9114#section-8.1
+//# H3_REQUEST_REJECTED (0x010b):  A server rejected a request without
+//# performing any application processing.
+///
+/// RFC 9114 §4.1.1 says what the client may then do:
+///
+//= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1
+//# The client can treat requests rejected by the
+//# server as though they had never been sent at all, thereby allowing
+//# them to be retried later.
+///
+/// A volto server resets in this way a request that arrives at or past the identifier of the GOAWAY
+/// it sent. A connection the server closes with that code is a connection error, not a reset, and
+/// is not this.
+pub(super) fn rejected(error: &StreamError) -> bool {
+    h3api::peer_reset_code(error) == Some(Code::H3_REQUEST_REJECTED.value())
 }
 
 #[cfg(test)]

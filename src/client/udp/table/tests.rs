@@ -1,8 +1,7 @@
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use tokio::sync::Semaphore;
-
+use super::super::permits::{Owner, Permits};
 use super::*;
 use crate::client::socks5::Host;
 
@@ -14,19 +13,26 @@ fn target(port: u16) -> Arc<Address> {
     })
 }
 
-/// Opens a flow to `port` at `now`, with a permit of its own, and returns its id and queue.
-fn open(table: &mut Table, port: u16, now: Instant) -> (u64, mpsc::Receiver<UdpPayloadBuf>) {
-    open_with(table, &Arc::new(Semaphore::new(1)), port, now)
+/// The sending end of a channel of evictions that nothing reads.
+fn owner() -> Owner {
+    mpsc::unbounded_channel().0
 }
 
-/// Opens a flow to `port` at `now`, with a permit from `link`, and returns its id and queue.
+/// Opens a flow to `port` at `now`, with a permit of its own, and returns its id and queue.
+fn open(table: &mut Table, port: u16, now: Instant) -> (u64, mpsc::Receiver<UdpPayloadBuf>) {
+    open_with(table, &Arc::new(Permits::new(1)), &owner(), port, now)
+}
+
+/// Opens a flow of `owner` to `port` at `now`, with a permit from `link`, and returns its id and
+/// queue.
 fn open_with(
     table: &mut Table,
-    link: &Arc<Semaphore>,
+    link: &Arc<Permits>,
+    owner: &Owner,
     port: u16,
     now: Instant,
 ) -> (u64, mpsc::Receiver<UdpPayloadBuf>) {
-    let permit = link.clone().try_acquire_owned().expect("a free permit");
+    let permit = link.free(owner, now).expect("a free permit");
     let (queue, flow) = mpsc::channel(1);
     (table.open(target(port), queue, permit, now), flow)
 }
@@ -36,17 +42,14 @@ fn open_with(
 #[tokio::test]
 async fn the_oldest_open_flow_gives_up_its_permit() {
     let start = Instant::now();
-    let link = Arc::new(Semaphore::new(3));
+    let link = Arc::new(Permits::new(3));
+    let owner = owner();
     let mut table = Table::default();
-    let (refused, _) = open_with(&mut table, &link, 1, start);
-    let (_, mut oldest) = open_with(&mut table, &link, 2, start + Duration::from_secs(1));
-    let (_, mut newest) = open_with(&mut table, &link, 3, start + Duration::from_secs(2));
+    let (refused, _) = open_with(&mut table, &link, &owner, 1, start);
+    let (_, mut oldest) = open_with(&mut table, &link, &owner, 2, start + Duration::from_secs(1));
+    let (_, mut newest) = open_with(&mut table, &link, &owner, 3, start + Duration::from_secs(2));
     table.ended(&target(1), refused, Outcome::Refused, start);
-    assert_eq!(
-        link.available_permits(),
-        1,
-        "the refusal gave its permit back"
-    );
+    assert_eq!(link.available(), 1, "the refusal gave its permit back");
 
     let permit = table.end_oldest_flow().expect("an open flow");
     assert!(oldest.recv().await.is_none(), "port 2 was used longest ago");
@@ -55,9 +58,9 @@ async fn the_oldest_open_flow_gives_up_its_permit() {
             .try_recv()
             .is_err_and(|error| error == mpsc::error::TryRecvError::Empty)
     );
-    assert_eq!(link.available_permits(), 1, "the permit was handed over");
+    assert_eq!(link.available(), 1, "the permit was handed over");
     drop(permit);
-    assert_eq!(link.available_permits(), 2);
+    assert_eq!(link.available(), 2);
 
     assert!(table.end_oldest_flow().is_some());
     assert!(table.end_oldest_flow().is_none(), "no open flow is left");
@@ -71,20 +74,58 @@ async fn the_oldest_open_flow_gives_up_its_permit() {
 #[tokio::test]
 async fn an_entry_that_leaves_gives_its_permit_back() {
     let start = Instant::now();
-    let link = Arc::new(Semaphore::new(3));
+    let link = Arc::new(Permits::new(3));
+    let owner = owner();
     let mut table = Table::default();
-    let (ended, _) = open_with(&mut table, &link, 1, start);
-    let (_, closed) = open_with(&mut table, &link, 2, start);
-    let (_, _idle) = open_with(&mut table, &link, 3, start);
-    assert_eq!(link.available_permits(), 0);
+    let (ended, _) = open_with(&mut table, &link, &owner, 1, start);
+    let (_, closed) = open_with(&mut table, &link, &owner, 2, start);
+    let (_, _idle) = open_with(&mut table, &link, &owner, 3, start);
+    assert_eq!(link.available(), 0);
 
     table.ended(&target(1), ended, Outcome::Ended, start);
-    assert_eq!(link.available_permits(), 1);
+    assert_eq!(link.available(), 1);
     drop(closed);
     let _ = table.deliver(&target(2), UdpPayloadBuf::copy_from(b""), start);
-    assert_eq!(link.available_permits(), 2);
+    assert_eq!(link.available(), 2);
     table.expire(start + FLOW_TIMEOUT);
-    assert_eq!(link.available_permits(), 3);
+    assert_eq!(link.available(), 3);
+}
+
+/// A flow whose permit another association took ends when the association reads its key, and the
+/// oldest flow of the table is then passed over for the next one that still holds its permit.
+#[tokio::test]
+async fn a_flow_whose_permit_was_taken_ends_and_hands_over_nothing() {
+    let start = Instant::now();
+    let link = Arc::new(Permits::new(2));
+    let (mine, mut evictions) = mpsc::unbounded_channel();
+    let other = owner();
+    let mut table = Table::default();
+    let (_, mut oldest) = open_with(&mut table, &link, &mine, 1, start);
+    let (_, mut newest) = open_with(&mut table, &link, &mine, 2, start + Duration::from_secs(1));
+
+    let taken = link.take_oldest(&other, start + Duration::from_secs(2));
+    let key = evictions
+        .try_recv()
+        .expect("the key of the flow whose permit was taken");
+    table.evicted(key);
+    assert!(oldest.recv().await.is_none(), "port 1 was used longest ago");
+    assert!(
+        newest
+            .try_recv()
+            .is_err_and(|error| error == mpsc::error::TryRecvError::Empty)
+    );
+
+    let _again = link.take_oldest(&other, start + Duration::from_secs(3));
+    assert!(
+        table.end_oldest_flow().is_none(),
+        "port 2's permit was taken too"
+    );
+    assert!(
+        newest.recv().await.is_none(),
+        "port 2's flow ended on the way"
+    );
+    drop(taken);
+    assert_eq!(link.available(), 1);
 }
 
 #[tokio::test]

@@ -9,10 +9,15 @@
 //! with a reset: a refused CONNECT, a reset stream, a lost connection, a local socket that failed,
 //! and the task's abort when the client stops. A clean end in one direction is passed on as a clean
 //! end: the local EOF finishes the stream, and the stream's end shuts down the local write side.
+//!
+//! One reset is not an end: a request the server rejected with H3_REQUEST_REJECTED before it
+//! answered, after its GOAWAY, is sent once more on a new connection, with every byte the client
+//! sent on the tunnel so far ([`Tunnel::carry`]).
 
 use std::fmt;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -23,7 +28,7 @@ use tokio::time::Instant;
 use tracing::debug;
 
 use super::as_client::AsClient;
-use super::link::Link;
+use super::link::{Link, rejected};
 use super::quiet::Activity;
 use super::socks5;
 use crate::h3api::{
@@ -32,6 +37,18 @@ use crate::h3api::{
 };
 use crate::logfmt::or_dash;
 use crate::tunnel::tcp::ready_for_read;
+
+/// The most bytes from the local client a tunnel keeps a copy of while the server has not answered
+/// its request, so that a request the server rejects can be sent again with them.
+///
+/// Our choice. What a program sends before it hears from the far end is its first flight: a TLS
+/// ClientHello, about 2 KB with a post-quantum key share and ECH, or an HTTP/1.1 request with its
+/// headers. 16 KiB holds that several times over. A tunnel that has sent more before the answer is
+/// not sent again. The copy is let go at the tunnel's first read from the client after the answer,
+/// so it is held for about one round trip to the server, or for the tunnel's life when the client
+/// sends nothing after its first flight. With the server's default of 256 tunnels on a connection,
+/// the copies come to 4 MiB at most.
+const MAX_UNANSWERED: usize = 16 * 1024;
 
 /// Carries one SOCKS5 `CONNECT` to `authority`, whose request has been read, with `early`, the
 /// bytes that came after the request, and records each chunk relayed in `activity`.
@@ -99,9 +116,10 @@ impl Drop for Local {
 /// What one tunnel carried, for its log line, and where it records each relay.
 struct Tunnel<'a> {
     /// When the tunnel began, after the SOCKS5 answer went out and before the request is sent: the
-    /// start of every time on the log line. A request refused after a GOAWAY asks the link for a
-    /// connection again before it is sent (`send_connect`), so the times then include that second
-    /// `Link::connection`, an attempt to connect included.
+    /// start of every time on the log line. A request refused after a GOAWAY, here before it is
+    /// sent (`send_connect`) or by the server after ([`Tunnel::carry`]), asks the link for a
+    /// connection again, so the times then include that second `Link::connection`, an attempt to
+    /// connect included.
     started: Instant,
     /// Bytes from the local client to the server.
     sent: Relayed<'a>,
@@ -162,8 +180,16 @@ impl<'a> Tunnel<'a> {
     /// On a failure the stream is reset here. The local socket is reset by the drop of the caller's
     /// [`Local`].
     ///
-    /// `connection` may be replaced by another from `link`, as [`send_connect`] describes. The
-    /// caller holds it until the tunnel ends.
+    /// `connection` may be replaced by another from `link`, as [`send_connect`] describes, and as
+    /// below. The caller holds it until the tunnel ends.
+    ///
+    /// A request the server resets with H3_REQUEST_REJECTED before its response
+    /// ([`rejected`]) is sent once more, on the connection [`Link::after_rejection`] gives.
+    /// Its first bytes then are a copy of every byte the client sent on the tunnel until then, in
+    /// order: the upload copies each block before it sends it ([`Unanswered`]), so a block whose
+    /// send the rejection cut short is in the copy too. Without a copy, because the client sent
+    /// more than [`MAX_UNANSWERED`] before the rejection, and on a second rejection, the tunnel
+    /// fails as on any reset.
     async fn carry(
         &mut self,
         connection: &mut Arc<ClientConnection>,
@@ -172,19 +198,93 @@ impl<'a> Tunnel<'a> {
         local: &mut TcpStream,
         early: &[u8],
     ) -> Result<(), Failure> {
-        let (mut writer, pending) = send_connect(connection, link, authority)
-            .await
-            .map_err(Failure::Stream)?;
         let (mut read, mut write) = local.split();
-        let carried = tokio::try_join!(
-            upload(&mut read, &mut writer, early, &mut self.sent),
-            download(pending, &mut write, self.started, &mut self.down),
-        );
-        if carried.is_err() {
+        let mut unanswered = Unanswered {
+            copy: Some(BytesMut::from(early)),
+        };
+        // The copy the request is sent once more with.
+        let mut again: Option<BytesMut> = None;
+        loop {
+            let (mut writer, pending) = send_connect(connection, link, authority)
+                .await
+                .map_err(Failure::Stream)?;
+            let answered = AtomicBool::new(false);
+            let carried = async {
+                match &again {
+                    Some(copy) => send(&mut writer, copy).await?,
+                    None => {
+                        send(&mut writer, early).await?;
+                        self.sent.add(early.len());
+                    }
+                }
+                tokio::try_join!(
+                    upload(
+                        &mut read,
+                        &mut writer,
+                        &mut unanswered,
+                        &answered,
+                        &mut self.sent
+                    ),
+                    download(pending, &mut write, self.started, &mut self.down, &answered),
+                )
+                .map(drop)
+            }
+            .await;
+            let Err(failure) = carried else {
+                return Ok(());
+            };
             writer.reset(Code::H3_REQUEST_CANCELLED);
+            if let Failure::Stream(error) = &failure
+                && rejected(error)
+                && self.down.answered.is_none()
+                && again.is_none()
+                && let Some(copy) = unanswered.copy.take()
+                && let Some(next) = link.after_rejection(connection).await
+            {
+                *connection = next;
+                again = Some(copy);
+                continue;
+            }
+            return Err(failure);
         }
-        carried.map(drop)
     }
+}
+
+/// A copy of what the upload has sent on a request the server has not answered, for
+/// [`Tunnel::carry`] to send again.
+struct Unanswered {
+    /// `None` once the server has answered, once the client has sent more than
+    /// [`MAX_UNANSWERED`], or once the request has been sent again.
+    copy: Option<BytesMut>,
+}
+
+impl Unanswered {
+    /// Adds `bytes`, which are about to be sent, to the copy, unless the server has `answered` or
+    /// the copy would pass [`MAX_UNANSWERED`]: then the copy is let go.
+    fn keep(&mut self, bytes: &[u8], answered: &AtomicBool) {
+        let Some(copy) = &mut self.copy else {
+            return;
+        };
+        if answered.load(Relaxed) || copy.len() + bytes.len() > MAX_UNANSWERED {
+            self.copy = None;
+        } else {
+            copy.extend_from_slice(bytes);
+        }
+    }
+}
+
+/// Sends `bytes`, if there are any, as one DATA frame.
+async fn send(writer: &mut Writer, bytes: &[u8]) -> Result<(), Failure> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut block = BytesMut::with_capacity(DATA_HEADER_ROOM + bytes.len());
+    block.resize(DATA_HEADER_ROOM, 0);
+    block.extend_from_slice(bytes);
+    writer
+        .send_data_in_place(block)
+        .await
+        .map_err(Failure::Stream)
 }
 
 /// Sends the CONNECT for `authority` on `connection`.
@@ -192,8 +292,8 @@ impl<'a> Tunnel<'a> {
 /// The link hands out a connection only while it takes requests, but a GOAWAY may arrive before the
 /// request is opened. The request is then refused here with nothing sent, and the SOCKS5 client has
 /// already been told it succeeded. So the link is asked once more, and `connection` becomes the one
-/// it gives. That happens once, not in a loop. A request the server itself refused or reset is not
-/// sent again.
+/// it gives. That happens once, not in a loop. A request the server itself rejected is sent again
+/// by [`Tunnel::carry`], and one it refused or reset in any other way is not sent again.
 async fn send_connect(
     connection: &mut Arc<ClientConnection>,
     link: &Link,
@@ -211,33 +311,32 @@ async fn send_connect(
     }
 }
 
-/// Relays the local client's bytes to the server, `early` first, and finishes the stream at the
-/// client's EOF. Each chunk is counted in `sent`.
+/// Relays the local client's bytes to the server, and finishes the stream at the client's EOF.
+/// Each chunk is counted in `sent`, and kept in `unanswered` until the server has `answered`.
 ///
 /// Each read lands behind [`DATA_HEADER_ROOM`] bytes of room, so the block is sent as one DATA
-/// frame without a copy, as the server's relay does.
+/// frame without a copy, as the server's relay does. Before the answer, the copy for
+/// `unanswered` is made as well.
+///
+/// The read is cancel safe, so the end of a request the server rejected loses no byte of the
+/// client's: what was read is in the copy, and what was not is still in the socket.
 async fn upload(
     local: &mut ReadHalf<'_>,
     writer: &mut Writer,
-    early: &[u8],
+    unanswered: &mut Unanswered,
+    answered: &AtomicBool,
     sent: &mut Relayed<'_>,
 ) -> Result<(), Failure> {
     let mut block = BytesMut::new();
-    if !early.is_empty() {
-        block.resize(DATA_HEADER_ROOM, 0);
-        block.extend_from_slice(early);
-        writer
-            .send_data_in_place(block.split())
-            .await
-            .map_err(Failure::Stream)?;
-        sent.add(early.len());
-    }
     loop {
         ready_for_read(&mut block);
         let read = local.read_buf(&mut block).await.map_err(Failure::Local)?;
+        // A client that has sent its EOF reads it again, so a request sent once more after the
+        // EOF is finished here too.
         if read == 0 {
             return writer.finish().map_err(Failure::Stream);
         }
+        unanswered.keep(&block[DATA_HEADER_ROOM..], answered);
         writer
             .send_data_in_place(block.split())
             .await
@@ -246,15 +345,18 @@ async fn upload(
     }
 }
 
-/// Waits for the response, then relays the server's bytes to the local client, and shuts down the
-/// local write side at the stream's end. The times in `down` count from `started`.
+/// Waits for the response, sets `answered`, then relays the server's bytes to the local client,
+/// and shuts down the local write side at the stream's end. The times in `down` count from
+/// `started`.
 async fn download(
     pending: PendingResponse,
     local: &mut WriteHalf<'_>,
     started: Instant,
     down: &mut Download<'_>,
+    answered: &AtomicBool,
 ) -> Result<(), Failure> {
     let response = pending.response().await.map_err(Failure::Stream)?;
+    answered.store(true, Relaxed);
     down.answered = Some(started.elapsed());
     let Some(mut tunnel) = response.tunnel else {
         return Err(Failure::Refused(response.status));

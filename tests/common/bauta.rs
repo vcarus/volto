@@ -352,3 +352,178 @@ pub fn exit_within(
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+
+/// A server whose first connection rejects a request with H3_REQUEST_REJECTED after its GOAWAY,
+/// before the GOAWAY has reached the client, and whose second connection takes the request.
+///
+/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, behind a [`Relay`]. The
+/// relay drops every datagram from the server while the server sends GOAWAY
+/// ([`GoawayUnseen::send_goaway`]) and the client sends its request, so the client sends it on the
+/// connection that sent GOAWAY. The server rejects it, as every request at or past the GOAWAY's
+/// identifier, and the relay then lets the reset and the GOAWAY through
+/// ([`GoawayUnseen::release_after_rejection`]). The server's sends lost meanwhile come again at
+/// its next probe timeout.
+///
+/// Until the GOAWAY, the first connection takes requests and holds them unanswered
+/// ([`GoawayUnseen::request_before_goaway`]). A test of an extended CONNECT sends one first: the
+/// client sends an extended CONNECT only once it has read the server's SETTINGS, which the relay
+/// would otherwise drop if they were still on their way when it starts to drop.
+pub struct GoawayUnseen {
+    /// The relay `bauta` is to connect to.
+    pub relay: super::Relay,
+    /// The server's certificate.
+    pub ca: CertificateDer<'static>,
+    /// Whether the relay drops what the server sends.
+    held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Completes once the server's first connection is ready, and takes the order to send GOAWAY.
+    ready: Option<oneshot::Receiver<oneshot::Sender<()>>>,
+    /// Completes once the GOAWAY is written.
+    sent: Option<oneshot::Receiver<()>>,
+    /// The requests the first connection takes before its GOAWAY.
+    before: tokio::sync::mpsc::UnboundedReceiver<volto::h3api::Request>,
+    /// The server's task, which gives the first request of its second connection.
+    server: Option<JoinHandle<(volto::h3api::Request, volto::h3api::Stream, ServerHalves)>>,
+}
+
+/// What must stay alive for a connection of [`GoawayUnseen`] to stay open.
+pub type ServerHalves = (
+    volto::quicapi::Endpoint,
+    volto::h3api::Connection,
+    JoinHandle<()>,
+);
+
+impl GoawayUnseen {
+    /// Starts the server and its relay. `bauta` is to be started at [`Self::relay`] next, which
+    /// opens the first connection.
+    pub async fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+        let (endpoint, ca) = super::h3_server_endpoint();
+        let addr = endpoint.local_addr().expect("the server's address");
+        let held = std::sync::Arc::new(AtomicBool::new(false));
+        let relay = super::udp_relay(addr, {
+            let held = held.clone();
+            move |leg, _| {
+                if leg == super::Leg::FromServer && held.load(Relaxed) {
+                    super::Relayed::Drop
+                } else {
+                    super::Relayed::Forward
+                }
+            }
+        })
+        .await;
+        let (ready_tx, ready) = oneshot::channel();
+        let (sent_tx, sent) = oneshot::channel();
+        let (before_tx, before) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut first = handshake(&endpoint).await;
+            let (go_tx, mut go) = oneshot::channel();
+            ready_tx.send(go_tx).expect("the test waits");
+            let mut held_streams = Vec::new();
+            loop {
+                tokio::select! {
+                    order = &mut go => break order.expect("the order to send GOAWAY"),
+                    // Cancel safe, as its documentation says.
+                    accepted = first.accept() => {
+                        let (request, stream) = accepted
+                            .expect("a request before the GOAWAY")
+                            .resolve()
+                            .await
+                            .expect("the request's headers");
+                        held_streams.push(stream);
+                        let _ = before_tx.send(request);
+                    }
+                }
+            }
+            first.shutdown().await.expect("the GOAWAY");
+            sent_tx.send(()).expect("the test waits");
+            // Rejects every request on the first connection, until the client closes it.
+            let rejecting = tokio::spawn(async move {
+                while first.accept().await.is_ok() {}
+                drop(held_streams);
+            });
+            let mut second = handshake(&endpoint).await;
+            let (request, stream) = tokio::time::timeout(TIMEOUT, second.accept())
+                .await
+                .expect("a request on the second connection")
+                .expect("the second connection's accept")
+                .resolve()
+                .await
+                .expect("the request's headers");
+            (request, stream, (endpoint, second, rejecting))
+        });
+        Self {
+            relay,
+            ca,
+            held,
+            ready: Some(ready),
+            sent: Some(sent),
+            before,
+            server: Some(server),
+        }
+    }
+
+    /// The next request the first connection takes before its GOAWAY.
+    pub async fn request_before_goaway(&mut self) -> volto::h3api::Request {
+        tokio::time::timeout(TIMEOUT, self.before.recv())
+            .await
+            .expect("a request before the GOAWAY")
+            .expect("the server's task")
+    }
+
+    /// Waits for the first connection, then has the relay drop what the server sends and the server
+    /// send GOAWAY, and returns once the GOAWAY is written.
+    pub async fn send_goaway(&mut self) {
+        let ready = self.ready.take().expect("called once");
+        let go = tokio::time::timeout(TIMEOUT, ready)
+            .await
+            .expect("the first connection")
+            .expect("the server's task");
+        self.held.store(true, std::sync::atomic::Ordering::Relaxed);
+        go.send(()).expect("the server waits");
+        let sent = self.sent.take().expect("called once");
+        tokio::time::timeout(TIMEOUT, sent)
+            .await
+            .expect("the GOAWAY")
+            .expect("the server's task");
+    }
+
+    /// Waits until `log`, after `mark`, says the server rejected a request after its GOAWAY, then
+    /// lets the server's datagrams through again.
+    pub async fn release_after_rejection(&self, log: &super::SharedBuffer, mark: usize) {
+        log.wait_for_line(mark, &["rejecting a request that arrived after GOAWAY"])
+            .await;
+        self.held.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The first request of the server's second connection, with its stream and what keeps that
+    /// connection open.
+    pub async fn second_request(
+        &mut self,
+    ) -> (volto::h3api::Request, volto::h3api::Stream, ServerHalves) {
+        let server = self.server.take().expect("called once");
+        tokio::time::timeout(TIMEOUT * 2, server)
+            .await
+            .expect("the request must be sent again on a second connection")
+            .expect("the server's task")
+    }
+}
+
+/// Accepts one connection on `endpoint` and runs the server half of HTTP/3 on it.
+async fn handshake(endpoint: &volto::quicapi::Endpoint) -> volto::h3api::Connection {
+    let quic = endpoint
+        .accept()
+        .await
+        .expect("an incoming connection")
+        .await
+        .expect("the QUIC handshake");
+    volto::h3api::Connection::handshake(
+        quic,
+        TIMEOUT,
+        volto::quic::SEND_WINDOW,
+        std::sync::Arc::default(),
+        false,
+    )
+    .await
+    .expect("the HTTP/3 handshake")
+}

@@ -9,10 +9,12 @@
 //!
 //! * `table`: which targets have a flow, with the bound, the timeout and its timer.
 //! * `flow`: one target's CONNECT-UDP request.
+//! * `permits`: the flows' permits over every association.
 //!
 //! A flow needs a permit from the link, which allows [`super::MAX_UDP_FLOWS`] open flows over every
 //! association together. When none is free, the association ends its own flow used longest ago and
-//! gives that flow's permit to the new one. An association with no open flow drops the datagram.
+//! gives that flow's permit to the new one. An association with no open flow ends the flow used
+//! longest ago over every association instead, and takes its permit (`permits`).
 //!
 //! Every datagram dropped is counted by its reason, and the counts are in the association's one
 //! debug line. No drop is logged on its own.
@@ -22,6 +24,7 @@
 //! Elsewhere, and when the call is missing or refused, each reply is written with its own `send`.
 
 mod flow;
+mod permits;
 mod table;
 
 use std::io::ErrorKind;
@@ -43,6 +46,8 @@ use super::socks5::{self, Address, Unusable};
 use crate::datagram::{Count, MAX_UDP_PAYLOAD, UdpPayloadBuf};
 pub(super) use flow::request_fields;
 use flow::{Outcome, Reply};
+pub(super) use permits::Permits;
+use permits::{Evictions, Owner};
 use table::{Delivery, Table};
 
 /// How long a flow may carry nothing in either direction before it ends, and how long a target the
@@ -104,11 +109,13 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>, activity: Arc<Act
     }
 
     let (replies, returned) = mpsc::channel(QUEUE);
-    let mut association = Association::new(socket, link, replies, activity);
-    association.serve(&mut local, returned).await;
+    let (owner, evictions) = mpsc::unbounded_channel();
+    let mut association = Association::new(socket, link, replies, owner, activity);
+    association.serve(&mut local, returned, evictions).await;
 
     let Record {
         flows,
+        evicted,
         sent,
         received,
         writes,
@@ -117,6 +124,8 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>, activity: Arc<Act
     debug!(
         client = %crate::logfmt::or_dash(association.client.address()),
         flows,
+        evicted_own = evicted.own,
+        evicted_other = evicted.other,
         sent_datagrams = sent.datagrams,
         sent_bytes = sent.bytes,
         received_datagrams = received.datagrams,
@@ -159,6 +168,9 @@ struct Association {
     link: Arc<Link>,
     /// Cloned into every flow, for its replies.
     replies: mpsc::Sender<Reply>,
+    /// Cloned into the link's record of every flow, which sends the flow's key on it when another
+    /// association takes the flow's permit.
+    owner: Owner,
     /// The datagram [`Association::give_one`] writes, or the headers of a batch, kept so that its
     /// allocation serves every reply.
     reply: Vec<u8>,
@@ -196,6 +208,7 @@ impl Peer {
 struct Record {
     /// Flows opened.
     flows: u64,
+    evicted: Evicted,
     /// Payloads from the SOCKS5 client handed to a flow.
     sent: Count,
     /// Payloads from the server written to the SOCKS5 client.
@@ -204,6 +217,15 @@ struct Record {
     /// divided by it is the mean batch.
     writes: u64,
     dropped: Dropped,
+}
+
+/// Flows ended to give their permit to a new flow of this association, by whose they were.
+#[derive(Default)]
+struct Evicted {
+    /// This association's own.
+    own: u64,
+    /// Other associations', when this one had no open flow.
+    other: u64,
 }
 
 /// Datagrams dropped, by reason.
@@ -221,7 +243,7 @@ struct Dropped {
     full: u64,
     /// For a target the server refused, or whose request failed a moment ago.
     refused: u64,
-    /// For a new target, when the link's every flow was open and this association had none to end.
+    /// For a new target, when the link's every flow was open and no flow held a permit to take.
     no_slot: u64,
     /// From the server, when the write to the SOCKS5 client failed.
     unsent: u64,
@@ -233,6 +255,7 @@ impl Association {
         socket: UdpSocket,
         link: Arc<Link>,
         replies: mpsc::Sender<Reply>,
+        owner: Owner,
         activity: Arc<Activity>,
     ) -> Self {
         Self {
@@ -242,6 +265,7 @@ impl Association {
             flows: JoinSet::new(),
             link,
             replies,
+            owner,
             reply: Vec::new(),
             batch: Vec::with_capacity(BATCH),
             record: Record::default(),
@@ -249,8 +273,14 @@ impl Association {
         }
     }
 
-    /// Carries datagrams until the TCP connection ends, then ends every flow.
-    async fn serve(&mut self, local: &mut TcpStream, mut returned: mpsc::Receiver<Reply>) {
+    /// Carries datagrams until the TCP connection ends, then ends every flow. `evictions` gives the
+    /// key of each flow whose permit another association took.
+    async fn serve(
+        &mut self,
+        local: &mut TcpStream,
+        mut returned: mpsc::Receiver<Reply>,
+        mut evictions: Evictions,
+    ) {
         let mut datagram = vec![0; MAX_UDP_PAYLOAD];
         let mut ignored = [0; 64];
         loop {
@@ -283,6 +313,10 @@ impl Association {
                     }
                 }
                 () = self.table.due() => self.table.expire(Instant::now()),
+                // The association holds a sender itself, so the channel never closes here.
+                Some(key) = evictions.recv() => {
+                    self.table.evicted(key);
+                }
             }
         }
         // Each flow sees its queue close, or its next reply refused, and ends its request. A flow
@@ -356,14 +390,29 @@ impl Association {
     /// Opens a flow to `target` with `first` in its queue, and says whether it opened.
     ///
     /// The flow takes a free permit from the link, or else the permit of this association's flow
-    /// used longest ago, which ends. With neither, no flow opens.
+    /// used longest ago, which ends. When this association has no open flow, it takes the permit of
+    /// the flow used longest ago over every association, which its association then ends. With
+    /// none of the three, no flow opens.
+    ///
+    /// Only this path, taken once per new target, locks the link's record of the flows. A datagram
+    /// for a target that has a flow does not reach it.
     fn open(&mut self, target: Arc<Address>, first: UdpPayloadBuf, now: Instant) -> bool {
-        let Some(permit) = self
-            .link
-            .udp_flow()
-            .or_else(|| self.table.end_oldest_flow())
-        else {
-            return false;
+        let permits = self.link.udp_flows();
+        let permit = match permits.free(&self.owner, now) {
+            Some(permit) => permit,
+            None => match self.table.end_oldest_flow() {
+                Some(permit) => {
+                    self.record.evicted.own += 1;
+                    permit
+                }
+                None => match permits.take_oldest(&self.owner, now) {
+                    Some(permit) => {
+                        self.record.evicted.other += 1;
+                        permit
+                    }
+                    None => return false,
+                },
+            },
         };
         let (queue, taken) = mpsc::channel(QUEUE);
         // A new queue has room.
@@ -502,8 +551,14 @@ mod tests {
         let link = loopback_link((Ipv4Addr::LOCALHOST, 9).into(), tls);
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind a socket");
         let (replies, returned) = mpsc::channel(QUEUE);
-        let mut association =
-            Association::new(socket, Arc::new(link), replies, Arc::new(Activity::new()));
+        let (owner, _) = mpsc::unbounded_channel();
+        let mut association = Association::new(
+            socket,
+            Arc::new(link),
+            replies,
+            owner,
+            Arc::new(Activity::new()),
+        );
         association.connect(client);
         assert!(matches!(association.client, Peer::Connected(_)));
         (association, returned)

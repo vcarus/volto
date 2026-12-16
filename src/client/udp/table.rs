@@ -3,7 +3,8 @@
 //!
 //! The table holds the sending end of each flow's queue, and the flow's permit from the link. A
 //! flow ends when its entry leaves the table: the queue then closes, and the flow sees that. The
-//! permit goes back to the link at the same moment.
+//! permit goes back to the link at the same moment, unless another association has taken it
+//! (`super::permits`); the entry then leaves when the association reads that ([`Table::evicted`]).
 //!
 //! The table also keeps the association's one timer for the entries' expiries.
 
@@ -12,12 +13,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::{Instant, Sleep};
 
 use super::FLOW_TIMEOUT;
 use super::flow::Outcome;
+use super::permits::Permit;
 use crate::client::socks5::Address;
 use crate::datagram::UdpPayloadBuf;
 
@@ -102,7 +103,7 @@ struct Entry {
 /// Whether a target has a flow, or is refused.
 enum State {
     /// The flow's queue, and its permit from the link.
-    Open(mpsc::Sender<UdpPayloadBuf>, OwnedSemaphorePermit),
+    Open(mpsc::Sender<UdpPayloadBuf>, Permit),
     /// The server refused the target, or the request failed. Payloads are dropped until the time
     /// given.
     Refused(Instant),
@@ -145,12 +146,13 @@ impl Table {
         let Some(entry) = self.entries.get_mut(target) else {
             return Delivery::NoFlow(payload);
         };
-        let State::Open(queue, _) = &entry.state else {
+        let State::Open(queue, permit) = &entry.state else {
             return Delivery::Refused;
         };
         match queue.try_send(payload) {
             Ok(()) => {
                 entry.used = now;
+                permit.touch(now);
                 Delivery::Queued
             }
             Err(TrySendError::Full(_)) => Delivery::Full,
@@ -168,7 +170,7 @@ impl Table {
         &mut self,
         target: Arc<Address>,
         queue: mpsc::Sender<UdpPayloadBuf>,
-        permit: OwnedSemaphorePermit,
+        permit: Permit,
         now: Instant,
     ) -> u64 {
         if self.entries.len() >= MAX_ENTRIES
@@ -178,6 +180,7 @@ impl Table {
         }
         let id = self.next_id;
         self.next_id += 1;
+        permit.touch(now);
         let entry = Entry {
             id,
             used: now,
@@ -192,11 +195,31 @@ impl Table {
 
     /// Ends the open flow used the longest time ago, and returns its permit for a new flow. `None`
     /// when no flow is open.
-    pub(super) fn end_oldest_flow(&mut self) -> Option<OwnedSemaphorePermit> {
-        let oldest = self.oldest(true)?;
-        match self.entries.remove(&oldest)?.state {
-            State::Open(_, permit) => Some(permit),
-            State::Refused(_) => None,
+    ///
+    /// A flow whose permit another association has taken is ended on the way and passed over, so
+    /// after `None` the table holds no open flow.
+    pub(super) fn end_oldest_flow(&mut self) -> Option<Permit> {
+        loop {
+            let oldest = self.oldest(true)?;
+            if let Some(Entry {
+                state: State::Open(_, permit),
+                ..
+            }) = self.entries.remove(&oldest)
+                && permit.held()
+            {
+                return Some(permit);
+            }
+        }
+    }
+
+    /// Ends the open flow whose permit has the key `key`, which another association has taken. A
+    /// flow that has already left the table changes nothing.
+    pub(super) fn evicted(&mut self, key: u64) {
+        let taken =
+            |entry: &Entry| matches!(&entry.state, State::Open(_, permit) if permit.key() == key);
+        let found = self.entries.iter().find(|(_, entry)| taken(entry));
+        if let Some(target) = found.map(|(target, _)| target.clone()) {
+            self.entries.remove(&target);
         }
     }
 
@@ -214,6 +237,9 @@ impl Table {
     pub(super) fn used(&mut self, target: &Address, now: Instant) {
         if let Some(entry) = self.entries.get_mut(target) {
             entry.used = now;
+            if let State::Open(_, permit) = &entry.state {
+                permit.touch(now);
+            }
         }
     }
 

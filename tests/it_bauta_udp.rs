@@ -652,14 +652,17 @@ async fn a_refused_target_drops_quietly_and_the_association_goes_on() {
     assert_eq!(asked, 1, "the server was asked about the refused target");
 }
 
-/// The flows of every association together stop at the link's bound, and a `CONNECT` made then gets
-/// its tunnel at once.
+/// The flows of every association together stop at the link's bound, an association with no flow
+/// of its own then ends the flow used longest ago over every association, and a `CONNECT` made then
+/// gets its tunnel at once.
 ///
 /// The server allows the bound and two more tunnels on one connection. The first association fills
-/// the bound. The second one's two targets are then dropped, and counted under a reason of their
-/// own. Without the shared bound they would take the last two tunnels, and the server would refuse
-/// the `CONNECT` with 503. Last, the first association opens a new target by ending its own flow
-/// used longest ago.
+/// the bound. The second one's first target ends the first association's flow used longest ago and
+/// takes its permit, and its second target ends its own first flow. Without the shared bound they
+/// would take the last two tunnels, and the server would refuse the `CONNECT` with 503. The
+/// `CONNECT` is made once the server has seen both ended flows finish. Last, the first association
+/// opens a new target by ending its own flow used longest ago. Each association's line counts the
+/// flows it ended for its new ones.
 #[tokio::test]
 async fn udp_flows_stop_at_the_links_bound_and_leave_room_for_a_connect() {
     let log = SharedBuffer::shared("volto=debug");
@@ -674,7 +677,8 @@ async fn udp_flows_stop_at_the_links_bound_and_leave_room_for_a_connect() {
         targets.push(spawn_udp_echo_target().await);
     }
     let bauta = start_bauta(&server, "unused").await;
-    let (_first, first_relay) = associate(&bauta).await;
+    let mark = log.mark();
+    let (first, first_relay) = associate(&bauta).await;
     let (second, second_relay) = associate(&bauta).await;
     let first_socket = client_socket().await;
     let second_socket = client_socket().await;
@@ -687,11 +691,17 @@ async fn udp_flows_stop_at_the_links_bound_and_leave_room_for_a_connect() {
         );
     }
 
-    let mark = log.mark();
     for &target in &targets[bound..bound + 2] {
         send(&second_socket, second_relay, target, b"over").await;
+        assert_eq!(
+            receive(&second_socket, second_relay).await,
+            (target, b"over".to_vec()),
+            "an association with no flow of its own takes a permit"
+        );
     }
-    assert_silent(&second_socket, second_relay).await;
+    for ended in [targets[0], targets[bound]] {
+        session_finished(&log, mark, ended).await;
+    }
 
     let mut tunnel = tcp_connect(&bauta, spawn_echo_target().await).await;
     tunnel.write_all(b"tcp").await.expect("write");
@@ -709,21 +719,98 @@ async fn udp_flows_stop_at_the_links_bound_and_leave_room_for_a_connect() {
         (newest, b"new".to_vec())
     );
 
-    let client = format!(
-        "client={} ",
-        second_socket.local_addr().expect("an address")
-    );
-    drop(second);
-    log.wait_for_line(
+    for (control, socket, flows, own, other) in [
+        (first, &first_socket, bound + 1, 1, 0),
+        (second, &second_socket, 2, 1, 1),
+    ] {
+        let client = format!("client={} ", socket.local_addr().expect("an address"));
+        drop(control);
+        log.wait_for_line(
+            mark,
+            &[
+                "udp association ended",
+                &client,
+                &format!("flows={flows} "),
+                &format!("evicted_own={own} "),
+                &format!("evicted_other={other} "),
+                "dropped_no_slot=0 ",
+            ],
+        )
+        .await;
+    }
+}
+
+/// Waits until `log`, after `mark`, says that the server's session to `target` finished: its flow
+/// ended its request cleanly.
+async fn session_finished(log: &SharedBuffer, mark: usize, target: SocketAddr) {
+    let established = log
+        .wait_for_line(
+            mark,
+            &[
+                "udp session established",
+                &format!(" port={} ", target.port()),
+            ],
+        )
+        .await;
+    log.wait_for_own_line(
         mark,
+        field_text(&established, "remote"),
         &[
-            "udp association ended",
-            &client,
-            "flows=0 ",
-            "dropped_no_slot=2 ",
+            "udp session closed",
+            &format!(" stream_id={} ", numeric_field(&established, "stream_id")),
+            "ended=finished",
         ],
     )
     .await;
+}
+
+/// A CONNECT-UDP request the server rejects with H3_REQUEST_REJECTED after its GOAWAY, which had
+/// not reached the client, is sent once more on a new connection, and the flow carries the
+/// server's reply.
+///
+/// A first flow, to another target, is taken by the server before its GOAWAY, so the client has
+/// read the server's SETTINGS before the relay starts to drop. The payload that opened the second
+/// flow went in a capsule on the rejected request and is not sent again, as a UDP datagram the
+/// path lost. The server's second connection answers 200 and sends one capsule, which must reach
+/// the SOCKS5 client under the target's header.
+#[tokio::test]
+async fn a_connect_udp_rejected_after_goaway_is_sent_again() {
+    let log = SharedBuffer::shared("volto=debug");
+    let mut server = common::bauta::GoawayUnseen::start().await;
+    let bauta = start_bauta_at(server.relay.addr, &server.ca, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+    send(&socket, relay, (Ipv4Addr::LOCALHOST, 7).into(), b"first").await;
+    let first = server.request_before_goaway().await;
+    assert_eq!(
+        first.path.as_deref(),
+        Some("/.well-known/masque/udp/127.0.0.1/7/")
+    );
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+    let mark = log.mark();
+    server.send_goaway().await;
+
+    send(&socket, relay, target, b"lost").await;
+    server.release_after_rejection(&log, mark).await;
+    let (request, mut stream, halves) = server.second_request().await;
+    assert_eq!(
+        request.path.as_deref(),
+        Some("/.well-known/masque/udp/127.0.0.1/9/")
+    );
+    let _inbound = stream.datagrams().expect("the first claim");
+    stream
+        .respond_within(Status::OK, Fields::default())
+        .await
+        .expect("the 200");
+    let (mut writer, _reader) = stream.split();
+    let mut block = BytesMut::zeroed(DATA_HEADER_ROOM);
+    block.extend_from_slice(&capsule::encode_datagram(0, b"reply"));
+    writer
+        .send_data_in_place(block)
+        .await
+        .expect("write the capsule");
+    assert_eq!(receive(&socket, relay).await, (target, b"reply".to_vec()));
+    drop(halves);
 }
 
 /// Closing the association's TCP connection ends its flows, and the server sees each of its
