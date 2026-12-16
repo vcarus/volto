@@ -25,6 +25,7 @@ use aws_lc_sys as sys;
 use subtle::ConstantTimeEq as _;
 use tracing::warn;
 
+use super::boundary::{Callback, PANIC_REASON, guarded};
 use super::ffi::{self, SslCtx};
 use super::keys::Version;
 use super::{Level, Origin, Session, Shared, lock, shared, start, tls13_ctx};
@@ -364,6 +365,7 @@ impl Session {
         }
         // The first call writes the ClientHello and returns to wait for the server.
         if session.do_handshake().is_none() {
+            ensure!(!session.panicked(), PANIC_REASON);
             bail!("SSL_do_handshake failed: {}", ffi::error_stack());
         }
         Ok(session)
@@ -396,6 +398,24 @@ pub(super) unsafe extern "C" fn check_pin(
     ssl: *mut sys::SSL,
     alert: *mut u8,
 ) -> sys::ssl_verify_result_t {
+    // SAFETY: AWS-LC passes the SSL being handshaken and a writable alert, which is what `guarded`
+    // and `compare_pin` require.
+    unsafe {
+        guarded(
+            ssl,
+            Callback::CheckPin,
+            sys::ssl_verify_result_t_ssl_verify_invalid,
+            || compare_pin(ssl, alert),
+        )
+    }
+}
+
+/// The body of [`check_pin`].
+///
+/// # Safety
+///
+/// `ssl` must be a valid SSL in a handshake, and `alert` writable.
+unsafe fn compare_pin(ssl: *mut sys::SSL, alert: *mut u8) -> sys::ssl_verify_result_t {
     // SAFETY: `ssl` is the SSL being handshaken (see `shared`).
     let Some(shared) = (unsafe { shared(ssl) }) else {
         return sys::ssl_verify_result_t_ssl_verify_invalid;

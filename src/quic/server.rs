@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use tokio::task::JoinSet;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::close::{CloseReason, cut_by_the_grace, graded, log_connection_closed};
 use super::drivers;
@@ -21,6 +21,7 @@ use super::{AuthGate, ReloadHandle, Stopped, cid, obfuscation, unbatch};
 use crate::config::{Config, Limits};
 use crate::conn;
 use crate::gate::{Expected, Gate};
+use crate::logfmt::Sampler;
 use crate::quicapi::{self, VarInt};
 use crate::shutdown::{self, Shutdown, Trigger};
 use crate::tls::HandshakeData;
@@ -860,12 +861,32 @@ fn completed(quic: &quicapi::Connection) -> Option<Box<HandshakeData>> {
         .filter(|data| data.complete)
 }
 
+/// What the doubling schedule of the line for a panic in a TLS callback counts (D97).
+static TLS_PANICS: Sampler = Sampler::new();
+
 /// Logs a QUIC handshake that failed.
 ///
 /// DEBUG: a failed handshake is routine on a public port, from scanners, version negotiation and
 /// stale retries. Through `peer_error` because a peer that closes during the handshake writes the
 /// reason phrase inside this error, and `Display` escapes nothing.
+///
+/// A handshake that a panic in a TLS callback ended (`tls::ended_on_panic`) also writes an error
+/// line that names the peer, which the panic hook's message does not. A panic a peer could repeat
+/// would repeat it once per handshake, before authentication, and the budget of
+/// `crate::subscriber` leaves an ERROR line alone, so it goes through [`TLS_PANICS`] as the gate's
+/// line for a panic while sending does.
 fn handshake_failed(remote: SocketAddr, error: quicapi::ConnectionError) {
+    if crate::tls::ended_on_panic(&error)
+        && let Some(panics) = TLS_PANICS.record()
+    {
+        error!(
+            log_id = "q3v8ktd2",
+            %remote,
+            panics,
+            "a TLS callback stopped on a panic; the handshake failed, the server goes on, \
+             further ones are logged as the count doubles"
+        );
+    }
     debug!(
         %remote,
         error = %crate::logfmt::peer_error(error),

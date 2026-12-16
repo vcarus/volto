@@ -26,8 +26,10 @@ use crate::config::refused;
 #[allow(unsafe_code)]
 mod awslc;
 
+#[cfg(test)]
+pub(crate) use awslc::panic_error;
 pub(crate) use awslc::server_config;
-pub(crate) use awslc::{ClientInitialKeys, HandshakeData, client_initial_keys};
+pub(crate) use awslc::{ClientInitialKeys, HandshakeData, client_initial_keys, ended_on_panic};
 pub use awslc::{
     ClientSettings, EchKey, EchKeySet, MlDsaIdentity, PROBE_HELD_LIMIT, ProbeSession, ServerConfig,
     client_config, probe_server_config,

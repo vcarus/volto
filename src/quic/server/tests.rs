@@ -1229,3 +1229,20 @@ fn the_close_after_a_controller_panic_is_not_held_by_data_in_flight() {
         "the client read H3_INTERNAL_ERROR: {report}"
     );
 }
+
+/// A handshake that a panic in a TLS callback ended writes the error line that names the peer, and
+/// a handshake the peer closed with the same code and text does not.
+#[test]
+fn a_handshake_a_tls_panic_ended_writes_its_line() {
+    let remote: SocketAddr = "127.0.0.1:4433".parse().expect("an address");
+    let panic = crate::tls::panic_error();
+    let logged = crate::logfmt::captured("error", || {
+        handshake_failed(
+            remote,
+            quicapi::transport_closed(panic.code, panic.reason.clone()),
+        );
+        handshake_failed(remote, quicapi::ConnectionError::TransportError(panic));
+    });
+    assert_eq!(logged.matches("q3v8ktd2").count(), 1, "{logged}");
+    assert!(logged.contains("remote=127.0.0.1:4433"), "{logged}");
+}

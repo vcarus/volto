@@ -13,6 +13,7 @@ use rustls_pki_types::CertificateDer;
 use tracing::debug;
 use zeroize::Zeroizing;
 
+use super::boundary::{Callback, guarded};
 use super::ffi::{self, SslCtx};
 use super::keys::{self, Version};
 use super::session::{FailedSession, Session, on_keylog};
@@ -288,7 +289,32 @@ impl Builder {
 /// Called by AWS-LC only, as registered with `SSL_CTX_set_alpn_select_cb`, with the `arg` given
 /// there and the arguments `ssl.h` describes.
 unsafe extern "C" fn select_alpn(
-    _ssl: *mut sys::SSL,
+    ssl: *mut sys::SSL,
+    out: *mut *const u8,
+    out_len: *mut u8,
+    input: *const u8,
+    input_len: std::ffi::c_uint,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: AWS-LC passes the SSL being handshaken, which `guarded` requires, and what
+    // `choose_alpn` requires.
+    unsafe {
+        guarded(
+            ssl,
+            Callback::SelectAlpn,
+            sys::SSL_TLSEXT_ERR_ALERT_FATAL,
+            || choose_alpn(out, out_len, input, input_len, arg),
+        )
+    }
+}
+
+/// The body of [`select_alpn`].
+///
+/// # Safety
+///
+/// As for [`select_alpn`]: `arg` the registered `CtxData`, `input` readable for `input_len` bytes,
+/// and both out-pointers writable.
+unsafe fn choose_alpn(
     out: *mut *const u8,
     out_len: *mut u8,
     input: *const u8,
@@ -360,6 +386,24 @@ unsafe extern "C" fn judge_client_hello(
     alert: *mut c_int,
     arg: *mut c_void,
 ) -> c_int {
+    // SAFETY: AWS-LC passes the SSL being handshaken, a writable alert and the registered `arg`,
+    // which is what `guarded` and `judge` require.
+    unsafe {
+        guarded(
+            ssl,
+            Callback::JudgeClientHello,
+            sys::SSL_CLIENT_HELLO_ERROR,
+            || judge(ssl, alert, arg),
+        )
+    }
+}
+
+/// The body of [`judge_client_hello`].
+///
+/// # Safety
+///
+/// As for [`judge_client_hello`].
+unsafe fn judge(ssl: *mut sys::SSL, alert: *mut c_int, arg: *mut c_void) -> c_int {
     // SAFETY: `arg` is the registered `CtxData`, alive as in `select_alpn`.
     let Some(data) = (unsafe { arg.cast::<CtxData>().as_ref() }) else {
         return sys::SSL_CLIENT_HELLO_ERROR;
@@ -461,6 +505,12 @@ impl KeyLog {
                 None
             }
         }
+    }
+
+    /// A keylog that writes to `file`, which the tests open themselves.
+    #[cfg(test)]
+    pub(super) fn to_file(file: File) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(file)))
     }
 
     /// Appends `line` and a newline, as one write under the lock, which is the synchronisation

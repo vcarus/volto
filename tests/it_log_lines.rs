@@ -631,6 +631,20 @@ const ACCOUNTED: &[Accounted] = &[
         reason: "The other outcome of the same single drain.",
     },
     Accounted {
+        id: "q3v8ktd2",
+        file: "quic/server.rs",
+        level: Level::Error,
+        message: "a TLS callback stopped on a panic; the handshake failed, the server goes on, \
+                  further ones are logged as the count doubles",
+        fields: &["log_id", "remote", "panics"],
+        bound: Bound::Sampled,
+        reason: "A panic in a TLS callback ends that handshake and the server goes on, so \
+                 a panic a peer could repeat would repeat the line once per handshake, \
+                 before authentication, where the budget leaves an ERROR line alone. \
+                 `TLS_PANICS` samples it for the whole process and each report carries \
+                 the total. No panic there is known to be reachable.",
+    },
+    Accounted {
         id: "aie853ib",
         file: "quic/reload.rs",
         level: Level::Info,

@@ -11,6 +11,7 @@ use subtle::ConstantTimeEq as _;
 use tracing::debug;
 use zeroize::Zeroizing;
 
+use super::boundary::{Callback, guarded, panic_error};
 use super::client;
 use super::ffi::{self, Ssl};
 use super::keys::{self, Secret, Suite, Version};
@@ -83,6 +84,9 @@ pub(super) struct Shared {
     /// On a client, the SHA-256 fingerprint the certificate callback checks the server's leaf
     /// against, copied from the configuration. `None` on a server.
     pub(super) pinned: Option<[u8; 32]>,
+    /// Set when a callback panicked on this session (`boundary::guarded`), and never cleared. The
+    /// session then fails every call that would report success or hand quinn bytes or keys.
+    pub(super) panicked: bool,
 }
 
 static QUIC_METHOD: sys::SSL_QUIC_METHOD = sys::SSL_QUIC_METHOD {
@@ -113,8 +117,10 @@ pub(super) unsafe fn shared<'a>(ssl: *const sys::SSL) -> Option<&'a Mutex<Shared
 
 /// Locks a `Shared`, taking it over from a panicked holder.
 ///
-/// A panic cannot leave the state half-written in a way that matters: every write is one assignment
-/// or one `extend_from_slice`.
+/// Only a callback holds the lock while it can panic, and the boundary then marks the session
+/// failed (`Shared::panicked`), after which nothing else in `Shared` reaches quinn. So a value the
+/// panic left half written is never handed on, and the lock is still taken to write and read the
+/// mark.
 pub(super) fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -173,8 +179,13 @@ unsafe extern "C" fn on_read_secret(
     secret: *const u8,
     secret_len: usize,
 ) -> c_int {
-    // SAFETY: AWS-LC passes exactly what `store_secret` requires.
-    unsafe { store_secret(ssl, level, cipher, secret, secret_len, false) }
+    // SAFETY: AWS-LC passes the valid SSL `guarded` requires and exactly what `store_secret`
+    // requires.
+    unsafe {
+        guarded(ssl, Callback::ReadSecret, 0, || {
+            store_secret(ssl, level, cipher, secret, secret_len, false)
+        })
+    }
 }
 
 /// # Safety
@@ -188,13 +199,37 @@ unsafe extern "C" fn on_write_secret(
     secret_len: usize,
 ) -> c_int {
     // SAFETY: as in `on_read_secret`.
-    unsafe { store_secret(ssl, level, cipher, secret, secret_len, true) }
+    unsafe {
+        guarded(ssl, Callback::WriteSecret, 0, || {
+            store_secret(ssl, level, cipher, secret, secret_len, true)
+        })
+    }
 }
 
 /// # Safety
 ///
 /// As for [`on_read_secret`].
 unsafe extern "C" fn on_handshake_data(
+    ssl: *mut sys::SSL,
+    level: sys::ssl_encryption_level_t,
+    data: *const u8,
+    len: usize,
+) -> c_int {
+    // SAFETY: AWS-LC passes the SSL being handshaken and `len` readable bytes at `data`, which is
+    // what `guarded` and `queue` require.
+    unsafe {
+        guarded(ssl, Callback::HandshakeData, 0, || {
+            queue(ssl, level, data, len)
+        })
+    }
+}
+
+/// The body of [`on_handshake_data`].
+///
+/// # Safety
+///
+/// `ssl` must be a valid SSL, and `data` readable for `len` bytes.
+unsafe fn queue(
     ssl: *mut sys::SSL,
     level: sys::ssl_encryption_level_t,
     data: *const u8,
@@ -218,10 +253,11 @@ unsafe extern "C" fn on_handshake_data(
 /// # Safety
 ///
 /// As for [`on_read_secret`].
-unsafe extern "C" fn on_flush_flight(_ssl: *mut sys::SSL) -> c_int {
+unsafe extern "C" fn on_flush_flight(ssl: *mut sys::SSL) -> c_int {
     // quinn takes handshake bytes with `write_handshake` after every read, so there is nothing to
     // push here.
-    1
+    // SAFETY: AWS-LC passes the SSL being handshaken, which is what `guarded` requires.
+    unsafe { guarded(ssl, Callback::FlushFlight, 0, || 1) }
 }
 
 /// # Safety
@@ -232,12 +268,17 @@ unsafe extern "C" fn on_send_alert(
     _level: sys::ssl_encryption_level_t,
     alert: u8,
 ) -> c_int {
-    // SAFETY: as in `on_handshake_data`.
-    let Some(shared) = (unsafe { shared(ssl) }) else {
-        return 0;
-    };
-    lock(shared).alert = Some(alert);
-    1
+    // SAFETY: AWS-LC passes the SSL being handshaken, which is what `guarded` and `shared`
+    // require.
+    unsafe {
+        guarded(ssl, Callback::SendAlert, 0, || {
+            let Some(shared) = shared(ssl) else {
+                return 0;
+            };
+            lock(shared).alert = Some(alert);
+            1
+        })
+    }
 }
 
 /// Writes one keylog line.
@@ -247,16 +288,19 @@ unsafe extern "C" fn on_send_alert(
 /// Called by AWS-LC only, as registered with `SSL_CTX_set_keylog_callback`, with a valid `ssl` and
 /// a NUL-terminated `line`.
 pub(super) unsafe extern "C" fn on_keylog(ssl: *const sys::SSL, line: *const c_char) {
-    // SAFETY: as in `on_handshake_data`.
-    let Some(shared) = (unsafe { shared(ssl) }) else {
-        return;
-    };
-    let Some(keylog) = lock(shared).keylog.clone() else {
-        return;
-    };
-    // SAFETY: AWS-LC passes a NUL-terminated string valid for the callback.
-    let line = unsafe { CStr::from_ptr(line) };
-    keylog.write(line.to_bytes());
+    // SAFETY: AWS-LC passes the SSL being handshaken, which is what `guarded` and `shared`
+    // require, and a NUL-terminated `line` valid for the callback, which `CStr::from_ptr` requires.
+    unsafe {
+        guarded(ssl, Callback::Keylog, (), || {
+            let Some(shared) = shared(ssl) else {
+                return;
+            };
+            let Some(keylog) = lock(shared).keylog.clone() else {
+                return;
+            };
+            keylog.write(CStr::from_ptr(line).to_bytes());
+        });
+    }
 }
 
 /// The configuration a session was made from, which also says the side it runs as. The session
@@ -410,11 +454,27 @@ impl Session {
         lock(&self.shared)
     }
 
-    /// The transport error for a failed AWS-LC call.
+    /// Whether a callback panicked on this session (`boundary`).
+    pub(super) fn panicked(&self) -> bool {
+        self.lock().panicked
+    }
+
+    /// [`panic_error`] once a callback panicked on this session.
+    fn refuse_if_panicked(&self) -> Result<(), TransportError> {
+        if self.panicked() {
+            return Err(panic_error());
+        }
+        Ok(())
+    }
+
+    /// The transport error for a failed AWS-LC call: [`panic_error`] when a callback panicked.
     fn failure(&self, what: &str) -> TransportError {
         let errors = ffi::error_stack();
         let (alert, failure) = {
             let shared = self.lock();
+            if shared.panicked {
+                return panic_error();
+            }
             (shared.alert, shared.failure.clone())
         };
         let failure = failure.or_else(|| self.ech_rejection(alert));
@@ -455,12 +515,12 @@ impl Session {
 
     /// One `SSL_do_handshake` call: `Some(true)` once the handshake is complete, `Some(false)`
     /// while libssl waits for the peer's next bytes, and `None` for a failure, whose reason is on
-    /// the error queue.
+    /// the error queue, or for a callback that panicked during the call, whatever libssl returned.
     pub(super) fn do_handshake(&mut self) -> Option<bool> {
         // SAFETY: `self.ssl` is valid and used by this thread alone (`&mut self`). The callbacks
         // run inside the call and lock `shared`, which is not held across it. SSL_get_error reads
         // the SSL's last result.
-        unsafe {
+        let result = unsafe {
             let rc = sys::SSL_do_handshake(self.ssl.as_ptr());
             if rc == 1 {
                 Some(true)
@@ -468,7 +528,10 @@ impl Session {
                 (sys::SSL_get_error(self.ssl.as_ptr(), rc) == sys::SSL_ERROR_WANT_READ)
                     .then_some(false)
             }
-        }
+        };
+        // libssl goes on after a panic in the keylog callback, which returns nothing, so without
+        // this a call that completes the handshake would report it complete.
+        result.filter(|_| !self.panicked())
     }
 
     /// Keeps Initial-level bytes until the outer ClientHello can be read.
@@ -635,6 +698,7 @@ impl crypto::Session for Session {
     /// selected once libssl has read the server's EncryptedExtensions, and a server that selected
     /// none fails before the check (`ext_alpn_parse_serverhello` requires ALPN under QUIC).
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+        self.refuse_if_panicked()?;
         let level = self.level;
         self.note_outer_hello(buf);
         ffi::clear_errors();
@@ -676,9 +740,15 @@ impl crypto::Session for Session {
             }
         }
 
-        // An alert with a call that still succeeded. QUIC carries no warning alerts, so any alert
-        // ends the connection.
-        let alert = self.lock().alert;
+        // A panic in a callback whose return libssl does not read, or an alert with a call that
+        // still succeeded. QUIC carries no warning alerts, so any alert ends the connection.
+        let (panicked, alert) = {
+            let shared = self.lock();
+            (shared.panicked, shared.alert)
+        };
+        if panicked {
+            return Err(panic_error());
+        }
         if let Some(alert) = alert {
             return Err(tls_error(alert, "TLS alert"));
         }
@@ -694,6 +764,7 @@ impl crypto::Session for Session {
     }
 
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+        self.refuse_if_panicked()?;
         let mut ptr = std::ptr::null();
         let mut len = 0usize;
         // SAFETY: `self.ssl` is valid; AWS-LC points at a buffer it owns for the SSL's lifetime,
@@ -734,6 +805,9 @@ impl crypto::Session for Session {
     /// belongs to the Handshake space, as the comment on the queue says.
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
         let mut shared = self.lock();
+        if shared.panicked {
+            return None;
+        }
         // Bytes at this level belong to the space whose keys quinn holds, even in the call that
         // returns the next level's keys: quinn reads `highest_space` before it upgrades
         // (`Connection::write_crypto`). quinn passes an empty buffer on every call, so the queue's
@@ -768,6 +842,8 @@ impl crypto::Session for Session {
     }
 
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+        // Answers after a panic in a callback too, since quinn-proto expects keys here and no
+        // callback writes `self.next` (`boundary`, "The session after a panic").
         // RFC 9001 §6.1, one generation ahead, as rustls's `quic::Secrets` does. The header
         // protection keys stay: "The header protection key is not updated." (RFC 9001 §6.1).
         let (local, remote) = self.next.take()?;
@@ -802,6 +878,9 @@ impl crypto::Session for Session {
         label: &[u8],
         context: &[u8],
     ) -> Result<(), ExportKeyingMaterialError> {
+        if self.panicked() {
+            return Err(ExportKeyingMaterialError);
+        }
         // SAFETY: `self.ssl` is valid; every buffer is valid for the length passed beside it, and
         // `output` is writable.
         let rc = unsafe {

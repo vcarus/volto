@@ -36,9 +36,12 @@
 //! Rust's aliasing rules allow. An `Arc` makes no such claim. Neither pointer is ever turned into a
 //! `&mut`.
 //!
-//! A panic cannot unwind out of a callback: they are `extern "C"`, so a panic inside one aborts the
-//! process. None of them calls anything that panics on peer input.
+//! A panic cannot unwind out of a callback: they are `extern "C"`, so a panic that left one would
+//! abort the process. None of them calls anything known to panic on peer input. Each runs its body
+//! inside the panic boundary of [`boundary`], so a panic there ends that one handshake: the
+//! callback returns its failure value to libssl, and the session fails every later call.
 
+mod boundary;
 mod client;
 mod ech;
 mod ffi;
@@ -60,6 +63,9 @@ use aws_lc_sys as sys;
 use crate::quicapi::TransportErrorCode;
 use crate::quicapi::crypto::TransportError;
 
+pub(crate) use boundary::ended_on_panic;
+#[cfg(test)]
+pub(crate) use boundary::panic_error;
 pub use client::{ClientSettings, client_config};
 pub use ech::{EchKey, EchKeySet};
 pub(crate) use keys::ClientInitialKeys;
