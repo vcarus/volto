@@ -274,16 +274,21 @@ RestartSec=$RESTART_DELAY"
     fi
     RESTARTS_AT_START="$(restarts)"
 }
-# Waits until systemd has restarted the service after the failed start, and
-# checks that the server exited with status $1.
+# Waits until systemd has restarted the service after the failed start and the
+# server has exited with status $1.
+#
+# The two are read together and polled. systemd sets ExecMainStatus back to 0
+# when it starts the next main process, and each start on these files exits
+# again at once, so a single reading after the restart can fall inside a start
+# and read 0. A server that exits with another status never shows $1, and one
+# that is not restarted never moves NRestarts, so either fails at the deadline.
 wait_for_a_restart_after() {
     local deadline=$((SECONDS + 20))
-    until [ "$(restarts)" -gt "$RESTARTS_AT_START" ]; do
+    until [ "$(restarts)" -gt "$RESTARTS_AT_START" ] && [ "$(exit_status)" = "$1" ]; do
         [ "$SECONDS" -lt "$deadline" ] ||
-            fail "after status $(exit_status) the service was not restarted within 20s: $(state)"
-        sleep 1
+            fail "no restart after an exit with status $1 within 20s: status $(exit_status), NRestarts $(restarts), was $RESTARTS_AT_START, $(state)"
+        sleep 0.2
     done
-    [ "$(exit_status)" = "$1" ] || fail "the server exited with status $(exit_status) and not $1"
 }
 
 # A file the binary reads and refuses: the installed config with a key no
