@@ -190,14 +190,16 @@ impl Expected {
     /// The policy, the hold and the replay record.
     ///
     /// Nothing that runs under this lock may panic on any input, because a panic under `poll_recv`
-    /// is not recovered anywhere. `poll_recv` runs inside quinn's endpoint driver, which holds the
-    /// endpoint's own mutex across it (quinn 0.11.12 `src/endpoint.rs`, `EndpointDriver::poll`).
-    /// The panic unwinds out of that function and poisons that mutex. tokio drops the driver while
-    /// it unwinds, and quinn's `Drop for EndpointDriver` calls `lock().unwrap()` on the poisoned
-    /// mutex. A panic in a destructor during unwinding aborts the process, so every connection ends
-    /// with it. Taking over a poisoned guard here therefore matters only for a panic on the reload
-    /// side, in [`Expected::set`], which would leave the next datagram judged against whatever the
-    /// hold then holds, and that is bounded either way.
+    /// ends every connection of the endpoint. `poll_recv` runs inside quinn's endpoint driver, which
+    /// holds the endpoint's own mutex across it (quinn 0.11.12 `src/endpoint.rs`,
+    /// `EndpointDriver::poll`). A panic that unwound out of that function would poison that mutex;
+    /// tokio would drop the driver while it unwinds, quinn's `Drop for EndpointDriver` would call
+    /// `lock().unwrap()` on the poisoned mutex, and a panic in a destructor during unwinding aborts
+    /// the process. So `Gate::poll_recv` catches the panic before it leaves, and fails the endpoint
+    /// in order instead: it says how. The hold may then be half changed, which is why the endpoint
+    /// stops rather than go on. Taking over a poisoned guard here therefore matters only for a
+    /// panic on the reload side, in [`Expected::set`], which would leave the next datagram judged
+    /// against whatever the hold then holds, and that is bounded either way.
     pub(super) fn memory(&self) -> MutexGuard<'_, Memory> {
         self.0.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }

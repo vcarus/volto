@@ -894,3 +894,338 @@ async fn quinns_limits_before_the_accept_are_ours() {
         );
     }
 }
+
+/// A TCP listener on the loopback that echoes what each connection sends, for the tunnels below.
+async fn echo_target() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the echo target");
+    let addr = listener.local_addr().expect("the echo target's address");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut read, mut write) = socket.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    addr
+}
+
+/// A client's HTTP/3 connection to the server at `server`, which trusts `cert`.
+async fn h3_client(
+    server: SocketAddr,
+    cert: &Path,
+) -> (quicapi::Endpoint, crate::h3api::ClientConnection) {
+    let endpoint = quicapi::Endpoint::client("127.0.0.1:0".parse().expect("bind address"))
+        .expect("client endpoint");
+    let quic = endpoint
+        .connect_with(client_trusting(cert), server, "localhost")
+        .expect("start connecting")
+        .await
+        .expect("the QUIC handshake");
+    let h3 = crate::h3api::ClientConnection::handshake(
+        quic,
+        Duration::from_secs(5),
+        10_000_000,
+        Arc::default(),
+        false,
+    )
+    .await
+    .expect("the HTTP/3 handshake");
+    (endpoint, h3)
+}
+
+/// A tunnel through `h3` to `target`: its sending and receiving halves.
+async fn tunnel_to(
+    h3: &crate::h3api::ClientConnection,
+    target: SocketAddr,
+) -> (crate::h3api::Writer, crate::h3api::Reader) {
+    let (writer, pending) = h3
+        .connect(&target.to_string(), &crate::h3api::Fields::new())
+        .await
+        .expect("send the CONNECT request");
+    let response = pending.response().await.expect("the response");
+    assert!(response.status.is_successful(), "{:?}", response.status);
+    (writer, response.tunnel.expect("a 2xx carries the tunnel"))
+}
+
+/// Sends `bytes` zero bytes through the tunnel and reads them back from the echo target, within
+/// five seconds. `Err` names the first failure.
+async fn echo(
+    writer: &mut crate::h3api::Writer,
+    reader: &mut crate::h3api::Reader,
+    bytes: usize,
+) -> std::result::Result<(), String> {
+    let exchange = async {
+        let send = async {
+            let mut left = bytes;
+            while left > 0 {
+                let chunk = left.min(16_384);
+                let mut block = bytes::BytesMut::zeroed(crate::h3api::DATA_HEADER_ROOM + chunk);
+                block[crate::h3api::DATA_HEADER_ROOM..].fill(0);
+                writer
+                    .send_data_in_place(block)
+                    .await
+                    .map_err(|error| format!("send: {error}"))?;
+                left -= chunk;
+            }
+            Ok::<(), String>(())
+        };
+        let receive = async {
+            let mut got = 0;
+            while got < bytes {
+                match reader.recv_data().await {
+                    Ok(Some(data)) => got += data.len(),
+                    Ok(None) => return Err(format!("the tunnel ended after {got} bytes")),
+                    Err(error) => return Err(format!("receive: {error}")),
+                }
+            }
+            Ok(())
+        };
+        tokio::try_join!(send, receive).map(drop)
+    };
+    tokio::time::timeout(Duration::from_secs(5), exchange)
+        .await
+        .map_err(|_| "no echo within five seconds".to_owned())?
+}
+
+/// The child's half of [`a_panic_in_the_controller_ends_one_connection_and_not_the_process`].
+///
+/// One connection carries a tunnel to an echo target. The next controller to end an ACK batch is
+/// then armed to panic, and the tunnel carries more, so that the server's controller of that
+/// connection panics inside quinn's connection driver. The child then writes on stdout what the
+/// first connection saw and whether a second connection is served, each on a line of its own, and
+/// the server's log lines at `volto=info`.
+async fn controller_panic_child() {
+    tracing_subscriber::fmt()
+        .with_env_filter("volto=info")
+        .with_ansi(false)
+        .with_writer(std::io::stdout)
+        .init();
+    let target = echo_target().await;
+    let bound = bound_server("[security]\nallow_private_networks = true\n");
+    let server = Arc::new(bound.server);
+    let addr = server.local_addr().expect("the bound address");
+    tokio::spawn({
+        let server = server.clone();
+        async move { server.run().await }
+    });
+
+    let (_first_endpoint, first) = h3_client(addr, &bound.minted.cert).await;
+    let (mut writer, mut reader) = tunnel_to(&first, target).await;
+    echo(&mut writer, &mut reader, 100_000)
+        .await
+        .expect("the tunnel carries data before the fault");
+
+    crate::congestion::fault::arm_next(crate::congestion::fault::Fault::OnEndAcks);
+    let after = echo(&mut writer, &mut reader, 1_000_000).await;
+    println!("PANIC-CHILD first tunnel after the fault: {after:?}");
+    match tokio::time::timeout(Duration::from_secs(5), first.quic().closed()).await {
+        Ok(quicapi::ConnectionError::ApplicationClosed(close)) => println!(
+            "PANIC-CHILD first connection closed with {:#x} {:?}",
+            close.error_code.into_inner(),
+            close.reason
+        ),
+        other => println!("PANIC-CHILD first connection: {other:?}"),
+    }
+
+    let (_second_endpoint, second) = h3_client(addr, &bound.minted.cert).await;
+    let (mut writer, mut reader) = tunnel_to(&second, target).await;
+    match echo(&mut writer, &mut reader, 1_000_000).await {
+        Ok(()) => println!("PANIC-CHILD second connection served"),
+        Err(error) => println!("PANIC-CHILD second connection: {error}"),
+    }
+}
+
+/// A panic in the congestion controller, which quinn's connection driver calls with the
+/// connection's lock held, ends that one connection with H3_INTERNAL_ERROR and the server goes on
+/// serving others (`congestion::guard`).
+///
+/// Before the boundary the child process aborted (status 6) within a second of the fault: the
+/// panic poisoned the connection's mutex, the next lock of a task of the connection panicked on
+/// it, and the drop of that task's `SendStream` locked it again during the unwind. The scenario
+/// runs in a child process for that reason, so that a regression aborts the child and not the
+/// suite.
+#[test]
+fn a_panic_in_the_controller_ends_one_connection_and_not_the_process() {
+    if crate::congestion::fault::in_child() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("the child's runtime")
+            .block_on(controller_panic_child());
+        return;
+    }
+    let output = crate::congestion::fault::run_alone(
+        "quic::server::tests::a_panic_in_the_controller_ends_one_connection_and_not_the_process",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report = format!("--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+    assert!(output.status.success(), "{:?}\n{report}", output.status);
+    assert!(
+        stderr.contains("panicked at src/congestion/fault.rs"),
+        "the panic hook printed the panic: {report}"
+    );
+    assert!(
+        stdout.contains("PANIC-CHILD first connection closed with 0x102"),
+        "the first connection ended with H3_INTERNAL_ERROR: {report}"
+    );
+    assert!(
+        stdout.contains("log_id=\"pwvkbp0x\""),
+        "the connection's task wrote its error line: {report}"
+    );
+    assert!(
+        stdout.contains("PANIC-CHILD second connection served"),
+        "the server went on: {report}"
+    );
+}
+
+/// A UDP relay on the loopback between `server` and one client, the first address that sends to
+/// it, which loses every datagram from the client while `cut` is set. Its address.
+async fn cutting_relay(server: SocketAddr, cut: Arc<AtomicBool>) -> SocketAddr {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind the relay");
+    let address = socket.local_addr().expect("the relay's address");
+    tokio::spawn(async move {
+        let mut client = None;
+        let mut datagram = vec![0; 65_536];
+        while let Ok((length, from)) = socket.recv_from(&mut datagram).await {
+            let to = if from == server {
+                match client {
+                    Some(client) => client,
+                    None => continue,
+                }
+            } else {
+                client = Some(from);
+                if cut.load(Ordering::SeqCst) {
+                    continue;
+                }
+                server
+            };
+            let _ = socket.send_to(&datagram[..length], to).await;
+        }
+    });
+    address
+}
+
+/// A TCP listener on the loopback that, once `go` is notified, writes `bytes` zero bytes to the
+/// first connection it accepts and then keeps that connection open.
+async fn source_target(bytes: usize, go: Arc<tokio::sync::Notify>) -> SocketAddr {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the source target");
+    let addr = listener.local_addr().expect("the source target's address");
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        go.notified().await;
+        let _ = socket.write_all(&vec![0; bytes]).await;
+        let mut sink = [0; 1024];
+        while socket.read(&mut sink).await.is_ok_and(|read| read > 0) {}
+    });
+    addr
+}
+
+/// The child's half of [`the_close_after_a_controller_panic_is_not_held_by_data_in_flight`].
+///
+/// One connection, through a relay, carries a tunnel to a target that writes 600 kB when told. The
+/// relay then loses everything the client sends, so the server receives no more ACKs: what it
+/// sends from then on stays in flight, and the target's bytes beyond the window stay queued on the
+/// stream. Once the client has read 100 kB, the next reading of a controller's window is armed to
+/// panic. The server reads its window at its next attempt to send queued data, the probe timeout's
+/// among them, so the controller fails with far more than two packets in flight and data queued.
+/// The child writes on stdout how the client's connection ended, on a line of its own, and the
+/// server's log lines at `volto=info`.
+async fn held_close_child() {
+    tracing_subscriber::fmt()
+        .with_env_filter("volto=info")
+        .with_ansi(false)
+        .with_writer(std::io::stdout)
+        .init();
+    let go = Arc::new(tokio::sync::Notify::new());
+    let target = source_target(600_000, go.clone()).await;
+    let bound = bound_server("[security]\nallow_private_networks = true\n");
+    let server = Arc::new(bound.server);
+    let addr = server.local_addr().expect("the bound address");
+    tokio::spawn({
+        let server = server.clone();
+        async move { server.run().await }
+    });
+    let cut = Arc::new(AtomicBool::new(false));
+    let relay = cutting_relay(addr, cut.clone()).await;
+
+    let (_endpoint, client) = h3_client(relay, &bound.minted.cert).await;
+    let (_writer, mut reader) = tunnel_to(&client, target).await;
+    cut.store(true, Ordering::SeqCst);
+    go.notify_one();
+    let read = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut got = 0;
+        while got < 100_000 {
+            match reader.recv_data().await {
+                Ok(Some(data)) => got += data.len(),
+                other => return Err(format!("after {got} bytes: {other:?}")),
+            }
+        }
+        Ok(())
+    })
+    .await;
+    println!("HELD-CLOSE read before the fault: {read:?}");
+
+    crate::congestion::fault::arm_next(crate::congestion::fault::Fault::Window);
+    match tokio::time::timeout(Duration::from_secs(5), client.quic().closed()).await {
+        Ok(quicapi::ConnectionError::ApplicationClosed(close)) => println!(
+            "HELD-CLOSE connection closed with {:#x}",
+            close.error_code.into_inner()
+        ),
+        other => println!("HELD-CLOSE connection: {other:?}"),
+    }
+}
+
+/// The CONNECTION_CLOSE after a controller panic reaches the peer while packets are in flight and
+/// stream data is queued, a case nothing acknowledges any more: quinn checks the window before it
+/// writes the close whenever the Data space has stream data to send, and a closed connection reads
+/// no ACK. Without `congestion::silence::Failure::release_window` the failed window of two packets
+/// holds the close, and the client learns of the end only at its idle timeout.
+///
+/// In a child process, because it arms the switch of `congestion::fault` for the whole process.
+#[test]
+fn the_close_after_a_controller_panic_is_not_held_by_data_in_flight() {
+    if crate::congestion::fault::in_child() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("the child's runtime")
+            .block_on(held_close_child());
+        return;
+    }
+    let output = crate::congestion::fault::run_alone(
+        "quic::server::tests::the_close_after_a_controller_panic_is_not_held_by_data_in_flight",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report = format!("--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+    assert!(output.status.success(), "{:?}\n{report}", output.status);
+    assert!(
+        stdout.contains("HELD-CLOSE read before the fault: Ok(Ok(()))"),
+        "the tunnel carried the target's bytes: {report}"
+    );
+    assert!(
+        stderr.contains("panicked at src/congestion/fault.rs"),
+        "the controller panicked: {report}"
+    );
+    assert!(
+        stdout.contains("log_id=\"pwvkbp0x\""),
+        "the connection's task closed the connection: {report}"
+    );
+    assert!(
+        stdout.contains("HELD-CLOSE connection closed with 0x102"),
+        "the client read H3_INTERNAL_ERROR: {report}"
+    );
+}

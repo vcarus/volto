@@ -74,8 +74,8 @@
 //! sending at the same rate while no ACK comes, and that rate is one datagram every 1.0 to 1.5 s.
 //! That is a deliberate departure from both RFCs. It is bounded: one datagram per send, a send at
 //! most every limit, the limit at least two smoothed RTTs, and at most [`SENDS_PER_SILENCE`] sends
-//! per silence. The server's `silence_sends = false` spawns no task, so no ticket is issued and the
-//! server behaves as RFC 9002 has it.
+//! per silence. Under the server's `silence_sends = false` the task issues no ticket, so the server
+//! behaves as RFC 9002 has it.
 //!
 //! # The premise
 //!
@@ -109,9 +109,15 @@
 //! window takes the ticket. A look that finds a ticket open does nothing more: a wake that led to
 //! no reading is not repeated, because quinn reads the window by itself once it has data to send.
 //! The count, the tickets taken and the time the silence is due are atomics in
-//! [`Watch`], which the controller and the task share. Without the task (the client, a server with
-//! `silence_sends = false`, and the tests that build the controller alone) no ticket is ever issued
-//! and the rule never acts.
+//! [`Watch`], which the controller and the task share. In the client, which runs the task without
+//! tickets, in the tests that build the controller alone, and under a server's
+//! `silence_sends = false`, which also runs the task without tickets, no ticket is ever issued and
+//! the rule never acts.
+//!
+//! The same task watches for a panic in the controller: [`Watch`] also carries the flag that the
+//! boundary of `super::guard` raises, and [`run`] returns when it is raised, so that
+//! `src/conn.rs` at the server, and `src/client/link.rs` in `bauta`, closes the connection. That
+//! is why both run the task under `bbr` whether or not the rule is on.
 //!
 //! Each wait is drawn anew, uniformly from 1.0 to 1.5 s ([`INTERVAL`] plus up to [`SPREAD`]). With
 //! a fixed wait a peer that stops answering would get a full-size packet at an exact period, which
@@ -126,10 +132,11 @@
 //! but it has its own count of sends, so one silence can then get more than [`SENDS_PER_SILENCE`]
 //! sends, and its count of tickets taken is stale, so its next batch counts as a send. Each look
 //! clones the controller under the connection's lock: one allocation of the size of
-//! [`Bbr`](super::Bbr), at most 1408 bytes, a copy, and the clone of one `Arc`, all freed at once.
-//! The controller owns nothing else on the heap. `src/conn.rs` spawns the task only under `bbr`;
-//! under another controller `current` would answer `None` and the task would end at its first look.
-//! The task ends when its connection's handler returns and drops it.
+//! [`Guarded`](super::Guarded), at most 1440 bytes, a copy, and the clone of two `Arc`s of one
+//! [`Watch`], all freed at once. The controller owns nothing else on the heap. The task looks once
+//! more when it starts. `src/conn.rs` spawns the task only under `bbr`; under another controller
+//! `current` would answer `None` and the task would end at its first look. Otherwise the task ends
+//! when its connection's handler returns and drops it, or when the controller fails.
 //!
 //! On the hot path [`Silence::window`] costs one comparison when the window is not full, and two
 //! relaxed atomic loads more when it is. Each ACK batch costs one atomic load and two stores.
@@ -184,8 +191,10 @@
 //! window at most. The next ACK batch sets the count again.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 /// The shortest silence after which a packet is sent past the window. Above the gap between ACKs
 /// of any path the server carries bulk data on, and later than quinn's first two expiries on a path
@@ -242,6 +251,13 @@ pub(crate) struct Watch {
     /// The count of tickets as the latest reading that took them found it, or as the controller
     /// dropped them.
     taken: AtomicU64,
+    /// Whether a panic has failed the controller (`super::guard`).
+    failed: AtomicBool,
+    /// Woken when `failed` is set, so that the task does not wait for its next look.
+    failure: Notify,
+    /// Set once the connection's task has closed the connection of a failed controller
+    /// ([`Failure::release_window`]).
+    closing: AtomicBool,
 }
 
 impl Watch {
@@ -251,7 +267,33 @@ impl Watch {
             due: AtomicU64::new(u64::MAX),
             tickets: AtomicU64::new(0),
             taken: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            failure: Notify::new(),
+            closing: AtomicBool::new(false),
         }
+    }
+
+    /// When the controller was built: what the times here count from.
+    pub(super) fn base(&self) -> Instant {
+        self.base
+    }
+
+    /// Records that a panic has failed the controller, and wakes the task. `notify_one` keeps a
+    /// permit when the task is not waiting yet, so the wake is not lost.
+    pub(super) fn fail(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+        self.failure.notify_one();
+    }
+
+    /// Whether a panic has failed the controller.
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Whether the connection of the failed controller has been closed, so that its window no
+    /// longer holds anything back ([`Failure::release_window`]).
+    pub(super) fn closing(&self) -> bool {
+        self.closing.load(Ordering::Relaxed)
     }
 
     fn micros(&self, at: Instant) -> u64 {
@@ -306,17 +348,79 @@ impl Watch {
     }
 }
 
+/// How the task of [`run`] ended.
+#[derive(Debug)]
+pub(crate) enum Ended {
+    /// A panic failed the controller of the connection's current path (`super::guard`).
+    Failed(Failure),
+    /// The connection runs a controller other than `bbr`.
+    Other,
+}
+
+/// A controller that a panic failed, as the task of [`run`] hands it to the code that closes its
+/// connection.
+#[derive(Debug)]
+pub(crate) struct Failure(Arc<Watch>);
+
+impl Failure {
+    /// Lets the failed controller's window hold nothing back: from now on it answers `u64::MAX`
+    /// rather than `super::guard::FAILED_WINDOW`. Called right after the connection has been
+    /// closed, and followed by a wake of quinn's driver, which the close may already have run
+    /// while the window still held.
+    ///
+    /// The reason is the CONNECTION_CLOSE. quinn-proto 0.11.19 `Connection::poll_transmit` runs
+    /// its congestion check before it writes the close, and it checks whenever the Data space has
+    /// something ack-eliciting to send, which stream data queued before the close still is. A
+    /// closed connection ignores the ACKs that would take packets out of flight. So with one full
+    /// packet in flight the failed window of two packets would hold the close for good, and the
+    /// peer would learn of the end only at its idle timeout.
+    ///
+    /// After the close quinn writes only ACK and CONNECTION_CLOSE frames, so no stream data passes
+    /// the open window. quinn's congestion check adds a packet to the bytes in flight and compares
+    /// the sum with the window, which cannot reach `u64::MAX`. Its pacer clamps its burst to 10 to
+    /// 256 packets whatever the window, and does not pace above `u32::MAX` (`Pacer::delay`). The
+    /// other readings of the window are statistics.
+    ///
+    /// The flag is set after the close and not before it, so that no queued stream data leaves
+    /// past the open window while the connection is still open.
+    pub(crate) fn release_window(&self) {
+        self.0.closing.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Looks at the silence of the connection's current controller after each [`wait`], and calls
-/// `wake` when the look issued a ticket. `current` answers the [`Watch`] of that controller, `None`
-/// under a controller other than `bbr`, which ends the task. Otherwise the task runs until it is
+/// `wake` when the look issued a ticket, when `tickets` is set. `current` answers the [`Watch`] of
+/// that controller, `None` under a controller other than `bbr`, which ends the task with
+/// [`Ended::Other`]. The task ends with [`Ended::Failed`] when a look finds the controller failed
+/// by a panic, or as soon as the controller it last looked at fails; otherwise it runs until it is
 /// dropped. The time is Tokio's, which quinn's Tokio runtime also hands the controller.
-pub(crate) async fn run(current: impl Fn() -> Option<Arc<Watch>>, wake: impl Fn()) {
+///
+/// It looks once before the first wait, to have a [`Watch`] whose failure it can wait on, and then
+/// once after each wait, so each look is one copy of the controller as before.
+pub(crate) async fn run(
+    current: impl Fn() -> Option<Arc<Watch>>,
+    tickets: bool,
+    wake: impl Fn(),
+) -> Ended {
+    let Some(mut watch) = current() else {
+        return Ended::Other;
+    };
     loop {
-        tokio::time::sleep(wait()).await;
-        let Some(watch) = current() else {
-            return;
+        if watch.failed() {
+            return Ended::Failed(Failure(watch));
+        }
+        tokio::select! {
+            () = tokio::time::sleep(wait()) => {}
+            () = watch.failure.notified() => return Ended::Failed(Failure(watch)),
+        }
+        let Some(now_current) = current() else {
+            return Ended::Other;
         };
-        if watch.tick(tokio::time::Instant::now().into_std()) {
+        watch = now_current;
+        if watch.failed() {
+            return Ended::Failed(Failure(watch));
+        }
+        if tickets && watch.tick(tokio::time::Instant::now().into_std()) {
             wake();
         }
     }

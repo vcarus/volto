@@ -407,12 +407,32 @@ strip = true
 # that lets the check it feeds pass. Safe Rust cannot turn that into memory
 # corruption, but it can turn a bounded buffer into an unbounded one. With the
 # check, the overflow panics. With the default `panic = "unwind"`, a panic in a
-# task volto spawns for a connection or a tunnel ends that one task and not the
-# process. A panic in code quinn's own driver calls is different. The socket
-# gate (`src/gate.rs`) runs under quinn's endpoint driver, and a panic there
-# aborts the process: the driver unwraps its poisoned mutex in its destructor
-# while the panic unwinds (quinn 0.11.12 `src/endpoint.rs`, `Drop for
-# EndpointDriver`). `Expected::memory` in `src/gate.rs` gives the whole chain.
+# task volto spawns for a tunnel or a request ends that one task. A panic in a
+# task that serves a whole connection (the HTTP/3 tasks, the controller's watch)
+# closes that connection with H3_INTERNAL_ERROR and an error line.
+#
+# A panic in code quinn's own drivers call is different: quinn holds a mutex
+# across the call and unwraps it, so a panic that left our code would poison
+# that mutex, and a later lock in a destructor during an unwind would abort the
+# process (quinn 0.11.12 `src/mutex.rs`, `src/endpoint.rs`). So the congestion
+# controller, at the server and in `bauta`, and the server's socket layers
+# catch the panic before it leaves. The controller fails and its connection is
+# closed (`src/congestion/guard.rs`; the server's connection task and
+# `bauta`'s link close it). A send through the server's socket layers drops
+# its datagram and the endpoint goes on, up to sixteen times. A receive, or
+# the seventeenth send, fails the endpoint, and the process exits through its
+# shutdown path for the service manager to restart (`Gate::try_send` and
+# `Gate::poll_recv` in `src/gate.rs`). None of these aborts the process. The
+# other code of ours that quinn calls under its locks has no such boundary,
+# and a panic there still aborts: the TLS provider (`src/tls/awslc`), the
+# connection ID generator (`src/quic/cid.rs`), the runtime
+# (`src/quic/drivers.rs`), `bauta`'s socket layers, and the tracing subscriber
+# (`src/subscriber.rs`, `src/subscriber/third_party.rs`), which runs for every
+# line quinn writes under its locks. The TLS provider's callbacks from AWS-LC
+# are `extern "C"` functions (`session.rs`, `server.rs` and `client.rs` in
+# `src/tls/awslc`), and a panic cannot leave such a function without aborting,
+# so a boundary for them has to sit inside each callback, not around the call
+# into AWS-LC.
 #
 # Scoped to this package. The dependencies keep the profile default (off):
 # their hot paths (quinn-proto, aws-lc-rs) are not ours to slow, and aws-lc is C,

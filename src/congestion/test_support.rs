@@ -1,24 +1,20 @@
 //! The test helpers that more than one test module of the controller uses.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::Bbr;
 use super::rate::SAMPLES;
-use super::{Bbr, BbrConfig};
-use crate::quicapi::congestion::{Controller, ControllerFactory};
+use crate::quicapi::congestion::Controller;
 
 /// The sample interval in these tests: one smoothed RTT.
 pub(super) const SRTT: Duration = Duration::from_millis(100);
 
-/// The controller the default factory builds at `mtu`. It is built a minute before now, so that
-/// every time a test hands it, which starts from `Instant::now()`, is after its build, as in quinn.
+/// The controller the default factory builds at `mtu`, without the boundary of `guard.rs`. It is
+/// built a minute before now, so that every time a test hands it, which starts from
+/// `Instant::now()`, is after its build, as in quinn.
 pub(super) fn build(mtu: u16) -> Bbr {
     let now = Instant::now();
-    *Arc::new(BbrConfig)
-        .build(now.checked_sub(Duration::from_secs(60)).unwrap_or(now), mtu)
-        .into_any()
-        .downcast::<Bbr>()
-        .expect("the factory builds a Bbr")
+    Bbr::built(now.checked_sub(Duration::from_secs(60)).unwrap_or(now), mtu)
 }
 
 pub(super) fn ms(n: u64) -> Duration {

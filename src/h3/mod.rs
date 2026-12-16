@@ -71,6 +71,11 @@ mod router;
 pub mod settings;
 pub(crate) mod stream;
 
+/// The control stream's and the QPACK streams' rules without a connection, for the fuzz target
+/// `control`.
+#[doc(hidden)]
+pub use control::Rules as ControlRules;
+
 use error::Code;
 
 use crate::quicapi;

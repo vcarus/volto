@@ -107,16 +107,17 @@ pub fn run(data: &[u8]) -> Outcomes {
             RAW => {
                 let length = input.u16();
                 let datagram = input.bytes(usize::from(length)).to_vec();
-                run.deliver(&datagram, datagram.len());
+                run.deliver(&datagram);
             }
             BUILT => run.built(&mut input),
             BURST => run.burst(&mut input),
-            // BATCH.
+            // CALL.
             _ => {
-                let stride = usize::from(input.u16());
-                let length = input.u16();
-                let buffer = input.bytes(usize::from(length)).to_vec();
-                run.deliver(&buffer, stride);
+                for _ in 0..input.byte() {
+                    let length = input.u16();
+                    let datagram = input.bytes(usize::from(length)).to_vec();
+                    run.deliver(&datagram);
+                }
             }
         }
     }
@@ -323,7 +324,7 @@ impl Run {
             REPLAY => masked = self.last.clone(),
             _ => {}
         }
-        self.deliver(&masked, masked.len());
+        self.deliver(&masked);
     }
 
     /// A burst record: first Initials under one first connection ID, all at one clock reading,
@@ -352,7 +353,7 @@ impl Run {
                     self.layers.mask(&mut masked);
                     masked
                 };
-                self.deliver(&masked, masked.len());
+                self.deliver(&masked);
             }
         }
     }
@@ -391,11 +392,12 @@ impl Run {
         masked
     }
 
-    /// The datagrams of `buffer`, `stride` bytes apart, received by the server's layer and by
-    /// `bauta`'s, each checked against what the module documentation says.
-    fn deliver(&mut self, buffer: &[u8], stride: usize) {
-        self.last = buffer.to_vec();
-        let arrived: Vec<&[u8]> = buffer.chunks(stride.max(1)).collect();
+    /// `datagram`, in a buffer of its own as the layer under the mask hands it up, received by the
+    /// server's layer and checked against what the module documentation says. An empty buffer
+    /// holds no datagram.
+    fn deliver(&mut self, datagram: &[u8]) {
+        self.last = datagram.to_vec();
+        let arrived: Vec<&[u8]> = datagram.chunks(datagram.len().max(1)).collect();
         let unmasked: Vec<Vec<u8>> = arrived
             .iter()
             .map(|datagram| self.unmasked(datagram))
@@ -406,22 +408,13 @@ impl Run {
             .map(|(arrived, unmasked)| self.expect(arrived, unmasked))
             .collect();
 
-        // A buffer of one datagram was unmasked whole above already.
-        if arrived.len() > 1 {
-            let mut client = buffer.to_vec();
-            self.layers.client_receives(&mut client, stride);
-            assert_eq!(
-                client,
-                unmasked.concat(),
-                "bauta unmasked a datagram of a batch otherwise than alone"
-            );
-        }
-        let mut server = buffer.to_vec();
-        self.layers.server_receives(&mut server, stride, self.now);
-        assert_eq!(server.len(), buffer.len(), "the server changed a length");
+        let mut server = datagram.to_vec();
+        self.layers
+            .server_receives(&mut server, datagram.len(), self.now);
+        assert_eq!(server.len(), datagram.len(), "the server changed a length");
 
         for (((after, arrived), unmasked), (expected, time)) in server
-            .chunks(stride.max(1))
+            .chunks(datagram.len().max(1))
             .zip(arrived)
             .zip(&unmasked)
             .zip(expected)

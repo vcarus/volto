@@ -826,6 +826,102 @@ async fn with_no_request_a_wake_closes_the_connection_and_opens_none() {
     opening.abort();
 }
 
+/// The child's half of [`a_panic_in_the_controller_ends_the_connection_and_the_next_opens_one`].
+///
+/// The link's connection is answered once. Then the next reading of a controller's window is armed
+/// to panic, and the client sends a datagram, which quinn reads the window for. The server here
+/// runs quinn's own controller, so the client's is the one that panics. The child writes on stdout
+/// how the first connection ended at each end, and whether a new connection serves the next
+/// request, each on a line of its own, and the client's log lines at `volto=info`.
+async fn controller_panic_child() {
+    tracing_subscriber::fmt()
+        .with_env_filter("volto=info")
+        .with_ansi(false)
+        .with_writer(std::io::stdout)
+        .init();
+    let (link, mut served) = served_link(TestClocks::new(), false);
+    let first = link.connection().await.expect("a connection");
+    served.half().await;
+    answered(&first).await;
+
+    crate::congestion::fault::arm_next(crate::congestion::fault::Fault::Window);
+    first
+        .quic()
+        .send_datagram(bytes::Bytes::from_static(&[0, 0]))
+        .expect("send a datagram");
+    let closed = tokio::time::timeout(TIMEOUT, first.quic().closed()).await;
+    println!("CLIENT-PANIC first connection: {closed:?}");
+    let at_server = tokio::time::timeout(TIMEOUT, served.kept[0].accept()).await;
+    match at_server {
+        Ok(Err(h3api::ConnectionError::ApplicationClose { code })) => {
+            println!("CLIENT-PANIC the server read {:#x}", code.value());
+        }
+        Ok(Err(other)) => println!("CLIENT-PANIC the server read {other:?}"),
+        Ok(Ok(_)) => println!("CLIENT-PANIC the server read a request"),
+        Err(elapsed) => println!("CLIENT-PANIC the server read nothing: {elapsed}"),
+    }
+
+    let second = link.connection().await.expect("a connection");
+    println!(
+        "CLIENT-PANIC the next request got a new connection: {}",
+        !Arc::ptr_eq(&first, &second)
+    );
+    served.half().await;
+    answered(&second).await;
+    println!("CLIENT-PANIC the new connection served it");
+}
+
+/// A panic in the client's congestion controller ends that connection with H3_INTERNAL_ERROR and
+/// one error line, and the next request opens a new connection, which serves it. Without the
+/// link's watch the connection would go on for good under the failed controller's window of two
+/// packets, and every request would get it.
+///
+/// In a child process, because it arms the switch of `congestion::fault` for the whole process.
+#[test]
+fn a_panic_in_the_controller_ends_the_connection_and_the_next_opens_one() {
+    if crate::congestion::fault::in_child() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("the child's runtime")
+            .block_on(controller_panic_child());
+        return;
+    }
+    let output = crate::congestion::fault::run_alone(
+        "client::link::tests::a_panic_in_the_controller_ends_the_connection_and_the_next_opens_one",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report = format!("--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+    assert!(output.status.success(), "{:?}\n{report}", output.status);
+    assert!(
+        stderr.contains("panicked at src/congestion/fault.rs"),
+        "the client's controller panicked: {report}"
+    );
+    assert!(
+        stdout.contains("CLIENT-PANIC first connection: Ok(LocallyClosed)"),
+        "the client closed the first connection: {report}"
+    );
+    assert!(
+        stdout.contains("CLIENT-PANIC the server read 0x102"),
+        "the server read H3_INTERNAL_ERROR: {report}"
+    );
+    assert_eq!(
+        stdout.matches("log_id=\"selaej2v\"").count(),
+        1,
+        "the link wrote its error line once: {report}"
+    );
+    assert!(
+        stdout.contains("CLIENT-PANIC the next request got a new connection: true"),
+        "{report}"
+    );
+    assert!(
+        stdout.contains("CLIENT-PANIC the new connection served it"),
+        "{report}"
+    );
+}
+
 /// A path event during an attempt sends one more first flight at once, and the first flight that
 /// completes is the connection.
 #[tokio::test]

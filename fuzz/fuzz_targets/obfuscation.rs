@@ -30,8 +30,10 @@
 //!   same datagrams again and 241 distinct bytes fill the set and go one past it. The work of a
 //!   burst grows with the bytes that ask for it: a datagram costs about 4 microseconds in a release
 //!   build, and an input of 8 bytes asks for at most 51.
-//! * Kind 3, the datagrams of one receive call `stride` bytes apart, as GRO delivers them: a `u16`
-//!   stride, a `u16` length and that many bytes.
+//! * Kind 3, the datagrams of one receive call, each in a buffer of its own at one clock reading,
+//!   as the layer under the mask hands them up (`quic::unbatch`): a count byte, then for each
+//!   datagram a `u16` length and that many bytes. The layer never sees datagrams joined in one
+//!   buffer, on a socket that joins them or not, so no record joins them.
 //!
 //! A random datagram fails the mask's own test at once, so kinds 1 and 2 are how a run reaches the
 //! paths behind it: an identified datagram unmasked, and a first Initial whose tag, time and tail
@@ -51,8 +53,7 @@
 //!   buffer; its two records agree, at the end of the run.
 //! * Neither the mask nor the unmask changes a length, the last 16 bytes, or a datagram of 16 bytes
 //!   or fewer, nor goes past the head of a short header. Each undoes the other for any bytes. A
-//!   sent body of 16 bytes or more changes. `bauta` unmasks the datagrams of a batch as it unmasks
-//!   each alone.
+//!   sent body of 16 bytes or more changes.
 //!
 //! The body is `obfuscation/body.rs`, which `tests/it_fuzz/obfuscation.rs` also runs, on the seeds
 //! it writes to `fuzz/corpus/obfuscation/` and on inputs drawn from a fixed seed.

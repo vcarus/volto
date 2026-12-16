@@ -245,6 +245,17 @@ const ACCOUNTED: &[Accounted] = &[
                  reports carry the running total.",
     },
     Accounted {
+        id: "pwvkbp0x",
+        file: "conn.rs",
+        level: Level::Error,
+        message: "the congestion controller stopped on a panic; closing the connection",
+        fields: &["log_id", "remote"],
+        bound: Bound::PerConnection,
+        reason: "The arm that writes it breaks the connection's loop, so once per \
+                 connection, and only after a panic in the controller or in its \
+                 task. No panic there is known to be reachable.",
+    },
+    Accounted {
         id: "f9be058r",
         file: "bin/volto/main.rs",
         level: Level::Warn,
@@ -985,6 +996,18 @@ const ACCOUNTED: &[Accounted] = &[
                  one per `rz70dow1` line.",
     },
     Accounted {
+        id: "selaej2v",
+        file: "client/link.rs",
+        level: Level::Error,
+        message: "the congestion controller stopped on a panic; closing the connection, and \
+                  the next request opens a new one",
+        fields: &["log_id", "server"],
+        bound: Bound::PerConnection,
+        reason: "Written when the watch of the connection's controller ends on a \
+                 failed controller, which happens at most once: the task stops \
+                 watching after it. So at most one per `rz70dow1` line.",
+    },
+    Accounted {
         id: "fq3c8x1e",
         file: "quic/fec/control.rs",
         level: Level::Info,
@@ -1104,6 +1127,43 @@ const ACCOUNTED: &[Accounted] = &[
         fields: &["log_id", "error"],
         bound: Bound::Lifecycle,
         reason: "Once per client endpoint, in place of the line above, when the plain socket cannot be bound or put under the endpoint. A later attempt that fails to open it reports through `sb751up7`, not here.",
+    },
+    Accounted {
+        id: "8vd0bqqa",
+        file: "gate.rs",
+        level: Level::Error,
+        message: "a socket layer stopped on a panic while sending; the datagram is dropped, \
+                  further ones are logged as the count doubles",
+        fields: &["log_id", "destination", "panics"],
+        bound: Bound::Sampled,
+        reason: "A send that panics drops its datagram and the endpoint goes on, up to \
+                 sixteen times, so a panic a peer could repeat would repeat the line; \
+                 `SEND_PANICS` samples it for the whole process and each report \
+                 carries the total. The seventeenth fails the endpoint (`5oyrlnag`).",
+    },
+    Accounted {
+        id: "5oyrlnag",
+        file: "gate.rs",
+        level: Level::Error,
+        message: "a socket layer stopped on a panic; the endpoint stops",
+        fields: &["log_id", "side"],
+        bound: Bound::UnsampledOnPurpose,
+        reason: "Once per process: written only by the call that sets the gate's \
+                 flag, after a panic while receiving or the seventeenth while \
+                 sending. The flag fails every later receive without running the \
+                 layers, quinn's endpoint driver ends, and the process exits through \
+                 `Stopped::EndpointLost`. A peer pays a restart per line.",
+    },
+    Accounted {
+        id: "7dbwuq34",
+        file: "h3/handle.rs",
+        level: Level::Error,
+        message: "a task serving the HTTP/3 connection stopped on a panic; closing the connection",
+        fields: &["log_id", "remote", "task"],
+        bound: Bound::PerConnection,
+        reason: "Written only by the call that stored the connection's record of why \
+                 it closed, so at most once per connection however many of its tasks \
+                 panic.",
     },
 ];
 

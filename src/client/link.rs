@@ -475,20 +475,46 @@ impl Link {
     /// add or send of their own: the trailers and the repairs of forward error correction are not
     /// in them.
     ///
+    /// The task also watches the connection's congestion controller, as the server's connection
+    /// task does (`congestion::watch_controller`, without the silence rule's tickets). When a panic
+    /// has failed the controller it writes one error line and closes the connection with
+    /// H3_INTERNAL_ERROR, so that the connection does not go on under the failed controller's
+    /// window of two packets. The tunnels on it end as on any close by this client, it takes no
+    /// more requests ([`ClientConnection::takes_requests`]), and the next request opens a new
+    /// connection.
+    ///
     /// The task holds a handle of the QUIC connection and not `connection`, so it keeps nothing
     /// open: the drop of `connection` closes the QUIC connection whatever handles remain.
     fn log_end(&self, connection: &ClientConnection, rule: Arc<SleepRule>) {
         let quic = connection.quic().clone();
+        let closer = connection.closer();
         let goaway = connection.goaway();
         let server = self.server.to_string();
         let opened = Instant::now();
         tokio::spawn(async move {
             let closed = quic.closed();
             tokio::pin!(closed);
+            let controller = crate::congestion::watch_controller(quic.clone(), false, || {});
+            tokio::pin!(controller);
+            let mut watching = true;
             let error = loop {
                 tokio::select! {
                     biased;
                     error = &mut closed => break error,
+                    ended = &mut controller, if watching => {
+                        watching = false;
+                        if let crate::congestion::Ended::Failed(failure) = ended {
+                            error!(
+                                log_id = "selaej2v",
+                                %server,
+                                "the congestion controller stopped on a panic; closing the \
+                                 connection, and the next request opens a new one"
+                            );
+                            closer.close_internal("an internal error");
+                            failure.release_window();
+                            closer.wake_driver();
+                        }
+                    }
                     () = tokio::time::sleep(SLEEP_CHECK_INTERVAL) => {
                         rule.check();
                     }

@@ -5,6 +5,10 @@
 //! too high for its window to limit in-flight data. It measures its own delivery rate and minimum
 //! RTT, and computes its window from them alone (D108).
 //!
+//! quinn holds it behind [`Guarded`] (`guard.rs`), which turns a panic in it into the end of its
+//! connection rather than of the process: the server's connection task and `bauta`'s link close
+//! the connection.
+//!
 //! The window is a gain times the delivery rate measured once per round trip (see `rate.rs`) times
 //! the minimum RTT (see `min_rtt.rs`). The gain is 1.25 unless the path's loss has lowered it.
 //!
@@ -60,7 +64,11 @@ use std::time::{Duration, Instant};
 use crate::quicapi::congestion::{Controller, ControllerFactory, RttEstimator};
 
 mod base_loss;
+#[cfg(test)]
+pub(crate) mod fault;
+mod fuzzing;
 mod gain;
+mod guard;
 #[cfg(test)]
 mod line_sim;
 mod min_rtt;
@@ -76,14 +84,16 @@ mod test_support;
 #[cfg(test)]
 use base_loss::Closed;
 use base_loss::{BaseLoss, READING_PACKETS};
+pub use fuzzing::Driven;
 use gain::{Gain, WINDOW_PACKETS};
+pub(crate) use guard::Guarded;
 use min_rtt::{Arrivals, LowSamples, Probe};
 use rate::{DeliveryRate, Sample};
 use record::Counted;
 pub(crate) use record::Record;
 use recovery::Recovery;
-use silence::Silence;
-use silence::Watch;
+pub(crate) use silence::Ended;
+use silence::{Silence, Watch};
 use startup::Startup;
 
 /// The window a connection starts with, and the floor of the window outside a probe and a recovery:
@@ -144,20 +154,31 @@ const _: () = assert!(
     "a threshold over two round trips is not what the window covers"
 );
 
-/// What the `bbr` controller of `quic`'s current path shares with the task of [`watch_silence`];
+/// What the `bbr` controller of `quic`'s current path shares with the task of [`watch_controller`];
 /// `None` under another controller. quinn hands out a copy of the controller, and the copy holds the
 /// same [`Watch`].
 fn watch_of(quic: &crate::quicapi::Connection) -> Option<Arc<Watch>> {
-    let controller = quic.congestion_state().into_any().downcast::<Bbr>().ok()?;
+    let controller = quic
+        .congestion_state()
+        .into_any()
+        .downcast::<Guarded>()
+        .ok()?;
     Some(controller.watch())
 }
 
 /// The task of `silence.rs` for `quic`, which looks at the controller of the connection's current
-/// path each time; `wake` wakes quinn's driver. Runs until it is dropped; under a controller other
-/// than `bbr`, which `src/conn.rs` does not spawn it for, it would end at its first look, 1.0 to
-/// 1.5 s after it starts.
-pub(crate) async fn watch_silence(quic: crate::quicapi::Connection, wake: impl Fn()) {
-    silence::run(|| watch_of(&quic), wake).await;
+/// path each time. With `tickets` it runs the silence rule, and `wake` wakes quinn's driver. It
+/// returns [`Ended::Failed`] once a panic has failed the controller (`guard.rs`), at once when the
+/// controller it watches fails, and otherwise runs until it is dropped. Under a controller other
+/// than `bbr` it returns [`Ended::Other`] at its first look. `src/conn.rs` runs it for each
+/// connection of the server under `bbr`, and `src/client/link.rs` for each of `bauta`'s, without
+/// tickets.
+pub(crate) async fn watch_controller(
+    quic: crate::quicapi::Connection,
+    tickets: bool,
+    wake: impl Fn(),
+) -> Ended {
+    silence::run(|| watch_of(&quic), tickets, wake).await
 }
 
 /// Builds [`Bbr`] controllers.
@@ -166,36 +187,7 @@ pub(crate) struct BbrConfig;
 
 impl ControllerFactory for BbrConfig {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        Box::new(Bbr {
-            rate: DeliveryRate::default(),
-            startup: Startup::default(),
-            min_rtt: None,
-            low: LowSamples::default(),
-            probe: None,
-            srtt: Duration::ZERO,
-            mtu: current_mtu.into(),
-            acked: 0,
-            lost: 0,
-            recovery: None,
-            slow_start: Some(INITIAL_WINDOW),
-            gain: Gain::default(),
-            base: BaseLoss::default(),
-            probe_due: false,
-            acks: Arrivals::default(),
-            repeat: false,
-            confirm: None,
-            #[cfg(test)]
-            last_closed: None,
-            #[cfg(test)]
-            exit_packets: READING_PACKETS,
-            cap: None,
-            window: INITIAL_WINDOW,
-            before_probe: None,
-            record: Record::default(),
-            flight: 0,
-            unsent: None,
-            silence: Silence::new(now),
-        })
+        Box::new(Guarded::new(Bbr::built(now, current_mtu)))
     }
 }
 
@@ -253,6 +245,9 @@ pub(crate) struct Bbr {
     /// What [`Bbr::exit_packets`] returns; zero runs the startup's exit as it was before.
     #[cfg(test)]
     exit_packets: u64,
+    /// Where this controller panics, for the tests of the boundary in `guard.rs`.
+    #[cfg(test)]
+    fault: fault::Fault,
     /// What [`Bbr::compute_cap`] returned when an input last changed.
     cap: Option<u64>,
     /// What [`Controller::window`] returns: the cap, or the initial window while there is none,
@@ -277,12 +272,48 @@ pub(crate) struct Bbr {
 }
 
 impl Bbr {
+    /// A controller built at `now` for a path of `current_mtu`, as a new connection starts.
+    fn built(now: Instant, current_mtu: u16) -> Self {
+        Self {
+            rate: DeliveryRate::default(),
+            startup: Startup::default(),
+            min_rtt: None,
+            low: LowSamples::default(),
+            probe: None,
+            srtt: Duration::ZERO,
+            mtu: current_mtu.into(),
+            acked: 0,
+            lost: 0,
+            recovery: None,
+            slow_start: Some(INITIAL_WINDOW),
+            gain: Gain::default(),
+            base: BaseLoss::default(),
+            probe_due: false,
+            acks: Arrivals::default(),
+            repeat: false,
+            confirm: None,
+            #[cfg(test)]
+            last_closed: None,
+            #[cfg(test)]
+            exit_packets: READING_PACKETS,
+            #[cfg(test)]
+            fault: fault::Fault::None,
+            cap: None,
+            window: INITIAL_WINDOW,
+            before_probe: None,
+            record: Record::default(),
+            flight: 0,
+            unsent: None,
+            silence: Silence::new(now),
+        }
+    }
+
     /// What the controller has counted for the record line its connection ends with.
     pub(crate) fn record(&self) -> Record {
         self.record
     }
 
-    /// The state the connection's task shares with this controller, for [`watch_silence`].
+    /// The state the connection's task shares with this controller, for [`watch_controller`].
     pub(crate) fn watch(&self) -> Arc<Watch> {
         self.silence.watch()
     }
@@ -491,6 +522,8 @@ impl Controller for Bbr {
         app_limited: bool,
         _largest_packet_num_acked: Option<u64>,
     ) {
+        #[cfg(test)]
+        fault::strike(self.fault, fault::Fault::OnEndAcks);
         // After the acknowledged packets and before the lost ones, which `on_congestion_event`
         // takes off.
         self.unsent = Some(in_flight);
@@ -540,6 +573,8 @@ impl Controller for Bbr {
     }
 
     fn window(&self) -> u64 {
+        #[cfg(test)]
+        fault::strike(self.fault, fault::Fault::Window);
         self.silence.window(self.window)
     }
 

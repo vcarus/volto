@@ -47,7 +47,7 @@ pub use crate::h3::client::{
     ClientConnection, ConnectResponse, PendingResponse, refused_after_goaway,
 };
 pub use crate::h3::connection::{
-    Connection, DatagramDrops, DatagramReceiver, DriverWaker, DropCounts, PeerSettings,
+    Closer, Connection, DatagramDrops, DatagramReceiver, DriverWaker, DropCounts, PeerSettings,
 };
 pub use crate::h3::error::{Code, ConnectionError, StreamError, Violation};
 pub use crate::h3::frame::{DATA_HEADER_ROOM, READ_AHEAD_CHUNKS};

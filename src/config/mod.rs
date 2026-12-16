@@ -476,7 +476,7 @@ pub struct Limits {
     pub(crate) congestion_control: CongestionControl,
     /// Whether the `bbr` controller lets a packet past its full window now and then while no ACK
     /// arrives, so that the client hears from the server soon after an outage ends. `true` by
-    /// default. `false` spawns no task for it, and the server keeps to RFC 9002's rule on the
+    /// default. `false` issues no ticket for it, and the server keeps to RFC 9002's rule on the
     /// congestion window, under which only quinn's probes go past it. See `congestion::silence`.
     /// No effect under another controller.
     pub(crate) silence_sends: bool,

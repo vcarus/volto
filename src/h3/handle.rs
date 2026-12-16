@@ -2,14 +2,16 @@
 //! handle every stream and task holds ([`Handle`]), the view of the peer's SETTINGS
 //! ([`PeerSettings`]), and the handshake both halves run ([`Handle::start`]).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, error};
 
 use crate::quicapi;
 use crate::varint::{VARINT_MAX_LEN, len_u64, put_varint, varint_len};
@@ -219,8 +221,16 @@ impl Shared {
     /// the same moment, for example the control stream reader and a request stream, and only one of
     /// them sets the `OnceLock`. Closing with the other one's code would contradict the reason
     /// [`Connection::accept`] reports.
-    fn record(&self, violation: Violation) -> Violation {
-        self.local_error.get_or_init(|| violation).clone()
+    ///
+    /// The flag says whether this call stored it. Two calls with equal violations are still two
+    /// calls, and only the one that stored it is told so.
+    fn record(&self, violation: Violation) -> (Violation, bool) {
+        let mut stored_here = false;
+        let kept = self.local_error.get_or_init(|| {
+            stored_here = true;
+            violation
+        });
+        (kept.clone(), stored_here)
     }
 
     /// A view of the peer's SETTINGS whose [`PeerSettings::read`] waits until `wait_until` at the
@@ -383,7 +393,7 @@ impl Handle {
 
         // The *stored* violation, not the one passed in ([`Shared::record`]), is what goes on the
         // wire and what this returns.
-        let stored = self.shared.record(violation);
+        let (stored, _) = self.shared.record(violation);
         self.quic
             .close(varint(stored.code()), stored.to_string().as_bytes());
 
@@ -399,8 +409,13 @@ impl Handle {
     /// keep. If a violation was recorded first, that one closed the connection, and its code and
     /// text are used here too, as [`Self::fail`] would use them.
     pub(crate) fn close_for(&self, code: Code, reason: &'static str) -> ConnectionError {
+        self.close_recording(code, reason).0
+    }
+
+    /// [`Self::close_for`], and whether this call's record was the one kept.
+    fn close_recording(&self, code: Code, reason: &'static str) -> (ConnectionError, bool) {
         let ours = Violation::connection(code, reason);
-        let stored = self.shared.record(ours.clone());
+        let (stored, first) = self.shared.record(ours.clone());
         let text = if stored == ours {
             reason.to_owned()
         } else {
@@ -408,7 +423,7 @@ impl Handle {
         };
         self.quic.close(varint(stored.code()), text.as_bytes());
 
-        ConnectionError::Local(stored)
+        (ConnectionError::Local(stored), first)
     }
 
     /// Interprets a QUIC connection failure, restoring our own reason if the connection ended
@@ -591,8 +606,12 @@ impl Established {
 
         let stopped = stop_requested(control.stopped(), encoder.stopped(), decoder.stopped());
         let peer = match role {
-            Role::Server => tokio::spawn(serve_peer(handle.clone(), stopped)),
-            Role::Client => tokio::spawn({
+            Role::Server => tokio::spawn(guarded(
+                handle.clone(),
+                "serve_peer",
+                serve_peer(handle.clone(), stopped),
+            )),
+            Role::Client => tokio::spawn(guarded(handle.clone(), "serve_peer", {
                 let handle = handle.clone();
                 async move {
                     // Both end only with the connection, so whichever ends first ends the task.
@@ -601,10 +620,14 @@ impl Established {
                         () = refuse_server_streams(handle) => {}
                     }
                 }
-            }),
+            })),
         };
 
-        let datagrams = tokio::spawn(route_datagrams(handle.clone()));
+        let datagrams = tokio::spawn(guarded(
+            handle.clone(),
+            "route_datagrams",
+            route_datagrams(handle.clone()),
+        ));
 
         Ok(Self {
             handle,
@@ -620,6 +643,47 @@ impl Established {
     /// `settings_wait_until` at the latest.
     pub(super) fn peer_settings(&self) -> PeerSettings {
         self.handle.shared.peer_settings(self.settings_wait_until)
+    }
+}
+
+/// What the CONNECTION_CLOSE of a connection a panic ended says to the peer: no detail of the
+/// fault.
+const PANIC_REASON: &str = "an internal error";
+
+/// Runs `task`, one of the tasks that serve the connection of `handle` for its life, and closes the
+/// connection with H3_INTERNAL_ERROR if it panics.
+///
+/// Without this a panic would end the task alone, and nothing joins these tasks: `Established`
+/// only aborts them. The connection would stay open without the reader of the peer's control and
+/// QPACK streams, or of its HTTP Datagrams. So the panic ends the connection, with one error line
+/// that names `task`. The panic hook has already printed the panic's message and place. The line
+/// is written only when this call stored the connection's record of why it closed
+/// (`Shared::record`), so a connection gets at most one, however many of its tasks panic, and none
+/// when it had already been closed for another reason, an equal one among them.
+///
+/// `AssertUnwindSafe`: after a panic `task` is dropped and never polled again. No allocation: the
+/// future is pinned in this one.
+pub(super) async fn guarded(handle: Handle, task: &'static str, future: impl Future<Output = ()>) {
+    let mut future = std::pin::pin!(future);
+    let finished = std::future::poll_fn(|cx| {
+        match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(())) => Poll::Ready(true),
+            Err(_) => Poll::Ready(false),
+        }
+    })
+    .await;
+    if finished {
+        return;
+    }
+    let (_, first) = handle.close_recording(Code::H3_INTERNAL_ERROR, PANIC_REASON);
+    if first {
+        error!(
+            log_id = "7dbwuq34",
+            remote = %handle.quic.remote_address(),
+            task,
+            "a task serving the HTTP/3 connection stopped on a panic; closing the connection"
+        );
     }
 }
 
@@ -677,11 +741,80 @@ mod tests {
         let first = Violation::connection(Code::H3_FRAME_UNEXPECTED, "the first one");
         let second = Violation::connection(Code::H3_ID_ERROR, "the second one");
 
-        assert_eq!(shared.record(first.clone()), first);
-        // The second caller is told what will actually be on the wire, not what it asked for.
-        let reported = shared.record(second);
+        assert_eq!(shared.record(first.clone()), (first.clone(), true));
+        // The second caller is told what will actually be on the wire, not what it asked for, and
+        // that it did not store it.
+        let (reported, stored_here) = shared.record(second);
+        assert!(!stored_here);
         assert_eq!(reported, first);
         assert_eq!(reported.code(), Code::H3_FRAME_UNEXPECTED);
+    }
+
+    /// A panic in a task that serves the connection closes the connection with H3_INTERNAL_ERROR,
+    /// which the peer reads and the connection's own error reports; a task that ends without a
+    /// panic closes nothing.
+    #[tokio::test]
+    async fn a_panic_in_a_task_serving_the_connection_closes_it() {
+        let (client, server) = crate::quic::tests::default_loopback_pair().await;
+        let handle = Handle::for_tests(server);
+
+        tokio::spawn(guarded(handle.clone(), "a task that ends", async {}))
+            .await
+            .expect("the task ends");
+        assert!(handle.quic.close_reason().is_none());
+
+        let task = tokio::spawn(guarded(handle.clone(), "a task that panics", async {
+            panic!("the test's panic in a connection task");
+        }));
+        assert!(task.await.is_ok(), "the panic is caught inside the task");
+
+        let ConnectionError::Local(reported) =
+            handle.interpret(quicapi::ConnectionError::LocallyClosed)
+        else {
+            panic!("the connection was closed by this endpoint");
+        };
+        assert_eq!(reported.code(), Code::H3_INTERNAL_ERROR, "{reported}");
+
+        let closed = tokio::time::timeout(Duration::from_secs(5), client.closed())
+            .await
+            .expect("the client must see the close");
+        let quicapi::ConnectionError::ApplicationClosed(close) = closed else {
+            panic!("expected an application close, got {closed}");
+        };
+        assert_eq!(close.error_code.into_inner(), 0x102);
+        assert_eq!(&close.reason[..], PANIC_REASON.as_bytes());
+    }
+
+    /// The panic line is written once a connection: by the first of two panicking tasks, and by
+    /// neither task when the connection was already closed with the same code and text, as the
+    /// server's close after a controller panic closes it. Equal records are told apart by which
+    /// call stored one, not by their value.
+    #[tokio::test]
+    async fn a_connection_gets_one_panic_line_however_many_of_its_tasks_panic() {
+        fn panics_once(handle: &Handle) {
+            let mut task = std::pin::pin!(guarded(handle.clone(), "a task that panics", async {
+                panic!("the test's panic in a connection task");
+            }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                task.as_mut().poll(&mut cx).is_ready(),
+                "the panic is caught"
+            );
+        }
+
+        let (_client, server) = crate::quic::tests::default_loopback_pair().await;
+        let handle = Handle::for_tests(server);
+        let logged = crate::logfmt::captured("volto=error", || {
+            panics_once(&handle);
+            panics_once(&handle);
+        });
+        assert_eq!(logged.matches("7dbwuq34").count(), 1, "{logged}");
+
+        let (_client, server) = crate::quic::tests::default_loopback_pair().await;
+        let handle = Handle::for_tests(server);
+        handle.close_for(Code::H3_INTERNAL_ERROR, PANIC_REASON);
+        let logged = crate::logfmt::captured("volto=error", || panics_once(&handle));
+        assert!(!logged.contains("7dbwuq34"), "{logged}");
     }
 
     /// A close for a reason of this endpoint's own is the reason reported, even when a task finds a

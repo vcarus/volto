@@ -153,3 +153,17 @@ path = "fuzz_targets/fec.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "controller"
+path = "fuzz_targets/controller.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control"
+path = "fuzz_targets/control.rs"
+test = false
+doc = false
+bench = false

@@ -226,13 +226,14 @@ pub(super) fn log_connection_closed(
 
     // The controller's record, read once as the connection ends, and written before the close line
     // at DEBUG under its own target. Only `bbr` keeps one, so under `cubic` or `newreno` there is
-    // no line.
+    // no line, and neither is there after a panic failed the controller (`congestion::guard`).
     if let Ok(controller) = quic
         .congestion_state()
         .into_any()
-        .downcast::<crate::congestion::Bbr>()
+        .downcast::<crate::congestion::Guarded>()
+        && let Some(record) = controller.record()
     {
-        controller.record().log_at_close(remote);
+        record.log_at_close(remote);
     }
 
     match closed {

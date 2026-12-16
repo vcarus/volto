@@ -436,7 +436,7 @@ async fn controller_type_of(limits: &crate::config::Limits) -> &'static str {
     let (_client, server) = loopback_pair(transport).await;
     let any = server.congestion_state().into_any();
 
-    if any.is::<crate::congestion::Bbr>() {
+    if any.is::<crate::congestion::Guarded>() {
         "bbr"
     } else if any.is::<quicapi::congestion::Cubic>() {
         "cubic"

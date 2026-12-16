@@ -71,6 +71,12 @@ impl ClientConnection {
         &self.core.handle.quic
     }
 
+    /// What closes this connection from a task that must not keep it: the task holds a handle of
+    /// the QUIC connection and not this, so the drop of this connection still closes it.
+    pub(crate) fn closer(&self) -> super::connection::Closer {
+        super::connection::Closer(self.core.handle.clone())
+    }
+
     /// Whether a new request may be sent: the connection is open, and the server has sent no
     /// GOAWAY.
     pub(crate) fn takes_requests(&self) -> bool {

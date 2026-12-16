@@ -19,7 +19,7 @@ use super::error::{Code, StreamError, Violation};
 use super::frame::{self, BufferBudget, Frame, FrameReader, Item};
 use super::handle::{
     Handle, OnceStream, Role, STREAM_CONTROL, STREAM_PUSH, STREAM_QPACK_DECODER,
-    STREAM_QPACK_ENCODER, Shared,
+    STREAM_QPACK_ENCODER, Shared, guarded,
 };
 use super::router::route_datagram;
 use super::varint;
@@ -598,6 +598,55 @@ fn qpack_instruction(kind: QpackStream, first: u8) -> Result<bool, Violation> {
     }
 }
 
+/// The rules of the peer's control stream and of its two QPACK streams without a connection, for
+/// the fuzz target `control`: `Control::accept` for the items a `FrameDecoder` of the control
+/// stream hands out, and `QpackProgress::take` for each byte of a QPACK stream, the same calls
+/// `serve_control` and `serve_qpack` make.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Rules {
+    control: Control,
+    shared: Shared,
+    encoder: QpackProgress,
+    decoder: QpackProgress,
+}
+
+impl Rules {
+    /// The rules as the client half applies them to a server's streams, or with `client` false as
+    /// the server applies them to a client's.
+    pub fn new(client: bool) -> Self {
+        let mut rules = Self::default();
+        rules.shared.role = if client { Role::Client } else { Role::Server };
+        rules
+    }
+
+    /// `Control::accept` for one item of the control stream; `seen` is whether a SETTINGS frame
+    /// came before it.
+    pub fn control(&mut self, item: Item, seen: bool) -> Result<(), Violation> {
+        self.control.accept(item, seen, &self.shared)
+    }
+
+    /// The identifier of the last GOAWAY accepted, if any.
+    pub fn goaway(&self) -> Option<u64> {
+        self.shared.goaway_received()
+    }
+
+    /// The largest push ID accepted, if any.
+    pub fn max_push_id(&self) -> Option<u64> {
+        self.control.max_push_id
+    }
+
+    /// `QpackProgress::take` for one byte of the encoder stream, or with `encoder` false of the
+    /// decoder stream.
+    pub fn qpack(&mut self, encoder: bool, byte: u8) -> Result<(), Violation> {
+        if encoder {
+            self.encoder.take(QpackStream::Encoder, byte)
+        } else {
+            self.decoder.take(QpackStream::Decoder, byte)
+        }
+    }
+}
+
 /// Reads a unidirectional stream's type, the varint it opens with.
 ///
 /// `Ok(None)` means the stream ended before the type was complete, which RFC 9114 §6.2 requires a
@@ -688,7 +737,13 @@ pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = Str
                 // make this set grow without bound.
                 while streams.try_join_next().is_some() {}
 
-                streams.spawn(serve_stream(handle.clone(), recv));
+                // Guarded as this task is, so that a panic on one stream ends the connection
+                // rather than leave the peer's control or QPACK stream unread.
+                streams.spawn(guarded(
+                    handle.clone(),
+                    "serve_stream",
+                    serve_stream(handle.clone(), recv),
+                ));
             }
         }
     }

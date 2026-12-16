@@ -188,15 +188,16 @@
 
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use tracing::debug;
+use tracing::{debug, error};
 
-use crate::logfmt::escaped_bytes;
+use crate::logfmt::{Sampler, escaped_bytes};
 pub use crate::names::Names;
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{AsyncUdpSocket, UdpPoller};
@@ -276,16 +277,67 @@ const IMPOSSIBLE_CID_LENGTH: u8 = 0xff;
 /// between when there is one, which passes the answer through. A socket that joins datagrams with
 /// no layer between would have them cut short by a smaller answer. `may_fragment` controls whether
 /// MTU discovery runs. So a wrapper that answered them itself would quietly change the transport.
+///
+/// It is the top of the server's stack of socket layers, so it is also where a panic in any of them
+/// is caught: see [`Gate::try_send`] and [`Gate::poll_recv`].
 #[derive(Debug)]
 pub(crate) struct Gate {
     inner: Arc<dyn AsyncUdpSocket>,
     expected: Expected,
+    /// Set by a panic in the receive path, or by the send panic past [`SEND_PANIC_LIMIT`], after
+    /// which every receive fails.
+    failed: AtomicBool,
+    /// The panics [`Gate::try_send`] has caught. The server builds one gate, over its one socket
+    /// (`quic::server`), so this is the count for the process.
+    send_panics: AtomicU64,
+}
+
+/// What the doubling schedule of the send path's panic line counts (D97).
+static SEND_PANICS: Sampler = Sampler::new();
+
+/// How many panics in the send path the endpoint survives. A send that panics on every datagram
+/// is a broken process: each panic drops a datagram, writes the panic hook's message and gives
+/// quinn a send that seemed to succeed, and a peer that keeps sending keeps that going. Past this
+/// count the endpoint fails as it does on a panic while receiving, which ends the process in order
+/// for the service manager to restart.
+const SEND_PANIC_LIMIT: u64 = 16;
+
+/// Which path of the gate a panic stopped the endpoint in, for its line.
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    Send,
+    Receive,
+}
+
+impl Side {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Receive => "receive",
+        }
+    }
 }
 
 impl Gate {
     /// Wraps `inner`, judging against `expected`.
     pub(crate) fn new(inner: Arc<dyn AsyncUdpSocket>, expected: Expected) -> Self {
-        Self { inner, expected }
+        Self {
+            inner,
+            expected,
+            failed: AtomicBool::new(false),
+            send_panics: AtomicU64::new(0),
+        }
+    }
+
+    /// Fails every receive from now on, and writes the one line that says so, naming `side`.
+    fn fail_endpoint(&self, side: Side) {
+        if !self.failed.swap(true, Ordering::Relaxed) {
+            error!(
+                log_id = "5oyrlnag",
+                side = side.name(),
+                "a socket layer stopped on a panic; the endpoint stops"
+            );
+        }
     }
 
     /// Judges one datagram under the policy in force, with the hold when the policy has an ECH key,
@@ -486,11 +538,107 @@ impl AsyncUdpSocket for Gate {
         self.inner.clone().create_io_poller()
     }
 
+    /// Sends through the layers under the gate, and drops the datagram on a panic in them.
+    ///
+    /// quinn calls this inside the lock of a connection's driver, or of the endpoint's driver for a
+    /// stateless answer, and a panic that left this function would end the process; the module
+    /// documentation of `congestion::guard` gives that chain. What a send of the layers under the
+    /// gate changes, layer by layer: the gate and `quic::unbatch` pass the transmit on and change
+    /// nothing; the mask takes its spare buffer out of its lock and puts it back, so a panic loses
+    /// that buffer and the next send grows a new one; forward error correction changes the sender
+    /// state of the one flow the destination names, under that flow's lock, which every later call
+    /// takes over from a panicked holder. No state of the endpoint is left half changed, so the
+    /// datagram is dropped, as if lost on the path, and the endpoint goes on.
+    ///
+    /// An error is not returned instead. quinn's connection driver ends on a send error without
+    /// closing the connection (quinn 0.11.12 `ConnectionDriver::poll`), which then has no driver
+    /// and no idle timer, and a connection that has authenticated would keep its slot for good.
+    ///
+    /// Each caught panic also writes the panic hook's message, and quinn takes the dropped datagram
+    /// as sent, so a send that panics every time is not ended by the connection's idle timeout
+    /// while its peer keeps sending. So the seventeenth caught panic ([`SEND_PANIC_LIMIT`]) fails
+    /// the endpoint as a panic while receiving does: [`Gate::poll_recv`] returns an error from its
+    /// next call, which the next datagram to the port brings, and the process exits in order.
+    ///
+    /// The cost on the path without a panic is the `catch_unwind`, a call with an unwind landing
+    /// pad. `AssertUnwindSafe`: the state a panic leaves is the one described above, which each
+    /// later call reads as it reads any state.
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        self.inner.try_send(transmit)
+        catch_unwind(AssertUnwindSafe(|| self.inner.try_send(transmit))).unwrap_or_else(|_| {
+            let caught = self.send_panics.fetch_add(1, Ordering::Relaxed) + 1;
+            if caught > SEND_PANIC_LIMIT {
+                self.fail_endpoint(Side::Send);
+            }
+            if let Some(panics) = SEND_PANICS.record() {
+                error!(
+                    log_id = "8vd0bqqa",
+                    destination = %transmit.destination,
+                    panics,
+                    "a socket layer stopped on a panic while sending; the datagram is dropped, \
+                     further ones are logged as the count doubles"
+                );
+            }
+            Ok(())
+        })
     }
 
+    /// Receives through the layers under the gate, then judges what was received; a panic in any of
+    /// it fails the endpoint, as does the send panic past [`SEND_PANIC_LIMIT`].
+    ///
+    /// quinn calls this inside the endpoint driver's lock, and `Expected::memory` gives the chain
+    /// by which a panic that left this function would end the process. The state a receive changes
+    /// belongs to the endpoint, in every layer: the gate's hold and replay record, the mask's set
+    /// of admitted tails, the queue and receive buffers of forward error correction and the
+    /// decoders of its flows, and the buffers `quic::unbatch` hands up from. A panic can leave any
+    /// of them half changed for every connection, so the endpoint does not go on: this returns an
+    /// error, now and on every later call. quinn's endpoint driver ends on it without a panic, its
+    /// `Drop` takes the lock that is not poisoned, and every connection ends. The accept loop then
+    /// ends with `Stopped::EndpointLost`, and the process exits through its shutdown path with an
+    /// error line and a failure status, which the service manager restarts (D124). Code under the
+    /// lock must still not panic on any input; this only makes the end orderly.
+    ///
+    /// The cost on the path without a panic is one relaxed load and the `catch_unwind`.
+    /// `AssertUnwindSafe`: after a panic nothing of the receive path runs again.
     fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        if self.failed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(receive_failed()));
+        }
+        catch_unwind(AssertUnwindSafe(|| self.receive(cx, bufs, metas))).unwrap_or_else(|_| {
+            self.fail_endpoint(Side::Receive);
+            Poll::Ready(Err(receive_failed()))
+        })
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+/// The error every receive returns once a panic has failed the endpoint.
+fn receive_failed() -> io::Error {
+    io::Error::other("a socket layer stopped on a panic")
+}
+
+impl Gate {
+    /// The receive path of [`AsyncUdpSocket::poll_recv`], inside its boundary.
+    fn receive(
         &self,
         cx: &mut Context,
         bufs: &mut [IoSliceMut<'_>],
@@ -539,22 +687,6 @@ impl AsyncUdpSocket for Gate {
         }
 
         Poll::Ready(Ok(count))
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
-    }
-
-    fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
-    }
-
-    fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
     }
 }
 
@@ -724,6 +856,128 @@ mod tests {
         );
         assert_eq!(datagram, next, "the gate is off, so quinn gets it as sent");
         assert_eq!(expected.memory().hold.flights(), 0);
+    }
+
+    /// A socket under the gate whose send and receive panic while `panics` is set, and count how
+    /// often they ran.
+    #[derive(Debug, Default)]
+    struct Panicking {
+        panics: AtomicBool,
+        sends: std::sync::atomic::AtomicUsize,
+        receives: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AsyncUdpSocket for Panicking {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            unreachable!("the tests call the socket directly")
+        }
+
+        fn try_send(&self, _: &Transmit) -> io::Result<()> {
+            self.sends.fetch_add(1, Ordering::Relaxed);
+            assert!(
+                !self.panics.load(Ordering::Relaxed),
+                "the test's send panic"
+            );
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            _: &mut Context,
+            _: &mut [IoSliceMut<'_>],
+            _: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            self.receives.fetch_add(1, Ordering::Relaxed);
+            assert!(
+                !self.panics.load(Ordering::Relaxed),
+                "the test's receive panic"
+            );
+            Poll::Ready(Ok(0))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 4433)))
+        }
+    }
+
+    fn transmit(contents: &[u8]) -> Transmit<'_> {
+        Transmit {
+            destination: SocketAddr::from(([127, 0, 0, 1], 4433)),
+            ecn: None,
+            contents,
+            segment_size: None,
+            src_ip: None,
+        }
+    }
+
+    /// A panic in a send under the gate drops that datagram and nothing else: the call reports it
+    /// sent, so quinn's driver goes on, and the next send runs the layers again.
+    #[test]
+    fn a_panic_while_sending_drops_the_datagram_and_the_endpoint_goes_on() {
+        let inner = Arc::new(Panicking::default());
+        let gate = Gate::new(inner.clone(), Expected::new(Names::new(&[])));
+        inner.panics.store(true, Ordering::Relaxed);
+        assert!(gate.try_send(&transmit(&[0x40; 40])).is_ok());
+        inner.panics.store(false, Ordering::Relaxed);
+        assert!(gate.try_send(&transmit(&[0x40; 40])).is_ok());
+        assert_eq!(inner.sends.load(Ordering::Relaxed), 2);
+    }
+
+    /// Sixteen caught send panics leave the endpoint receiving; the seventeenth fails it, so the
+    /// next receive returns an error without running the layers under the gate, and the endpoint's
+    /// one line names the send side.
+    #[test]
+    fn the_seventeenth_send_panic_fails_the_endpoint() {
+        let inner = Arc::new(Panicking::default());
+        let gate = Gate::new(inner.clone(), Expected::new(Names::new(&[])));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut metas = [RecvMeta::default()];
+        let mut buf = [0u8; 64];
+        let mut receive = |gate: &Gate| {
+            let mut bufs = [IoSliceMut::new(&mut buf)];
+            gate.poll_recv(&mut cx, &mut bufs, &mut metas)
+        };
+        inner.panics.store(true, Ordering::Relaxed);
+        let logged = crate::logfmt::captured("volto=error", || {
+            for _ in 0..SEND_PANIC_LIMIT {
+                assert!(gate.try_send(&transmit(&[0x40; 40])).is_ok());
+            }
+        });
+        assert!(!logged.contains("5oyrlnag"), "{logged}");
+        inner.panics.store(false, Ordering::Relaxed);
+        assert!(matches!(receive(&gate), Poll::Ready(Ok(0))));
+
+        inner.panics.store(true, Ordering::Relaxed);
+        let logged = crate::logfmt::captured("volto=error", || {
+            assert!(gate.try_send(&transmit(&[0x40; 40])).is_ok());
+            assert!(gate.try_send(&transmit(&[0x40; 40])).is_ok());
+        });
+        assert_eq!(logged.matches("5oyrlnag").count(), 1, "{logged}");
+        assert!(logged.contains("side=\"send\""), "{logged}");
+        inner.panics.store(false, Ordering::Relaxed);
+        assert!(matches!(receive(&gate), Poll::Ready(Err(_))));
+        assert_eq!(inner.receives.load(Ordering::Relaxed), 1);
+    }
+
+    /// A panic in a receive under the gate fails the endpoint: that call and every later one
+    /// return an error, and the layers under the gate do not run again.
+    #[test]
+    fn a_panic_while_receiving_fails_every_receive_after_it() {
+        let inner = Arc::new(Panicking::default());
+        let gate = Gate::new(inner.clone(), Expected::new(Names::new(&[])));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut metas = [RecvMeta::default()];
+        let mut buf = [0u8; 64];
+        let mut receive = |gate: &Gate| {
+            let mut bufs = [IoSliceMut::new(&mut buf)];
+            gate.poll_recv(&mut cx, &mut bufs, &mut metas)
+        };
+        assert!(matches!(receive(&gate), Poll::Ready(Ok(0))));
+        inner.panics.store(true, Ordering::Relaxed);
+        assert!(matches!(receive(&gate), Poll::Ready(Err(_))));
+        inner.panics.store(false, Ordering::Relaxed);
+        assert!(matches!(receive(&gate), Poll::Ready(Err(_))));
+        assert_eq!(inner.receives.load(Ordering::Relaxed), 2);
     }
 
     /// The closed gate's rule reads the header form and the packet type and nothing else: an

@@ -109,6 +109,22 @@ impl DriverWaker {
     }
 }
 
+/// Ends one connection from a task that must not hold the connection itself; see
+/// `ClientConnection::closer`.
+pub struct Closer(pub(super) Handle);
+
+impl Closer {
+    /// `Connection::close_internal`, for the connection this was taken from.
+    pub fn close_internal(&self, reason: &'static str) -> ConnectionError {
+        self.0.close_for(Code::H3_INTERNAL_ERROR, reason)
+    }
+
+    /// [`DriverWaker::wake`], for the connection this was taken from.
+    pub fn wake_driver(&self) {
+        super::answers::wake_driver(&self.0);
+    }
+}
+
 /// An accepted HTTP/3 connection.
 pub struct Connection {
     /// What both halves hold. Its control stream is kept for the GOAWAY that ends the connection,
@@ -302,6 +318,19 @@ impl Connection {
     /// wire and what is returned.
     pub(crate) fn close_quietly(&self, reason: &'static str) -> ConnectionError {
         self.core.handle.close_for(Code::H3_NO_ERROR, reason)
+    }
+
+    /// Ends the connection because something inside this endpoint failed, with H3_INTERNAL_ERROR,
+    /// the code RFC 9114 §8.1 defines for that:
+    ///
+    //= https://www.rfc-editor.org/rfc/rfc9114#section-8.1
+    //# H3_INTERNAL_ERROR (0x0102):  An internal error has occurred in the
+    //# HTTP stack.
+    ///
+    /// `reason` reaches the peer in the CONNECTION_CLOSE frame, so it names no detail of the fault.
+    /// It is `Handle::close_for` with that code, as [`Self::close_quietly`] is with its own.
+    pub(crate) fn close_internal(&self, reason: &'static str) -> ConnectionError {
+        self.core.handle.close_for(Code::H3_INTERNAL_ERROR, reason)
     }
 }
 

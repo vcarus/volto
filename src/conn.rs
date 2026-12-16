@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::auth;
 use crate::h3api::{self, FieldValue, Request, Status};
@@ -175,17 +175,19 @@ pub(crate) async fn handle(
     )
     .await?;
 
-    // The task that wakes quinn's driver while the window has been full with no ACK, so that the
-    // controller can let a packet past it (`congestion::silence`). Only under `bbr`, the one
-    // controller that has the rule, and unless `silence_sends` is off. It looks at the controller
-    // of the connection's current path each time. Declared after the connection, so it is ended
-    // first; dropping the set ends it, and nothing else does.
+    // The task that watches the controller of the connection's current path, under `bbr` only. It
+    // ends when a panic has failed the controller (`congestion::guard`), and the loop below then
+    // closes the connection. Unless `silence_sends` is off it also wakes quinn's driver while the
+    // window has been full with no ACK, so that the controller can let a packet past it
+    // (`congestion::silence`). Declared after the connection, so it is ended first; dropping the
+    // set ends it.
     let mut watcher = JoinSet::new();
     let limits = &shares.generation.config.limits;
-    if limits.silence_sends && limits.congestion_control == crate::config::CongestionControl::Bbr {
+    if limits.congestion_control == crate::config::CongestionControl::Bbr {
         let waker = connection.driver_waker();
-        watcher.spawn(crate::congestion::watch_silence(
+        watcher.spawn(crate::congestion::watch_controller(
             for_context.clone(),
+            limits.silence_sends,
             move || waker.wake(),
         ));
     }
@@ -238,6 +240,34 @@ pub(crate) async fn handle(
                     Ok(Drain::Finished) => break Ok(()),
                     Err(error) => break Err(error),
                 }
+            }
+
+            // Under `bbr` the controller's task ends only when a panic failed the controller, or
+            // when the task itself panicked. Either way the connection's congestion control is
+            // gone, so the connection ends here rather than run on the fixed window of a failed
+            // controller. One line per connection, since the loop ends with it.
+            //
+            // After the close a failed controller lets everything past its window, so that the
+            // CONNECTION_CLOSE is not held behind stream data still queued
+            // (`congestion::silence::Failure::release_window`), and the driver is woken to send
+            // it.
+            Some(ended) = watcher.join_next(), if !watcher.is_empty() => {
+                let failure = match ended {
+                    Ok(crate::congestion::Ended::Other) => continue,
+                    Ok(crate::congestion::Ended::Failed(failure)) => Some(failure),
+                    Err(_) => None,
+                };
+                error!(
+                    log_id = "pwvkbp0x",
+                    remote = %context.remote,
+                    "the congestion controller stopped on a panic; closing the connection"
+                );
+                let error = connection.close_internal("an internal error");
+                if let Some(failure) = failure {
+                    failure.release_window();
+                    connection.driver_waker().wake();
+                }
+                break Err(error);
             }
 
             accepted = next_request(&mut connection, &context, deadline) => match accepted {

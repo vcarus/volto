@@ -509,10 +509,10 @@ fn without_the_task_no_ticket_is_issued_and_the_window_is_the_stored_one() {
 }
 
 /// Each look clones the controller under quinn's lock; the module documentation gives its size,
-/// 1408 bytes in this build, which has a few fields more than the shipped one.
+/// 1440 bytes in this build, which has a few fields more than the shipped one.
 #[test]
-fn the_controller_cloned_at_each_look_is_at_most_1408_bytes() {
-    assert!(std::mem::size_of::<Bbr>() <= 1408);
+fn the_controller_cloned_at_each_look_is_at_most_1440_bytes() {
+    assert!(std::mem::size_of::<crate::congestion::Guarded>() <= 1440);
 }
 
 /// Every wait is from 1.0 to 1.5 s, and the draws are spread over the range.
@@ -542,6 +542,7 @@ async fn the_task_looks_at_the_current_controller_and_wakes_when_its_silence_is_
             let current = Arc::clone(&current);
             move || Some(Arc::clone(&current.lock().expect("the test's lock")))
         },
+        true,
         {
             let (current, wakes, reads) =
                 (Arc::clone(&current), Arc::clone(&wakes), Arc::clone(&reads));
@@ -582,7 +583,8 @@ async fn the_task_looks_at_the_current_controller_and_wakes_when_its_silence_is_
     // Under another controller the task ends at its first look.
     task.abort();
     assert!(task.await.is_err_and(|e| e.is_cancelled()));
-    let ended = tokio::spawn(run(|| None, || {}));
+    let ended = tokio::spawn(run(|| None, true, || {}));
     tokio::time::sleep(LONGEST_WAIT).await;
     assert!(ended.is_finished());
+    assert!(matches!(ended.await, Ok(Ended::Other)));
 }

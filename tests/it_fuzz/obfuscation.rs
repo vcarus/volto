@@ -21,7 +21,7 @@ use volto::quic::Unmasking;
 const OBFUSCATION_RAW: u8 = 0;
 const OBFUSCATION_BUILT: u8 = 1;
 const OBFUSCATION_BURST: u8 = 2;
-const OBFUSCATION_BATCH: u8 = 3;
+const OBFUSCATION_CALL: u8 = 3;
 
 /// The first packet of a built record, in the low two bits of its selector.
 const FIRST_INITIAL: u8 = 0;
@@ -61,8 +61,8 @@ enum Masked {
         nonce: u8,
         body: Vec<u8>,
     },
-    /// The datagrams of one receive call, `stride` bytes apart.
-    Batch { stride: u16, buffer: Vec<u8> },
+    /// The datagrams of one receive call, each in a buffer of its own.
+    Call(Vec<Vec<u8>>),
 }
 
 /// A built record with no damage. The payload is shorter by `nonce` bytes, so that records with
@@ -127,11 +127,13 @@ fn obfuscation_input(clock: u8, records: &[(Clock, Masked)]) -> Vec<u8> {
                 ]);
                 input.extend_from_slice(body);
             }
-            Masked::Batch { stride, buffer } => {
-                input.push(moves | OBFUSCATION_BATCH);
-                input.extend_from_slice(&stride.to_be_bytes());
-                input.extend_from_slice(&u16::try_from(buffer.len()).unwrap().to_be_bytes());
-                input.extend_from_slice(buffer);
+            Masked::Call(datagrams) => {
+                input.push(moves | OBFUSCATION_CALL);
+                input.push(u8::try_from(datagrams.len()).unwrap());
+                for datagram in datagrams {
+                    input.extend_from_slice(&u16::try_from(datagram.len()).unwrap().to_be_bytes());
+                    input.extend_from_slice(datagram);
+                }
             }
         }
     }
@@ -499,21 +501,17 @@ fn obfuscation_seeds() -> Vec<(&'static str, Vec<u8>, Outcomes)> {
             },
         ),
         (
-            "a-gro-batch",
+            "a-receive-call",
             obfuscation_input(
                 IN_2027,
                 &[(
                     STILL,
-                    Masked::Batch {
-                        stride: 100,
-                        buffer: [
-                            masked(short_packet(&server[0], 100)),
-                            masked(long_packet(0xc0, &server[1], 100)),
-                            noise[..100].to_vec(),
-                            masked(short_packet(&server[2], 60)),
-                        ]
-                        .concat(),
-                    },
+                    Masked::Call(vec![
+                        masked(short_packet(&server[0], 100)),
+                        masked(long_packet(0xc0, &server[1], 100)),
+                        noise[..100].to_vec(),
+                        masked(short_packet(&server[2], 60)),
+                    ]),
                 )],
             ),
             Outcomes {
@@ -575,13 +573,14 @@ fn drawn_record(draw: &mut impl FnMut() -> u64) -> (Clock, Masked) {
             // Few values, so that a byte repeats and replays its datagrams.
             body: (0..draw() % 4).map(|_| (draw() % 6) as u8).collect(),
         },
-        _ => {
-            let length = (draw() % 200) as usize;
-            Masked::Batch {
-                stride: (draw() % 70) as u16,
-                buffer: bytes(draw, length),
-            }
-        }
+        _ => Masked::Call(
+            (0..draw() % 4)
+                .map(|_| {
+                    let length = (draw() % 80) as usize;
+                    bytes(draw, length)
+                })
+                .collect(),
+        ),
     };
     (moves, record)
 }
