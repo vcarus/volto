@@ -1904,10 +1904,17 @@ put_back() {
 if [ "$HAD_CONFIG" -eq 1 ] && [ "$PLACE_BINARY" -eq 0 ] && [ "$PLACE_UNIT" -eq 0 ]; then
     note "kept the installed binary and unit (--replace-binary replaces them)"
     # A reload makes the running service read the new certificate, and keeps
-    # every established tunnel.
+    # every established tunnel. A service that failed is started instead: one
+    # that refused a file at its start exits with status 78, which the unit does
+    # not restart after (RestartPreventExitStatus=), so without this start a
+    # certificate made to replace a refused one would not be served. A service
+    # stopped by hand reads inactive, not failed, and stays stopped.
     if [ "$CERT_CHANGED" -eq 1 ] && systemctl is-active --quiet "$SERVICE_NAME"; then
         systemctl reload "$SERVICE_NAME"
         note "reloaded $SERVICE_NAME, which serves the new certificate from now on"
+    elif [ "$CERT_CHANGED" -eq 1 ] && systemctl is-failed --quiet "$SERVICE_NAME"; then
+        systemctl start "$SERVICE_NAME" ||
+            note "systemctl start $SERVICE_NAME failed; the report follows, then the run fails"
     fi
 elif [ "$HAD_CONFIG" -eq 1 ]; then
     # A configured host: the files being replaced are kept as .prev first, as

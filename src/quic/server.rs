@@ -213,6 +213,16 @@ impl Server {
         })
     }
 
+    /// Reads and judges every file [`Server::bind`] reads, by the same code, and binds nothing.
+    ///
+    /// These are the certificates, the keys and the ECH key files that `config` names; `bind`
+    /// builds its TLS and QUIC configuration from them before it binds the socket. The binary
+    /// calls this for its second reading of a start's files, after a start refused one of them,
+    /// while another process may already hold the address `bind` would take.
+    pub fn read_files(config: &Arc<Config>) -> Result<()> {
+        server_config(config).map(drop)
+    }
+
     /// A handle that starts the graceful shutdown.
     ///
     /// The binary hands this to its signal handler; tests fire it directly.

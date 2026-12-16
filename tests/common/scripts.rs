@@ -583,12 +583,15 @@ pub fn path_with_stubs(dir: &Path) -> OsString {
 ///
 /// `Config::validate` insists both paths exist and are files; nothing in these tests parses them,
 /// because the certificate is not what any of this is about. Returns the two paths in the order the
-/// configuration names them.
+/// configuration names them. The key has mode 0600, as a real key has, so the server's warning
+/// about a key file other users can read is not in any output.
 pub fn plant_placeholder_certificates(dir: &Path) -> (PathBuf, PathBuf) {
     let cert = dir.join("cert.pem");
     let key = dir.join("key.pem");
     fs::write(&cert, "not a certificate\n").expect("cert must be writable");
     fs::write(&key, "not a key\n").expect("key must be writable");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600))
+        .expect("the key's mode must be settable");
     (cert, key)
 }
 

@@ -149,6 +149,14 @@ impl Minted {
         };
         std::fs::write(&minted.cert, cert.pem()).expect("write the certificate");
         std::fs::write(&minted.key, key.serialize_pem()).expect("write the key");
+        // The mode of a real key, so that no test sees the warning about a key others can read
+        // unless it sets a mode for it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&minted.key, std::fs::Permissions::from_mode(0o600))
+                .expect("set the key's mode");
+        }
         minted
     }
 }

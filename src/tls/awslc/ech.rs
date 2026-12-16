@@ -17,7 +17,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use aws_lc_sys as sys;
 use zeroize::Zeroizing;
 
@@ -313,12 +313,14 @@ impl EchKeySet {
     /// Refused when the two keys share a config_id, because the config_id is what picks the key.
     pub fn with_previous(self, previous: Arc<EchKey>) -> Result<Self> {
         let id = self.current.config_id;
-        ensure!(
-            previous.config_id != id,
-            "server.ech_key and server.ech_previous_key both have config_id {id}, and the \
-             server picks the key by its config_id: generate the new key with another \
-             config_id (volto ech-keygen --replaces)"
-        );
+        // A refusal of what the two files hold (`config::refused`).
+        if previous.config_id == id {
+            return Err(crate::config::refused(anyhow::anyhow!(
+                "server.ech_key and server.ech_previous_key both have config_id {id}, and the \
+                 server picks the key by its config_id: generate the new key with another \
+                 config_id (volto ech-keygen --replaces)"
+            )));
+        }
         Ok(Self {
             previous: Some(previous),
             ..self

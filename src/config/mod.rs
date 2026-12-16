@@ -20,6 +20,7 @@
 
 mod filter;
 mod parse_error;
+mod refused;
 mod validate;
 mod warnings;
 
@@ -32,6 +33,8 @@ use serde::Deserialize;
 pub(crate) use filter::level_filter;
 pub(crate) use filter::{FilterRefusal, filter_refusal, normalise_filter};
 pub(crate) use parse_error::parse_error;
+pub use refused::is_refused;
+pub(crate) use refused::refused;
 pub(crate) use validate::{Bound, validate_fec, validate_log_level};
 pub use warnings::copy_hidden_warnings;
 pub(crate) use warnings::readable_by_others;
@@ -786,11 +789,20 @@ impl Config {
     /// A parse failure is rendered by `parse_error` rather than carried in the error chain, because
     /// this file holds passwords and the `toml` crate's own `Display` prints the offending source
     /// line.
+    ///
+    /// A file that was read and refused, as text that is not UTF-8, TOML that does not parse or a
+    /// value that does not validate, gives an error [`is_refused`] answers yes for; a file that could
+    /// not be read gives one it answers no for.
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
+            .map_err(|error| match error.kind() {
+                // `read_to_string` read the bytes and found that they are not UTF-8.
+                std::io::ErrorKind::InvalidData => refused(error),
+                _ => error.into(),
+            })
             .with_context(|| format!("failed to read config file {}", path.display()))?;
         let mut config: Config =
-            toml::from_str(&text).map_err(|error| parse_error(path, &text, &error))?;
+            toml::from_str(&text).map_err(|error| refused(parse_error(path, &text, &error)))?;
         config
             .validate()
             .with_context(|| format!("invalid config file {}", path.display()))?;

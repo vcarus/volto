@@ -237,8 +237,11 @@ impl Builder {
                 sys::SSL_CTX_set_num_tickets(ctx.as_ptr(), 0),
                 "SSL_CTX_set_num_tickets",
             )?;
+            // What `install` refuses is what the two files hold: a certificate libssl does not
+            // parse, a key it does not take, a key that does not match its certificate. So its
+            // errors are marked as such (`config::refused`).
             for chain in &self.chains {
-                chain.install(&ctx)?;
+                chain.install(&ctx).map_err(crate::config::refused)?;
             }
 
             // The address of the `CtxData` allocation. It stays valid for as long as any SSL made

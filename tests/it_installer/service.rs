@@ -390,8 +390,9 @@ fn a_replaced_binary_that_is_down_at_the_health_check_is_rolled_back() {
 }
 
 /// A new certificate on a configured host whose service is not running is not reloaded: there is
-/// nothing to reload, and `systemctl reload` would fail the run before the report. The run asks
-/// once and fails at the end on the service's status, after the report.
+/// nothing to reload, and `systemctl reload` would fail the run before the report. A service
+/// stopped by hand is not started either. The run asks twice and fails at the end on the
+/// service's status, after the report.
 #[test]
 fn a_new_certificate_reloads_only_a_running_service() {
     let root = configured_root("rerun-force-inactive", "");
@@ -403,8 +404,8 @@ fn a_new_certificate_reloads_only_a_running_service() {
     assert!(!output.status.success(), "{stdout}");
     assert_eq!(
         systemctl_calls(&stubs),
-        "is-active --quiet volto\nis-active volto\n",
-        "an inactive service must not be reloaded: {stdout}"
+        "is-active --quiet volto\nis-failed --quiet volto\nis-active volto\n",
+        "an inactive service must be neither reloaded nor started: {stdout}"
     );
     assert!(!stdout.contains("reloaded volto"), "{stdout}");
     assert!(
@@ -416,6 +417,34 @@ fn a_new_certificate_reloads_only_a_running_service() {
         "{}",
         stderr_of(&output)
     );
+}
+
+/// A new certificate on a configured host whose service failed is started. A service that refused
+/// a file at its start exits with status 78, and the unit does not restart it after that status
+/// (`RestartPreventExitStatus=78`), so without the start a certificate made to replace a refused
+/// one would not be served. The run then succeeds on the service's status.
+#[test]
+fn a_new_certificate_starts_a_failed_service() {
+    let root = configured_root("rerun-force-failed", "");
+    let stubs = plant_root_stubs(&root, 0, "failed");
+    plant_systemctl(
+        &stubs,
+        Service {
+            after_start: Some("active"),
+            ..Service::steady("failed")
+        },
+    );
+
+    let output = run_full_install_with_stubs(&root, &stubs, &["--force", "--sni", "volto.test"]);
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{stdout}{}", stderr_of(&output));
+    assert_eq!(
+        systemctl_calls(&stubs),
+        "is-active --quiet volto\nis-failed --quiet volto\nstart volto\nis-active volto\n",
+        "a failed service must be started and not reloaded: {stdout}"
+    );
+    assert!(!stdout.contains("reloaded volto"), "{stdout}");
 }
 
 /// The unit is written beside its target and renamed over it, on a first install, on

@@ -20,6 +20,8 @@ use rustls_pki_types::pem::{self, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use zeroize::{Zeroize as _, Zeroizing};
 
+use crate::config::refused;
+
 // The crate's one exception to `deny(unsafe_code)`; `crate` says why.
 #[allow(unsafe_code)]
 mod awslc;
@@ -82,8 +84,14 @@ impl Pair {
 /// so without this such a certificate would bind, [`names_not_covered`] would report nothing for
 /// it, and a client that verifies it would refuse every handshake. Called where the provider is
 /// built and where the configuration is checked, so startup, a reload and `--check-config` refuse
-/// the same leaf with the same words.
+/// the same leaf with the same words. Every refusal is one of what the file holds
+/// (`config::refused`).
 pub(crate) fn check_leaf(pair: Pair, leaf: &CertificateDer<'_>) -> Result<()> {
+    judge_leaf(pair, leaf).map_err(refused)
+}
+
+/// The judgement [`check_leaf`] makes, before its errors are marked.
+fn judge_leaf(pair: Pair, leaf: &CertificateDer<'_>) -> Result<()> {
     webpki::EndEntityCert::try_from(leaf)
         .map(drop)
         .context("invalid leaf certificate")
@@ -130,16 +138,27 @@ pub(crate) fn names_not_covered(cert: &CertificateDer<'_>, names: &[String]) -> 
 }
 
 /// Loads the PEM certificate chain of `pair`, leaf first.
+///
+/// A file that does not read as a chain is refused with an error marked as a refusal of what it
+/// holds (`config::refused`). One that cannot be opened or read is not marked.
 pub(crate) fn load_certs(pair: Pair, path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let name = pair.cert();
     let file =
         File::open(path).with_context(|| format!("failed to open {name} = {}", path.display()))?;
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(file)
         .collect::<std::result::Result<_, _>>()
+        .map_err(|error| match error {
+            // A read that failed after the open, which says nothing of what the file holds.
+            pem::Error::Io(_) => anyhow::Error::new(error),
+            _ => refused(error),
+        })
         .with_context(|| format!("failed to parse {name} = {}", path.display()))?;
 
     if certs.is_empty() {
-        bail!("{name} = {} contains no CERTIFICATE block", path.display());
+        return Err(refused(anyhow::anyhow!(
+            "{name} = {} contains no CERTIFICATE block",
+            path.display()
+        )));
     }
 
     Ok(certs)
@@ -149,6 +168,9 @@ pub(crate) fn load_certs(pair: Pair, path: &Path) -> Result<Vec<CertificateDer<'
 ///
 /// The file's text and the parsed key are cleared before they are freed. One copy is not: the PEM
 /// parser's base64 buffer, which rustls-pki-types drops without clearing and gives no way to reach.
+///
+/// A file that holds no key it can parse is refused with an error marked as a refusal of what it
+/// holds (`config::refused`). One that cannot be read is not marked.
 fn load_key(pair: Pair, path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let name = pair.key();
     let text = Zeroizing::new(
@@ -164,12 +186,13 @@ fn load_key(pair: Pair, path: &Path) -> Result<Zeroizing<Vec<u8>>> {
             key.zeroize();
             Ok(der)
         }
-        Err(pem::Error::NoItemsFound) => {
-            bail!("{name} = {} contains no PRIVATE KEY block", path.display())
-        }
-        Err(error) => {
-            Err(error).with_context(|| format!("failed to parse {name} = {}", path.display()))
-        }
+        Err(pem::Error::NoItemsFound) => Err(refused(anyhow::anyhow!(
+            "{name} = {} contains no PRIVATE KEY block",
+            path.display()
+        ))),
+        // The text is already in memory, so no error here is a failed read.
+        Err(error) => Err(refused(error))
+            .with_context(|| format!("failed to parse {name} = {}", path.display())),
     }
 }
 

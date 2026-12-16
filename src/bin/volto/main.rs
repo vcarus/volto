@@ -8,9 +8,10 @@
 mod diagnostics;
 mod signals;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -145,18 +146,116 @@ enum Command {
 ///
 /// A panic's message has the same problem, so the first thing `main` does is install a hook that
 /// writes it through the same writer at ERROR (`volto::systemd::install_panic_hook`).
+///
+/// The exit status of an error is [`failure_status`]'s, which comes after the error is written.
 fn main() -> ExitCode {
     volto::systemd::install_panic_hook(
         std::env::var_os(volto::systemd::JOURNAL_STREAM).as_deref(),
         std::env::var_os("RUST_BACKTRACE").as_deref(),
     );
-    match start() {
+    let cli = Cli::parse();
+    match start(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             write_to_stderr(&failure_report(&error), &Level::ERROR);
-            ExitCode::FAILURE
+            ExitCode::from(failure_status(&cli, &error, wait_before_the_second_reading))
         }
     }
+}
+
+/// `EX_CONFIG` of `sysexits.h`: the exit status of a start that failed on a file it read and
+/// refused twice, [`SECOND_READING_AFTER`] apart.
+///
+/// `script/masque.service` names it in `RestartPreventExitStatus=`, so systemd does not restart
+/// the service after it and the unit reads `failed`: no restart can succeed until the file is
+/// edited. `tests/it_release_assets/` holds the unit's value to this one.
+const EX_CONFIG: u8 = 78;
+
+/// How long a start that refused a file waits before it reads the files a second time.
+///
+/// A file can be refused because a writer is in the middle of it: a renewal hook that copies the
+/// certificate and then the key leaves a new certificate beside the old key between its two
+/// writes, and a file rewritten in place can be read short. Two copies of a few kilobytes take
+/// milliseconds, so 2 s is longer than that moment by far. It is also short against the start's
+/// bound in `script/masque.service`: `TimeoutStartSec=15`, which counts from the exec to
+/// `READY=1` or to the exit. The unit runs nothing else in that window, no `ExecStartPre=`, and
+/// the watchdog's 60 s is longer still.
+const SECOND_READING_AFTER: Duration = Duration::from_secs(2);
+
+/// The exit status of an error `start` returned.
+///
+/// When the server was to serve and the error is a file read and refused
+/// (`volto::config::is_refused`: the configuration, a certificate, a key, an ECH key file), this
+/// calls `wait` and then reads every file the start reads a second time ([`read_start_files`]).
+/// [`EX_CONFIG`] when that reading is refused too: the refusal holds, and only an edit can clear
+/// it. 1 when it succeeds or fails on something else, which means the files changed between the
+/// two readings, so that `Restart=on-failure` starts the server on the files as they are now.
+/// There is no second start inside the process; the restart is the service manager's.
+///
+/// 1 for every other error, with no second reading, so a file that could not be read at all, a
+/// bind error or a lost endpoint is restarted after `RestartSec=` and can clear without an edit: a
+/// mount that comes up later, an address configured late at boot. `--check-config`,
+/// `--diagnostics` and the subcommands exit 1 on every error, and `docs/configuration.md` gives
+/// that status for the check; no service manager restarts them.
+fn failure_status(cli: &Cli, error: &anyhow::Error, wait: impl FnOnce()) -> u8 {
+    if !(cli.serves() && volto::config::is_refused(error)) {
+        return 1;
+    }
+    wait();
+    // clap requires `--config` whenever the server is to serve.
+    let second = cli
+        .config
+        .as_deref()
+        .context("--config is required")
+        .and_then(read_start_files);
+    match second {
+        Err(error) if volto::config::is_refused(&error) => EX_CONFIG,
+        second => {
+            let outcome = match second {
+                Ok(()) => "were not refused".to_owned(),
+                Err(error) => format!("failed on something else: {error:#}"),
+            };
+            write_to_stderr(
+                &format!(
+                    "the files were read again {} s later and {outcome}, so they changed between \
+                     the two readings; exiting with status 1 so that the service manager starts \
+                     volto again",
+                    SECOND_READING_AFTER.as_secs()
+                ),
+                &Level::WARN,
+            );
+            1
+        }
+    }
+}
+
+/// Reads every file a start reads, the configuration at `path` and the files it names, and judges
+/// them by the same code as the start, binding nothing.
+///
+/// `--check-config` is not the same judgement: it stops after `Config::load` and never parses a
+/// certificate, a key or an ECH key file, which [`Server::bind`] reads.
+fn read_start_files(path: &Path) -> Result<()> {
+    let config = Config::load(path)?;
+    Server::read_files(&Arc::new(config))
+}
+
+/// The variable that makes a debug build wait for a line on stdin, in place of
+/// [`SECOND_READING_AFTER`], before its second reading.
+#[cfg(debug_assertions)]
+const PAUSE_BEFORE_THE_SECOND_READING: &str = "VOLTO_DEBUG_PAUSE_BEFORE_THE_SECOND_READING";
+
+/// Waits [`SECOND_READING_AFTER`].
+///
+/// In a debug build with [`PAUSE_BEFORE_THE_SECOND_READING`] set, it waits for one line on stdin
+/// (or its end) instead. For `tests/it_cli/`, which corrects a file inside that wait, or closes
+/// stdin to skip it. A release build compiles neither the variable nor that wait.
+fn wait_before_the_second_reading() {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(PAUSE_BEFORE_THE_SECOND_READING).is_some() {
+        let _ = std::io::stdin().read_line(&mut String::new());
+        return;
+    }
+    std::thread::sleep(SECOND_READING_AFTER);
 }
 
 /// The text the standard library writes for an error returned from `main`, without its final line
@@ -165,10 +264,16 @@ fn failure_report(error: &anyhow::Error) -> String {
     format!("Error: {error:?}")
 }
 
-/// Everything `main` does, with its error returned for [`main`] to report.
-fn start() -> Result<()> {
-    let cli = Cli::parse();
+impl Cli {
+    /// Whether this command line starts the server, and not a report or a subcommand.
+    fn serves(&self) -> bool {
+        self.command.is_none() && !self.check_config && !self.diagnostics
+    }
+}
 
+/// Everything `main` does after parsing the command line, with its error returned for [`main`] to
+/// report.
+fn start(cli: &Cli) -> Result<()> {
     if let Some(command) = &cli.command {
         return run_command(command);
     }
@@ -413,9 +518,9 @@ mod tests {
 
     /// A lost endpoint is an error and a shutdown is not.
     ///
-    /// The error is what takes the process to a non-zero exit: `start` returns it, and `main` maps
-    /// every error `start` returns to `ExitCode::FAILURE`, the path `tests/it_cli/` already holds
-    /// to exit status 1 for a failed start.
+    /// The error is what takes the process to a non-zero exit: `start` returns it, and `main` exits
+    /// with [`failure_status`], which is 1 for it, so that `Restart=on-failure` starts the server
+    /// again.
     #[test]
     fn a_lost_endpoint_is_an_error_and_a_shutdown_is_not() {
         served(Stopped::Shutdown).expect("a shutdown is a clean stop");
@@ -425,6 +530,75 @@ mod tests {
             format!("{error:#}").contains("without a shutdown"),
             "the error says what happened: {error:#}"
         );
+        let serving = Cli::try_parse_from(["volto", "--config", "c.toml"]).expect("a command line");
+        assert_eq!(failure_status(&serving, &error, || {}), 1);
+    }
+
+    /// A file read and refused is [`EX_CONFIG`] when the server was to serve and the second
+    /// reading refuses it too, and 1 under a report or a subcommand. A file that could not be read
+    /// is 1 either way, with no second reading.
+    #[test]
+    fn a_refused_file_is_ex_config_only_for_a_server() {
+        let dir = std::env::temp_dir().join(format!("volto-exit-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        let refused_path = dir.join("refused.toml");
+        std::fs::write(&refused_path, "this is not toml").expect("write the file");
+        let missing_path = dir.join("missing.toml");
+
+        let cli = |path: &Path, report: &[&str]| {
+            let mut args = vec!["volto", "--config", path.to_str().expect("a UTF-8 path")];
+            args.extend(report);
+            Cli::try_parse_from(args).expect("a valid command line")
+        };
+        let refused = Config::load(&refused_path).expect_err("the file does not parse");
+        let missing = Config::load(&missing_path).expect_err("there is no file");
+        let no_second_reading = || panic!("an error that is not a refusal is not read again");
+
+        let serving = cli(&refused_path, &[]);
+        assert_eq!(failure_status(&serving, &refused, || {}), EX_CONFIG);
+        let checking = cli(&refused_path, &["--check-config"]);
+        assert_eq!(failure_status(&checking, &refused, no_second_reading), 1);
+        let serving = cli(&missing_path, &[]);
+        assert_eq!(failure_status(&serving, &missing, no_second_reading), 1);
+        let checking = cli(&missing_path, &["--check-config"]);
+        assert_eq!(failure_status(&checking, &missing, no_second_reading), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file refused at the first reading and changed before the second is 1, so that the
+    /// service manager starts the server again on the file as it is now. Here the change makes
+    /// the file parse and leaves a certificate it names missing, an error that is not a refusal;
+    /// `tests/it_cli/` has a file corrected whole.
+    #[test]
+    fn a_file_changed_before_the_second_reading_is_status_1() {
+        let dir = std::env::temp_dir().join(format!("volto-second-reading-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "this is not toml").expect("write the file");
+        let refused = Config::load(&path).expect_err("the file does not parse");
+        let serving = Cli::try_parse_from(["volto", "--config", path.to_str().expect("UTF-8")])
+            .expect("a valid command line");
+
+        let status = failure_status(&serving, &refused, || {
+            let parses = format!(
+                "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"{0}/nowhere.pem\"\n\
+                 key = \"{0}/nowhere.key\"\n",
+                dir.display()
+            );
+            std::fs::write(&path, parses).expect("rewrite the file");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(status, 1);
+    }
+
+    /// The three reporting command lines do not serve; the one with `--config` alone does.
+    #[test]
+    fn only_a_command_line_without_a_report_or_a_subcommand_serves() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).expect("a valid command line");
+        assert!(parse(&["volto", "--config", "c.toml"]).serves());
+        assert!(!parse(&["volto", "--config", "c.toml", "--check-config"]).serves());
+        assert!(!parse(&["volto", "--config", "c.toml", "--diagnostics"]).serves());
+        assert!(!parse(&["volto", "ech-config", "ech.pem"]).serves());
     }
 
     /// An error with a cause spans several lines, and journald reads the priority per line, so each

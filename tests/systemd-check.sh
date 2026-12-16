@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# The shipped unit under a real systemd: readiness, the start timeout and the
-# watchdog (D124). Then the update timer's service: which failed runs systemd
-# runs again, and where the retries end.
+# The shipped unit under a real systemd: readiness, the start timeout, the
+# watchdog (D124) and the exit status of a failed start. Then the update
+# timer's service: which failed runs systemd runs again, and where the retries
+# end.
 #
 # No cargo test can reach these. They need systemd as PID 1, the unit's sandbox
 # and root, so this runs in the `interop` job of .github/workflows/ci.yml, after
@@ -32,7 +33,13 @@
 #      NRestarts grows, and the service is active again under a new main PID.
 #   6. With `WatchdogSec=0` in a drop-in the server's environment has
 #      NOTIFY_SOCKET and no WATCHDOG_USEC.
-#   7. The timer units that script/deploy.sh writes: `systemd-analyze verify`
+#   7. The exit status of a failed start. On a config with a key no release
+#      knows the server exits 78, the service is failed and is not restarted,
+#      and a `systemctl start` with no reset-failed, as the rollback of
+#      script/deploy.sh makes, brings it up. On a config that is not there,
+#      and on a UDP port another process holds, the server exits 1 and the
+#      service is restarted.
+#   8. The timer units that script/deploy.sh writes: `systemd-analyze verify`
 #      prints no line that names them, apart from the one for their ExecStart=
 #      path, which this runner does not have, and the same filter keeps the
 #      line for a directive systemd does not know. With Type=oneshot put back it
@@ -43,7 +50,7 @@
 #      a run past a short RuntimeMaxSec is stopped and not run again, and with
 #      status 75 every time the start limit ends the runs at StartLimitBurst.
 #      Each result line names the systemd version.
-#   8. The change of type on a host whose systemd loads the Type=oneshot unit
+#   9. The change of type on a host whose systemd loads the Type=oneshot unit
 #      of 2.5.0 and 2.6.0: a run that began under that unit writes the unit of
 #      script/deploy.sh and reloads systemd while it runs. It is not stopped at
 #      the reload and ends with Result=success, and a status 75 after the
@@ -248,7 +255,93 @@ if grep -q '^WATCHDOG_USEC=' <<<"$environment"; then
 fi
 remove_dropin no-watchdog
 
-echo "==> 7. systemd $SYSTEMD_VERSION loads the update timer's units, and its service runs again after status 75 and no other, up to the start limit"
+echo "==> 7. a refused file leaves the service failed, a missing file and a taken port are restarted"
+# The status of a start that fails, and what the unit does after it. The
+# drop-in points ExecStart at a config of the case's own and shortens
+# RestartSec, so a restart comes within the wait.
+exit_status() { systemctl show -p ExecMainStatus --value "$UNIT"; }
+state() { systemctl show -p ActiveState --value "$UNIT"; }
+# Writes the drop-in that starts the service on the file $1, and restarts it,
+# which must fail: the server exits before READY=1. Sets RESTARTS_AT_START to
+# NRestarts as the failed restart left it.
+start_on() {
+    write_dropin exit-status "ExecStart=
+ExecStart=/usr/local/bin/volto --config $1
+RestartSec=$RESTART_DELAY"
+    sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+    if sudo systemctl restart "$UNIT"; then
+        fail "the start on $1 succeeded"
+    fi
+    RESTARTS_AT_START="$(restarts)"
+}
+# Waits until systemd has restarted the service after the failed start, and
+# checks that the server exited with status $1.
+wait_for_a_restart_after() {
+    local deadline=$((SECONDS + 20))
+    until [ "$(restarts)" -gt "$RESTARTS_AT_START" ]; do
+        [ "$SECONDS" -lt "$deadline" ] ||
+            fail "after status $(exit_status) the service was not restarted within 20s: $(state)"
+        sleep 1
+    done
+    [ "$(exit_status)" = "$1" ] || fail "the server exited with status $(exit_status) and not $1"
+}
+
+# A file the binary reads and refuses: the installed config with a key no
+# release knows, in the same directory with the same owner and mode.
+refused=/etc/volto/check-refused.toml
+printf '%s\na_key_no_release_knows = 1\n' "$config" | sudo tee "$refused" >/dev/null
+sudo chown root:volto "$refused"
+sudo chmod 0640 "$refused"
+start_on "$refused"
+# Three restart delays: a service restarted after 78 would have been by now.
+sleep $((3 * RESTART_DELAY + 2))
+[ "$(exit_status)" = 78 ] || fail "a refused file exited with status $(exit_status) and not 78"
+[ "$(state)" = failed ] || fail "after status 78 the service is $(state) and not failed"
+[ "$(restarts)" = "$RESTARTS_AT_START" ] ||
+    fail "after status 78 NRestarts moved from $RESTARTS_AT_START to $(restarts)"
+echo "a refused file: status $(exit_status), $(state), NRestarts $(restarts)"
+# What the rollback of script/deploy.sh does after a failed restart: put the
+# files back, daemon-reload, and `systemctl start`, with no reset-failed. The
+# start has to bring the service up from `failed`.
+remove_dropin exit-status
+sudo systemctl start "$UNIT" || fail "a start from failed after status 78 failed"
+active || fail "the service is not active after a start from failed"
+sudo rm -f "$refused"
+echo "a start from failed after status 78 brings the service up"
+
+start_on /etc/volto/check-missing.toml
+wait_for_a_restart_after 1
+echo "a missing file: status $(exit_status), restarted $(restarts) times"
+sudo systemctl stop "$UNIT"
+remove_dropin exit-status
+sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+
+# The installer writes listen = "0.0.0.0:PORT", and the holder binds the same
+# address, which the server's own bind then finds taken.
+grep -qxF "listen = \"0.0.0.0:$PORT\"" <<<"$config" ||
+    fail "the installed config does not listen on 0.0.0.0:$PORT"
+python3 -c 'import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("0.0.0.0", int(sys.argv[1])))
+time.sleep(120)' "$PORT" &
+holder=$!
+deadline=$((SECONDS + 10))
+until port_bound; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the holder did not bind UDP $PORT within 10s"
+    sleep 1
+done
+start_on /etc/volto/config.toml
+wait_for_a_restart_after 1
+echo "a taken port: status $(exit_status), restarted $(restarts) times"
+sudo systemctl stop "$UNIT"
+kill "$holder"
+wait "$holder" 2>/dev/null || true
+remove_dropin exit-status
+sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+sudo systemctl start "$UNIT" || fail "the start after the taken port was freed failed"
+active || fail "the service is not active after the taken port was freed"
+
+echo "==> 8. systemd $SYSTEMD_VERSION loads the update timer's units, and its service runs again after status 75 and no other, up to the start limit"
 # From here on `fail` prints this unit. The texts are the heredocs of
 # script/deploy.sh, so the settings under test are the ones a host gets.
 UNIT=volto-deploy-check
@@ -350,7 +443,6 @@ STUB
 sudo chmod 0755 "$RETRY_STUB"
 
 runs() { cat "$RETRY_COUNT" 2>/dev/null || echo 0; }
-state() { systemctl show -p ActiveState --value "$UNIT"; }
 result() { systemctl show -p Result --value "$UNIT"; }
 # Sets the stand-in's arguments $1 and $2 and the drop-in's further lines $3,
 # clears the run count and the start limit's count, and starts the service. The
@@ -418,7 +510,7 @@ sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
 sudo rm -rf "$DROPINS" "$RETRY_UNIT_FILE" "$RETRY_STUB" "$RETRY_COUNT"
 sudo systemctl daemon-reload
 
-echo "==> 8. systemd $SYSTEMD_VERSION: a run under the Type=oneshot unit of 2.5.0 and 2.6.0 replaces it with the current unit and goes on"
+echo "==> 9. systemd $SYSTEMD_VERSION: a run under the Type=oneshot unit of 2.5.0 and 2.6.0 replaces it with the current unit and goes on"
 # The text 2.5.0 and 2.6.0 wrote for the timer's service, as a literal: those
 # releases are what a host runs before its first run of the current script.
 OLD_TIMER_SERVICE='[Unit]
@@ -478,7 +570,7 @@ printf '%s\n' "$OLD_TIMER_SERVICE" | sudo tee "$RETRY_UNIT_FILE" >/dev/null
 sudo systemctl daemon-reload
 old_state="$(systemctl show -p LoadState --value "$UNIT")"
 if [ "$old_state" != loaded ]; then
-    echo "systemd $SYSTEMD_VERSION: section 8 skipped: systemd $SYSTEMD_VERSION does not load the Type=oneshot unit of 2.5.0 and 2.6.0 (LoadState=$old_state), so no run starts under it"
+    echo "systemd $SYSTEMD_VERSION: section 9 skipped: systemd $SYSTEMD_VERSION does not load the Type=oneshot unit of 2.5.0 and 2.6.0 (LoadState=$old_state), so no run starts under it"
 else
     start_under_old_unit 0 4
     deadline=$((SECONDS + 20))

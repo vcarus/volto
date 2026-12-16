@@ -36,6 +36,8 @@ impl Config {
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         self.access_warnings(&mut warnings);
+        #[cfg(unix)]
+        self.key_file_warnings(&mut warnings);
         self.handshake_warnings(&mut warnings);
         self.tunnel_warnings(&mut warnings);
         self.unbounded_peer_warnings(&mut warnings);
@@ -95,6 +97,40 @@ impl Config {
             && let Some(warning) = readable_by_others(path, *mode, secrets)
         {
             warnings.push(warning);
+        }
+    }
+
+    /// Private key files that every user on the host can read or write.
+    ///
+    /// A warning and never a refusal, so that a host that starts today still starts. Group access
+    /// draws nothing: the installer gives each key mode 0640 under the group `volto`, through which
+    /// the service reads it. A file whose mode cannot be read draws nothing either; reading it is
+    /// what startup or the reload then refuses, with the reason. Only the mode is read, never the
+    /// file.
+    #[cfg(unix)]
+    fn key_file_warnings(&self, warnings: &mut Vec<String>) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let server = &self.server;
+        let tls_keys = server.pairs().map(|(pair, _, key)| (pair.key(), key));
+        let ech_keys = [
+            ("server.ech_key", server.ech_key.as_deref()),
+            (
+                "server.ech_previous_key",
+                server.ech_previous_key.as_deref(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(setting, path)| Some((setting, path?)));
+        for (setting, path) in tls_keys.chain(ech_keys) {
+            // `metadata` follows a symbolic link, so the mode judged is the one of the file the
+            // server reads.
+            if let Ok(metadata) = std::fs::metadata(path)
+                && let Some(warning) =
+                    key_open_to_others(setting, path, metadata.permissions().mode())
+            {
+                warnings.push(warning);
+            }
         }
     }
 
@@ -303,6 +339,26 @@ pub(crate) fn readable_by_others(path: &Path, mode: u32, secrets: &str) -> Optio
             path.display()
         )
     })
+}
+
+/// The warning for the private key file at `path`, which the configuration key `setting` names,
+/// with permission bits `mode` that let every user on the host read or write it, or `None` when
+/// they let others do neither.
+#[cfg(unix)]
+fn key_open_to_others(setting: &str, path: &Path, mode: u32) -> Option<String> {
+    let access = match (mode & 0o004 != 0, mode & 0o002 != 0) {
+        (true, true) => "read and write",
+        (true, false) => "read",
+        (false, true) => "write",
+        (false, false) => return None,
+    };
+    Some(format!(
+        "{setting} = {} has mode {:04o}, so every user on this host can {access} it, and it \
+         holds a private key. Run chmod o= {} to keep it to its owner and group.",
+        path.display(),
+        mode & 0o7777,
+        path.display()
+    ))
 }
 
 #[cfg(test)]

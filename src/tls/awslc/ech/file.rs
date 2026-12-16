@@ -26,12 +26,17 @@ impl EchKey {
 
     /// [`EchKey::load`], with errors prefixed by `setting`: the configuration key or the
     /// command-line flag that names the file.
+    ///
+    /// A file that was read and refused gives an error marked as a refusal of what it holds
+    /// (`config::refused`); one that could not be read does not.
     pub fn load_as(setting: &str, path: &Path) -> Result<Self> {
         let what = || format!("{setting} = {}", path.display());
         let text = Zeroizing::new(
             std::fs::read(path).with_context(|| format!("failed to read {}", what()))?,
         );
-        Self::from_pem(&text).with_context(what)
+        Self::from_pem(&text)
+            .map_err(crate::config::refused)
+            .with_context(what)
     }
 
     /// Parses the two PEM blocks and checks that they belong together.

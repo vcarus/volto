@@ -82,6 +82,7 @@ fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
         ("UMask", "0077"),
         ("ProcSubset", "pid"),
         ("RemoveIPC", "yes"),
+        ("PrivateIPC", "yes"),
         ("ProtectSystem", "strict"),
         ("ProtectProc", "invisible"),
         ("User", "volto"),
@@ -121,6 +122,7 @@ fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
         "AmbientCapabilities=CAP_NET_BIND_SERVICE",
         "CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
         "RestartForceExitStatus=SIGHUP",
+        "RestartPreventExitStatus=78",
         "ExecReload=/bin/kill -HUP $MAINPID",
         "SystemCallFilter=@system-service",
         "SystemCallFilter=~@resources",
@@ -170,5 +172,39 @@ fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
         Some("SystemCallFilter=@system-service"),
         "the first SystemCallFilter= line must be the allow list, or the unit allows \
          every call: {filters:?}"
+    );
+}
+
+/// The status the unit does not restart after is the binary's `EX_CONFIG`, the status of a start
+/// refused by a file, and the only one the unit names.
+///
+/// A unit that named another number would restart a server whose file can never load every
+/// `RestartSec=`, which is what the line exists to stop. One that named 1 would leave a server down
+/// after a failure that clears on its own, such as an address not yet configured at boot.
+/// `tests/it_cli/` holds the binary to 78 for a refused file and to 1 otherwise.
+#[test]
+fn the_unit_does_not_restart_after_the_status_of_a_refused_file() {
+    let main = read_text(&repo_root().join("src/bin/volto/main.rs"));
+    let declared: Vec<&str> = main
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("const EX_CONFIG: u8 = ")?
+                .strip_suffix(';')
+        })
+        .collect();
+    assert_eq!(
+        declared,
+        ["78"],
+        "src/bin/volto/main.rs must declare `const EX_CONFIG: u8 = 78;` once"
+    );
+
+    let directives = unit_directives();
+    let prevented: Vec<&str> = directives
+        .iter()
+        .filter_map(|line| line.strip_prefix("RestartPreventExitStatus="))
+        .collect();
+    assert_eq!(
+        prevented, declared,
+        "script/masque.service must prevent a restart after EX_CONFIG and after nothing else"
     );
 }

@@ -203,9 +203,11 @@ fn the_check_refuses_exactly_what_the_server_refuses_to_start_on() {
     let checked = run(&["--check-config", "--config", path]);
     let started = run_expecting_exit_in(&["--config", path], &[], Duration::from_secs(20));
 
+    // The verdict is the same and the status is each command's own: the check refuses with 1, and a
+    // start refused by the file exits with 78, the status the unit does not restart after.
     assert_eq!(
-        checked.status.code(),
-        started.status.code(),
+        (checked.status.code(), started.status.code()),
+        (Some(1), Some(78)),
         "the check and the startup must agree on the verdict"
     );
     assert_eq!(
@@ -262,9 +264,11 @@ fn a_failed_start_is_filed_as_an_error_in_the_journal() {
     let unparseable = write_config(&dir, "127.0.0.1:0", "");
     let missing = dir.join("nowhere.toml");
 
-    for (case, path) in [
-        ("missing file", &missing),
-        ("certificate that does not parse", &unparseable),
+    // A file that could not be read exits 1 and one that was refused 78; `exit_statuses` in
+    // `serving` gives the reason.
+    for (case, path, status) in [
+        ("missing file", &missing, 1),
+        ("certificate that does not parse", &unparseable, 78),
     ] {
         let args = ["--config", path.to_str().unwrap()];
 
@@ -274,7 +278,7 @@ fn a_failed_start_is_filed_as_an_error_in_the_journal() {
             Duration::from_secs(20),
         );
         let stderr = stderr_of(&journal);
-        assert_eq!(journal.status.code(), Some(1), "{case}: {stderr}");
+        assert_eq!(journal.status.code(), Some(status), "{case}: {stderr}");
         assert!(
             stderr.contains("Error: "),
             "{case}: the reason must still be there: {stderr}"
@@ -289,7 +293,7 @@ fn a_failed_start_is_filed_as_an_error_in_the_journal() {
 
         let plain = run_expecting_exit_in(&args, &[], Duration::from_secs(20));
         let stderr = stderr_of(&plain);
-        assert_eq!(plain.status.code(), Some(1), "{case}: {stderr}");
+        assert_eq!(plain.status.code(), Some(status), "{case}: {stderr}");
         assert!(
             stderr.starts_with("Error: ") && !stderr.lines().any(|line| line.starts_with('<')),
             "{case}: a terminal must see no priority prefix: {stderr}"
@@ -330,10 +334,11 @@ fn a_log_filter_that_silences_the_server_stops_the_start() {
     }
 
     // Another crate turned off beside a level is legal: the start goes on and fails at the
-    // certificate.
+    // certificate, which is a file refused. The refusal of `RUST_LOG` above is not one: the
+    // variable belongs to the environment, so it keeps status 1.
     let output = run_expecting_exit_in(&args, &[("RUST_LOG", "info,quinn=off")], limit);
     let stderr = stderr_of(&output);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(output.status.code(), Some(78), "{stderr}");
     assert!(
         !stderr.contains("RUST_LOG"),
         "info,quinn=off must be applied, not refused: {stderr}"

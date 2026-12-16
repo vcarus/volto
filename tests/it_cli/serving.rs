@@ -67,7 +67,7 @@ impl Serving {
         let cert = dir.join("cert.pem");
         let key = dir.join("key.pem");
         fs::write(&cert, issued.cert.pem()).expect("the cert must be writable");
-        fs::write(&key, issued.signing_key.serialize_pem()).expect("the key must be writable");
+        write_private(&key, &issued.signing_key.serialize_pem());
 
         let addr = a_port_for_a_child();
         let path = dir.join("config.toml");
@@ -670,5 +670,261 @@ fn a_sighup_during_startup_is_taken_as_a_reload() {
     assert!(
         status.success(),
         "volto must stop cleanly on SIGTERM after the reload: {status} {stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The exit status of a failed start
+// ---------------------------------------------------------------------------
+
+/// Writes a self-signed certificate for `localhost` and its key into `dir` under the names `name`
+/// gives, the key with mode 0600, and returns the two paths.
+fn write_pair(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+        .expect("a self-signed certificate must be generated");
+    let (cert, key) = (
+        dir.join(format!("{name}-cert.pem")),
+        dir.join(format!("{name}-key.pem")),
+    );
+    fs::write(&cert, issued.cert.pem()).expect("the cert must be writable");
+    write_private(&key, &issued.signing_key.serialize_pem());
+    (cert, key)
+}
+
+/// Writes a configuration file `name` into `dir` with the `[server]` table for `cert` and `key` on
+/// `listen`, `server_extra` added to that table, and returns its path.
+fn write_start_config(
+    dir: &Path,
+    name: &str,
+    (cert, key): (&Path, &Path),
+    listen: &str,
+    server_extra: &str,
+) -> PathBuf {
+    let path = dir.join(name);
+    write_private(
+        &path,
+        &format!(
+            "{}{server_extra}\n[auth]\nusers = [{{ username = \"user1\", password = \"{SECRET}\" }}]\n",
+            server_section(cert, key, listen)
+        ),
+    );
+    path
+}
+
+/// The variable that makes the debug binary wait for a line on stdin before it reads the files of
+/// a refused start a second time, in place of its 2 s pause.
+const PAUSE_BEFORE_THE_SECOND_READING: &str = "VOLTO_DEBUG_PAUSE_BEFORE_THE_SECOND_READING";
+
+/// Starts the binary on the file at `path`, and returns its exit status and stderr.
+///
+/// Its stdin is closed and [`PAUSE_BEFORE_THE_SECOND_READING`] is set, so a refused start reads
+/// its files the second time at once rather than after 2 s.
+fn start_status(path: &Path) -> (Option<i32>, String) {
+    let output = run_expecting_exit_in(
+        &["--config", path.to_str().unwrap()],
+        &[(PAUSE_BEFORE_THE_SECOND_READING, "1")],
+        Duration::from_secs(20),
+    );
+    (output.status.code(), stderr_of(&output))
+}
+
+/// A start that fails on a file it read and refused twice exits 78, `EX_CONFIG` of `sysexits.h`.
+/// The shipped unit does not restart the service after that status
+/// (`RestartPreventExitStatus=78`), because no restart can succeed until the file is edited, and
+/// the unit reads `failed`. Each case here is refused at both readings.
+///
+/// One case for each kind of refusal: the configuration's TOML, a value in it, a certificate that
+/// does not parse, a key that does not match its certificate, and an ECH key file that is refused.
+/// The address is port 0, so a start that wrongly went on would serve until the test kills it,
+/// which fails the test.
+#[test]
+fn a_start_refused_by_a_file_exits_78() {
+    let dir = scratch_tree("cli", "exit-refused", &[]);
+    let pair = write_pair(&dir, "pair");
+    let pair = (pair.0.as_path(), pair.1.as_path());
+    let (_, other_key) = write_pair(&dir, "other");
+    let (placeholder_cert, placeholder_key) = plant_placeholder_certificates(&dir);
+    let ech = dir.join("ech.pem");
+    write_private(&ech, "not an ECH key file\n");
+    let listen = "127.0.0.1:0";
+
+    let toml = dir.join("toml.toml");
+    write_private(&toml, "[server\nlisten = \n");
+    let cases = [
+        ("TOML that does not parse", toml),
+        (
+            "a value out of range",
+            write_start_config(&dir, "range.toml", pair, listen, "shutdown_grace = 3601\n"),
+        ),
+        (
+            "a certificate that does not parse",
+            write_start_config(
+                &dir,
+                "cert.toml",
+                (&placeholder_cert, &placeholder_key),
+                listen,
+                "",
+            ),
+        ),
+        (
+            "a key that does not match its certificate",
+            write_start_config(&dir, "mismatch.toml", (pair.0, &other_key), listen, ""),
+        ),
+        (
+            "an ECH key file that is refused",
+            write_start_config(
+                &dir,
+                "ech.toml",
+                pair,
+                listen,
+                &format!("ech_key = \"{}\"\n", ech.display()),
+            ),
+        ),
+    ];
+    for (case, path) in cases {
+        let (status, stderr) = start_status(&path);
+        assert_eq!(status, Some(78), "{case}: {stderr}");
+        assert!(stderr.starts_with("Error: "), "{case}: {stderr}");
+        assert!(!stderr.contains("read again"), "{case}: {stderr}");
+    }
+}
+
+/// A start refused at its first reading whose file is corrected before the second exits 1 and not
+/// 78, so that the unit starts the server again on the file as it is now. This is a renewal hook
+/// caught between its writes, or a file read while it is rewritten in place.
+///
+/// The binary waits for a line on stdin before the second reading
+/// ([`PAUSE_BEFORE_THE_SECOND_READING`]). The test sends it once the first error is on stderr and
+/// the file is corrected. The first error is written once, and one more line says that the files
+/// changed.
+#[test]
+fn a_start_whose_file_is_corrected_before_the_second_reading_exits_1() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let dir = scratch_tree("cli", "exit-corrected", &[]);
+    let pair = write_pair(&dir, "pair");
+    let pair = (pair.0.as_path(), pair.1.as_path());
+    let listen = "127.0.0.1:0";
+    let path = write_start_config(&dir, "config.toml", pair, listen, "shutdown_grace = 3601\n");
+
+    let mut child = Command::new(real_binary())
+        .env_remove("JOURNAL_STREAM")
+        .env_remove("RUST_LOG")
+        .env(PAUSE_BEFORE_THE_SECOND_READING, "1")
+        .args(["--config", path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the volto binary must be runnable");
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let (lines, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !seen.iter().any(|line: &String| line.starts_with("Error: ")) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match received.recv_timeout(left) {
+            Ok(line) => seen.push(line),
+            Err(_) => {
+                let _ = child.kill();
+                panic!("no error on stderr within 20 s: {seen:?}");
+            }
+        }
+    }
+    write_start_config(&dir, "config.toml", pair, listen, "");
+    // Without a second reading the process has exited already, and the write finds no reader.
+    let _ = writeln!(stdin, "go");
+    drop(stdin);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .expect("the child's status must be readable")
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("volto had not exited 20 s after the second reading was let go: {seen:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    seen.extend(received.iter());
+    let stderr = seen.join("\n");
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert_eq!(stderr.matches("Error: ").count(), 1, "{stderr}");
+    assert!(stderr.contains("shutdown_grace"), "{stderr}");
+    assert!(
+        stderr.contains("the files were read again 2 s later and were not refused"),
+        "{stderr}"
+    );
+}
+
+/// A start that fails because a file could not be read at all exits 1, as every start failure but
+/// a refused file does, and the unit restarts the service after it: the file system it is on may
+/// be mounted later.
+#[test]
+fn a_start_that_cannot_read_a_file_exits_1() {
+    let dir = scratch_tree("cli", "exit-unreadable", &[]);
+    let pair = write_pair(&dir, "pair");
+    let pair = (pair.0.as_path(), pair.1.as_path());
+    let listen = "127.0.0.1:0";
+
+    let cases = [
+        ("a missing configuration file", dir.join("nowhere.toml")),
+        (
+            "a missing certificate",
+            write_start_config(
+                &dir,
+                "cert.toml",
+                (&dir.join("nowhere-cert.pem"), pair.1),
+                listen,
+                "",
+            ),
+        ),
+        (
+            "a missing ECH key file",
+            write_start_config(
+                &dir,
+                "ech.toml",
+                pair,
+                listen,
+                &format!("ech_key = \"{}\"\n", dir.join("nowhere-ech.pem").display()),
+            ),
+        ),
+    ];
+    for (case, path) in cases {
+        let (status, stderr) = start_status(&path);
+        assert_eq!(status, Some(1), "{case}: {stderr}");
+        assert!(stderr.contains("nowhere"), "{case}: {stderr}");
+    }
+}
+
+/// A start whose address is taken exits 1 and not 78: the file is good, and the address can be
+/// free at the next start, which the unit makes after `RestartSec=`.
+#[test]
+fn a_start_whose_port_is_taken_exits_1() {
+    let dir = scratch_tree("cli", "exit-port-taken", &[]);
+    let pair = write_pair(&dir, "pair");
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").expect("an ephemeral port must be free");
+    let listen = taken.local_addr().expect("the bound address").to_string();
+    let path = write_start_config(&dir, "config.toml", (&pair.0, &pair.1), &listen, "");
+
+    let (status, stderr) = start_status(&path);
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!("failed to bind UDP socket {listen}")),
+        "{stderr}"
     );
 }

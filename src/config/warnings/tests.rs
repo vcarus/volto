@@ -285,6 +285,104 @@ fn the_readable_file_warning_names_the_secrets_the_file_holds() {
     }
 }
 
+/// Each private key file whose mode lets every user read or write it draws one warning naming its
+/// configuration key, its path and its mode, and a key file open to its group alone draws none.
+/// The four keys are the TLS key, the ML-DSA key and the two ECH keys.
+#[cfg(unix)]
+#[test]
+fn a_key_file_others_can_read_or_write_is_warned_about() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let classical = &Minted::new(&["proxy.example"], &rcgen::PKCS_ECDSA_P256_SHA256);
+    let dir = &classical.dir;
+    let identity = crate::tls::MlDsaIdentity::generate("proxy.example", 1).expect("a certificate");
+    let (ml_dsa_cert, ml_dsa_key) = (dir.join("ml-dsa-cert.pem"), dir.join("ml-dsa-key.pem"));
+    crate::tls::write_new_ml_dsa_files(&ml_dsa_cert, &ml_dsa_key, &identity)
+        .expect("write the ML-DSA pair");
+    let (ech, ech_previous) = (dir.join("ech.pem"), dir.join("ech-previous.pem"));
+    for (path, config_id) in [(&ech, 1), (&ech_previous, 2)] {
+        let key = crate::tls::EchKey::generate("public.example", config_id, 0).expect("a key");
+        crate::tls::write_new_key_file(path, &key).expect("write the ECH key");
+    }
+    let config = parse_with_certificate(
+        &classical.cert,
+        &classical.key,
+        &format!(
+            "ml_dsa_cert = {:?}\nml_dsa_key = {:?}\nech_key = {:?}\nech_previous_key = {:?}",
+            ml_dsa_cert.display().to_string(),
+            ml_dsa_key.display().to_string(),
+            ech.display().to_string(),
+            ech_previous.display().to_string(),
+        ),
+    );
+    let keys = [
+        ("server.key", &classical.key),
+        ("server.ml_dsa_key", &ml_dsa_key),
+        ("server.ech_key", &ech),
+        ("server.ech_previous_key", &ech_previous),
+    ];
+    let about_keys = |config: &Config| -> Vec<String> {
+        config
+            .warnings()
+            .into_iter()
+            .filter(|w| w.contains("holds a private key"))
+            .collect()
+    };
+
+    assert_eq!(
+        about_keys(&config),
+        Vec::<String>::new(),
+        "every key is 0600"
+    );
+
+    for (mode, access) in [
+        (0o644, Some("read")),
+        (0o604, Some("read")),
+        (0o602, Some("write")),
+        (0o666, Some("read and write")),
+        (0o640, None),
+        (0o660, None),
+        (0o600, None),
+        (0o601, None),
+    ] {
+        for (setting, path) in keys {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("set the mode");
+            let warnings = about_keys(&config);
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .expect("set the mode back");
+
+            let Some(access) = access else {
+                assert!(warnings.is_empty(), "{setting} at {mode:o}: {warnings:?}");
+                continue;
+            };
+            assert_eq!(
+                warnings,
+                [format!(
+                    "{setting} = {} has mode 0{mode:o}, so every user on this host can {access} \
+                     it, and it holds a private key. Run chmod o= {} to keep it to its owner and \
+                     group.",
+                    path.display(),
+                    path.display()
+                )],
+                "{setting} at {mode:o}"
+            );
+        }
+    }
+}
+
+/// A key file that is not there draws no warning about its mode: reading it is what the start
+/// refuses, with the reason.
+#[cfg(unix)]
+#[test]
+fn a_missing_key_file_draws_no_warning_about_its_mode() {
+    let warnings = parse("ech_key = \"/nonexistent/ech.pem\"").warnings();
+    assert!(
+        !warnings.iter().any(|w| w.contains("holds a private key")),
+        "{warnings:?}"
+    );
+}
+
 /// The gate's one failure mode is silence, so the misconfiguration that causes it -- a name the
 /// certificate cannot vouch for -- is the one warning that has to be there.
 #[test]

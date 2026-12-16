@@ -3,6 +3,7 @@ use std::ops::RangeInclusive;
 use anyhow::{Result, bail};
 
 use super::filter::{filter_refusal, level_filter, normalise_filter};
+use super::refused;
 use super::{
     Auth, Config, INITIAL_RTT_RANGE_MS, Limits, MAX_EXPECTED_SNI, MAX_IDLE_TIMEOUT_CEILING,
     MAX_INITIAL_MTU, MAX_MTU_UPPER_BOUND, MAX_SHUTDOWN_GRACE, MAX_SOCKET_BUFFER,
@@ -17,7 +18,17 @@ impl Config {
     /// wrong. Startup, `--check-config` and a reload all call this, so each of them refuses what it
     /// refuses. Checks are ordered cheapest first, so a syntactic mistake is reported without
     /// touching the filesystem.
+    ///
+    /// Every refusal of a value is marked as a refusal of the file (`config::refused`). Of the
+    /// checks on the files the configuration names, a path that is not a file is not marked, since
+    /// it may be one at the next start; what those files hold is marked where it is refused.
     pub fn validate(&self) -> Result<()> {
+        self.validate_values().map_err(refused)?;
+        validate_certificate_paths(&self.server)
+    }
+
+    /// Every check of [`Config::validate`] that reads no file.
+    fn validate_values(&self) -> Result<()> {
         validate_log_level(&self.log.level)?;
         validate_server(&self.server)?;
         validate_limits(&self.limits)?;
@@ -26,10 +37,7 @@ impl Config {
         validate_require_ech(&self.security, &self.server)?;
         validate_fec(self.server.fec, self.server.obfuscation_key.as_ref())?;
         validate_ech_previous_key(&self.server)?;
-        validate_ml_dsa_pair(&self.server)?;
-        validate_certificate_paths(&self.server)?;
-
-        Ok(())
+        validate_ml_dsa_pair(&self.server)
     }
 }
 
@@ -356,6 +364,10 @@ fn validate_security(security: &Security) -> Result<()> {
 /// `server.ech_key` and `server.ech_previous_key`, when set, are usable ECH key files with
 /// different config_ids. The only check that touches the filesystem, so [`Config::validate`] runs
 /// it last.
+///
+/// A path that is not a file is not marked as a refusal of a file's content: a file system mounted
+/// late, or a permission on a directory, makes a file that exists read as none here. `check_leaf`
+/// and the ECH key's loader mark their own refusals.
 fn validate_certificate_paths(server: &Server) -> Result<()> {
     for (pair, cert, key) in server.pairs() {
         if !cert.is_file() {

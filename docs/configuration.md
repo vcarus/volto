@@ -366,7 +366,7 @@ The five from `window_turnover_permille=` to `gain_mean_permille=` are read over
 volto --check-config --config /etc/volto/config.toml
 ```
 
-reads the file, validates it and exits. A file that is good exits 0 with one line on stdout; a file that is not exits non-zero with the reason on stderr: the same error, word for word, that the service would print at startup, because it is the same code path. Settings that are legal but worth a word (`[auth].users` empty, `log.keylog` on, a file every local user can read) are printed to stderr as warnings and do not change the exit status: they describe a server that runs, not one that refuses to.
+reads the file, validates it and exits. A file that is good exits 0 with one line on stdout; a file that is not exits 1 with the reason on stderr: the same error, word for word, that the service would print at startup, because it is the same code path. The service exits 78 on a file it refused at two readings 2 s apart, and the check keeps 1 ([exit statuses](deployment.md#systemd)). A command line the binary does not accept exits 2. Settings that are legal but worth a word (`[auth].users` empty, `log.keylog` on, a configuration or private key file every local user can read) are printed to stderr as warnings and do not change the exit status: they describe a server that runs, not one that refuses to.
 
 Nothing is bound, started or written, so this needs no privilege beyond reading the file it is given. On a host set up by `install-selfsigned.sh` that still means root or `sudo -u volto`, since `/etc/volto` is `0750 root:volto`.
 

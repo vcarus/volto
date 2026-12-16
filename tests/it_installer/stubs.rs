@@ -173,8 +173,9 @@ impl<'a> Service<'a> {
 /// `show` is a query: it is recorded in `systemctl-show.log` and answers `show -p Environment` from
 /// `unit-environment` beside it. Every other call is recorded in `systemctl.log`, so the sequences
 /// the tests assert are the sequences of actions. `is-active --quiet` exits 0 when the status is
-/// `active` and 3 otherwise; the plain form prints the status and exits the same way. `start` and
-/// `restart` exit as `service` says, and every other call exits 0.
+/// `active` and 3 otherwise; the plain form prints the status and exits the same way.
+/// `is-failed --quiet` exits 0 when the status is `failed` and 1 otherwise. `start` and `restart`
+/// exit as `service` says, and every other call exits 0.
 ///
 /// Its files are named from `${0%/*}`, and what `service` says stays in the text, so a test shares
 /// the file with every other test that plants the same service.
@@ -213,6 +214,9 @@ pub(crate) fn plant_systemctl(stubs: &Path, service: Service<'_>) {
              \x20 is-active)\n\
              \x20   [ \"$2\" = --quiet ] || echo \"$status\"\n\
              \x20   [ \"$status\" = active ] || exit 3\n\
+             \x20   exit 0 ;;\n\
+             \x20 is-failed)\n\
+             \x20   [ \"$status\" = failed ] || exit 1\n\
              \x20   exit 0 ;;\n\
              esac\n\
              exit 0\n",
