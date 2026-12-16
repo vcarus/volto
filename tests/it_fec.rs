@@ -525,11 +525,18 @@ async fn a_protected_download_stays_within_1436_bytes_on_the_wire() {
             *on == Leg::FromServer && !carried && trailer(datagram).is_some()
         })
         .count();
+    assert!(dropped > 0, "the relay dropped none");
     let lost = numeric_field(&client, "fec_lost");
     assert!(lost > 0, "{client}");
+    // The count of lost is held to what the server sent and the client did not see arrive, not to
+    // what the relay dropped: the relay is not the only loss. When `bauta` reads slower than the
+    // relay writes, the kernel drops at the socket, and the client then counts more lost than the
+    // relay dropped (165 against 149 in one Linux run of 100).
+    let never_arrived = numeric_field(&server_line, "fec_sent")
+        .saturating_sub(numeric_field(&client, "fec_arrived"));
     assert!(
-        lost <= u64::try_from(dropped).expect("fits"),
-        "{dropped} dropped: {client}"
+        lost <= never_arrived,
+        "{never_arrived} never arrived, {dropped} dropped by the relay\nclient: {client}\nserver: {server_line}"
     );
     assert!(numeric_field(&server_line, "mtu") <= 1422, "{server_line}");
 }
