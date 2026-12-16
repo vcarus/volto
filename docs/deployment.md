@@ -22,7 +22,7 @@ The same install can be given as options, with no questions, which is the form f
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh |
   sudo bash -s -- --enable-timer --sni volto.internal --username yourname \
-    --ech-public-name public.example --require-ech --sni-gate --ml-dsa --obfuscation-key
+    --ech-public-name public.example --require-ech --sni-gate --ml-dsa --obfuscation-key --fec
 ```
 
 The two forms mix: `--interactive` asks only for the choices the options and the environment left open. Without `--interactive` a first install asks at most one question, the certificate name, and only when stdin is a terminal and neither `--sni` nor `SNI` was given, as in `sudo bash deploy.sh` run from a file. The piped script never prompts, so each first-install option is either a flag or its default:
@@ -71,7 +71,7 @@ The piped copy of `deploy.sh` is trusted as far as the repository is, because it
 Static musl builds for `x86_64` and `aarch64` are on the [releases page](https://github.com/vcarus/volto/releases), named `volto-<version>-<arch>-unknown-linux-musl.tar.gz`, where `<arch>` is what `uname -m` prints. Each archive unpacks to the binary, `LICENSE`, `README.md`, `script/` and `docs/`, so the installer runs from it and the pages the scripts name are on the host:
 
 ```sh
-version=2.7.0                  # whatever the releases page shows
+version=2.8.0                  # whatever the releases page shows
 name="volto-${version}-$(uname -m)-unknown-linux-musl"
 base="https://github.com/vcarus/volto/releases/download/v${version}"
 
