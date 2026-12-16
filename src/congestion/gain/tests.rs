@@ -679,6 +679,49 @@ fn the_gain_starts_again_when_the_startup_gain_returns() {
     assert_eq!(c.gain, Gain::default());
 }
 
+/// The record counts each firing of the guard. 2000 packets of 1200 bytes are 2.4 MB, so four
+/// intervals at 15 MB/s close a loss window. Its estimate of 15 MB/s is under three quarters of a
+/// reference of 30 MB/s and above three quarters of one of 18 MB/s.
+#[test]
+fn the_record_counts_each_firing_of_the_guard() {
+    let run = |reference: u64| {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        end_acks(&mut c, t0, false);
+        c.gain = Gain {
+            reference,
+            ..lowered(1100)
+        };
+        let mut t = t0;
+        for _ in 0..4 {
+            t = interval(&mut c, t, BANDWIDTH, false);
+        }
+        let fired = (c.gain.permille, c.record().gain_guard_firings);
+        // The windows after it add nothing: at 1.25 there is no guard, and at 1.1 the estimate
+        // holds.
+        for _ in 0..12 {
+            t = interval(&mut c, t, BANDWIDTH, false);
+        }
+        assert_eq!(
+            c.record().gain_guard_firings,
+            fired.1,
+            "one count per firing"
+        );
+        // A startup sets the gain back to its default and leaves the count.
+        c.startup.ended = false;
+        interval(&mut c, t, BANDWIDTH, false);
+        assert_eq!(c.gain, Gain::default());
+        assert_eq!(
+            c.record().gain_guard_firings,
+            fired.1,
+            "kept past a startup"
+        );
+        fired
+    };
+    assert_eq!(run(2 * BANDWIDTH), (1250, 1), "the estimate fell: fired");
+    assert_eq!(run(ESTIMATE), (1100, 0), "the estimate held: no firing");
+}
+
 /// A probe's intervals count as probing for the gain as well.
 #[test]
 fn a_probe_restarts_the_controllers_loss_window() {

@@ -36,7 +36,8 @@
 //! the highest one since the gain was last 1.25. The wait before the next trial of a lower gain
 //! doubles as after a refusal, and that trial does not go as low as the gain given up: the floor is
 //! 0.05 above it, and comes down by 0.05 every 256 windows. This guards a path with a short queue
-//! and random loss, where a low gain passes the loss test and then does not hold the rate.
+//! and random loss, where a low gain passes the loss test and then does not hold the rate. The
+//! record line counts each time the guard gives up a gain (`gain_guard_firings`, `record.rs`).
 //!
 //! A window in which more than half of the intervals were app-limited did not fill the queue. It
 //! counts for lowering the gain, because behind a short queue the retransmissions stall the sender
@@ -236,7 +237,7 @@ impl Gain {
     /// interval, `probing` is whether a probe is in progress, `app_limited` whether the interval
     /// was app-limited, `estimate` is the bandwidth estimate, `packets` is [`WINDOW_PACKETS`] in
     /// bytes, and `base_ppm` is the path's base loss in parts per million. The window is judged by
-    /// its loss above the base loss.
+    /// its loss above the base loss. Returns whether the guard gave up a lowered gain.
     pub(super) fn on_interval(
         &mut self,
         bytes: (u64, u64),
@@ -245,18 +246,18 @@ impl Gain {
         estimate: u64,
         packets: u64,
         base_ppm: u64,
-    ) {
+    ) -> bool {
         self.acked = self.acked.saturating_add(bytes.0);
         self.lost = self.lost.saturating_add(bytes.1);
         if probing {
             self.settle = self.settle.max(SETTLE_INTERVALS);
             self.restart();
-            return;
+            return false;
         }
         if self.settle > 0 {
             self.settle -= 1;
             self.restart();
-            return;
+            return false;
         }
         self.intervals += 1;
         self.limited += u8::from(app_limited);
@@ -268,7 +269,7 @@ impl Gain {
             let limited = self.limited * 2 > self.intervals;
             self.restart();
             let loss_ppm = u64::try_from(loss_ppm).unwrap_or(u64::MAX);
-            self.on_window(loss_ppm, estimate, limited);
+            return self.on_window(loss_ppm, estimate, limited);
         } else if self.intervals >= WINDOW_MAX_INTERVALS {
             // A trial cannot be judged, and a later window would not measure what it started from.
             self.restart();
@@ -284,6 +285,7 @@ impl Gain {
                 );
             }
         }
+        false
     }
 
     /// Sets the gain and writes one debug line, whose `why` names the step of the rule. Off under
@@ -307,8 +309,9 @@ impl Gain {
     }
 
     /// Judges the loss window that has just closed, with its loss share, the bandwidth estimate at
-    /// its end, and whether more than half of its intervals were app-limited.
-    fn on_window(&mut self, loss_ppm: u64, estimate: u64, limited: bool) {
+    /// its end, and whether more than half of its intervals were app-limited. Returns whether the
+    /// guard gave up a lowered gain.
+    fn on_window(&mut self, loss_ppm: u64, estimate: u64, limited: bool) -> bool {
         self.down_wait = self.down_wait.saturating_sub(1);
         if self.floor > GAIN_FLOOR_PERMILLE {
             self.floor_wait = self.floor_wait.saturating_sub(1);
@@ -326,13 +329,13 @@ impl Gain {
                 self.hold = FIRST_HOLD;
                 self.refuse_lower();
                 self.set(CWND_GAIN_PERMILLE, "the estimate fell", loss_ppm, estimate);
-                return;
+                return true;
             }
             self.reference = self.reference.max(estimate);
         }
         if let Some(trial) = self.trial.take() {
             self.judge(trial, loss_ppm, estimate, limited);
-            return;
+            return false;
         }
         self.recent.rotate_left(1);
         self.recent[TRIAL_WINDOWS - 1] = loss_ppm;
@@ -351,6 +354,7 @@ impl Gain {
                 self.set(higher, "higher tried", loss_ppm, estimate);
             }
         }
+        false
     }
 
     /// Starts the wait after a refused lower gain and doubles the next one.

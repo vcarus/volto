@@ -450,14 +450,18 @@ impl Bbr {
             self.slow_start = None;
             let packets = WINDOW_PACKETS * self.mtu;
             let probing = self.probe.is_some();
-            self.gain.on_interval(
+            // The guard's firings are counted here and not in the gain, which a startup sets back
+            // to its default.
+            if self.gain.on_interval(
                 (acked, lost),
                 probing,
                 sample.app_limited,
                 estimate,
                 packets,
                 base_ppm,
-            );
+            ) {
+                self.record.gain_guard_firings = self.record.gain_guard_firings.saturating_add(1);
+            }
         } else {
             self.gain = Gain::default();
         }

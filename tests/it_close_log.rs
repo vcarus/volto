@@ -121,7 +121,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         assert_eq!(
             field_names(record),
             RECORD_FIELDS,
-            "the record line carries `remote` and the eleven readings in order: {record}"
+            "the record line carries `remote` and the twelve readings in order: {record}"
         );
         // A tunnel that echoes seven bytes never has more to send than its window lets out, so no
         // time is counted, at the floor or above it. The values are numbers under `bbr`, the
@@ -151,6 +151,13 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
             numeric_field(record, RECORD_FIELDS[11]),
             0,
             "a window never full has no send past it; line was:\n{record}"
+        );
+        // A tunnel that echoes seven bytes never closes a loss window of 2000 packets, so the gain
+        // is never lowered and its guard never fires.
+        assert_eq!(
+            numeric_field(record, RECORD_FIELDS[12]),
+            0,
+            "a gain never lowered is never given up; line was:\n{record}"
         );
         // Every setup on this connection succeeded.
         for field in ["failed_resolves", "failed_connects", "failed_setup_ms"] {
@@ -624,8 +631,8 @@ const CLOSE_FIELDS: [&str; 21] = [
 
 /// The fields of the DEBUG line `controller record at close`, in order: `remote`, the four counts,
 /// then the five readings that are means or a highest value, then the samples that were no reading
-/// after a silence and the sends past the window during one.
-const RECORD_FIELDS: [&str; 12] = [
+/// after a silence, the sends past the window during one, and the firings of the gain's guard.
+const RECORD_FIELDS: [&str; 13] = [
     "remote",
     "window_limited_ms",
     "window_floor_ms",
@@ -638,4 +645,5 @@ const RECORD_FIELDS: [&str; 12] = [
     "gain_mean_permille",
     "silence_samples",
     "silence_sends",
+    "gain_guard_firings",
 ];

@@ -49,8 +49,13 @@ fn the_record_line_can_be_turned_on_without_the_sample_lines() {
         records[0]
             .rsplit(' ')
             .next()
-            .is_some_and(|field| field == "silence_sends=0"),
-        "the line ends with the count of sends past the window during a silence: {}",
+            .is_some_and(|field| field == "gain_guard_firings=0"),
+        "the line ends with the count of the guard's firings: {}",
+        records[0]
+    );
+    assert!(
+        records[0].contains(" silence_sends=0 gain_guard_firings=0"),
+        "the count of sends past the window during a silence comes before it: {}",
         records[0]
     );
     assert!(
