@@ -331,6 +331,8 @@ That policy-refusal line, the warning a request refused for reaching `max_target
 
 A line from a dependency at `info`, `warn` or `error`, such as a quinn warning a peer can provoke with every packet, is written at the 1st, 2nd, 4th, 8th and so on occurrence of the statement that writes it, counted since the process started, and each line written ends with `occurrences=` giving the count so far. A filter that shows that dependency at `debug` or `trace`, such as `debug` or `info,quinn_proto=trace`, writes all of its lines whole, its warnings included.
 
+The lines a connection writes before it has authenticated, the `evicted` closing line above among them, share one budget for the whole process, and past it they are counted in a summary line instead of written; see [Logs](deployment.md#logs).
+
 ### Lines for an investigation
 
 Some lines exist to answer a question about the server's internals, not to tell an operator what happened. They are written at `debug`, each under a named target, so the default level leaves them out. Turn one on in the file and apply it with `SIGHUP`:

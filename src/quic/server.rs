@@ -679,9 +679,14 @@ impl Server {
                     %remote,
                     "evicted before its QUIC handshake completed: the server is full"
                 ),
-                Some(remote) => {
-                    log_connection_closed(remote, &quic, closed, &counts, gate.received_at_first())
-                }
+                Some(remote) => log_connection_closed(
+                    remote,
+                    &quic,
+                    closed,
+                    &counts,
+                    gate.received_at_first(),
+                    gate.is_open(),
+                ),
             }
         }
     }
@@ -813,6 +818,7 @@ async fn establish(
     let alpn = handshake.protocol.as_deref().map(String::from_utf8_lossy);
     // The inner name when ECH was accepted.
     let server_name = handshake.server_name.as_deref();
+    // No request has been made yet, so the line draws on the budget of `crate::subscriber`.
     info!(
         log_id = "7l4svyo3",
         remote = %peer,

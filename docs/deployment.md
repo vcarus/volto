@@ -565,6 +565,14 @@ A runbook or an alert matches on a line's `log_id` rather than on its words. Thi
 journalctl -u volto --since -24h | grep log_id=9pds6tk6
 ```
 
+A connection that has not authenticated can write five lines of its own: `connection established` (`log_id=7l4svyo3`), `authentication failed` (`log_id=3gmzhaq7`), `closing the connection after repeated authentication failures` (`log_id=4fmkbtxl`), and its closing line, `connection closed` (`log_id=8ro19wv6`) or `connection closed with error` (`log_id=9pds6tk6`). Each is bounded per connection. A flood of handshakes would still write more of them than journald's default allowance of 10,000 lines in 30 s for a service, and journald would then drop the server's other lines with them. So while their connection has not authenticated, these lines share one budget for the whole process: 50 lines a second, with a burst of 300. Past the budget a line is counted and not written. A line of a connection that has authenticated is always written. So is every line at `err`, every start, reload and shutdown line, every other line of the server, and every line of another crate, which has its own rule (see [`[log]`](configuration.md#log)). The level does not change this: at `debug` the same lines are withheld, and the lines written only at `debug` are not. The rate, the burst and the period below are constants in the code, with no configuration key.
+
+At most once every 10 s, and only when a line was withheld, the server writes one summary at `warning` (`log_id=q2piagmb`). It carries `withheld=`, the number of lines withheld since the last summary, and then the same count for each of the five lines: `withheld_7l4svyo3=`, `withheld_3gmzhaq7=`, `withheld_4fmkbtxl=`, `withheld_8ro19wv6=` and `withheld_9pds6tk6=`. Each field is written, zero included:
+
+```sh
+journalctl -u volto --since -24h | grep log_id=q2piagmb
+```
+
 See [`[log]`](configuration.md#log) for the rest of the line format.
 
 `volto --diagnostics --config /etc/volto/config.toml` prints a support bundle with the passwords redacted; see [collecting a support bundle](configuration.md#collecting-a-support-bundle).
@@ -686,6 +694,8 @@ action   = iptables[name=volto, port=443, protocol=udp]
 **Check first that the logged address actually distinguishes clients.** Any NAT in the path rewrites it: behind a UDP relay every client appears with the relay's address, and a server behind carrier-grade NAT can see all inbound traffic rewritten to one gateway address. Verify by connecting yourself and comparing `remote=` against your own public address. If they do not match, or if every connection shares one address, banning by IP bans everyone. Then drop fail2ban and rely on the connection-level limit instead, or run the ban on the machine closest to the internet that still sees real client addresses.
 
 That connection-level limit needs no configuration and is unaffected by topology: after `security.max_auth_failures` failures (default 5) the whole QUIC connection is closed, so an attacker pays for a full QUIC and TLS handshake every N guesses. What counts as one failure, and what clears the count, is under [`[security]`](configuration.md#security).
+
+fail2ban reads only the lines that are written. A failure on a connection that has not authenticated draws on the budget [Logs](#logs) describes, so during a flood of handshakes most of those failures are counted in the summary line `log_id=q2piagmb` and not written one by one. A failure on a connection that has authenticated is always written.
 
 ## Building
 

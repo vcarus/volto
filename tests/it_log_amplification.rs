@@ -10,9 +10,10 @@
 //! The shipped default is `info` (`script/config.example.toml`, `docs/configuration.md`), which
 //! passes INFO and above from every crate. The scenarios of the first test run at `volto=info`, so
 //! they see this server's own lines at the shipped level and nothing of another crate's: DEBUG is
-//! invisible in production, so a line only counts if it reaches this filter. The last two tests
+//! invisible in production, so a line only counts if it reaches this filter. The last three tests
 //! install the server's own subscriber (`volto::subscriber::level_subscriber`) at `info`, so they
-//! see every crate's lines as the journal does, and ask what one peer can make a dependency write.
+//! see every crate's lines as the journal does. Two ask what one peer can make a dependency write,
+//! and one which of this server's lines the budget before authentication withholds.
 //!
 //! One target is raised past it. Volume is a level question and escaping is not: the rule that peer
 //! bytes are bounded and escaped where they enter a value holds at every level, and the operator
@@ -21,9 +22,9 @@
 //! so that module alone is watched at DEBUG here.
 //!
 //! The scenarios of this server's own lines are one `#[tokio::test]`, for the reason
-//! `SharedBuffer::shared` gives; each scenario reads after its own mark. The two tests of a
-//! dependency's line each install a subscriber of their own for their own thread, on a
-//! current-thread runtime, so the server they start writes to it.
+//! `SharedBuffer::shared` gives; each scenario reads after its own mark. The other three tests each
+//! install a subscriber of their own for their own thread, on a current-thread runtime, so the
+//! server they start writes to it.
 
 mod common;
 
@@ -575,6 +576,117 @@ async fn a_dependency_named_at_debug_writes_every_line() {
         "a line written whole carries no count:\n{}",
         lines.join("\n")
     );
+}
+
+/// The lines a connection writes before it has authenticated draw on one budget for the process,
+/// and the lines of a connection that has authenticated never do (audit 33 F2).
+///
+/// The budget is spent for an hour before the first connection, so each such line is withheld
+/// whatever time the test takes. One failure is allowed, and four connections are made:
+/// - `stranger` never authenticates and spends its failure: its handshake line, the failure, the
+///   close for it and its closing line are withheld;
+/// - `silent` never authenticates and closes: its handshake line and closing line are withheld;
+/// - `failing` authenticates and then spends its failure: its handshake line is withheld, and the
+///   failure, the close for it and its closing line are written;
+/// - `member` authenticates and closes: its handshake line is withheld, and its closing line is
+///   written.
+///
+/// The server is stopped before the summary, so every closing line has been written by then. One
+/// summary counts the eight lines withheld, each under its id.
+#[tokio::test]
+async fn lines_before_authentication_are_withheld_past_the_budget() {
+    keep_two_dispatchers();
+    let buffer = SharedBuffer::default();
+    let (subscriber, filter) =
+        volto::subscriber::level_subscriber("info", buffer.clone()).expect("the level is valid");
+    // This thread's default for the rest of the test. The runtime is current-thread, so the
+    // server's tasks run here too.
+    let _default = tracing::subscriber::set_default(subscriber);
+    let withheld = filter.withheld();
+    withheld.spend_for(std::time::Duration::from_secs(3600));
+
+    let mut server = TestServer::start_with(&format!(
+        "{}\n[security]\nmax_auth_failures = 1\n",
+        auth_section(&[(USER, PASSWORD)])
+    ))
+    .await;
+    let wrong = || authorized_connect(PROHIBITED, USER, "wrong-password");
+    let right = || authorized_connect(PROHIBITED, USER, PASSWORD);
+    let goodbye = |client: &H3Client| client.quic.close(quicapi::VarInt::from_u32(0x100), b"");
+
+    let mut stranger = H3Client::connect(&server).await;
+    assert_eq!(answer(&mut stranger, wrong()).await, None);
+
+    let silent = H3Client::connect(&server).await;
+    goodbye(&silent);
+
+    let mut failing = H3Client::connect(&server).await;
+    assert_eq!(answer(&mut failing, right()).await, Some(Status::FORBIDDEN));
+    assert_eq!(answer(&mut failing, wrong()).await, None);
+
+    let mut member = H3Client::connect(&server).await;
+    assert_eq!(answer(&mut member, right()).await, Some(Status::FORBIDDEN));
+    goodbye(&member);
+
+    let deadline = Instant::now() + TIMEOUT;
+    while server.open_connections() > 0 {
+        assert!(Instant::now() < deadline, "the connections did not end");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    server.shutdown();
+    server.wait_until_stopped(STOP_TIMEOUT).await;
+    withheld.summarise_now();
+
+    let lines = buffer.lines_since(0, &[]);
+    let of = |id: &str| -> Vec<&String> {
+        let id = format!("log_id=\"{id}\"");
+        lines.iter().filter(|line| line.contains(&id)).collect()
+    };
+    let failing_remote = failing.local_addr().to_string();
+    let member_remote = member.local_addr().to_string();
+    let from = |line: &str, remote: &str| maybe_field(line, "remote") == Some(remote);
+    assert!(of("7l4svyo3").is_empty(), "{lines:#?}");
+    for id in ["3gmzhaq7", "4fmkbtxl", "9pds6tk6"] {
+        let written = of(id);
+        assert!(
+            written.len() == 1 && from(written[0], &failing_remote),
+            "{id} is written for the authenticated connection alone: {lines:#?}"
+        );
+    }
+    let closed = of("8ro19wv6");
+    assert!(
+        closed.len() == 1 && from(closed[0], &member_remote),
+        "8ro19wv6 is written for the authenticated connection alone: {lines:#?}"
+    );
+    assert!(
+        maybe_field(closed[0], "auth_count").is_some(),
+        "{}",
+        closed[0]
+    );
+
+    let summaries = of("q2piagmb");
+    assert_eq!(summaries.len(), 1, "{lines:#?}");
+    let summary = summaries[0];
+    for (field, count) in [
+        ("withheld", 8),
+        ("withheld_7l4svyo3", 4),
+        ("withheld_3gmzhaq7", 1),
+        ("withheld_4fmkbtxl", 1),
+        ("withheld_8ro19wv6", 1),
+        ("withheld_9pds6tk6", 1),
+    ] {
+        assert_eq!(numeric_field(summary, field), count, "{field}: {summary}");
+    }
+}
+
+/// The status `client` gets for `request`, or `None` when the stream or the connection ends first.
+async fn answer(client: &mut H3Client, request: volto::h3api::Request) -> Option<Status> {
+    let mut stream = client.send.send_request(request).await.ok()?;
+    let response = tokio::time::timeout(TIMEOUT, stream.recv_response())
+        .await
+        .ok()?
+        .ok()?;
+    Some(response.status)
 }
 
 /// Runs the F1 peer against a server whose lines go to the subscriber the server installs at

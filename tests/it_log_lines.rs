@@ -46,6 +46,14 @@
 //! reaches one today — the point of the gate is that the first one to be reachable is a decision
 //! rather than an accident.
 //!
+//! A line a connection can write before it has authenticated is bounded per connection, and at the
+//! accept rate that still outruns journald's allowance (audit 33 F2). Its row is
+//! [`Bound::BeforeAuthentication`], and its id is in `volto::subscriber::BEFORE_AUTHENTICATION`, the
+//! list the subscriber's budget for the whole process is keyed by (`src/subscriber/budget.rs`).
+//! [`every_line_before_authentication_draws_on_the_budget`] holds the two equal, and
+//! `it_log_amplification` drives a server whose budget is spent and counts what each connection
+//! writes.
+//!
 //! Comments are excluded, so the prose explaining a line does not count as the
 //! line. Test-only items are excluded, and so is a file its parent declares
 //! test-only, so the syslog-formatter test in `subscriber/tests.rs` — which
@@ -84,17 +92,23 @@ enum Bound {
     Lifecycle,
     /// At most one per QUIC connection, so a peer pays a whole handshake per line. D76 bounds an
     /// unauthenticated connection in time, bytes and concurrency at once, which is what makes that
-    /// price real.
+    /// price real. At the accept rate it is not price enough for a line a connection can write
+    /// before it authenticates (audit 33 F2): such a line is [`Bound::BeforeAuthentication`].
     PerConnection,
+    /// A line a connection can write before it has authenticated: bounded per connection, or by
+    /// `security.max_auth_failures`, and on top of that by the budget for the whole process in
+    /// `src/subscriber/budget.rs` while the connection has not authenticated. Its id is in
+    /// `volto::subscriber::BEFORE_AUTHENTICATION`, which
+    /// [`every_line_before_authentication_draws_on_the_budget`] holds equal to these rows.
+    BeforeAuthentication,
+    /// Written by a timer, at most once per period for the whole process, whatever peers send.
+    Periodic,
     /// One per tunnel or session: the access log. Deliberately unsampled — an access log that drops
     /// records is not an access log. For a CONNECT-UDP session, `it_log_amplification` pins the
     /// whole INFO cost to exactly this one line.
     PerTunnel,
     /// Peer-repeatable, and bounded by [`volto::logfmt::Sampler`]'s doubling schedule.
     Sampled,
-    /// Peer-repeatable, and bounded by a configured budget instead: the connection is closed when
-    /// the budget runs out, so the line count per handshake is a number in the configuration file.
-    Budgeted,
     /// Peer-repeatable, unsampled, and deliberately so. The reason has to say what makes each line
     /// expensive enough for the peer that there is no flood to bound.
     UnsampledOnPurpose,
@@ -199,7 +213,8 @@ const ACCOUNTED: &[Accounted] = &[
         fields: &["log_id", "remote", "live_tunnels"],
         bound: Bound::PerConnection,
         reason: "The shutdown arm is guarded by `going_away`, so it runs once per \
-                 connection, and only after the operator asked for a shutdown.",
+                 connection, and only after the operator asked for a shutdown. A \
+                 shutdown line, so outside the budget before authentication.",
     },
     Accounted {
         id: "2l3q6ors",
@@ -209,7 +224,8 @@ const ACCOUNTED: &[Accounted] = &[
         fields: &["log_id", "remote"],
         bound: Bound::PerConnection,
         reason: "The last thing a draining connection says before its loop ends; \
-                 the arm is guarded by `going_away` and the loop breaks on it.",
+                 the arm is guarded by `going_away` and the loop breaks on it. A \
+                 shutdown line, so outside the budget before authentication.",
     },
     Accounted {
         id: "3gmzhaq7",
@@ -217,10 +233,10 @@ const ACCOUNTED: &[Accounted] = &[
         level: Level::Warn,
         message: "authentication failed",
         fields: &["log_id", "stream_id", "remote", "username", "reason"],
-        bound: Bound::Budgeted,
-        reason: "D97's exemption: at most `security.max_auth_failures` per \
-                 connection, which is already a bound -- the connection is closed \
-                 when the budget runs out, so guessing costs a handshake.",
+        bound: Bound::BeforeAuthentication,
+        reason: "At most `security.max_auth_failures` per connection, which is \
+                 closed when they run out, so guessing costs a handshake. Before the \
+                 connection authenticates, also the budget for the process.",
     },
     Accounted {
         id: "4fmkbtxl",
@@ -228,9 +244,10 @@ const ACCOUNTED: &[Accounted] = &[
         level: Level::Warn,
         message: "closing the connection after repeated authentication failures",
         fields: &["log_id", "remote", "failures"],
-        bound: Bound::PerConnection,
+        bound: Bound::BeforeAuthentication,
         reason: "Written once, immediately before the close that ends the \
-                 connection, so there cannot be a second one on it.",
+                 connection, so there cannot be a second one on it. Before the \
+                 connection authenticates, also the budget for the process.",
     },
     Accounted {
         id: "6qq80h9t",
@@ -373,6 +390,26 @@ const ACCOUNTED: &[Accounted] = &[
                  or that would enable no log line.",
     },
     Accounted {
+        id: "q2piagmb",
+        file: "subscriber/budget.rs",
+        level: Level::Warn,
+        message: "lines of connections that had not authenticated were withheld \
+                  over the log budget",
+        fields: &[
+            "log_id",
+            "withheld",
+            "withheld_7l4svyo3",
+            "withheld_3gmzhaq7",
+            "withheld_4fmkbtxl",
+            "withheld_8ro19wv6",
+            "withheld_9pds6tk6",
+        ],
+        bound: Bound::Periodic,
+        reason: "The summary of the budget before authentication: at most one per \
+                 `SUMMARY_PERIOD` of 10 s for the process, and only when a line \
+                 was withheld, however many peers there are.",
+    },
+    Accounted {
         id: "kuce6ga8",
         file: "bin/volto/signals.rs",
         level: Level::Warn,
@@ -458,9 +495,10 @@ const ACCOUNTED: &[Accounted] = &[
             "group",
             "rtt_ms",
         ],
-        bound: Bound::PerConnection,
+        bound: Bound::BeforeAuthentication,
         reason: "One per completed QUIC handshake, which is the price D76 makes \
-                 a peer pay before it can write anything at all.",
+                 a peer pay before it can write anything at all, and always \
+                 before any request, so always the budget for the process too.",
     },
     Accounted {
         id: "8ro19wv6",
@@ -508,9 +546,10 @@ const ACCOUNTED: &[Accounted] = &[
             "fec_asked",
             "fec_asked_most",
         ],
-        bound: Bound::PerConnection,
+        bound: Bound::BeforeAuthentication,
         reason: "The other end of the same pair: one per connection, carrying the \
-                 counters that were collected for it.",
+                 counters that were collected for it. For a connection that never \
+                 authenticated, also the budget for the process.",
     },
     Accounted {
         id: "9pds6tk6",
@@ -558,10 +597,11 @@ const ACCOUNTED: &[Accounted] = &[
             "fec_asked",
             "fec_asked_most",
         ],
-        bound: Bound::PerConnection,
+        bound: Bound::BeforeAuthentication,
         reason: "The same line for a connection that ended badly -- one per \
-                 connection. What a peer can write *into* it is D97's fifth rule, \
-                 held by `logfmt::peer_error`, not by the volume.",
+                 connection, and the budget for the process for one that never \
+                 authenticated. What a peer can write *into* it is D97's fifth \
+                 rule, held by `logfmt::peer_error`, not by the volume.",
     },
     Accounted {
         id: "7x7xt92f",
@@ -2319,6 +2359,58 @@ fn every_entry_carries_a_reason_and_a_distinct_key() {
             keys.insert(entry.id),
             "{} is in the table twice, so one of the two reasons is unreachable",
             entry.id
+        );
+    }
+}
+
+/// The lines of audit 33's table 1 that a connection writes before it has authenticated.
+///
+/// Pinned here so that a row moved back to [`Bound::PerConnection`] fails, together with its id
+/// taken out of the budget's list. `2rquy1sk` and `2l3q6ors` are in that table too and are left
+/// out: they are written for the operator's shutdown.
+const AUDIT_33_TABLE_1: [&str; 5] = ["7l4svyo3", "3gmzhaq7", "4fmkbtxl", "8ro19wv6", "9pds6tk6"];
+
+/// The rows bounded [`Bound::BeforeAuthentication`] are exactly the lines the subscriber's budget
+/// is keyed by, and include every line of audit 33's table 1.
+///
+/// The budget withholds a line by its `log_id`, so a line a connection can write before it
+/// authenticates and whose id is not in the list is written however many peers make it. Its row
+/// has to say `BeforeAuthentication`, and this test then fails until the id is in the list. Each
+/// such line is INFO or WARN, because the budget leaves an ERROR line alone.
+#[test]
+fn every_line_before_authentication_draws_on_the_budget() {
+    let marked: BTreeSet<&str> = ACCOUNTED
+        .iter()
+        .filter(|entry| entry.bound == Bound::BeforeAuthentication)
+        .map(|entry| entry.id)
+        .collect();
+    let budgeted: BTreeSet<&str> = volto::subscriber::BEFORE_AUTHENTICATION
+        .into_iter()
+        .collect();
+
+    assert_eq!(
+        marked, budgeted,
+        "the rows bounded `BeforeAuthentication` in this file and \
+         `volto::subscriber::BEFORE_AUTHENTICATION` name different lines; a line a \
+         connection can write before it authenticates draws on the budget only when \
+         its id is in that list"
+    );
+    for id in AUDIT_33_TABLE_1 {
+        assert!(
+            marked.contains(id),
+            "{id} is in audit 33's table 1, a line a connection writes before it \
+             authenticates, and its row is not bounded `BeforeAuthentication`"
+        );
+    }
+    for entry in ACCOUNTED
+        .iter()
+        .filter(|entry| entry.bound == Bound::BeforeAuthentication)
+    {
+        assert!(
+            matches!(entry.level, Level::Info | Level::Warn),
+            "{}: the budget withholds INFO and WARN only, and the row says {:?}",
+            entry.id,
+            entry.level
         );
     }
 }

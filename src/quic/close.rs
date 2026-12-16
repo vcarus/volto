@@ -175,6 +175,11 @@ impl CloseReason {
 /// completed handshake, and every connection with a completed handshake ends on this line or on its
 /// WARN twin. The line written at the handshake comes before any request.
 ///
+/// `authenticated` is whether a request on the connection passed the credentials check. When none
+/// did, the line draws on the budget of [`crate::subscriber`]. It is read from the connection's
+/// gate and not from `at_first`, which can still be empty for a connection that has authenticated
+/// (`AuthGate::mark_on`).
+///
 /// Each field is described for operators in `docs/configuration.md`.
 pub(super) fn log_connection_closed(
     remote: SocketAddr,
@@ -182,6 +187,7 @@ pub(super) fn log_connection_closed(
     closed: Result<CloseReason, h3api::ConnectionError>,
     counts: &conn::Counts,
     at_first: Option<Received>,
+    authenticated: bool,
 ) {
     let tunnels = counts.tunnels.load(Ordering::Relaxed);
     let (failed_resolves, failed_connects, failed_setup_ms) = counts.failed_setups.read();
@@ -236,7 +242,7 @@ pub(super) fn log_connection_closed(
         record.log_at_close(remote);
     }
 
-    match closed {
+    crate::subscriber::exempt_if_authenticated(authenticated, || match closed {
         Ok(reason) => {
             info!(
                 log_id = "8ro19wv6",
@@ -325,7 +331,7 @@ pub(super) fn log_connection_closed(
                 "connection closed with error"
             );
         }
-    }
+    });
 }
 
 #[cfg(test)]

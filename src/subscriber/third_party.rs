@@ -33,6 +33,13 @@ use crate::logfmt::Sampler;
 /// The target of this server's own lines. Every module's target is this followed by `::`.
 const OWN_TARGET: &str = "volto";
 
+/// Whether `target` is this server's: `volto` or a module under it.
+pub(super) fn ours(target: &str) -> bool {
+    target
+        .strip_prefix(OWN_TARGET)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
+
 /// The samplers of the third-party call sites that have written a line, and the filter in force.
 ///
 /// Made once per subscriber and shared by its event formatter and the [`super::LogFilter`] that
@@ -86,10 +93,7 @@ impl ThirdPartyLines {
     /// the operator's choice, so sampling the warnings among them would bound nothing.
     fn judge(&self, metadata: &Metadata<'_>) -> Verdict {
         let target = metadata.target();
-        let ours = target
-            .strip_prefix(OWN_TARGET)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"));
-        if ours || *metadata.level() > Level::INFO {
+        if ours(target) || *metadata.level() > Level::INFO {
             return Verdict::Whole;
         }
 

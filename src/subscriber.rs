@@ -1,6 +1,7 @@
 //! The tracing subscriber: the filter `RUST_LOG` or `log.level` chooses, its replacement on a
-//! reload, the syslog priority prefix for the journal, and the sampling of other crates' lines
-//! (`third_party`).
+//! reload, the syslog priority prefix for the journal, the sampling of other crates' lines
+//! (`third_party`), and the budget for the lines a connection writes before it has authenticated
+//! (`budget`).
 //!
 //! Both binaries install it, so `volto` and `bauta` write the same format.
 
@@ -22,8 +23,12 @@ use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+pub(crate) use budget::exempt_if_authenticated;
+pub use budget::{BEFORE_AUTHENTICATION, BURST, RATE, SUMMARY_PERIOD, WithheldLines};
+use budget::{Budget, WithinBudget};
 use third_party::{CountedFields, Sampled, ThirdPartyLines};
 
+mod budget;
 mod third_party;
 
 /// Installs the tracing subscriber.
@@ -38,7 +43,9 @@ mod third_party;
 ///
 /// Under systemd each line additionally carries a syslog priority prefix; see `JournalPriority`.
 /// Off the journal, colour is used only on a terminal; see `use_colour`. Either way a line of
-/// another crate at INFO or above is sampled; see `third_party`.
+/// another crate at INFO or above is sampled; see `third_party`. A line a connection writes before
+/// it has authenticated draws on a budget for the process; see `budget`. The server writes the
+/// summary of what the budget withheld from a task of its own ([`LogFilter::withheld`]).
 ///
 /// The filter is installed so that it can be replaced, and the means to replace it is returned for
 /// the server's `SIGHUP` handler, which applies a reloaded `log.level` with it. A `RUST_LOG` that
@@ -131,6 +138,7 @@ where
         .clone()
         .unwrap_or_else(|| crate::config::normalise_filter(level));
     let third_party = Arc::new(ThirdPartyLines::new(&in_force));
+    let budget = Arc::new(Budget::default());
 
     // `with_filter_reloading` comes last, because the handle's type names the whole subscriber,
     // the event format included. The closure is what lets one type leave this function for every
@@ -141,14 +149,17 @@ where
         .log_internal_errors(false)
         .with_ansi(ansi)
         .with_writer(writer)
-        .event_format(Sampled::new(format, third_party.clone()))
+        .event_format(WithinBudget::new(
+            Sampled::new(format, third_party.clone()),
+            budget.clone(),
+        ))
         .with_filter_reloading();
     let handle = builder.reload_handle();
     let replace: ReplaceFilter = Box::new(move |filter| handle.reload(filter));
 
     (
         builder.finish(),
-        LogFilter::new(replace, chosen.rust_log, level, third_party),
+        LogFilter::new(replace, chosen.rust_log, level, third_party, budget),
     )
 }
 
@@ -180,6 +191,8 @@ pub struct LogFilter {
     /// The sampling of other crates' lines, told of each filter that replaces the one in force.
     /// Its counts are kept across the replacement.
     third_party: Arc<ThirdPartyLines>,
+    /// The budget for the lines before authentication, which a replacement of the filter keeps.
+    budget: Arc<Budget>,
 }
 
 #[cfg(unix)]
@@ -189,12 +202,14 @@ impl LogFilter {
         rust_log: Option<String>,
         level: &str,
         third_party: Arc<ThirdPartyLines>,
+        budget: Arc<Budget>,
     ) -> Self {
         Self {
             replace,
             rust_log,
             level: crate::config::normalise_filter(level),
             third_party,
+            budget,
         }
     }
 
@@ -253,9 +268,11 @@ impl LogFilter {
     }
 }
 
-/// Without `SIGHUP` there is no reload to apply a level, so nothing is kept.
+/// Without `SIGHUP` there is no reload to apply a level, so only the budget is kept.
 #[cfg(not(unix))]
-pub struct LogFilter;
+pub struct LogFilter {
+    budget: Arc<Budget>,
+}
 
 #[cfg(not(unix))]
 impl LogFilter {
@@ -264,8 +281,16 @@ impl LogFilter {
         _rust_log: Option<String>,
         _level: &str,
         _third_party: Arc<ThirdPartyLines>,
+        budget: Arc<Budget>,
     ) -> Self {
-        Self
+        Self { budget }
+    }
+}
+
+impl LogFilter {
+    /// The lines the budget of this subscriber withheld, for the task that writes their summary.
+    pub fn withheld(&self) -> WithheldLines {
+        WithheldLines::new(self.budget.clone())
     }
 }
 

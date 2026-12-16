@@ -822,17 +822,21 @@ fn authenticate(req: &Request, context: &Context, stream: &h3api::Stream) -> Ver
 
             // The attempted user-id is logged, never anything derived from the password. `remote`
             // is here so a fail2ban rule has something to act on; behind a relay it is the relay's
-            // address.
-            warn!(
-                log_id = "3gmzhaq7",
-                stream_id,
-                remote = %context.remote,
-                // Recorded as a `str`, so tracing quotes and escapes the peer's bytes (`logfmt`'s
-                // third rule); `auth` has already cut the length.
-                username = denied.username().unwrap_or(crate::logfmt::ABSENT),
-                reason = denied.reason(),
-                "authentication failed"
-            );
+            // address. On a connection that has not authenticated the line draws on the budget of
+            // `crate::subscriber`, and so does the one below.
+            let authenticated = context.is_authenticated();
+            crate::subscriber::exempt_if_authenticated(authenticated, || {
+                warn!(
+                    log_id = "3gmzhaq7",
+                    stream_id,
+                    remote = %context.remote,
+                    // Recorded as a `str`, so tracing quotes and escapes the peer's bytes
+                    // (`logfmt`'s third rule); `auth` has already cut the length.
+                    username = denied.username().unwrap_or(crate::logfmt::ABSENT),
+                    reason = denied.reason(),
+                    "authentication failed"
+                );
+            });
 
             // Counted, and the close decided, before the 407 is written; "Counting a failure" above
             // says why. One charge per refused value, each to the user-id that value claimed
@@ -844,12 +848,14 @@ fn authenticate(req: &Request, context: &Context, stream: &h3api::Stream) -> Ver
             }
 
             if spent {
-                warn!(
-                    log_id = "4fmkbtxl",
-                    remote = %context.remote,
-                    failures = context.max_auth_failures,
-                    "closing the connection after repeated authentication failures"
-                );
+                crate::subscriber::exempt_if_authenticated(authenticated, || {
+                    warn!(
+                        log_id = "4fmkbtxl",
+                        remote = %context.remote,
+                        failures = context.max_auth_failures,
+                        "closing the connection after repeated authentication failures"
+                    );
+                });
                 // Through the stream rather than `context.quic`, so the close is recorded as the
                 // connection's reason. A task that finds a violation afterwards in buffered data
                 // cannot rename it in the closing line.

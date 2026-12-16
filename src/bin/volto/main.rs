@@ -306,10 +306,9 @@ async fn run(path: PathBuf, config: Config) -> Result<()> {
     #[cfg(unix)]
     let signals = Signals::create();
 
-    #[cfg(unix)]
     let log_filter = init_tracing(&config.log.level)?;
-    #[cfg(not(unix))]
-    init_tracing(&config.log.level)?;
+    // The summary of the lines the budget withheld before authentication (`volto::subscriber`).
+    tokio::spawn(log_filter.withheld().summarise());
 
     // Only now that a subscriber exists: settings that are legal but risky ("authentication is off"
     // above all) are useless if they are logged into a subscriber that has not been installed yet.
