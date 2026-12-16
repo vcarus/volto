@@ -472,11 +472,14 @@ async fn both_ends_on_protect_the_connection_both_ways() {
         .wait_for_own_line(mark, relay.addr, &["connection closed"])
         .await;
     assert_eq!(numeric_field(&client, "flow"), u64::from(up[0]));
+    // A failure prints both ends' lines: what one end did not send is explained by what the other
+    // end asked and saw.
+    let both = format!("client: {client}\nserver: {server_line}");
     for line in [&client, &server_line] {
-        assert!(numeric_field(line, "fec_asked_most") > 0, "{line}");
-        assert!(numeric_field(line, "fec_repairs_sent") > 0, "{line}");
-        assert!(numeric_field(line, "fec_repairs_received") > 0, "{line}");
-        assert!(numeric_field(line, "fec_lost") > 0, "{line}");
+        assert!(numeric_field(line, "fec_asked_most") > 0, "{both}");
+        assert!(numeric_field(line, "fec_repairs_sent") > 0, "{both}");
+        assert!(numeric_field(line, "fec_repairs_received") > 0, "{both}");
+        assert!(numeric_field(line, "fec_lost") > 0, "{both}");
     }
 }
 
