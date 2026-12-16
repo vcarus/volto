@@ -251,3 +251,158 @@ fn need_is_at_least_the_share_and_at_most_r() {
         }
     }
 }
+
+/// The rule before a smaller candidate could stand in for a choice that does not pay: the choice
+/// or 0. Kept to show that the rule changes only answers that were 0.
+fn reference_repairs(fates: impl Iterator<Item = bool> + Clone) -> Option<u8> {
+    if fates.clone().count() < MIN_FATES {
+        return None;
+    }
+    let mut chosen = (0, Replay::default());
+    for r in CANDIDATES {
+        chosen = (r, replay(fates.clone(), usize::from(r)));
+        if chosen.1.unrecovered * 100 <= TARGET_PERCENT * chosen.1.blocks * MAX_BURST {
+            break;
+        }
+    }
+    let (r, replayed) = chosen;
+    let enough = replayed.recovered * REPAIRS_PER_RECOVERY >= replayed.blocks * usize::from(r);
+    Some(if enough { r } else { 0 })
+}
+
+/// Every 20th of `KEPT` fates lost, and a run of 49 lost from `start`.
+fn every_20th_and_a_run_of_49(start: usize) -> Vec<bool> {
+    (0..KEPT)
+        .map(|i| i % 20 != 19 && !(start..start + 49).contains(&i))
+        .collect()
+}
+
+/// A line that loses every 20th datagram, which 4 repairs recover in full, and one run of 49 at
+/// any of 52 places. The run keeps every candidate above the target, so the choice is `MOST`, which
+/// does not pay on 5 percent of loss; the reference answered 0 at most places.
+#[test]
+fn one_long_run_among_loss_that_4_recover_asks_for_4_or_more() {
+    assert_eq!(repairs((0..KEPT).map(|i| i % 20 != 19)), Some(4));
+    let mut zeros = 0;
+    for start in (0..52).map(|n| n * 37) {
+        let fates = every_20th_and_a_run_of_49(start);
+        let before = reference_repairs(fates.iter().copied()).expect("enough fates");
+        let after = repairs(fates.iter().copied()).expect("enough fates");
+        if before == 0 {
+            zeros += 1;
+            assert_eq!(after, 4, "run at {start}");
+        } else {
+            assert_eq!(after, before, "run at {start}");
+        }
+    }
+    assert!(zeros > 26, "{zeros} of 52 answered 0 before");
+}
+
+/// `count` fates from a two-state chain: after an arrival a run of loss starts at `start_ppm` per
+/// million, and each loss ends its run at 1 in `mean_run`.
+fn chain(count: usize, start_ppm: u64, mean_run: u64, rng: &mut Rng) -> Vec<bool> {
+    let mut losing = false;
+    (0..count)
+        .map(|_| {
+            losing = if losing {
+                !rng.next().is_multiple_of(mean_run)
+            } else {
+                rng.next() % 1_000_000 < start_ppm
+            };
+            !losing
+        })
+        .collect()
+}
+
+/// The start rate of [`chain`] that gives loss of `per_mille` in runs of `mean_run` on average.
+fn start_ppm(per_mille: u64, mean_run: u64) -> u64 {
+    per_mille * 1_000_000 / ((1000 - per_mille) * mean_run)
+}
+
+/// The new rule answers as the reference wherever the reference answers above 0, over independent
+/// loss of 0 to 40 percent, loss in runs of mean 2 to 80, and the two together.
+#[test]
+fn only_an_answer_of_0_moves() {
+    let mut rng = Rng::new(0x00f2);
+    let kinds = ["independent", "runs", "mixture"];
+    let mut moved = [[0usize; CANDIDATES.len()]; 3];
+    let mut generated = [0usize; 3];
+    let mut held = [0usize; 3];
+    for n in 0..3000 {
+        let kind = n % 3;
+        let fates: Vec<bool> = match kind {
+            0 => {
+                let per_mille = u64::try_from(rng.within(0..=400)).expect("small");
+                (0..KEPT).map(|_| rng.next() % 1000 >= per_mille).collect()
+            }
+            1 => {
+                let per_mille = u64::try_from(rng.within(1..=300)).expect("small");
+                let mean_run = u64::try_from(rng.within(2..=80)).expect("small");
+                chain(KEPT, start_ppm(per_mille, mean_run), mean_run, &mut rng)
+            }
+            _ => {
+                let independent = u64::try_from(rng.within(1..=100)).expect("small");
+                let per_mille = u64::try_from(rng.within(1..=150)).expect("small");
+                let mean_run = u64::try_from(rng.within(2..=80)).expect("small");
+                let runs = chain(KEPT, start_ppm(per_mille, mean_run), mean_run, &mut rng);
+                runs.into_iter()
+                    .map(|arrived| arrived && rng.next() % 1000 >= independent)
+                    .collect()
+            }
+        };
+        generated[kind] += 1;
+        let before = reference_repairs(fates.iter().copied()).expect("enough fates");
+        let after = repairs(fates.iter().copied()).expect("enough fates");
+        if before != 0 {
+            assert_eq!(after, before, "sequence {n}, {}", kinds[kind]);
+            held[kind] += 1;
+        } else if after != 0 {
+            let column = CANDIDATES
+                .iter()
+                .position(|&r| r == after)
+                .expect("a candidate");
+            moved[kind][column] += 1;
+        }
+    }
+    for kind in 0..3 {
+        println!(
+            "{}: {} sequences, {} answers above 0 held, answers of 0 that moved to \
+             {CANDIDATES:?}: {:?}",
+            kinds[kind], generated[kind], held[kind], moved[kind]
+        );
+    }
+}
+
+/// `count` fates lost in runs of 40 to 200, after gaps that make the loss `percent` on average.
+fn long_runs(count: usize, percent: usize, seed: u64) -> Vec<bool> {
+    let mut rng = Rng::new(seed);
+    let mut fates = Vec::with_capacity(count);
+    while fates.len() < count {
+        let run = rng.within(40..=200);
+        let gap = run * (100 - percent) / percent;
+        fates.extend(std::iter::repeat_n(true, rng.within(gap / 2..=gap * 3 / 2)));
+        fates.extend(std::iter::repeat_n(false, run));
+    }
+    fates.truncate(count);
+    fates
+}
+
+/// Loss that comes only in runs longer than a block's repairs pays at no candidate, as it paid at
+/// none under the reference. At 30 percent the runs are close together, and a window of `KEPT`
+/// whose runs fall near 40 can pay at `MOST` under both rules, so there the two are only compared.
+#[test]
+fn loss_only_in_runs_of_40_to_200_asks_for_none() {
+    for percent in [1, 3, 10, 20, 30] {
+        for seed in 0..20 {
+            for count in [KEPT, 40_000] {
+                let fates = long_runs(count, percent, seed);
+                let after = repairs(fates.iter().copied());
+                let case = format!("{percent} percent, seed {seed}, {count} fates");
+                assert_eq!(after, reference_repairs(fates.iter().copied()), "{case}");
+                if percent < 30 {
+                    assert_eq!(after, Some(0), "{case}");
+                }
+            }
+        }
+    }
+}

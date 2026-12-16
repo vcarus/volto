@@ -22,10 +22,10 @@ const MIN_FATES: usize = 512;
 /// The share of the sources of whole blocks still lost after repair that the rule aims at.
 const TARGET_PERCENT: usize = 2;
 
-/// The most repairs sent per source recovered that the rule accepts. At 4 repairs per 32 sources
-/// this is 1 percent of loss fully recovered, so a cleaner line gets 0 without a floor of its own.
-/// At 32 repairs it asks repair to remove at least 8 points of loss, so loss in runs longer than a
-/// block's repairs gets 0 however the target reads.
+/// The most repairs sent per source recovered that the rule accepts for a count. At 4 repairs per
+/// 32 sources this is 1 percent of loss fully recovered, so a cleaner line gets 0 without a floor
+/// of its own. At 32 repairs it asks repair to remove at least 8 points of loss, so loss that comes
+/// only in runs longer than a block's repairs gets 0 at every count, however the target reads.
 const REPAIRS_PER_RECOVERY: usize = 12;
 
 /// The most repairs per full burst: one per source.
@@ -221,8 +221,15 @@ impl Fates {
 /// when they are too few to judge.
 ///
 /// The choice is the smallest of `CANDIDATES` whose replay leaves at most `TARGET_PERCENT` of the
-/// sources lost, and `MOST` if none does. It stands only if its replay recovered a source for every
-/// `REPAIRS_PER_RECOVERY` repairs sent; otherwise the answer is 0.
+/// sources lost, and `MOST` if none does. A count pays when its replay recovered a source for every
+/// `REPAIRS_PER_RECOVERY` repairs sent. The choice is the answer if it pays. Otherwise the answer is
+/// the smallest candidate below the choice that pays, and 0 if none does. So one run of loss longer
+/// than any candidate's repairs, which keeps every candidate above the target and the choice at
+/// `MOST`, does not turn off the count that recovers the rest of the line's loss; loss that comes
+/// only in such runs pays at no candidate and still gets 0.
+///
+/// Each candidate is replayed at most once: the replays of the candidates below the choice were
+/// made on the way to it and are kept, so the worst case is still one replay per candidate.
 ///
 /// The replay is our own model: disjoint blocks of `MAX_BURST` sources, each followed by its r
 /// repairs and recovered when at most r of its symbols are lost. It is not a bound on the window
@@ -235,16 +242,28 @@ pub(crate) fn repairs(fates: impl Iterator<Item = bool> + Clone) -> Option<u8> {
     if fates.clone().count() < MIN_FATES {
         return None;
     }
-    let mut chosen = (0, Replay::default());
-    for r in CANDIDATES {
-        chosen = (r, replay(fates.clone(), usize::from(r)));
-        if chosen.1.unrecovered * 100 <= TARGET_PERCENT * chosen.1.blocks * MAX_BURST {
+    let mut replays: [Replay; CANDIDATES.len()] = Default::default();
+    let mut chosen = CANDIDATES.len() - 1;
+    for (index, r) in CANDIDATES.into_iter().enumerate() {
+        let replayed = replay(fates.clone(), usize::from(r));
+        let met = replayed.unrecovered * 100 <= TARGET_PERCENT * replayed.blocks * MAX_BURST;
+        replays[index] = replayed;
+        if met {
+            chosen = index;
             break;
         }
     }
-    let (r, replayed) = chosen;
-    let enough = replayed.recovered * REPAIRS_PER_RECOVERY >= replayed.blocks * usize::from(r);
-    Some(if enough { r } else { 0 })
+    let pays = |index: usize| {
+        let replayed = &replays[index];
+        replayed.recovered * REPAIRS_PER_RECOVERY
+            >= replayed.blocks * usize::from(CANDIDATES[index])
+    };
+    let answer = if pays(chosen) {
+        Some(chosen)
+    } else {
+        (0..chosen).find(|&index| pays(index))
+    };
+    Some(answer.map_or(0, |index| CANDIDATES[index]))
 }
 
 /// The lost sources of whole blocks when `fates` carry blocks of `MAX_BURST` sources followed by
