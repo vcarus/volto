@@ -1,27 +1,34 @@
 name: cmake and libclang
 description: Install cmake and libclang-dev on an Ubuntu runner, from the Actions cache when it has them.
 
-# AWS-LC's libssl, which runs the server's TLS (D115), builds through cmake,
-# and its Rust bindings are generated at build time by bindgen, which loads
-# libclang. The runner image carries neither, so every job that builds the
-# crate installs both.
+# AWS-LC's libssl, which runs the server's TLS (D115), builds through cmake, and its Rust bindings
+# are generated at build time by bindgen, which loads libclang. The runner image carries neither,
+# so every job that builds the crate installs both.
 #
-# The Ubuntu mirror is slow at times, by minutes, so the packages are kept in
-# the Actions cache, which restores from GitHub's own storage, and the mirror is
-# used only to fill it: when the cache has no entry for this runner image, or
-# when installing from it fails.
+# The Ubuntu mirror is slow at times, by minutes, so the packages are kept in the Actions cache,
+# which restores from GitHub's own storage. Every run still fetches the mirror's index with
+# `apt-get update`. The mirror serves the packages themselves only to fill the cache: when the
+# cache has no entry for this runner image, when the entry does not match the index, or when
+# installing from it fails.
 #
-# The key carries the runner image's name and version, because the packages
-# are that image's: a new image starts a new entry rather than installing
-# another release's packages. A cache written by a run on `main` is readable
-# by every pull request; one written by a pull request is readable by that
-# pull request only.
+# The key carries the runner image's name and version, because the packages are that image's: a
+# new image starts a new entry rather than installing another release's packages. A cache written
+# by a run on `main` is readable by every pull request; one written by a pull request is readable
+# by that pull request only.
 #
-# A later job installs the restored packages as root with `dpkg -i`, with no
-# apt signature or hash check. So the entry is saved in the step right after
-# apt wrote it, before the job that called this action runs anything else.
-# The combined `actions/cache` would save at the end of the job, after build
-# scripts and package installs that could have changed the files.
+# A restored entry is not trusted. Any job that can write a `main`-scope entry could plant a
+# package that `dpkg -i` runs as root in every job that calls this action, the one that holds the
+# scrub wordlist secret included. So the restored files are installed only when they are exactly
+# the files that `apt-get install --print-uris` lists for the same packages, each with the hash
+# its line carries. apt takes that hash from the Packages index in /var/lib/apt/lists, which
+# `apt-get update` keeps only after it checked the signature of the suite's InRelease file and
+# the index's own hash listed there. A missing, extra or different file refuses the whole entry,
+# and apt installs the packages instead.
+#
+# The entry is saved in the step right after apt wrote it, before the job that called this action
+# runs anything else. The combined `actions/cache` would save at the end of the job, after build
+# scripts and package installs that could have changed the files, and every later job would then
+# refuse that entry until the image version moves the key.
 
 runs:
   using: composite
@@ -42,24 +49,60 @@ runs:
       run: |
         set -euo pipefail
         debs="$HOME/.cache/volto-debs"
-        if [ "$CACHE_HIT" = true ] && sudo dpkg -i "$debs"/*.deb >/dev/null; then
-          echo "installed $(ls "$debs" | wc -l) packages from the Actions cache"
-          cmake --version | head -1
-          exit 0
-        fi
-        # No entry for this image, or one that no longer installs on it. The
-        # packages apt downloads are kept and become the entry; a hit that
-        # failed keeps its entry, which is immutable, and pays this path
-        # until the image version moves the key.
+        packages=(cmake libclang-dev)
         sudo apt-get update -qq
+        if [ "$CACHE_HIT" = true ]; then
+          # One line per file apt would fetch: 'URI' name size SHA256:hex. Without ForceHash apt
+          # prints the index's MD5 there, on apt 2.8 and on apt 3.2. A command that fails here fails
+          # the step, as the install would.
+          listing=(-qq --print-uris --no-install-recommends -o Acquire::ForceHash=SHA256)
+          uris="$(sudo apt-get install "${listing[@]}" "${packages[@]}")"
+          verified=()
+          refusal=""
+          while read -r _ name _ hash; do
+            case "$hash" in
+              SHA256:*) ;;
+              *) refusal="apt lists $name with no SHA256 hash"; break ;;
+            esac
+            file="$debs/$name"
+            if [ ! -f "$file" ] || [ -L "$file" ]; then
+              refusal="it has no $name"; break
+            fi
+            actual="$(sha256sum "$file")"
+            if [ "${actual%% *}" != "${hash#*:}" ]; then
+              refusal="its $name differs from the signed index"; break
+            fi
+            verified+=("$file")
+          done < <(printf '%s\n' "$uris" | grep "^'")
+          # Each listed file is present and matched. The directory then holds no other file only
+          # when its count of entries, hidden ones and directories included, is the listed count.
+          if [ -z "$refusal" ] && [ "${#verified[@]}" -eq 0 ]; then
+            refusal="apt lists no file to fetch"
+          elif [ -z "$refusal" ]; then
+            entries="$(find "$debs" -mindepth 1 | wc -l)"
+            if [ "$entries" -ne "${#verified[@]}" ]; then
+              refusal="it holds $entries entries and apt lists ${#verified[@]} files"
+            fi
+          fi
+          if [ -z "$refusal" ] && sudo dpkg -i "${verified[@]}" >/dev/null; then
+            echo "installed ${#verified[@]} cached packages, each matching the signed apt index"
+            cmake --version | head -1
+            exit 0
+          fi
+          echo "::warning::refused the Actions cache (${refusal:-it did not install}), using apt"
+          rm -rf "$debs"
+        fi
+        # No entry for this image, or one that was refused or did not install. The packages apt
+        # downloads are kept and become the entry; a hit keeps its entry, which is immutable, and
+        # pays this path until the image version moves the key.
         sudo apt-get install -y --no-install-recommends \
-          -o APT::Keep-Downloaded-Packages=true cmake libclang-dev
+          -o APT::Keep-Downloaded-Packages=true "${packages[@]}"
         mkdir -p "$debs"
         find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp {} "$debs"/ \;
         echo "kept $(ls "$debs" | wc -l) packages for the Actions cache"
 
-    # Only on a miss: a hit that failed to install keeps its entry, and an
-    # entry cannot be overwritten. A failed install skips this step too.
+    # Only on a miss: a hit that was refused or failed to install keeps its entry, and an entry
+    # cannot be overwritten. A failed install skips this step too.
     - if: steps.packages.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:

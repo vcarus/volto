@@ -914,10 +914,12 @@ fn the_package_step_packages_the_checked_binary_under_the_crates_version() {
 
 /// The cached packages are saved straight after apt wrote them.
 ///
-/// A later job installs what the cache restores with `sudo dpkg -i`, with no signature or hash
-/// check. `actions/cache` saves in its post step, at the end of the job, so every step after the
-/// install (build scripts, `pip install`, Go modules) could change the files that are saved. The
-/// split actions save in the step right after the install, before the job runs anything else.
+/// A later job installs what the cache restores only when each file matches the signed apt index
+/// ([`a_restored_package_is_installed_only_after_the_signed_index_named_its_hash`]), so a changed
+/// file costs every later job a refusal until the image version moves the key. `actions/cache`
+/// saves in its post step, at the end of the job, so every step after the install (build scripts,
+/// `pip install`, Go modules) could change the files that are saved. The split actions save in the
+/// step right after the install, before the job runs anything else.
 #[test]
 fn the_cached_packages_are_saved_before_the_job_runs_anything_else() {
     let steps = composite_steps("cmake-libclang");
@@ -965,6 +967,94 @@ fn the_cached_packages_are_saved_before_the_job_runs_anything_else() {
         pin(restore),
         pin(save),
         "the restore and save halves of actions/cache are pinned to different commits"
+    );
+}
+
+/// A restored package is installed only after the signed apt index named its hash.
+///
+/// Any job that can write a `main`-scope cache entry could plant a package that `dpkg -i` runs as
+/// root in every job that calls the cmake-libclang action. So the install step runs `apt-get
+/// update`, asks `apt-get install --print-uris` for the files of the same packages, each with the
+/// SHA256 of the index that update verified, and compares every restored file with its
+/// line. A hash of another kind, a missing file, a symlink, a different file or an extra entry
+/// refuses the entry. `dpkg -i` runs once, on the matched files by name and never by glob, and only
+/// when nothing refused. A refusal says so on one line and installs from apt.
+#[test]
+fn a_restored_package_is_installed_only_after_the_signed_index_named_its_hash() {
+    let steps = composite_steps("cmake-libclang");
+    let install = steps
+        .iter()
+        .find(|step| step.iter().any(|line| line.contains("dpkg")))
+        .expect("the cmake-libclang action no longer installs a restored package with `dpkg`");
+    let text = install.join("\n");
+    let at = |needle: &str| {
+        install
+            .iter()
+            .position(|line| line == needle)
+            .unwrap_or_else(|| panic!("the install step no longer runs `{needle}`:\n{text}"))
+    };
+
+    let update = at("sudo apt-get update -qq");
+    let hit = at("if [ \"$CACHE_HIT\" = true ]; then");
+    let listing =
+        at("listing=(-qq --print-uris --no-install-recommends -o Acquire::ForceHash=SHA256)");
+    let uris = at("uris=\"$(sudo apt-get install \"${listing[@]}\" \"${packages[@]}\")\"");
+    assert_eq!(
+        uris,
+        listing + 1,
+        "the install step no longer asks apt for the SHA256 of the index on the line before it \
+         lists the files; without ForceHash apt lists the index's MD5:\n{text}"
+    );
+    let read = at("while read -r _ name _ hash; do");
+    let listed = at("done < <(printf '%s\\n' \"$uris\" | grep \"^'\")");
+    let case = at("case \"$hash\" in");
+    let missing = at("if [ ! -f \"$file\" ] || [ -L \"$file\" ]; then");
+    let compare = at("if [ \"${actual%% *}\" != \"${hash#*:}\" ]; then");
+    let matched = at("verified+=(\"$file\")");
+    let extra = at("if [ \"$entries\" -ne \"${#verified[@]}\" ]; then");
+    let dpkg = at("if [ -z \"$refusal\" ] && sudo dpkg -i \"${verified[@]}\" >/dev/null; then");
+    let fallback = install
+        .iter()
+        .position(|line| line.starts_with("sudo apt-get install -y "))
+        .unwrap_or_else(|| panic!("the install step no longer installs from apt:\n{text}"));
+
+    let order = [
+        update, hit, uris, read, case, missing, compare, matched, listed, extra, dpkg, fallback,
+    ];
+    assert!(
+        order.windows(2).all(|pair| pair[0] < pair[1]),
+        "the install step no longer compares every restored file with the signed index before \
+         `dpkg -i`, in this order: update, cache hit, print-uris, read, hash kind, missing, \
+         compare, keep, end of list, extra, dpkg, apt:\n{text}"
+    );
+    assert_eq!(
+        install[case + 1..case + 4],
+        [
+            "SHA256:*) ;;",
+            "*) refusal=\"apt lists $name with no SHA256 hash\"; break ;;",
+            "esac",
+        ],
+        "the install step accepts a hash other than the index's SHA256:\n{text}"
+    );
+    for check in [missing, compare, extra] {
+        assert!(
+            install
+                .get(check + 1)
+                .is_some_and(|line| line.starts_with("refusal=\"")),
+            "the install step no longer refuses after `{}`:\n{text}",
+            install[check]
+        );
+    }
+    assert_eq!(
+        install.iter().filter(|line| line.contains("dpkg")).count(),
+        1,
+        "the install step runs `dpkg` on another line than the checked one:\n{text}"
+    );
+    assert!(
+        install[dpkg + 1..fallback]
+            .iter()
+            .any(|line| line.starts_with("echo \"::warning::refused the Actions cache")),
+        "the install step no longer says when it refused the Actions cache:\n{text}"
     );
 }
 
