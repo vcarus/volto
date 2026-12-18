@@ -620,6 +620,11 @@ jobs:
           ExecStartPre=+/bin/sh -c '/usr/local/bin/volto --version | grep -qxF "volto $old"'
           EOF
           sudo systemctl daemon-reload
+          # systemd refuses the sixth start of a unit within 10 s, and the steps of this job can
+          # follow each other that fast. systemd 259 counts the rollback's start twice, because it
+          # comes while the unit waits for its automatic restart. `reset-failed` clears the count, so
+          # each step that starts volto begins with none.
+          sudo systemctl reset-failed volto
           sudo systemctl restart volto || fail "volto does not start with the drop-in and $OLD"
           binary="$(sha256sum </usr/local/bin/volto)"
           unit="$(sha256sum </etc/systemd/system/volto.service)"
@@ -720,6 +725,7 @@ jobs:
           sudo systemctl daemon-reload
           # The helper lets OLD run: the service is still up under the same main PID after the time
           # in which the helper would have killed it.
+          sudo systemctl reset-failed volto
           sudo systemctl restart volto || fail "volto does not start with the drop-in and $OLD"
           pid="$(systemctl show -p MainPID --value volto)"
           sleep 3
@@ -799,6 +805,7 @@ jobs:
           new="${NEW#v}"
           sudo rm /etc/systemd/system/volto.service.d/kill-new.conf /usr/local/sbin/volto-ci-kill-new
           sudo systemctl daemon-reload
+          sudo systemctl reset-failed volto
           cmp -s script/deploy.sh /usr/local/sbin/volto-deploy || fail "the timer's copy is not this checkout's script"
           # The mark the step before put on the installed unit, which the two rollbacks kept.
           mark='# marked by the deployed job before the update that dies after its start'
