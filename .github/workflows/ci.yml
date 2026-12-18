@@ -217,11 +217,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      # cargo-deny 0.21.0 (2026-11-16), pinned by version and by the digest of
+      # cargo-deny 0.22.3 (2026-12-03), pinned by version and by the digest of
       # the exact asset, as docs.yml pins mdBook and for the same reason: a
       # release tarball can be replaced in place.
-      CARGO_DENY_VERSION: "0.21.0"
-      CARGO_DENY_SHA256: "a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903"
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master

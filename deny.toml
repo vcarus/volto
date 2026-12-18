@@ -54,9 +54,9 @@ ignore = true
 
 [advisories]
 # The RustSec database, cargo-deny's default. A vulnerability is an error in
-# cargo-deny 0.21 whatever this table says, and fails the job. The job keeps
+# cargo-deny 0.22 whatever this table says, and fails the job. The job keeps
 # an unmaintained, unsound or notice advisory as a warning, which only its
-# command line can do: cargo-deny 0.21 either fails on one of these or drops
+# command line can do: cargo-deny 0.22 either fails on one of these or drops
 # it without a word, by the scopes below, and `--warn unmaintained --warn
 # unsound --warn notice` turns the failure into a warning. So both scopes are
 # `all`, which reports every one of them; a narrower scope would drop the rest
