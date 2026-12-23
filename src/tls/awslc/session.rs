@@ -56,20 +56,33 @@ pub(super) struct Session {
     next: Option<(Secret, Secret)>,
     pub(super) handshaking: bool,
     got_handshake_data: bool,
-    /// Whether the `TLS handshake complete` debug line is enabled, read once when the session
-    /// starts. When it is off, the outer ClientHello is not kept and the handshake's results are
-    /// not read for the line. Always off on a client: the line and the outer ClientHello it reports
-    /// are the server's.
-    pub(super) debug_line: bool,
-    /// Initial-level CRYPTO bytes, kept until the outer ClientHello is whole, and never more than
-    /// [`hello::MAX_INITIAL_FLIGHT`], past which nothing is a ClientHello libssl reads.
-    pub(super) initial: Vec<u8>,
-    outer: Option<OuterHello>,
+    /// State of server-side outer ClientHello capture for the `TLS handshake complete` debug line.
+    pub(super) outer: OuterCapture,
+}
+
+/// Server-side outer ClientHello capture for the `TLS handshake complete` debug line.
+///
+/// Initialized to `Collecting` on a server only when DEBUG logging is enabled, and always `Off` on
+/// a client. Transitioning to `Recorded` drops the Initial-level scratch buffer immediately.
+pub(super) enum OuterCapture {
+    Off,
+    Collecting(Vec<u8>),
+    Recorded(OuterHello),
+}
+
+impl OuterCapture {
+    /// Bytes currently held in the Initial-level scratch buffer.
+    pub(super) fn held_bytes(&self) -> usize {
+        match self {
+            Self::Collecting(buf) => buf.len(),
+            Self::Off | Self::Recorded(_) => 0,
+        }
+    }
 }
 
 /// What the outer ClientHello said, for the debug line.
 #[derive(Default)]
-struct OuterHello {
+pub(super) struct OuterHello {
     server_name: Option<String>,
     ech: Option<hello::EchOuter>,
 }
@@ -98,8 +111,8 @@ pub(super) fn start(
         Origin::Client(config) => (&config.ctx, Side::Client),
     };
     // SAFETY: `ctx` is a configured SSL_CTX; SSL_new takes its own reference to it and returns a
-    // new SSL or null.
-    let ssl = Ssl::from_ptr(unsafe { sys::SSL_new(ctx.as_ptr()) }, "SSL_new")?;
+    // new owned SSL or null.
+    let ssl = unsafe { Ssl::from_ptr(sys::SSL_new(ctx.as_ptr()), "SSL_new") }?;
     let shared = Arc::new(Mutex::new(shared));
     // SAFETY: `ssl` is fresh and owned here. The QUIC method table is a static; AWS-LC copies the
     // transport parameters. `index` is not negative (`session_index`), so `SSL_set_ex_data` does
@@ -144,9 +157,11 @@ pub(super) fn start(
         next: None,
         handshaking: true,
         got_handshake_data: false,
-        debug_line: side == Side::Server && tracing::enabled!(tracing::Level::DEBUG),
-        initial: Vec::new(),
-        outer: None,
+        outer: if side == Side::Server && tracing::enabled!(tracing::Level::DEBUG) {
+            OuterCapture::Collecting(Vec::new())
+        } else {
+            OuterCapture::Off
+        },
     })
 }
 
@@ -254,38 +269,47 @@ impl Session {
             }
         };
         // libssl goes on after a panic in the keylog callback, which returns nothing, so without
-        // this a call that completes the handshake would report it complete.
-        result.filter(|_| !self.panicked())
+        // this a call that completes the handshake would report it complete. Clear the error queue
+        // on any panic exit because libssl pushes its own wrapper error after `guarded` returns a
+        // failure sentinel, which would otherwise remain on the thread if the caller returns early.
+        if self.panicked() {
+            ffi::clear_errors();
+            return None;
+        }
+        result
     }
 
     /// Keeps Initial-level bytes until the outer ClientHello can be read.
     fn note_outer_hello(&mut self, buf: &[u8]) {
-        if !self.debug_line || self.level != Level::Initial || self.outer.is_some() {
+        if self.level != Level::Initial {
             return;
         }
-        if self.initial.len() + buf.len() > hello::MAX_INITIAL_FLIGHT {
+        let OuterCapture::Collecting(initial) = &mut self.outer else {
+            return;
+        };
+        if initial.len() + buf.len() > hello::MAX_INITIAL_FLIGHT {
             // Longer than any ClientHello libssl reads; it refuses the flight itself. Stop keeping
             // bytes and log nothing about it.
-            self.outer = Some(OuterHello::default());
-            self.initial = Vec::new();
+            self.outer = OuterCapture::Recorded(OuterHello::default());
             return;
         }
-        self.initial.extend_from_slice(buf);
-        if let Some(body) = hello::client_hello_body(&self.initial) {
-            self.outer = Some(OuterHello {
+        initial.extend_from_slice(buf);
+        if let Some(body) = hello::client_hello_body(initial) {
+            self.outer = OuterCapture::Recorded(OuterHello {
                 server_name: hello::server_name(body)
                     .and_then(|name| std::str::from_utf8(name).ok())
                     .and_then(dns_name),
                 ech: hello::ech_outer(body),
             });
-            self.initial = Vec::new();
         }
     }
 
     fn log_handshake(&self) {
-        if !self.debug_line {
-            return;
-        }
+        let outer = match &self.outer {
+            OuterCapture::Off => return,
+            OuterCapture::Collecting(_) => None,
+            OuterCapture::Recorded(outer) => Some(outer),
+        };
         let ech_accepted = self.ech_accepted();
         let inner = if ech_accepted { self.sni() } else { None };
         // SAFETY: `self.ssl` is valid; the getters only read the completed handshake's results, and
@@ -295,7 +319,6 @@ impl Session {
                 self.ssl.as_ptr(),
             )))
         };
-        let outer = self.outer.as_ref();
         debug!(
             ech_accepted,
             inner_sni = %crate::logfmt::or_dash(inner.as_deref()),
@@ -589,10 +612,7 @@ impl crypto::Session for Session {
             return false;
         };
         let (token, tag) = payload.split_at(tag_at);
-        let mut packet = Vec::with_capacity(header.len() + token.len());
-        packet.extend_from_slice(header);
-        packet.extend_from_slice(token);
-        let expected = keys::retry_tag(self.version, orig_dst_cid, &packet);
+        let expected = keys::retry_tag(self.version, orig_dst_cid, &[header, token]);
         expected[..].ct_eq(tag).into()
     }
 

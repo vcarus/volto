@@ -34,16 +34,14 @@ const KEM_X25519_HKDF_SHA256: u16 = 0x0020;
 
 /// The PKCS#8 encoding of an X25519 private key, up to the 32 key bytes.
 ///
-/// RFC 8410 §7: "To encode an EdDSA, X25519, or X448 private key, the
-/// "privateKey" field will hold the encoded private key. The
-/// "privateKeyAlgorithm" field uses the AlgorithmIdentifier structure." The
-/// algorithm is RFC 8410 §3's "id-X25519    OBJECT IDENTIFIER ::= { 1 3 101 110 }",
-/// with no parameters, and the private key is a CurvePrivateKey (an OCTET
-/// STRING) inside the privateKey OCTET STRING. As DER: SEQUENCE (46 bytes) of
-/// INTEGER 0, SEQUENCE (5 bytes) of the OID 2b 65 6e, and OCTET STRING (34
-/// bytes) of OCTET STRING (32 bytes). This is the form OpenSSL writes for an
-/// X25519 key. Reading goes through AWS-LC's PKCS#8 parser, which also takes
-/// the form with the optional public key.
+/// RFC 8410 §7: "To encode an EdDSA, X25519, or X448 private key, the "privateKey" field will hold
+/// the encoded private key. The "privateKeyAlgorithm" field uses the AlgorithmIdentifier
+/// structure." The algorithm is RFC 8410 §3's "id-X25519    OBJECT IDENTIFIER ::= { 1 3 101 110 }",
+/// with no parameters, and the private key is a CurvePrivateKey (an OCTET STRING) inside the
+/// privateKey OCTET STRING. As DER: SEQUENCE (46 bytes) of INTEGER 0, SEQUENCE (5 bytes) of the
+/// OID 2b 65 6e, and OCTET STRING (34 bytes) of OCTET STRING (32 bytes). This is the form OpenSSL
+/// writes for an X25519 key. Reading goes through AWS-LC's PKCS#8 parser, which also takes the
+/// form with the optional public key.
 const X25519_PKCS8_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
 ];
@@ -204,9 +202,9 @@ impl EchKey {
         let mut aad = body.to_vec();
         aad[ech.payload.clone()].fill(0);
 
-        // SAFETY: EVP_HPKE_CTX_new takes no arguments and returns a new context or null, which
-        // `from_ptr` turns into an error.
-        let Ok(ctx) = HpkeCtx::from_ptr(unsafe { sys::EVP_HPKE_CTX_new() }, "EVP_HPKE_CTX_new")
+        // SAFETY: EVP_HPKE_CTX_new takes no arguments and returns a new owned context or null,
+        // which `from_ptr` turns into an error.
+        let Ok(ctx) = (unsafe { HpkeCtx::from_ptr(sys::EVP_HPKE_CTX_new(), "EVP_HPKE_CTX_new") })
         else {
             return false;
         };
@@ -279,9 +277,9 @@ impl EchKey {
 
 /// A new, empty keys object.
 fn new_keys() -> Result<EchKeys> {
-    // SAFETY: SSL_ECH_KEYS_new takes no arguments and returns a new set or null, which `from_ptr`
-    // turns into an error.
-    EchKeys::from_ptr(unsafe { sys::SSL_ECH_KEYS_new() }, "SSL_ECH_KEYS_new")
+    // SAFETY: SSL_ECH_KEYS_new takes no arguments and returns a new owned set or null, which
+    // `from_ptr` turns into an error.
+    unsafe { EchKeys::from_ptr(sys::SSL_ECH_KEYS_new(), "SSL_ECH_KEYS_new") }
 }
 
 /// The ECH keys the server accepts: the current key, whose ECHConfigList the clients are given, and
@@ -365,19 +363,16 @@ impl EchKeySet {
     /// The keys object an `SSL_CTX` takes: the current key as a retry config, and the previous key,
     /// when there is one, as a key libssl decrypts with and never sends.
     ///
-    /// The current key is added first. `ssl.h`, `SSL_ECH_KEYS_add`: "This
-    /// function should be called successively to register each ECHConfig in
-    /// decreasing order of preference." The previous key is added with
-    /// `is_retry_config = 0`: the list a client is to move to is the current
-    /// one. `SSL_CTX_set1_ech_keys` refuses a set without a retry config: "If
-    /// |keys| does not contain any retry configs, this function will fail."
-    /// The current key is always one, and RFC 9849 §7.1 requires it: "If the server is configured with any
-    /// ECHConfigs, it MUST include the "encrypted_client_hello" extension in
-    /// its EncryptedExtensions with the "retry_configs" field set to one or
-    /// more ECHConfig structures with up-to-date keys." So libssl on its own
-    /// would send the current ECHConfigList to a ClientHello whose ECH
-    /// extension neither key opens; the socket gate and `judge_client_hello`
-    /// keep that from happening.
+    /// The current key is added first. `ssl.h`, `SSL_ECH_KEYS_add`: "This function should be called
+    /// successively to register each ECHConfig in decreasing order of preference." The previous key
+    /// is added with `is_retry_config = 0`: the list a client is to move to is the current one.
+    /// `SSL_CTX_set1_ech_keys` refuses a set without a retry config: "If |keys| does not contain
+    /// any retry configs, this function will fail." The current key is always one, and RFC 9849
+    /// §7.1 requires it: "If the server is configured with any ECHConfigs, it MUST include the
+    /// "encrypted_client_hello" extension in its EncryptedExtensions with the "retry_configs" field
+    /// set to one or more ECHConfig structures with up-to-date keys." So libssl on its own would
+    /// send the current ECHConfigList to a ClientHello whose ECH extension neither key opens; the
+    /// socket gate and `judge_client_hello` keep that from happening.
     pub(super) fn ssl_keys(&self) -> Result<EchKeys> {
         let keys = new_keys()?;
         self.current.add_to(&keys, true)?;
@@ -440,15 +435,17 @@ fn marshal_config(
         )
     };
     ffi::check(rc, "SSL_marshal_ech_config")?;
-    let config = OpensslBytes::from_raw(out, out_len, "SSL_marshal_ech_config")?;
+    // SAFETY: SSL_marshal_ech_config succeeded and transferred ownership of the `out_len`-byte
+    // OPENSSL_malloc buffer at `out` to us.
+    let config = unsafe { OpensslBytes::from_raw(out, out_len, "SSL_marshal_ech_config") }?;
     Ok(config.as_slice().to_vec())
 }
 
 /// The DHKEM(X25519, HKDF-SHA256) HPKE key whose private key is `private`.
 fn hpke_key(private: &[u8; X25519_KEY_LEN]) -> Result<HpkeKey> {
-    // SAFETY: EVP_HPKE_KEY_new takes no arguments and returns a new key or null, which `from_ptr`
-    // turns into an error.
-    let hpke = HpkeKey::from_ptr(unsafe { sys::EVP_HPKE_KEY_new() }, "EVP_HPKE_KEY_new")?;
+    // SAFETY: EVP_HPKE_KEY_new takes no arguments and returns a new owned key or null, which
+    // `from_ptr` turns into an error.
+    let hpke = unsafe { HpkeKey::from_ptr(sys::EVP_HPKE_KEY_new(), "EVP_HPKE_KEY_new") }?;
     // SAFETY: `hpke` is a fresh key owned here, the KEM table is static, and `private` holds the 32
     // bytes whose length is passed. AWS-LC copies them. A failed init cleans the key up and leaves
     // it zeroed (`hpke_key_init`), so dropping `hpke` then frees only the struct.

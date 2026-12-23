@@ -29,11 +29,13 @@ mod awslc;
 #[cfg(test)]
 pub(crate) use awslc::panic_error;
 pub(crate) use awslc::server_config;
-pub(crate) use awslc::{ClientInitialKeys, HandshakeData, client_initial_keys, ended_on_panic};
+#[doc(hidden)]
 pub use awslc::{
-    ClientSettings, EchKey, EchKeySet, MlDsaIdentity, PROBE_HELD_LIMIT, ProbeSession, ServerConfig,
-    client_config, probe_server_config,
+    ClientConfig, PROBE_HELD_LIMIT, ProbeSession, ServerConfig, probe_client_config,
+    probe_server_config, probe_server_config_gated,
 };
+pub(crate) use awslc::{ClientInitialKeys, HandshakeData, client_initial_keys, ended_on_panic};
+pub use awslc::{ClientSettings, EchKey, EchKeySet, MlDsaIdentity, client_config};
 
 /// What an operator is told when `server.cert` and `server.key` do not pair up.
 ///

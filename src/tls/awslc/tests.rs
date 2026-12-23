@@ -1177,7 +1177,7 @@ fn each_of_the_three_cipher_suites_completes() {
 
 /// Each accepted group that rustls implements completes, from a client that offers only it. rustls
 /// has no SecP384r1MLKEM1024; the masque-go interop suite runs that one from Go's TLS
-/// (`TestSecP384r1MLKEM1024`).
+/// (`TestEachHybridGroupCarriesASession`).
 #[test]
 fn each_accepted_group_completes() {
     for group in [
@@ -1390,7 +1390,9 @@ fn pkcs1(pkcs8: &[u8]) -> Vec<u8> {
         sys::RSA_private_key_to_bytes(&mut out, &mut len, rsa)
     };
     ffi::check(rc, "RSA_private_key_to_bytes").expect("marshal PKCS#1");
-    OpensslBytes::from_raw(out, len, "RSA_private_key_to_bytes")
+    // SAFETY: RSA_private_key_to_bytes succeeded and transferred ownership of the `len`-byte
+    // OPENSSL_malloc buffer at `out` to us.
+    unsafe { OpensslBytes::from_raw(out, len, "RSA_private_key_to_bytes") }
         .expect("a buffer")
         .as_slice()
         .to_vec()
@@ -1766,7 +1768,7 @@ fn the_outer_client_hello_is_kept_only_for_the_debug_line() {
         session
             .read_handshake(half)
             .expect("half a ClientHello is read");
-        session.initial.len()
+        session.outer.held_bytes()
     };
     let off = crate::logfmt::with_subscriber(tracing::subscriber::NoSubscriber::default(), held);
     let debug = tracing_subscriber::fmt()
@@ -1775,6 +1777,21 @@ fn the_outer_client_hello_is_kept_only_for_the_debug_line() {
         .finish();
     let on = crate::logfmt::with_subscriber(debug, held);
     assert_eq!((off, on), (0, half.len()));
+}
+
+/// `has_ml_dsa_key` clears AWS-LC's thread-local error queue before parsing, so a stale error left
+/// by an earlier `aws-lc-rs` failure does not leak into its error message.
+#[test]
+fn has_ml_dsa_key_reports_no_stale_error() {
+    let keys = super::client_initial_keys(&[0x51; 8]);
+    let mut bad = bytes::BytesMut::from(&[0u8; 32][..]);
+    assert!(keys.packet.decrypt(0, &[0xc0], &mut bad).is_err());
+
+    let error = super::has_ml_dsa_key(&[0u8; 4]).unwrap_err();
+    assert!(
+        !format!("{error:#}").contains("BAD_DECRYPT"),
+        "a stale error leaked into has_ml_dsa_key: {error:#}"
+    );
 }
 
 thread_local! {

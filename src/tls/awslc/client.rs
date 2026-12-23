@@ -189,7 +189,7 @@ pub fn client_config(settings: ClientSettings) -> Result<quicapi::ClientConfig> 
 }
 
 /// The client side of the provider: one `SSL_CTX`, shared by every session.
-pub(super) struct ClientConfig {
+pub struct ClientConfig {
     pub(super) ctx: SslCtx,
     fingerprint: [u8; FINGERPRINT_LEN],
     ech_config_list: Option<Vec<u8>>,

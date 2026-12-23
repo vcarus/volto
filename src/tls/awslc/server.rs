@@ -367,15 +367,13 @@ unsafe fn choose_alpn(
 /// `SSL_get_servername` reports (below), so with ECH accepted it finds the inner variant, which the
 /// rule does not ask about.
 ///
-/// `SSL_get_servername` reports the inner ClientHello's name when ECH was
-/// accepted and the outer one otherwise (`ssl.h`, `SSL_CTX_set1_ech_keys`: "If
-/// ECH is negotiated, the reported |SSL_CLIENT_HELLO| structure and
-/// |SSL_get_servername| function will transparently reflect the inner
-/// ClientHello."), so that is the name judged. A refusal is the alert RFC 6066
-/// §3 names: "If the server understood the ClientHello extension but does not
-/// recognize the server name, the server SHOULD take one of two actions: either
-/// abort the handshake by sending a fatal-level unrecognized_name(112) alert or
-/// continue the handshake."
+/// `SSL_get_servername` reports the inner ClientHello's name when ECH was accepted and the outer
+/// one otherwise (`ssl.h`, `SSL_CTX_set1_ech_keys`: "If ECH is negotiated, the reported
+/// |SSL_CLIENT_HELLO| structure and |SSL_get_servername| function will transparently reflect the
+/// inner ClientHello."), so that is the name judged. A refusal is the alert RFC 6066 §3 names:
+/// "If the server understood the ClientHello extension but does not recognize the server name, the
+/// server SHOULD take one of two actions: either abort the handshake by sending a fatal-level
+/// unrecognized_name(112) alert or continue the handshake."
 ///
 /// # Safety
 ///
@@ -539,7 +537,7 @@ impl crypto::ServerConfig for ServerConfig {
         // quinn never asks for a version `initial_keys` refused, since it seals a Retry only for a
         // connection whose Initial it could decrypt.
         let version = Version::from_wire(version).unwrap_or(Version::V1);
-        keys::retry_tag(version, orig_dst_cid, packet)
+        keys::retry_tag(version, orig_dst_cid, &[packet])
     }
 
     fn start_session(

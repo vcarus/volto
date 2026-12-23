@@ -8,9 +8,10 @@ use anyhow::Result;
 use super::client::{ClientConfig, ClientSettings, sni};
 use super::keys::Version;
 use super::server::{Builder, Chain, ServerConfig};
-use super::session::Session;
+use super::session::{OuterCapture, Session};
 use super::{EchKey, EchKeySet};
 use crate::hello;
+use crate::names::Names;
 use crate::quicapi::crypto;
 use crate::tls::Pair;
 
@@ -31,10 +32,32 @@ pub fn probe_server_config(
     ech: Option<&Arc<EchKey>>,
 ) -> Result<Arc<ServerConfig>> {
     let ech = ech.map(|key| Arc::new(EchKeySet::new(key.clone())));
+    probe_server_config_gated(cert, key, ml_dsa, &[], ech.as_ref(), false)
+}
+
+/// A server configuration for [`ProbeSession`] with explicit gate settings (`expected_sni`,
+/// `ech`, and `require_ech`) so fuzz targets and tests can reach `judge_client_hello` directly.
+pub fn probe_server_config_gated(
+    cert: &[u8],
+    key: &[u8],
+    ml_dsa: Option<(&[u8], &[u8])>,
+    expected_sni: &[String],
+    ech: Option<&Arc<EchKeySet>>,
+    require_ech: bool,
+) -> Result<Arc<ServerConfig>> {
     let chains = std::iter::once(Chain::from_der(Pair::Classical, &[cert], key))
         .chain(ml_dsa.map(|(cert, key)| Chain::from_der(Pair::MlDsa, &[cert], key)))
         .collect();
-    Builder::new(chains, ech).build().map(Arc::new)
+    let mut builder = Builder::new(chains, ech.cloned());
+    builder.names = Names::new(expected_sni);
+    builder.require_ech = require_ech;
+    builder.build().map(Arc::new)
+}
+
+/// A client configuration for [`ProbeSession::client_with_config`], built once and reused across
+/// probed client handshakes.
+pub fn probe_client_config(settings: ClientSettings) -> Result<Arc<ClientConfig>> {
+    ClientConfig::new(settings)
 }
 
 /// One handshake driven by hand rather than by quinn, on a server or on a client.
@@ -53,7 +76,7 @@ impl ProbeSession {
     /// ClientHello copy.
     pub fn new(config: Arc<ServerConfig>, transport_parameters: &[u8]) -> Result<Self> {
         let mut session = Session::new(config, Version::V1, transport_parameters)?;
-        session.debug_line = true;
+        session.outer = OuterCapture::Collecting(Vec::new());
         Ok(Self(session))
     }
 
@@ -67,6 +90,15 @@ impl ProbeSession {
         transport_parameters: &[u8],
     ) -> Result<Self> {
         let config = ClientConfig::new(settings)?;
+        Self::client_with_config(config, server_name, transport_parameters)
+    }
+
+    /// A fresh client session reusing a prebuilt `config` from [`probe_client_config`].
+    pub fn client_with_config(
+        config: Arc<ClientConfig>,
+        server_name: &str,
+        transport_parameters: &[u8],
+    ) -> Result<Self> {
         let name = sni(server_name)?;
         let session = Session::client(config, Version::V1, name.as_deref(), transport_parameters)?;
         Ok(Self(session))
@@ -114,10 +146,23 @@ impl ProbeSession {
         self.0.ech_accepted()
     }
 
+    /// Whether a callback panicked on this session (`boundary`).
+    pub fn panicked(&self) -> bool {
+        self.0.panicked()
+    }
+
+    /// The peer's QUIC transport parameters re-encoded, or `None` if not yet received or invalid.
+    pub fn transport_parameters(&self) -> Option<Vec<u8>> {
+        let params = crypto::Session::transport_parameters(&self.0).ok()??;
+        let mut out = Vec::new();
+        params.write(&mut out);
+        Some(out)
+    }
+
     /// The bytes this provider holds for the session in its own buffers: the outer ClientHello copy
     /// and the queued handshake bytes. At most [`PROBE_HELD_LIMIT`] if buffering is bounded.
     pub fn held_bytes(&self) -> usize {
         let queued: usize = self.0.lock().out.iter().map(Vec::len).sum();
-        self.0.initial.len() + queued
+        self.0.outer.held_bytes() + queued
     }
 }

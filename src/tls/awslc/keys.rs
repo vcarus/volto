@@ -313,14 +313,17 @@ pub(crate) fn initial_keys(version: Version, dst_cid: &[u8], side: Side) -> Keys
 }
 
 /// The Retry Integrity Tag over a Retry pseudo-packet (RFC 9001 §5.8).
-pub(crate) fn retry_tag(version: Version, orig_dst_cid: &[u8], packet: &[u8]) -> [u8; 16] {
+pub(crate) fn retry_tag(version: Version, orig_dst_cid: &[u8], parts: &[&[u8]]) -> [u8; 16] {
     let (key, nonce) = version.retry_key_and_nonce();
-    let mut pseudo = Vec::with_capacity(1 + orig_dst_cid.len() + packet.len());
+    let payload_len: usize = parts.iter().map(|part| part.len()).sum();
+    let mut pseudo = Vec::with_capacity(1 + orig_dst_cid.len() + payload_len);
     // A connection ID is at most 20 bytes (RFC 9000 §17.2), which quinn's `ConnectionId` enforces,
     // so its length fits a byte.
     pseudo.push(u8::try_from(orig_dst_cid.len()).expect("a connection ID is at most 20 bytes"));
     pseudo.extend_from_slice(orig_dst_cid);
-    pseudo.extend_from_slice(packet);
+    for part in parts {
+        pseudo.extend_from_slice(part);
+    }
     let key = LessSafeKey::new(
         UnboundKey::new(&aead::AES_128_GCM, key).expect("a 16-byte AES-128-GCM key"),
     );
@@ -652,7 +655,7 @@ mod tests {
         let retry =
             hex("ff000000010008f067a5502a4262b574 6f6b656e04a265ba2eff4d829058fb3f 0f2496ba");
         let (body, tag) = retry.split_at(retry.len() - 16);
-        assert_eq!(retry_tag(Version::V1, &hex(CID), body)[..], tag[..]);
+        assert_eq!(retry_tag(Version::V1, &hex(CID), &[body])[..], tag[..]);
     }
 
     /// A.5: the ChaCha20-Poly1305 short header packet, and the "quic ku" secret, which is the key

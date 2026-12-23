@@ -56,7 +56,12 @@ macro_rules! owned {
 
         impl $name {
             /// Takes ownership of `ptr`, or fails with the error queue when it is null.
-            pub(super) fn from_ptr(ptr: *mut $ty, what: &str) -> Result<Self> {
+            ///
+            /// # Safety
+            ///
+            /// `ptr` must be null or a pointer returned by the matching AWS-LC constructor whose
+            /// sole ownership is transferred to this wrapper to free once via `$free`.
+            pub(super) unsafe fn from_ptr(ptr: *mut $ty, what: &str) -> Result<Self> {
                 match NonNull::new(ptr) {
                     Some(ptr) => Ok(Self(ptr)),
                     None => bail!("{what} failed: {}", error_stack()),
@@ -180,7 +185,12 @@ pub(super) struct OpensslBytes {
 
 impl OpensslBytes {
     /// Takes ownership of a buffer an AWS-LC `marshal` function returned.
-    pub(super) fn from_raw(ptr: *mut u8, len: usize, what: &str) -> Result<Self> {
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be null or an `OPENSSL_malloc`-allocated buffer of at least `len` initialized
+    /// bytes whose sole ownership is transferred to this wrapper to free once via `OPENSSL_free`.
+    pub(super) unsafe fn from_raw(ptr: *mut u8, len: usize, what: &str) -> Result<Self> {
         match NonNull::new(ptr) {
             Some(ptr) => Ok(Self { ptr, len }),
             None => bail!("{what} returned no buffer"),
@@ -206,9 +216,13 @@ pub(super) fn x509_from_der(der: &[u8]) -> Result<X509> {
     let len = std::ffi::c_long::try_from(der.len())?;
     let mut input = der.as_ptr();
     // SAFETY: `input` points at `len` readable bytes; d2i_X509 reads at most that many and advances
-    // `input` within them. A null first argument asks for a new object, which the caller then owns.
-    let ptr = unsafe { sys::d2i_X509(std::ptr::null_mut(), &mut input, len) };
-    X509::from_ptr(ptr, "d2i_X509")
+    // `input` within them. A null first argument asks for a new owned object or null.
+    unsafe {
+        X509::from_ptr(
+            sys::d2i_X509(std::ptr::null_mut(), &mut input, len),
+            "d2i_X509",
+        )
+    }
 }
 
 /// The `EVP_PKEY_*` type of the public key in `cert`, or `None` when libssl could not parse it.
@@ -228,7 +242,11 @@ pub(super) fn public_key_type(cert: &X509) -> Option<c_int> {
 pub(super) fn private_key_from_der(der: &[u8]) -> Result<PrivateKey> {
     let len = std::ffi::c_long::try_from(der.len())?;
     let mut input = der.as_ptr();
-    // SAFETY: as for d2i_X509: `len` readable bytes and a null output slot.
-    let ptr = unsafe { sys::d2i_AutoPrivateKey(std::ptr::null_mut(), &mut input, len) };
-    PrivateKey::from_ptr(ptr, "d2i_AutoPrivateKey")
+    // SAFETY: as for d2i_X509: `len` readable bytes and a null output slot returning an owned key.
+    unsafe {
+        PrivateKey::from_ptr(
+            sys::d2i_AutoPrivateKey(std::ptr::null_mut(), &mut input, len),
+            "d2i_AutoPrivateKey",
+        )
+    }
 }

@@ -201,6 +201,8 @@ fn a_name_that_is_not_a_dns_name_is_refused() {
         "a,DNS:b.example",
         "a:b.example",
         "volto internal",
+        "volto.internal.",
+        "_a.volto.internal",
     ] {
         let error = MlDsaIdentity::generate(name, 1).err().expect(name);
         assert!(

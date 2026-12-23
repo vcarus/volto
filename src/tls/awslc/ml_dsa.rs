@@ -8,7 +8,6 @@ use std::ptr;
 use anyhow::{Result, ensure};
 use aws_lc_rs::digest;
 use aws_lc_sys as sys;
-use rustls_pki_types::ServerName;
 use zeroize::Zeroizing;
 
 use super::ech::{pem_block, pem_block_len};
@@ -47,9 +46,10 @@ impl MlDsaIdentity {
     /// and issuer, `name` as its one DNS subjectAltName, and the extensions in `EXTENSIONS`.
     pub fn generate(name: &str, days: u16) -> Result<Self> {
         // The name goes into a string `X509V3_EXT_nconf_nid` parses, where a comma or a colon
-        // would change what it means. A DNS name has neither.
+        // would change what it means. Reject trailing root dots and underscores too, because
+        // `webpki` refuses both in an RFC 5280 SAN `dNSName` (`names_not_covered`).
         ensure!(
-            matches!(ServerName::try_from(name), Ok(ServerName::DnsName(_))),
+            !name.ends_with('.') && !name.contains('_') && crate::names::host_name(name).is_some(),
             "{name:?} is not a DNS name"
         );
         ensure!(
@@ -105,12 +105,14 @@ impl MlDsaIdentity {
 
 /// A new ML-DSA-87 key.
 fn ml_dsa_87_key() -> Result<PrivateKey> {
-    // SAFETY: EVP_PKEY_CTX_new_id takes a key type and no engine, and returns a new context or
-    // null.
-    let ctx = KeyCtx::from_ptr(
-        unsafe { sys::EVP_PKEY_CTX_new_id(sys::EVP_PKEY_PQDSA, ptr::null_mut()) },
-        "EVP_PKEY_CTX_new_id",
-    )?;
+    // SAFETY: EVP_PKEY_CTX_new_id takes a key type and no engine, and returns a new owned context
+    // or null.
+    let ctx = unsafe {
+        KeyCtx::from_ptr(
+            sys::EVP_PKEY_CTX_new_id(sys::EVP_PKEY_PQDSA, ptr::null_mut()),
+            "EVP_PKEY_CTX_new_id",
+        )
+    }?;
     // SAFETY: `ctx` is a live context owned here.
     let rc = unsafe { sys::EVP_PKEY_keygen_init(ctx.as_ptr()) };
     ffi::check(rc, "EVP_PKEY_keygen_init")?;
@@ -118,17 +120,18 @@ fn ml_dsa_87_key() -> Result<PrivateKey> {
     let rc = unsafe { sys::EVP_PKEY_CTX_pqdsa_set_params(ctx.as_ptr(), sys::NID_MLDSA87) };
     ffi::check(rc, "EVP_PKEY_CTX_pqdsa_set_params")?;
     let mut key = ptr::null_mut();
-    // SAFETY: `ctx` is set up for ML-DSA-87. With `key` null, EVP_PKEY_keygen stores a new key in
-    // it, which `from_ptr` then owns.
+    // SAFETY: `ctx` is set up for ML-DSA-87. With `key` null, EVP_PKEY_keygen stores a new owned
+    // key in it, which `PrivateKey::from_ptr` then owns.
     let rc = unsafe { sys::EVP_PKEY_keygen(ctx.as_ptr(), &mut key) };
     ffi::check(rc, "EVP_PKEY_keygen")?;
-    PrivateKey::from_ptr(key, "EVP_PKEY_keygen")
+    // SAFETY: EVP_PKEY_keygen succeeded and transferred ownership of `key` to us.
+    unsafe { PrivateKey::from_ptr(key, "EVP_PKEY_keygen") }
 }
 
 /// The certificate for `name` on `key`, signed by `key`.
 fn self_signed(name: &str, days: u16, key: &PrivateKey) -> Result<X509> {
-    // SAFETY: X509_new takes nothing and returns a new, empty certificate or null.
-    let cert = X509::from_ptr(unsafe { sys::X509_new() }, "X509_new")?;
+    // SAFETY: X509_new takes nothing and returns a new, empty owned certificate or null.
+    let cert = unsafe { X509::from_ptr(sys::X509_new(), "X509_new") }?;
     let x = cert.as_ptr();
     // SAFETY: `x` is the certificate owned by `cert`, which outlives every call below.
     let rc = unsafe { sys::X509_set_version(x, sys::X509_VERSION_3.into()) };
@@ -201,11 +204,13 @@ fn self_signed(name: &str, days: u16, key: &PrivateKey) -> Result<X509> {
     {
         // SAFETY: `x509.h` allows a null configuration database and a null context, which only
         // formats this code does not use read. `value` is NUL-terminated. The result is a new
-        // extension or null.
-        let extension = Extension::from_ptr(
-            unsafe { sys::X509V3_EXT_nconf_nid(ptr::null(), ptr::null(), nid, value.as_ptr()) },
-            "X509V3_EXT_nconf_nid",
-        )?;
+        // owned extension or null.
+        let extension = unsafe {
+            Extension::from_ptr(
+                sys::X509V3_EXT_nconf_nid(ptr::null(), ptr::null(), nid, value.as_ptr()),
+                "X509V3_EXT_nconf_nid",
+            )
+        }?;
         // SAFETY: X509_add_ext appends a copy of the extension (`loc` -1), so `extension` still
         // owns the original.
         let rc = unsafe { sys::X509_add_ext(x, extension.as_ptr(), -1) };
@@ -261,7 +266,9 @@ fn private_key_der(key: &PrivateKey) -> Result<OpensslBytes> {
         ok
     };
     ensure!(ok, "EVP_marshal_private_key failed: {}", ffi::error_stack());
-    OpensslBytes::from_raw(out, len, "CBB_finish")
+    // SAFETY: CBB_finish succeeded and transferred ownership of the `len`-byte OPENSSL_malloc
+    // buffer at `out` to us.
+    unsafe { OpensslBytes::from_raw(out, len, "CBB_finish") }
 }
 
 /// The notAfter of `cert`, as RFC 3339 writes a UTC time.

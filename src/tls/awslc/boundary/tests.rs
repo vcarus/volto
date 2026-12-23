@@ -338,3 +338,67 @@ fn a_session_a_callback_panicked_on_fails_every_later_call() {
     assert!(next.read(&hello));
     assert!(!next.write().is_empty());
 }
+
+/// A panic on the final flight (`on_read_secret` for the 1-RTT read secret) fails the handshake:
+/// `handshaking` stays true, `panicked` is set, the error queue is cleared, and no
+/// `TLS handshake complete` debug line is emitted.
+#[test]
+fn a_panic_on_the_final_flight_does_not_complete_the_handshake() {
+    let id = identity();
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &id.cert);
+    let pin = digest.as_ref().try_into().expect("32 bytes");
+    let mut client = ProbeSession::client(ClientSettings::new(pin), "localhost", &PARAMS)
+        .expect("a client session");
+    let hello = client.write().remove(0).1;
+
+    let config = probe_server_config(&id.cert, &id.key, None, None).expect("a server");
+    let mut server = ProbeSession::new(config, &PARAMS).expect("a server session");
+
+    assert!(server.read(&hello));
+    let mut client_out = Vec::new();
+    for (_, bytes) in server.write() {
+        assert!(client.read(&bytes));
+        client_out.extend(client.write());
+    }
+    let finished = client_out.remove(0).1;
+
+    let logged = crate::logfmt::captured("volto=debug", || {
+        TRIP.set(Some((Callback::ReadSecret, Side::Server)));
+        assert!(
+            !server.read(&finished),
+            "the final read that panicked fails"
+        );
+    });
+    assert_eq!(TRIP.get(), None, "the armed callback ran and panicked");
+    assert!(server.panicked());
+    assert!(server.is_handshaking(), "handshake must not complete");
+    assert!(
+        !logged.contains("TLS handshake complete"),
+        "must not log completion after panic: {logged}"
+    );
+    assert_eq!(
+        super::super::ffi::error_stack(),
+        "no error on the AWS-LC error queue"
+    );
+}
+
+/// A callback panic during `Session::client`'s initial `SSL_do_handshake` leaves AWS-LC's
+/// thread-local error queue empty.
+#[test]
+fn a_panic_in_client_start_leaves_no_stale_error() {
+    let id = identity();
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &id.cert);
+    let pin = digest.as_ref().try_into().expect("32 bytes");
+    let config = super::super::probe::probe_client_config(ClientSettings::new(pin))
+        .expect("a client config");
+    TRIP.set(Some((Callback::HandshakeData, Side::Client)));
+    let err = ProbeSession::client_with_config(config, "localhost", &PARAMS)
+        .err()
+        .expect("client start fails on callback panic");
+    assert_eq!(TRIP.get(), None, "the armed callback ran and panicked");
+    assert!(format!("{err:#}").contains(super::PANIC_REASON), "{err:#}");
+    assert_eq!(
+        super::super::ffi::error_stack(),
+        "no error on the AWS-LC error queue"
+    );
+}

@@ -5,8 +5,8 @@
 //!
 //! The nine callbacks are `extern "C"` functions, and a panic cannot unwind out of one: Rust aborts
 //! the process at its edge, and every connection of the process ends with it. They run on the
-//! peer's handshake messages, before the peer has authenticated. Audit 40 found no panic a peer can
-//! cause in them; this boundary is for a defect nobody has found.
+//! peer's handshake messages, before the peer has authenticated. No panic path reachable by a peer
+//! is known in them; this boundary isolates any defect not yet found.
 //!
 //! # The rule
 //!
@@ -154,6 +154,7 @@ pub(super) unsafe fn guarded<R>(
         body()
     };
     catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        super::ffi::clear_errors();
         // SAFETY: per the function contract. Without a session there is nothing to mark, and the
         // callback still returns `failed`.
         if let Some(shared) = unsafe { shared(ssl) } {

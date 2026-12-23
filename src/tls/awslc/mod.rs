@@ -18,18 +18,15 @@
 //! # Callbacks and the state they share
 //!
 //! libssl calls back into Rust from inside `SSL_do_handshake` and
-//! `SSL_process_quic_post_handshake`: the five QUIC method callbacks, the ALPN
-//! and ClientHello callbacks on a server, the certificate callback
-//! [`client::check_pin`] on a client, and the keylog callback on a server
-//! when keylog is on. Those that need per-connection state reach it through
-//! the `SSL`'s ex_data slot, which holds the address of the session's
-//! `Arc<Mutex<Shared>>` allocation. A callback locks that mutex for the length
-//! of its own body; the session locks it only between libssl calls, never
-//! across one, so the lock is never taken twice on one thread. The two
-//! callbacks that need the server's configuration (ALPN, ClientHello) receive
-//! the address of the `ServerConfig`'s `Arc<CtxData>` allocation as their
-//! `arg`. The certificate callback has no `arg`: the fingerprint it checks is
-//! copied into `Shared` when the session starts.
+//! `SSL_process_quic_post_handshake`: the five QUIC method callbacks, the ALPN and ClientHello
+//! callbacks on a server, the certificate callback [`client::check_pin`] on a client, and the
+//! keylog callback on a server when keylog is on. Those that need per-connection state reach it
+//! through the `SSL`'s ex_data slot, which holds the address of the session's `Arc<Mutex<Shared>>`
+//! allocation. A callback locks that mutex for the length of its own body; the session locks it
+//! only between libssl calls, never across one, so the lock is never taken twice on one thread.
+//! The two callbacks that need the server's configuration (ALPN, ClientHello) receive the address
+//! of the `ServerConfig`'s `Arc<CtxData>` allocation as their `arg`. The certificate callback has
+//! no `arg`: the fingerprint it checks is copied into `Shared` when the session starts.
 //!
 //! An `Arc` rather than a `Box` holds each of the two, because a `Box` asserts unique ownership of
 //! what it points at, and a raw pointer into it that outlives a move of the `Box` is outside what
@@ -66,12 +63,15 @@ use crate::quicapi::crypto::TransportError;
 pub(crate) use boundary::ended_on_panic;
 #[cfg(test)]
 pub(crate) use boundary::panic_error;
-pub use client::{ClientSettings, client_config};
+pub use client::{ClientConfig, ClientSettings, client_config};
 pub use ech::{EchKey, EchKeySet};
 pub(crate) use keys::ClientInitialKeys;
 use keys::Version;
 pub use ml_dsa::MlDsaIdentity;
-pub use probe::{PROBE_HELD_LIMIT, ProbeSession, probe_server_config};
+pub use probe::{
+    PROBE_HELD_LIMIT, ProbeSession, probe_client_config, probe_server_config,
+    probe_server_config_gated,
+};
 pub use server::ServerConfig;
 pub(crate) use server::server_config;
 use session::{Level, Origin, Session, Shared, lock, shared, start};
@@ -167,12 +167,9 @@ fn tls_error(alert: u8, reason: impl Into<String>) -> TransportError {
 fn tls13_ctx() -> Result<ffi::SslCtx> {
     ffi::clear_errors();
     session_index()?;
-    // SAFETY: TLS_method returns a static method table; SSL_CTX_new returns a new context or null,
-    // which `from_ptr` turns into an error.
-    let ctx = ffi::SslCtx::from_ptr(
-        unsafe { sys::SSL_CTX_new(sys::TLS_method()) },
-        "SSL_CTX_new",
-    )?;
+    // SAFETY: TLS_method returns a static method table; SSL_CTX_new returns a new owned context or
+    // null, which `from_ptr` turns into an error.
+    let ctx = unsafe { ffi::SslCtx::from_ptr(sys::SSL_CTX_new(sys::TLS_method()), "SSL_CTX_new") }?;
     // SAFETY (every call on `ctx` in this block): `ctx` is a valid SSL_CTX that no SSL has been
     // made from and no other thread can see, so configuring it cannot race. Every pointer passed is
     // valid for the duration of its call, and AWS-LC copies what it keeps.
@@ -244,6 +241,7 @@ fn checked_index(index: c_int) -> Result<c_int> {
 
 /// Whether the DER certificate `der` has an ML-DSA key.
 pub(crate) fn has_ml_dsa_key(der: &[u8]) -> Result<bool> {
+    ffi::clear_errors();
     let cert = ffi::x509_from_der(der)?;
     Ok(ffi::public_key_type(&cert) == Some(sys::EVP_PKEY_PQDSA))
 }
