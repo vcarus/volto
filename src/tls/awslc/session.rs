@@ -1,307 +1,31 @@
 //! One libssl session for quinn, on either side, and the QUIC method callbacks that libssl calls
 //! during its handshake with the state they share.
 
+mod callbacks;
+
 use std::any::Any;
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
 use aws_lc_sys as sys;
 use subtle::ConstantTimeEq as _;
 use tracing::debug;
-use zeroize::Zeroizing;
 
-use super::boundary::{Callback, guarded, panic_error};
+use super::boundary::panic_error;
 use super::client;
 use super::ffi::{self, Ssl};
-use super::keys::{self, Secret, Suite, Version};
-use super::server::{KeyLog, ServerConfig, dns_name, server_name};
-use super::{
-    ALERT_ECH_REQUIRED, ALERT_INTERNAL_ERROR, HandshakeData, SESSION_INDEX, session_index,
-    tls_error,
-};
+use super::keys::{self, Secret, Version};
+use super::server::{ServerConfig, dns_name, server_name};
+use super::{ALERT_ECH_REQUIRED, ALERT_INTERNAL_ERROR, HandshakeData, session_index, tls_error};
 use crate::hello;
 use crate::quicapi::ConnectionId;
 use crate::quicapi::crypto::{
     self, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey, Side, TransportError,
     TransportParameters,
 };
-
-/// The four QUIC encryption levels, as libssl numbers them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Level {
-    Initial,
-    EarlyData,
-    Handshake,
-    Application,
-}
-
-impl Level {
-    fn from_ffi(level: sys::ssl_encryption_level_t) -> Option<Self> {
-        match level {
-            sys::ssl_encryption_level_t_ssl_encryption_initial => Some(Self::Initial),
-            sys::ssl_encryption_level_t_ssl_encryption_early_data => Some(Self::EarlyData),
-            sys::ssl_encryption_level_t_ssl_encryption_handshake => Some(Self::Handshake),
-            sys::ssl_encryption_level_t_ssl_encryption_application => Some(Self::Application),
-            _ => None,
-        }
-    }
-
-    fn to_ffi(self) -> sys::ssl_encryption_level_t {
-        match self {
-            Self::Initial => sys::ssl_encryption_level_t_ssl_encryption_initial,
-            Self::EarlyData => sys::ssl_encryption_level_t_ssl_encryption_early_data,
-            Self::Handshake => sys::ssl_encryption_level_t_ssl_encryption_handshake,
-            Self::Application => sys::ssl_encryption_level_t_ssl_encryption_application,
-        }
-    }
-
-    pub(super) fn index(self) -> usize {
-        match self {
-            Self::Initial => 0,
-            Self::EarlyData => 1,
-            Self::Handshake => 2,
-            Self::Application => 3,
-        }
-    }
-}
-
-/// The per-connection state that the libssl callbacks and the session share.
-#[derive(Default)]
-pub(super) struct Shared {
-    /// Secrets libssl installed and the session has not handed to quinn yet.
-    pub(super) read: [Option<Secret>; 4],
-    pub(super) write: [Option<Secret>; 4],
-    /// Handshake bytes libssl wrote and quinn has not taken yet, per level.
-    pub(super) out: [Vec<u8>; 4],
-    /// The alert libssl asked to send, if any.
-    pub(super) alert: Option<u8>,
-    /// A failure inside a callback that has no TLS alert of its own.
-    pub(super) failure: Option<String>,
-    /// Where the keylog callback writes, copied from the server's configuration. `None` on a
-    /// client.
-    pub(super) keylog: Option<Arc<KeyLog>>,
-    /// On a client, the SHA-256 fingerprint the certificate callback checks the server's leaf
-    /// against, copied from the configuration. `None` on a server.
-    pub(super) pinned: Option<[u8; 32]>,
-    /// Set when a callback panicked on this session (`boundary::guarded`), and never cleared. The
-    /// session then fails every call that would report success or hand quinn bytes or keys.
-    pub(super) panicked: bool,
-}
-
-static QUIC_METHOD: sys::SSL_QUIC_METHOD = sys::SSL_QUIC_METHOD {
-    set_read_secret: Some(on_read_secret),
-    set_write_secret: Some(on_write_secret),
-    add_handshake_data: Some(on_handshake_data),
-    flush_flight: Some(on_flush_flight),
-    send_alert: Some(on_send_alert),
-};
-
-/// The `Shared` an SSL's ex_data points at.
-///
-/// # Safety
-///
-/// `ssl` must be a valid SSL. When it was made by [`start`], its ex_data slot holds the address of
-/// that session's `Shared`, which lives as long as the SSL does. Every session is made
-/// through `start`: a server's by [`Session::new`], and a client's by `Session::client`. Any other
-/// SSL's slot is null.
-pub(super) unsafe fn shared<'a>(ssl: *const sys::SSL) -> Option<&'a Mutex<Shared>> {
-    // Without an index no session was made, so no SSL holds a `Shared`.
-    let index = *SESSION_INDEX.get()?;
-    // SAFETY: per the function contract, `ssl` is valid.
-    let ptr = unsafe { sys::SSL_get_ex_data(ssl, index) };
-    // SAFETY: a non-null value is the address of the session's `Shared`, valid for the SSL's life;
-    // only shared references are ever made from it.
-    unsafe { ptr.cast::<Mutex<Shared>>().as_ref() }
-}
-
-/// Locks a `Shared`, taking it over from a panicked holder.
-///
-/// Only a callback holds the lock while it can panic, and the boundary then marks the session
-/// failed (`Shared::panicked`), after which nothing else in `Shared` reaches quinn. So a value the
-/// panic left half written is never handed on, and the lock is still taken to write and read the
-/// mark.
-pub(super) fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The two secret callbacks' shared body.
-///
-/// # Safety
-///
-/// `ssl` must be a valid SSL, `cipher` an AWS-LC cipher table entry, and `secret` readable for
-/// `secret_len` bytes.
-unsafe fn store_secret(
-    ssl: *mut sys::SSL,
-    level: sys::ssl_encryption_level_t,
-    cipher: *const sys::SSL_CIPHER,
-    secret: *const u8,
-    secret_len: usize,
-    write: bool,
-) -> c_int {
-    // SAFETY: `ssl` is valid per the contract (see `shared`).
-    let Some(shared) = (unsafe { shared(ssl) }) else {
-        return 0;
-    };
-    let mut shared = lock(shared);
-    let Some(level) = Level::from_ffi(level) else {
-        shared.failure = Some(format!("a secret for an unknown level {level}"));
-        return 0;
-    };
-    // SAFETY: `cipher` is the negotiated cipher, a static AWS-LC table entry.
-    let id = unsafe { sys::SSL_CIPHER_get_protocol_id(cipher) };
-    let Some(suite) = Suite::from_protocol_id(id) else {
-        shared.failure = Some(format!(
-            "cipher suite {id:#06x} cannot protect QUIC packets"
-        ));
-        return 0;
-    };
-    // SAFETY: AWS-LC passes `secret_len` readable bytes at `secret`, valid for the duration of the
-    // callback; they are copied out here.
-    let bytes = Zeroizing::new(unsafe { std::slice::from_raw_parts(secret, secret_len) }.to_vec());
-    let slot = if write {
-        &mut shared.write[level.index()]
-    } else {
-        &mut shared.read[level.index()]
-    };
-    *slot = Some(Secret { suite, bytes });
-    1
-}
-
-/// # Safety
-///
-/// Called by AWS-LC only, through [`QUIC_METHOD`], with the arguments the `SSL_QUIC_METHOD`
-/// contract in `ssl.h` describes.
-unsafe extern "C" fn on_read_secret(
-    ssl: *mut sys::SSL,
-    level: sys::ssl_encryption_level_t,
-    cipher: *const sys::SSL_CIPHER,
-    secret: *const u8,
-    secret_len: usize,
-) -> c_int {
-    // SAFETY: AWS-LC passes the valid SSL `guarded` requires and exactly what `store_secret`
-    // requires.
-    unsafe {
-        guarded(ssl, Callback::ReadSecret, 0, || {
-            store_secret(ssl, level, cipher, secret, secret_len, false)
-        })
-    }
-}
-
-/// # Safety
-///
-/// As for [`on_read_secret`].
-unsafe extern "C" fn on_write_secret(
-    ssl: *mut sys::SSL,
-    level: sys::ssl_encryption_level_t,
-    cipher: *const sys::SSL_CIPHER,
-    secret: *const u8,
-    secret_len: usize,
-) -> c_int {
-    // SAFETY: as in `on_read_secret`.
-    unsafe {
-        guarded(ssl, Callback::WriteSecret, 0, || {
-            store_secret(ssl, level, cipher, secret, secret_len, true)
-        })
-    }
-}
-
-/// # Safety
-///
-/// As for [`on_read_secret`].
-unsafe extern "C" fn on_handshake_data(
-    ssl: *mut sys::SSL,
-    level: sys::ssl_encryption_level_t,
-    data: *const u8,
-    len: usize,
-) -> c_int {
-    // SAFETY: AWS-LC passes the SSL being handshaken and `len` readable bytes at `data`, which is
-    // what `guarded` and `queue` require.
-    unsafe {
-        guarded(ssl, Callback::HandshakeData, 0, || {
-            queue(ssl, level, data, len)
-        })
-    }
-}
-
-/// The body of [`on_handshake_data`].
-///
-/// # Safety
-///
-/// `ssl` must be a valid SSL, and `data` readable for `len` bytes.
-unsafe fn queue(
-    ssl: *mut sys::SSL,
-    level: sys::ssl_encryption_level_t,
-    data: *const u8,
-    len: usize,
-) -> c_int {
-    // SAFETY: `ssl` is the SSL being handshaken (see `shared`).
-    let Some(shared) = (unsafe { shared(ssl) }) else {
-        return 0;
-    };
-    let Some(level) = Level::from_ffi(level) else {
-        return 0;
-    };
-    // SAFETY: AWS-LC passes `len` readable bytes at `data` for the callback's duration; they are
-    // copied into the level's queue. The queue holds this endpoint's own handshake flight, which is
-    // bounded by what this side writes.
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    lock(shared).out[level.index()].extend_from_slice(bytes);
-    1
-}
-
-/// # Safety
-///
-/// As for [`on_read_secret`].
-unsafe extern "C" fn on_flush_flight(ssl: *mut sys::SSL) -> c_int {
-    // quinn takes handshake bytes with `write_handshake` after every read, so there is nothing to
-    // push here.
-    // SAFETY: AWS-LC passes the SSL being handshaken, which is what `guarded` requires.
-    unsafe { guarded(ssl, Callback::FlushFlight, 0, || 1) }
-}
-
-/// # Safety
-///
-/// As for [`on_read_secret`].
-unsafe extern "C" fn on_send_alert(
-    ssl: *mut sys::SSL,
-    _level: sys::ssl_encryption_level_t,
-    alert: u8,
-) -> c_int {
-    // SAFETY: AWS-LC passes the SSL being handshaken, which is what `guarded` and `shared`
-    // require.
-    unsafe {
-        guarded(ssl, Callback::SendAlert, 0, || {
-            let Some(shared) = shared(ssl) else {
-                return 0;
-            };
-            lock(shared).alert = Some(alert);
-            1
-        })
-    }
-}
-
-/// Writes one keylog line.
-///
-/// # Safety
-///
-/// Called by AWS-LC only, as registered with `SSL_CTX_set_keylog_callback`, with a valid `ssl` and
-/// a NUL-terminated `line`.
-pub(super) unsafe extern "C" fn on_keylog(ssl: *const sys::SSL, line: *const c_char) {
-    // SAFETY: AWS-LC passes the SSL being handshaken, which is what `guarded` and `shared`
-    // require, and a NUL-terminated `line` valid for the callback, which `CStr::from_ptr` requires.
-    unsafe {
-        guarded(ssl, Callback::Keylog, (), || {
-            let Some(shared) = shared(ssl) else {
-                return;
-            };
-            let Some(keylog) = lock(shared).keylog.clone() else {
-                return;
-            };
-            keylog.write(CStr::from_ptr(line).to_bytes());
-        });
-    }
-}
+use callbacks::QUIC_METHOD;
+pub(super) use callbacks::{Level, Shared, lock, on_keylog, shared};
 
 /// The configuration a session was made from, which also says the side it runs as. The session
 /// holds it so that the SSL_CTX and the callback data its SSL uses live at least as long as the
