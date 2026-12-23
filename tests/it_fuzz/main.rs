@@ -53,6 +53,7 @@ mod common;
 mod props;
 
 mod capsules;
+mod fec;
 mod frames;
 mod huffman_strings;
 mod messages;

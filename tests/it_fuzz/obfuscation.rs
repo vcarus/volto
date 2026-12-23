@@ -424,8 +424,8 @@ fn obfuscation_seeds() -> Vec<(&'static str, Vec<u8>, Outcomes)> {
             },
         ),
         (
-            // The time of a short header's connection ID is its bytes 1 to 4, in a datagram of 9
-            // bytes when the payload is empty.
+            // RETIMED flips one of bytes 1..5 of the short header's connection ID, in a 9-byte
+            // datagram when the payload is empty.
             "a-short-header-whose-connection-id-changed",
             obfuscation_input(
                 IN_2027,

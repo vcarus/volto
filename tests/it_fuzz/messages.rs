@@ -9,7 +9,7 @@ use super::*;
 proptest! {
     #![proptest_config(config(1024))]
 
-    /// The three parsers a peer's bytes reach never panic, and each accepts exactly the set its
+    /// The four parsers a peer's bytes reach never panic, and each accepts exactly the set its
     /// documentation names -- recomputed here rather than asked of the module under test.
     ///
     /// The acceptance sets are the point. `Method::parse` is RFC 9110 §5.6.2's `token`;

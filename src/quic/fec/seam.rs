@@ -9,14 +9,14 @@
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use super::ceiling::{MOST_DEPTH, MOST_RATE};
 use super::flows::{Flow, Flows};
-use super::queue::Queue;
+use super::queue::{Queue, RECOVERED};
 use super::trailer::{Direction, Fields, Kind, NONCE_LEN, Origin, TRAILER_LEN, frame};
-use super::{Protected, receive};
+use super::{Protected, SLOT, hand_up, receive, receive_cached};
 use crate::fec::MAX_DATAGRAM;
 use crate::quic::obfuscation::Keys;
 use crate::quicapi::udp::{RecvMeta, Transmit};
@@ -25,17 +25,46 @@ use crate::quicapi::{AsyncUdpSocket, UdpPoller};
 /// The address every datagram comes from.
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
 
+/// Runtime and derived keys shared across every [`FecReceiving`] instance, avoiding per-iteration
+/// runtime construction and HKDF derivation in the `fec` fuzz target.
+struct SharedFixture {
+    runtime: tokio::runtime::Runtime,
+    keys: Arc<Keys>,
+    server: Direction,
+}
+
+fn shared_fixture() -> &'static SharedFixture {
+    static FIXTURE: OnceLock<SharedFixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let key = std::array::from_fn(|i| u8::try_from(i).unwrap_or_default());
+        let keys = Arc::new(Keys::derive(&key));
+        let server = Direction::new(&keys, FecReceiving::SALT, Origin::Server);
+        SharedFixture {
+            runtime,
+            keys,
+            server,
+        }
+    })
+}
+
 /// One layer's receive path under a fixed key, with flow [`FecReceiving::FLOW`] registered as
 /// `bauta` registers it.
 #[doc(hidden)]
 pub struct FecReceiving {
-    /// Dropped before the runtime it was registered in.
-    _flow: Flow,
+    /// Dropped in [`Drop`] before yielding on the shared runtime so any aborted cleanup task runs
+    /// immediately and releases `Arc<Shared>`.
+    flow: Option<Flow>,
     flows: Flows,
     /// The keys the server frames the flow's datagrams under.
-    server: Direction,
+    server: &'static Direction,
     queue: Queue,
-    _runtime: tokio::runtime::Runtime,
+    /// Reusable scratch storage for caller receive buffers across calls.
+    slot: Vec<u8>,
+    runtime: &'static tokio::runtime::Runtime,
 }
 
 impl FecReceiving {
@@ -47,27 +76,31 @@ impl FecReceiving {
     pub const NONCE_LEN: usize = NONCE_LEN;
     /// The shortest symbol the layer frames: its length field and a body of a nonce.
     pub const REPAIR_MIN: usize = 2 + NONCE_LEN;
+    /// The inner socket receive slot size (`MAX_DATAGRAM + TRAILER_LEN`, 1514 bytes).
+    pub const SLOT: usize = SLOT;
+    /// The longest datagram the FEC code accepts (1500 bytes).
+    pub const MAX_DATAGRAM: usize = MAX_DATAGRAM;
+    /// The trailer size appended to every framed datagram (14 bytes).
+    pub const TRAILER_LEN: usize = TRAILER_LEN;
+    /// The maximum number of recovered datagrams held in the queue before the oldest is dropped.
+    pub const RECOVERED: usize = RECOVERED;
 
     /// The layer with its flow, under the key of the bytes 0 to 31. The flow's timer is spawned on
-    /// a runtime that is never driven, since the receive path does not close bursts.
+    /// a shared runtime that is yielded on [`Drop`] so aborted tasks do not accumulate.
     pub fn new() -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("a runtime");
-        let key = std::array::from_fn(|i| u8::try_from(i).unwrap_or_default());
-        let keys = Arc::new(Keys::derive(&key));
-        let flows = Flows::new(keys.clone(), MAX_DATAGRAM + TRAILER_LEN);
+        let fixture = shared_fixture();
+        let flows = Flows::new(fixture.keys.clone(), SLOT);
         let flow = {
-            let _entered = runtime.enter();
+            let _entered = fixture.runtime.enter();
             flows.join(Self::FLOW, Self::SALT).expect("an empty table")
         };
         Self {
-            _flow: flow,
+            flow: Some(flow),
             flows,
-            server: Direction::new(&keys, Self::SALT, Origin::Server),
+            server: &fixture.server,
             queue: Queue::default(),
-            _runtime: runtime,
+            slot: Vec::new(),
+            runtime: &fixture.runtime,
         }
     }
 
@@ -98,43 +131,83 @@ impl FecReceiving {
             kind,
         };
         let mut framed = Vec::new();
-        frame(self.flows.keys(), &self.server, body, fields, &mut framed);
+        frame(self.flows.keys(), self.server, body, fields, &mut framed);
         framed
     }
 
-    /// Receives `buf`, the datagrams of one receive call `stride` bytes apart, each as the layer
-    /// receives it, in a buffer of its own, and returns what goes up: each datagram the layer
-    /// kept, in order, then those the queue delivers.
-    pub fn receive(&mut self, buf: &mut [u8], stride: usize) -> Vec<Vec<u8>> {
-        let mut up = Vec::new();
+    /// Receives one `datagram` into a caller buffer of [`MAX_DATAGRAM`] bytes, returning what goes
+    /// up: the datagram if kept, followed by any recovered datagrams the queue delivers.
+    pub fn receive(&mut self, datagram: &[u8]) -> Vec<Vec<u8>> {
+        self.receive_batch(&[datagram], MAX_DATAGRAM)
+    }
+
+    /// Receives a batch of `datagrams` as `Protected::poll_recv` does, reading each into a
+    /// [`SLOT`]-byte inner buffer, applying `receive_cached` and `hand_up` into caller buffers of
+    /// `buf_len` bytes, backfilling empty batch slots with [`Queue::deliver`], and draining any
+    /// remaining queued recoveries into follow-up `buf_len`-byte slots.
+    pub fn receive_batch(&mut self, datagrams: &[&[u8]], buf_len: usize) -> Vec<Vec<u8>> {
+        let count = datagrams.len();
+        let slots = count.max(1);
+        let total = slots.saturating_mul(buf_len);
+        if self.slot.len() < total {
+            self.slot.resize(total, 0);
+        }
+        let mut bufs: Vec<IoSliceMut<'_>> = if buf_len == 0 {
+            (0..slots).map(|_| IoSliceMut::new(&mut [])).collect()
+        } else {
+            self.slot[..total]
+                .chunks_mut(buf_len)
+                .map(IoSliceMut::new)
+                .collect()
+        };
+        let mut metas = vec![RecvMeta::default(); slots];
         let mut clock = None;
-        for datagram in buf.chunks(stride.max(1)) {
-            let mut meta = RecvMeta {
+        let mut cached = None;
+        for ((meta, datagram), buf) in metas.iter_mut().zip(datagrams.iter()).zip(bufs.iter_mut()) {
+            let own = &datagram[..datagram.len().min(SLOT)];
+            *meta = RecvMeta {
                 addr: PEER,
-                len: datagram.len(),
-                stride: datagram.len(),
+                len: own.len(),
+                stride: own.len(),
                 ..RecvMeta::default()
             };
-            receive(
+            let framed = receive_cached(
                 &self.flows,
                 &mut self.queue,
-                &mut meta,
-                datagram,
+                meta,
+                own,
                 &mut clock,
+                &mut cached,
             );
+            hand_up(meta, own, buf, framed);
+        }
+        let filled = self.queue.deliver(&mut bufs, &mut metas, count);
+        let mut up = Vec::new();
+        for (buf, meta) in bufs.iter().zip(metas.iter()).take(filled) {
             if meta.len > 0 {
-                up.push(datagram[..meta.len].to_vec());
+                up.push(buf[..meta.len].to_vec());
             }
         }
-        let mut slot = vec![0; 1 << 16];
+        drop(bufs);
         while !self.queue.is_empty() {
-            let mut metas = [RecvMeta::default()];
-            let mut bufs = [std::io::IoSliceMut::new(&mut slot)];
-            if self.queue.deliver(&mut bufs, &mut metas, 0) == 1 {
-                up.push(bufs[0][..metas[0].len].to_vec());
+            let mut meta = [RecvMeta::default()];
+            let mut one = if buf_len == 0 {
+                [IoSliceMut::new(&mut [])]
+            } else {
+                [IoSliceMut::new(&mut self.slot[..buf_len])]
+            };
+            if self.queue.deliver(&mut one, &mut meta, 0) == 1 && meta[0].len > 0 {
+                up.push(one[0][..meta[0].len].to_vec());
             }
         }
         up
+    }
+}
+
+impl Drop for FecReceiving {
+    fn drop(&mut self) {
+        self.flow = None;
+        self.runtime.block_on(tokio::task::yield_now());
     }
 }
 

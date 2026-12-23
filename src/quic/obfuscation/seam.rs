@@ -88,17 +88,15 @@ impl Unmasking {
         }
     }
 
-    /// The server's layer receives `buf`, the datagrams of one receive call `stride` bytes apart,
-    /// while its clock reads `now` in Unix seconds.
-    pub fn server_receives(&self, buf: &mut [u8], stride: usize, now: u32) {
-        self.server
-            .receive(&meta(buf.len(), stride), buf, &mut Some(now));
+    /// The server's layer receives `buf`, one datagram in a buffer of its own, while its clock
+    /// reads `now` in Unix seconds.
+    pub fn server_receives(&self, buf: &mut [u8], now: u32) {
+        self.server.receive(&meta(buf.len()), buf, &mut Some(now));
     }
 
-    /// `bauta`'s layer receives `buf`, the datagrams of one receive call `stride` bytes apart.
-    pub fn client_receives(&self, buf: &mut [u8], stride: usize) {
-        self.client
-            .receive(&meta(buf.len(), stride), buf, &mut None);
+    /// `bauta`'s layer receives `buf`, one datagram in a buffer of its own.
+    pub fn client_receives(&self, buf: &mut [u8]) {
+        self.client.receive(&meta(buf.len()), buf, &mut None);
     }
 
     /// Masks `datagram` in place as its sender does, `bauta` or the server.
@@ -148,11 +146,11 @@ impl Default for Unmasking {
 }
 
 /// The receive metadata of a buffer of `len` bytes from [`PEER`].
-fn meta(len: usize, stride: usize) -> RecvMeta {
+fn meta(len: usize) -> RecvMeta {
     RecvMeta {
         addr: PEER,
         len,
-        stride,
+        stride: len,
         ..RecvMeta::default()
     }
 }

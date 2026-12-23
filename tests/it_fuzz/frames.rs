@@ -148,7 +148,7 @@ enum Step {
     Skipped(u64),
     /// A HEADERS frame, still QPACK-encoded.
     Headers(Vec<u8>),
-    /// SETTINGS, reduced to the one setting this server acts on.
+    /// SETTINGS, reduced to the datagrams flag checked by the framing properties.
     Settings(bool),
     Goaway(u64),
     CancelPush(u64),
@@ -520,10 +520,10 @@ fn well_formed_payload(kind: u64) -> BoxedStrategy<Vec<u8>> {
                 let mut out = BytesMut::new();
                 let mut seen = Vec::new();
                 for (identifier, value) in pairs {
-                    // RFC 9114 §7.2.4 forbids a repeat and §11.2.2 the five HTTP/2 identifiers; a
-                    // "well-formed" payload has neither, and the mutated generator is what reaches
-                    // those branches.
-                    if seen.contains(&identifier) || (identifier <= 0x05 && identifier != 0x01) {
+                    // RFC 9114 §7.2.4 forbids a repeat and §11.2.2 forbids HTTP/2 identifiers
+                    // 0x02..=0x05; a "well-formed" payload has neither, and the mutated generator
+                    // is what reaches those branches.
+                    if seen.contains(&identifier) || (0x02..=0x05).contains(&identifier) {
                         continue;
                     }
                     seen.push(identifier);

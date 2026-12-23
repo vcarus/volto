@@ -384,7 +384,7 @@ impl Run {
             assert_ne!(masked, plain, "the mask left a body of 16 bytes unchanged");
         }
         let mut back = masked.clone();
-        self.layers.client_receives(&mut back, length);
+        self.layers.client_receives(&mut back);
         assert_eq!(
             back, plain,
             "the receiver did not get the sent datagram back"
@@ -397,35 +397,22 @@ impl Run {
     /// holds no datagram.
     fn deliver(&mut self, datagram: &[u8]) {
         self.last = datagram.to_vec();
-        let arrived: Vec<&[u8]> = datagram.chunks(datagram.len().max(1)).collect();
-        let unmasked: Vec<Vec<u8>> = arrived
-            .iter()
-            .map(|datagram| self.unmasked(datagram))
-            .collect();
-        let expected: Vec<(Expected, Option<u32>)> = arrived
-            .iter()
-            .zip(&unmasked)
-            .map(|(arrived, unmasked)| self.expect(arrived, unmasked))
-            .collect();
-
         let mut server = datagram.to_vec();
-        self.layers
-            .server_receives(&mut server, datagram.len(), self.now);
-        assert_eq!(server.len(), datagram.len(), "the server changed a length");
-
-        for (((after, arrived), unmasked), (expected, time)) in server
-            .chunks(datagram.len().max(1))
-            .zip(arrived)
-            .zip(&unmasked)
-            .zip(expected)
-        {
+        if datagram.is_empty() {
+            self.layers.server_receives(&mut server, self.now);
+            assert!(server.is_empty(), "the server changed a length");
+        } else {
+            let unmasked = self.unmasked(datagram);
+            let (expected, time) = self.expect(datagram, &unmasked);
+            self.layers.server_receives(&mut server, self.now);
+            assert_eq!(server.len(), datagram.len(), "the server changed a length");
             self.datagrams += 1;
             let want = match expected {
-                Expected::Plain | Expected::Unidentified | Expected::Refused(_) => arrived,
+                Expected::Plain | Expected::Unidentified | Expected::Refused(_) => datagram,
                 Expected::Unmasked | Expected::Admitted => unmasked.as_slice(),
             };
             assert!(
-                after == want,
+                server.as_slice() == want,
                 "the server's layer did not do what its documentation says: {expected:?}"
             );
             match expected {
@@ -434,7 +421,7 @@ impl Run {
                 Expected::Unmasked => self.outcomes.unmasked += 1,
                 Expected::Admitted => {
                     self.outcomes.admitted += 1;
-                    self.never_twice(arrived, time.expect("an admitted datagram has a time"));
+                    self.never_twice(datagram, time.expect("an admitted datagram has a time"));
                 }
                 Expected::Refused(Refusal::Length) => self.outcomes.refused_length += 1,
                 Expected::Refused(Refusal::Hmac) => self.outcomes.refused_hmac += 1,
@@ -456,7 +443,7 @@ impl Run {
     /// short header is unmasked in its head alone.
     fn unmasked(&self, datagram: &[u8]) -> Vec<u8> {
         let mut unmasked = datagram.to_vec();
-        self.layers.client_receives(&mut unmasked, datagram.len());
+        self.layers.client_receives(&mut unmasked);
         let length = datagram.len();
         assert_eq!(unmasked.len(), length, "bauta changed a length");
         if length <= Unmasking::IV_LEN {
