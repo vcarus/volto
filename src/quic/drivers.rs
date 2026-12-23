@@ -48,11 +48,12 @@
 //! holder is the connection's own task and what it spawned: the `quicapi::Connection` that
 //! `Server::serve` holds, the HTTP/3 connection of `conn::handle` with its two tasks (aborted by
 //! its `Drop`), `conn::handle`'s controller watcher task (aborted when its `JoinSet` drops), and
-//! the request tasks with their streams (a `JoinSet` that `conn::handle` drops). All are gone or aborted when the connection's task has ended, and an aborted task lets go of
-//! what it holds at its next poll, well within the period. A holder that outlived the period would
-//! keep the state, without a driver, until it let go, and the endpoint would then be told. Until
-//! then nobody would read the connection's event channel, and the endpoint would keep queueing on
-//! that channel, which has no bound, every datagram it routes to the connection.
+//! the request tasks with their streams (a `JoinSet` that `conn::handle` drops). All are gone or
+//! aborted when the connection's task has ended, and an aborted task lets go of what it holds at
+//! its next poll, well within the period. A holder that outlived the period would keep the state,
+//! without a driver, until it let go, and the endpoint would then be told. Until then nobody would
+//! read the connection's event channel, and the endpoint would keep queueing on that channel, which
+//! has no bound, every datagram it routes to the connection.
 
 use std::cell::RefCell;
 use std::fmt;

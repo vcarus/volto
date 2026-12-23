@@ -80,14 +80,15 @@ async fn the_idle_wait_survives_being_cancelled_repeatedly() {
 
     let mut slots = slots.into_iter();
     for _ in 0..3 {
-        // One pass of the loop: build the wait, poll it once, drop it -- and release a slot in
+        // One pass of the loop: build the wait, poll it once, drop it, and release a slot in
         // between, which is the notification most easily lost.
-        let mut waiting = std::pin::pin!(quota.wait_until_idle());
-        assert!(
-            crate::tunnel::poll_once(waiting.as_mut()).is_none(),
-            "tunnels are still live"
-        );
-        drop(waiting);
+        {
+            let mut waiting = std::pin::pin!(quota.wait_until_idle());
+            assert!(
+                crate::tunnel::poll_once(waiting.as_mut()).is_none(),
+                "tunnels are still live"
+            );
+        }
         drop(slots.next().expect("a slot to release"));
     }
 

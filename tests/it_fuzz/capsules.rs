@@ -115,4 +115,40 @@ proptest! {
         );
         prop_assert!(!decoder.at_capsule_boundary());
     }
+
+    /// `CapsuleDecoder::next_udp_capsule` enforces RFC 9298 §5's `MAX_UDP_PAYLOAD` bound on
+    /// Context ID 0 while yielding `UdpCapsule::OtherContext` for non-zero Context IDs within
+    /// `MAX_DATAGRAM_CAPSULE_VALUE`.
+    #[test]
+    fn next_udp_capsule_enforces_payload_bound_on_context_zero_only(
+        context_id in prop_oneof![3 => Just(0u64), 2 => 1u64..=256],
+        extra in 0usize..=7,
+        at_limit in any::<bool>(),
+    ) {
+        let len = if at_limit {
+            datagram::MAX_UDP_PAYLOAD.saturating_sub(extra).max(datagram::MAX_UDP_PAYLOAD - 3)
+                + extra
+        } else {
+            extra
+        };
+        let value_len = varint::varint_len(context_id) + len;
+        prop_assume!(value_len as u64 <= capsule::MAX_DATAGRAM_CAPSULE_VALUE);
+
+        let body = vec![0x42u8; len];
+        let encoded = capsule::encode_datagram(context_id, &body);
+        let mut decoder = CapsuleDecoder::new();
+        decoder.push(encoded);
+        let outcome = decoder.next_udp_capsule();
+        if context_id == 0 && len > datagram::MAX_UDP_PAYLOAD {
+            prop_assert_eq!(outcome, Err(capsule::Error::PayloadTooLarge { length: len }));
+        } else if context_id == 0 {
+            prop_assert_eq!(outcome, Ok(Some(capsule::UdpCapsule::Payload(Bytes::from(body)))));
+            prop_assert_eq!(decoder.next_udp_capsule(), Ok(None));
+            prop_assert!(decoder.at_capsule_boundary());
+        } else {
+            prop_assert_eq!(outcome, Ok(Some(capsule::UdpCapsule::OtherContext(context_id))));
+            prop_assert_eq!(decoder.next_udp_capsule(), Ok(None));
+            prop_assert!(decoder.at_capsule_boundary());
+        }
+    }
 }
