@@ -89,9 +89,14 @@ impl Hash for dyn Key + '_ {
     }
 }
 
+/// Coerces any [`Key`] reference to `&dyn Key` without an `as` cast.
+fn as_key<K: Key>(key: &K) -> &dyn Key {
+    key
+}
+
 impl PartialEq for Target {
     fn eq(&self, other: &Self) -> bool {
-        (self as &dyn Key) == (other as &dyn Key)
+        as_key(self) == as_key(other)
     }
 }
 
@@ -99,7 +104,7 @@ impl Eq for Target {}
 
 impl Hash for Target {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (self as &dyn Key).hash(state);
+        as_key(self).hash(state);
     }
 }
 
@@ -227,7 +232,7 @@ impl Table {
         payload: &[u8],
         now: Instant,
     ) -> Delivery {
-        let Some(entry) = self.entries.get_mut(&target as &dyn Key) else {
+        let Some(entry) = self.entries.get_mut(as_key(&target)) else {
             return Delivery::NoFlow;
         };
         let State::Open(queue, permit) = &entry.state else {
@@ -248,7 +253,7 @@ impl Table {
     /// Whether `target` currently has an open flow entry.
     pub(super) fn is_open(&self, target: AddressRef<'_>) -> bool {
         matches!(
-            self.entries.get(&target as &dyn Key),
+            self.entries.get(as_key(&target)),
             Some(Entry {
                 state: State::Open(..),
                 ..
@@ -259,7 +264,7 @@ impl Table {
     /// Removes an open flow entry whose queue closed without an [`Outcome`] (e.g. panicked task).
     pub(super) fn remove_closed(&mut self, target: AddressRef<'_>) {
         if self.is_open(target) {
-            self.entries.remove(&target as &dyn Key);
+            self.entries.remove(as_key(&target));
         }
     }
 
@@ -332,7 +337,7 @@ impl Table {
 
     /// Records that a payload from `target` crossed its flow.
     pub(super) fn used(&mut self, target: &Address, now: Instant) {
-        if let Some(entry) = self.entries.get_mut(target as &dyn Key) {
+        if let Some(entry) = self.entries.get_mut(as_key(target)) {
             entry.used = now;
             if let State::Open(_, permit) = &entry.state {
                 permit.touch(now);
@@ -349,7 +354,7 @@ impl Table {
     pub(super) fn ended(&mut self, target: &Address, id: u64, outcome: Outcome, now: Instant) {
         let Some(entry) = self
             .entries
-            .get_mut(target as &dyn Key)
+            .get_mut(as_key(target))
             .filter(|entry| entry.id == id)
         else {
             return;
@@ -358,7 +363,7 @@ impl Table {
             Outcome::Refused => FLOW_TIMEOUT,
             Outcome::Failed => RETRY_AFTER,
             Outcome::Ended => {
-                self.entries.remove(target as &dyn Key);
+                self.entries.remove(as_key(target));
                 return;
             }
         };
