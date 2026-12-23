@@ -50,9 +50,8 @@ pub(super) const WINDOW: u32 = 120;
 pub(super) const MAX_TAILS: usize = 4096;
 
 impl Keys {
-    /// quinn's provider of the Destination Connection ID of `bauta`'s first
-    /// Initial: [`Keys::first_id`] at the time [`unix_seconds`] reads, with
-    /// random bytes from the system.
+    /// quinn's provider of the Destination Connection ID of `bauta`'s first Initial:
+    /// [`Keys::first_id`] at the time [`unix_seconds`] reads, with random bytes from the system.
     ///
     /// RFC 9000 section 7.2: "When an Initial packet is sent by a client that has not previously
     /// received an Initial or Retry packet from the server, the client populates the Destination

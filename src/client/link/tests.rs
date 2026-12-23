@@ -558,11 +558,8 @@ async fn a_sleep_during_an_attempt_fails_it() {
     );
     {
         let state = link.state.lock().await;
-        assert_eq!(
-            state.logged.as_deref(),
-            Some("the machine slept during the attempt")
-        );
-        let outage = state.outage.expect("a run of failures");
+        assert_eq!(state.logged(), Some("the machine slept during the attempt"));
+        let outage = state.outage().expect("a run of failures");
         assert_eq!((outage.attempts, outage.refused), (1, 3));
     }
     drop(held);
@@ -584,7 +581,7 @@ async fn a_sleep_during_an_attempt_fails_it() {
         served.held.try_recv().is_err(),
         "no first flight without a request"
     );
-    let outage = link.state.lock().await.outage.expect("a run of failures");
+    let outage = link.state.lock().await.outage().expect("a run of failures");
     assert_eq!((outage.attempts, outage.refused), (2, 4));
     let last = request();
     served
@@ -647,11 +644,90 @@ async fn a_handshake_that_completes_at_the_wake_fails_the_attempt() {
         assert!(result.is_none(), "request {index} is refused");
     }
     let state = link.state.lock().await;
-    assert!(state.current.is_none(), "no connection is kept");
-    assert_eq!(
-        state.logged.as_deref(),
-        Some("the machine slept during the attempt")
+    assert!(state.current().is_none(), "no connection is kept");
+    assert_eq!(state.logged(), Some("the machine slept during the attempt"));
+}
+
+/// When a connection has ended and reopening fails, `State` transitions to `Failing` and drops the
+/// dead `Current` instead of keeping it alive across the outage.
+#[tokio::test]
+async fn failed_reopen_drops_dead_current_connection() {
+    let clocks = TestClocks::new();
+    let (link, mut served) = served_link(clocks.clone(), true);
+    let link = Arc::new(link);
+    let open = tokio::spawn({
+        let link = link.clone();
+        async move { link.connection().await }
+    });
+    served
+        .flight()
+        .await
+        .send(Release::Accept)
+        .expect("accept first");
+    let first = open
+        .await
+        .expect("first open task")
+        .expect("first connection");
+    served.half().await;
+
+    // Close the first connection, then refuse the reopen attempt.
+    first
+        .quic()
+        .close(h3api::varint(Code::H3_NO_ERROR), b"dead");
+    let reopen = tokio::spawn({
+        let link = link.clone();
+        async move { link.connection().await }
+    });
+    served
+        .flight()
+        .await
+        .send(Release::Refuse)
+        .expect("refuse reopen");
+    assert!(reopen.await.expect("reopen task").is_none());
+
+    let state = link.state.lock().await;
+    assert!(
+        state.current().is_none(),
+        "dead Current must be dropped on failed reopen"
     );
+    assert!(state.outage().is_some(), "outage must be recorded");
+}
+
+/// Even when the endpoint has not yet received any short-header datagram before a long sleep, a
+/// held first 1-RTT packet delivered at wake still records a gap and closes the connection.
+#[tokio::test]
+async fn a_held_first_short_header_at_the_wake_does_not_keep_the_connection() {
+    let clocks = TestClocks::new();
+    let (link, mut served) = served_link(clocks.clone(), false);
+    // Hold the server's packets after its 2 handshake datagrams so the first 1-RTT packet sits
+    // buffered until after sleep.
+    served.hold.after(2);
+    let first = link.connection().await.expect("a connection");
+    served.half().await;
+    tokio::time::timeout(TIMEOUT, async {
+        while served.hold.held() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("relay holds first 1-RTT datagram");
+    let before = first.quic().stats().udp_rx.datagrams;
+    clocks.sleep(Duration::from_secs(3600));
+    served.hold.release.notify_one();
+    tokio::time::timeout(TIMEOUT, async {
+        while first.quic().stats().udp_rx.datagrams == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("held 1-RTT datagram arrives at wake");
+    let second = link.connection().await.expect("a new connection");
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(matches!(
+        first.quic().close_reason(),
+        Some(quicapi::ConnectionError::LocallyClosed)
+    ));
+    served.half().await;
 }
 
 /// Datagrams that the system held through a long sleep, and that quinn reads at the wake, do not
@@ -755,8 +831,7 @@ async fn current_rule(link: &Link) -> Arc<SleepRule> {
     link.state
         .lock()
         .await
-        .current
-        .as_ref()
+        .current()
         .expect("the rule")
         .rule
         .clone()
@@ -799,25 +874,24 @@ async fn with_no_request_a_wake_closes_the_connection_and_opens_none() {
         .state
         .lock()
         .await
-        .current
-        .as_ref()
+        .current()
         .expect("the first connection")
         .connection
         .clone();
     clocks.sleep(crate::quic::CLIENT_IDLE_TIMEOUT);
     served.cut.store(true, Ordering::Relaxed);
     let initials = served.initials.load(Ordering::Relaxed);
-    let deadline = Instant::now() + SLEEP_CHECK_INTERVAL + TIMEOUT;
-    while first.quic().close_reason().is_none() {
-        assert!(Instant::now() < deadline, "the link closes the connection");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    tokio::time::pause();
+    tokio::time::timeout(SLEEP_CHECK_INTERVAL + TIMEOUT, first.quic().closed())
+        .await
+        .expect("the link closes the connection");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         served.initials.load(Ordering::Relaxed),
         initials,
         "no first flight is sent without a request"
     );
+    tokio::time::resume();
     served.cut.store(false, Ordering::Relaxed);
     let second = link.connection().await.expect("a new connection");
     assert!(!Arc::ptr_eq(&first, &second));

@@ -28,12 +28,12 @@
 //! is not needed for a gap, as it is for the last receive. No time window after the wake is used.
 //!
 //! A silence with less than 10 s of sleep in it closes nothing, and the gap before a receive is
-//! not recorded then. quinn's idle timer ends such a connection, as it did before the rule: 30 s
-//! of awake time after the later of the last receive and the first send after it, so up to 40 s
-//! after the last receive on an idle connection, plus the sleep. A path that comes back before
-//! that timer ends the connection keeps it. After a silence of 30 s or more with 10 s of sleep or
-//! more in it, a path that comes back does not keep the connection: the gap is recorded at the
-//! first receive, and the rule closes on it.
+//! not recorded then. quinn's idle timer ends such a connection after 30 s of awake time past the
+//! later of the last receive and the first send after it, so up to 40 s after the last receive on
+//! an idle connection, plus the sleep. A path that comes back before that timer ends the
+//! connection keeps it. After a silence of 30 s or more with 10 s of sleep or more in it, a path
+//! that comes back does not keep the connection: the gap is recorded at the first receive, and the
+//! rule closes on it.
 //!
 //! Where the premise is false, and what follows:
 //!
@@ -44,8 +44,8 @@
 //!   request opens a new connection with one handshake. A server that did answer after a long
 //!   sleep is closed all the same, since its answer reads like a held datagram.
 //! - On a path that carries the server's datagrams and loses the client's, the client hears the
-//!   server's keep-alive and the rule does not fire, and quinn's idle timer does not either until
-//!   the server has ended the connection. That is as before the rule.
+//!   server's keep-alive, so neither the rule nor quinn's idle timer closes the connection until
+//!   the server has ended it.
 //! - A datagram from elsewhere that reads as a short header ends the endpoint's silence. It can
 //!   split a gap in two and keep both under the timeout, which only leaves the connection to
 //!   quinn's idle timer.
@@ -160,6 +160,7 @@ impl SleepRule {
     /// layer records `received`.
     pub(super) fn new(received: crate::quic::Received, quic: quicapi::Connection) -> Self {
         let opened = received.now();
+        received.anchor(opened);
         let heard = Heard {
             count: quic.stats().udp_rx.datagrams,
             at: opened,

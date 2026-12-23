@@ -11,12 +11,11 @@
 //! any address but the target's is dropped. One datagram per transmit and per receive, no ECN
 //! either way.
 //!
-//! The endpoint is built on a plain socket, and a first flow takes over by
-//! `rebind_abstract`: at once for a server given as an IP address, and at the
-//! first retarget for a server named by a host name, because only that names
-//! an address. A retarget to another address or interface puts a new flow
-//! under the endpoint at once in the same way. It need not be ready, because
-//! a socket holds datagrams until its flow's first ready state.
+//! The endpoint is built on a plain socket, and a first flow takes over by `rebind_abstract`: at
+//! once for a server given as an IP address, and at the first retarget for a server named by a host
+//! name, because only that names an address. A retarget to another address or interface puts a new
+//! flow under the endpoint at once in the same way. It need not be ready, because a socket holds
+//! datagrams until its flow's first ready state.
 //!
 //! A retarget to another server address ends what a connection still open to the old address can
 //! send. quinn moves every connection to the new flow, including one that received GOAWAY and still

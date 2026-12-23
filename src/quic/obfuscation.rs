@@ -1,10 +1,9 @@
 //! The mask on the datagrams between `bauta` and the server (D142).
 //!
-//! With `[server] obfuscation_key` set on both ends, every UDP datagram between
-//! them is masked so that a pattern matcher on the path cannot recognise it as
-//! QUIC: no version, packet type or connection ID stays readable. The same
-//! port keeps serving every other client, and their datagrams pass this layer
-//! unchanged. Without the key the layer is not built, on either end.
+//! With `[server] obfuscation_key` set on both ends, every UDP datagram between them is masked so
+//! that a pattern matcher on the path cannot recognise it as QUIC: no version, packet type or
+//! connection ID stays readable. The same port keeps serving every other client, and their
+//! datagrams pass this layer unchanged. Without the key the layer is not built, on either end.
 //!
 //! # The mask
 //!
@@ -201,19 +200,17 @@ impl Keys {
     /// `bauta`'s endpoint configuration: quinn's default, with the generator the server tells
     /// `bauta`'s connection IDs by, and at most one Stateless Reset in the endpoint's life.
     ///
-    /// The reset is our rule. Two resets for one connection ID end in the same
-    /// token, so masked they would share an IV and keystream, and two
-    /// datagrams with the same last 16 bytes are readable on the wire. In
-    /// quinn-proto 0.11.19 two paths of `Endpoint::handle` reach
-    /// `Endpoint::stateless_reset`: a short-header packet that reaches no
-    /// connection and whose connection ID passes the generator's `validate`,
-    /// and an Initial that reaches no connection at an endpoint without a
-    /// server configuration, which a client endpoint always is. Both are held
-    /// by `stateless_reset`'s one check, which sends nothing while `last +
-    /// min_reset_interval > now`. With [`ONE_RESET`] as the interval the
-    /// endpoint sends one reset, whose tail occurs once, as a tag does. After
-    /// it, a connection of the server that `bauta` dropped without a close is
-    /// not reset, and lives on the server until the server's idle timeout.
+    /// The reset is our rule. Two resets for one connection ID end in the same token, so masked
+    /// they would share an IV and keystream, and two datagrams with the same last 16 bytes are
+    /// readable on the wire. In quinn-proto 0.11.19 two paths of `Endpoint::handle` reach
+    /// `Endpoint::stateless_reset`: a short-header packet that reaches no connection and whose
+    /// connection ID passes the generator's `validate`, and an Initial that reaches no connection
+    /// at an endpoint without a server configuration, which a client endpoint always is. Both are
+    /// held by `stateless_reset`'s one check, which sends nothing while
+    /// `last + min_reset_interval > now`. With [`ONE_RESET`] as the interval the endpoint sends one
+    /// reset, whose tail occurs once, as a tag does. After it, a connection of the server that
+    /// `bauta` dropped without a close is not reset, and lives on the server until the server's
+    /// idle timeout.
     pub(crate) fn client_endpoint_config(&self) -> EndpointConfig {
         let mut config = EndpointConfig::default();
         let key = self.client_ids;

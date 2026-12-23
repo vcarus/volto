@@ -426,6 +426,15 @@ fn a_parse_error_does_not_quote_the_password() {
     assert!(!refusal(&text).contains("s3cret"));
 }
 
+#[test]
+fn server_address_port_zero_is_refused() {
+    for address in ["192.0.2.1:0", "[2001:db8::1]:0", "proxy.example.com:0"] {
+        let text = file("", "").replace("192.0.2.1:443", address);
+        let error = refusal(&text);
+        assert!(error.contains("port 0"), "{address}: {error}");
+    }
+}
+
 /// The warning names each secret the file holds: the password always, and the obfuscation key
 /// when it is set.
 #[cfg(unix)]

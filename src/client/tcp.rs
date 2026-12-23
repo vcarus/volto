@@ -15,13 +15,14 @@
 //! sent on the tunnel so far ([`Tunnel::carry`]).
 
 use std::fmt;
-use std::io;
+use std::io::{self, IoSlice};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-use bytes::BytesMut;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use bytes::{Buf as _, Bytes, BytesMut};
+use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::time::Instant;
@@ -49,6 +50,12 @@ use crate::tunnel::tcp::ready_for_read;
 /// sends nothing after its first flight. With the server's default of 256 tunnels on a connection,
 /// the copies come to 4 MiB at most.
 const MAX_UNANSWERED: usize = 16 * 1024;
+
+/// The most buffered HTTP/3 body chunks gathered into one vectored write on the local socket.
+const WRITE_BATCH_PIECES: usize = 64;
+
+/// Maximum total bytes gathered into one vectored write on the local socket.
+const WRITE_BATCH_BYTES: usize = 256 * 1024;
 
 /// Carries one SOCKS5 `CONNECT` to `authority`, whose request has been read, with `early`, the
 /// bytes that came after the request, and records each chunk relayed in `activity`.
@@ -183,13 +190,12 @@ impl<'a> Tunnel<'a> {
     /// `connection` may be replaced by another from `link`, as [`send_connect`] describes, and as
     /// below. The caller holds it until the tunnel ends.
     ///
-    /// A request the server resets with H3_REQUEST_REJECTED before its response
-    /// ([`rejected`]) is sent once more, on the connection [`Link::after_rejection`] gives.
-    /// Its first bytes then are a copy of every byte the client sent on the tunnel until then, in
-    /// order: the upload copies each block before it sends it ([`Unanswered`]), so a block whose
-    /// send the rejection cut short is in the copy too. Without a copy, because the client sent
-    /// more than [`MAX_UNANSWERED`] before the rejection, and on a second rejection, the tunnel
-    /// fails as on any reset.
+    /// A request the server resets with H3_REQUEST_REJECTED before its response ([`rejected`]) is
+    /// sent once more, on the connection [`Link::after_rejection`] gives. Its first bytes then are
+    /// a copy of every byte the client sent on the tunnel until then, in order: the upload copies
+    /// each block before it sends it ([`Replay`]), so a block whose send the rejection cut short
+    /// is in the copy too. Without a copy, because the client sent more than [`MAX_UNANSWERED`]
+    /// before the rejection, and on a second rejection, the tunnel fails as on any reset.
     async fn carry(
         &mut self,
         connection: &mut Arc<ClientConnection>,
@@ -199,37 +205,23 @@ impl<'a> Tunnel<'a> {
         early: &[u8],
     ) -> Result<(), Failure> {
         let (mut read, mut write) = local.split();
-        let mut unanswered = Unanswered {
-            copy: Some(BytesMut::from(early)),
-        };
-        // The copy the request is sent once more with.
-        let mut again: Option<BytesMut> = None;
+        let mut replay = Replay::Recording(BytesMut::from(early));
         loop {
             let (mut writer, pending) = send_connect(connection, link, authority)
                 .await
                 .map_err(Failure::Stream)?;
             let answered = AtomicBool::new(false);
-            let carried = async {
-                match &again {
-                    Some(copy) => send(&mut writer, copy).await?,
-                    None => {
-                        send(&mut writer, early).await?;
-                        self.sent.add(early.len());
-                    }
-                }
-                tokio::try_join!(
-                    upload(
-                        &mut read,
-                        &mut writer,
-                        &mut unanswered,
-                        &answered,
-                        &mut self.sent
-                    ),
-                    download(pending, &mut write, self.started, &mut self.down, &answered),
-                )
-                .map(drop)
-            }
-            .await;
+            let carried = tokio::try_join!(
+                upload(
+                    &mut read,
+                    &mut writer,
+                    &mut replay,
+                    &answered,
+                    &mut self.sent
+                ),
+                download(pending, &mut write, self.started, &mut self.down, &answered),
+            )
+            .map(drop);
             let Err(failure) = carried else {
                 return Ok(());
             };
@@ -237,12 +229,11 @@ impl<'a> Tunnel<'a> {
             if let Failure::Stream(error) = &failure
                 && rejected(error)
                 && self.down.answered.is_none()
-                && again.is_none()
-                && let Some(copy) = unanswered.copy.take()
+                && replay.retry()
                 && let Some(next) = link.after_rejection(connection).await
             {
                 *connection = next;
-                again = Some(copy);
+                self.sent.bytes = 0;
                 continue;
             }
             return Err(failure);
@@ -250,25 +241,48 @@ impl<'a> Tunnel<'a> {
     }
 }
 
-/// A copy of what the upload has sent on a request the server has not answered, for
-/// [`Tunnel::carry`] to send again.
-struct Unanswered {
-    /// `None` once the server has answered, once the client has sent more than
-    /// [`MAX_UNANSWERED`], or once the request has been sent again.
-    copy: Option<BytesMut>,
+/// Recording and single-retry state for bytes sent before the server answers a CONNECT request.
+enum Replay {
+    /// First attempt: holds `early` plus each block read before the server answers, up to
+    /// [`MAX_UNANSWERED`].
+    Recording(BytesMut),
+    /// Recording ended (server answered or passed [`MAX_UNANSWERED`]); no retry is possible.
+    Stopped,
+    /// Single retry after H3_REQUEST_REJECTED, carrying every byte recorded on the first attempt.
+    Retrying(BytesMut),
 }
 
-impl Unanswered {
-    /// Adds `bytes`, which are about to be sent, to the copy, unless the server has `answered` or
-    /// the copy would pass [`MAX_UNANSWERED`]: then the copy is let go.
+impl Replay {
+    /// Initial bytes to send at the start of `upload`: `early` on attempt 1, or the recorded copy
+    /// on attempt 2.
+    fn initial(&self) -> &[u8] {
+        match self {
+            Self::Recording(bytes) | Self::Retrying(bytes) => bytes,
+            Self::Stopped => &[],
+        }
+    }
+
+    /// Adds `bytes`, which are about to be sent, to the copy while recording, unless the server
+    /// has `answered` or the copy would pass [`MAX_UNANSWERED`].
     fn keep(&mut self, bytes: &[u8], answered: &AtomicBool) {
-        let Some(copy) = &mut self.copy else {
+        let Self::Recording(copy) = self else {
             return;
         };
         if answered.load(Relaxed) || copy.len() + bytes.len() > MAX_UNANSWERED {
-            self.copy = None;
+            *self = Self::Stopped;
         } else {
             copy.extend_from_slice(bytes);
+        }
+    }
+
+    /// Transitions from recording to a single retry, returning whether a retry is allowed.
+    fn retry(&mut self) -> bool {
+        match std::mem::replace(self, Self::Stopped) {
+            Self::Recording(copy) => {
+                *self = Self::Retrying(copy);
+                true
+            }
+            Self::Stopped | Self::Retrying(_) => false,
         }
     }
 }
@@ -312,21 +326,27 @@ async fn send_connect(
 }
 
 /// Relays the local client's bytes to the server, and finishes the stream at the client's EOF.
-/// Each chunk is counted in `sent`, and kept in `unanswered` until the server has `answered`.
+/// Sends any initial bytes from `replay` first, counts each chunk in `sent`, and keeps blocks in
+/// `replay` until the server has `answered`.
 ///
 /// Each read lands behind [`DATA_HEADER_ROOM`] bytes of room, so the block is sent as one DATA
-/// frame without a copy, as the server's relay does. Before the answer, the copy for
-/// `unanswered` is made as well.
+/// frame without a copy, as the server's relay does. Before the answer, the copy for `replay` is
+/// made as well.
 ///
 /// The read is cancel safe, so the end of a request the server rejected loses no byte of the
 /// client's: what was read is in the copy, and what was not is still in the socket.
 async fn upload(
     local: &mut ReadHalf<'_>,
     writer: &mut Writer,
-    unanswered: &mut Unanswered,
+    replay: &mut Replay,
     answered: &AtomicBool,
     sent: &mut Relayed<'_>,
 ) -> Result<(), Failure> {
+    let initial = replay.initial();
+    if !initial.is_empty() {
+        send(writer, initial).await?;
+        sent.add(initial.len());
+    }
     let mut block = BytesMut::new();
     loop {
         ready_for_read(&mut block);
@@ -336,7 +356,7 @@ async fn upload(
         if read == 0 {
             return writer.finish().map_err(Failure::Stream);
         }
-        unanswered.keep(&block[DATA_HEADER_ROOM..], answered);
+        replay.keep(&block[DATA_HEADER_ROOM..], answered);
         writer
             .send_data_in_place(block.split())
             .await
@@ -346,8 +366,8 @@ async fn upload(
 }
 
 /// Waits for the response, sets `answered`, then relays the server's bytes to the local client,
-/// and shuts down the local write side at the stream's end. The times in `down` count from
-/// `started`.
+/// gathering read-ahead chunks into vectored writes, and shuts down the local write side at the
+/// stream's end. The times in `down` count from `started`.
 async fn download(
     pending: PendingResponse,
     local: &mut WriteHalf<'_>,
@@ -361,14 +381,67 @@ async fn download(
     let Some(mut tunnel) = response.tunnel else {
         return Err(Failure::Refused(response.status));
     };
-    while let Some(data) = tunnel.recv_data().await.map_err(Failure::Stream)? {
-        local.write_all(&data).await.map_err(Failure::Local)?;
-        down.received.add(data.len());
-        if !data.is_empty() {
-            down.first_byte.get_or_insert_with(|| started.elapsed());
+    let mut batch = Vec::new();
+    while let Some(first) = tunnel.recv_data().await.map_err(Failure::Stream)? {
+        let mut bytes = first.len();
+        batch.push(first);
+        while batch.len() < WRITE_BATCH_PIECES && bytes < WRITE_BATCH_BYTES {
+            let Some(piece) = tunnel.try_recv_data() else {
+                break;
+            };
+            bytes += piece.len();
+            batch.push(piece);
         }
+        let written = write_batch(local, &mut batch)
+            .await
+            .map_err(Failure::Local)?;
+        down.received.add(written);
+        down.first_byte.get_or_insert_with(|| started.elapsed());
     }
     local.shutdown().await.map_err(Failure::Local)
+}
+
+/// Writes every piece in `batch` to `local` in order, using `poll_write` for a single piece and
+/// stack-allocated `poll_write_vectored` for multiple pieces, and leaves `batch` empty.
+async fn write_batch(local: &mut WriteHalf<'_>, batch: &mut Vec<Bytes>) -> io::Result<usize> {
+    let mut total = 0;
+    let mut index = 0;
+    while index < batch.len() {
+        let written = std::future::poll_fn(|cx| {
+            let remaining = &batch[index..];
+            if remaining.len() == 1 {
+                Pin::new(&mut *local).poll_write(cx, &remaining[0])
+            } else {
+                let mut slices = [IoSlice::new(&[]); WRITE_BATCH_PIECES];
+                let count = remaining.len().min(WRITE_BATCH_PIECES);
+                for (slot, piece) in slices.iter_mut().zip(&remaining[..count]) {
+                    *slot = IoSlice::new(piece);
+                }
+                Pin::new(&mut *local).poll_write_vectored(cx, &slices[..count])
+            }
+        })
+        .await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        total += written;
+        let mut left = written;
+        while left > 0 {
+            let piece = &mut batch[index];
+            if left >= piece.len() {
+                left -= piece.len();
+                index += 1;
+            } else {
+                piece.advance(left);
+                left = 0;
+            }
+        }
+    }
+    batch.clear();
+    Ok(total)
 }
 
 /// How a tunnel ended, as its log line spells it.
@@ -521,6 +594,65 @@ mod tests {
                 assert!(first_byte >= answered, "{first_byte:?} before {answered:?}");
             }
         }
+
+        link.close();
+        serving.abort();
+    }
+
+    /// A retry after `H3_REQUEST_REJECTED` counts all delivered bytes in `tunnel.sent.bytes`, even
+    /// when the initial send on the first connection failed before `sent.add`.
+    #[tokio::test]
+    async fn retry_after_rejection_counts_delivered_early_bytes() {
+        let (link, mut accepted, serving) = served_link();
+        let mut connection = link.connection().await.expect("a first connection");
+        let mut first_half = next_half(&mut accepted).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a listener");
+        let activity = Activity::new();
+
+        let mut app = TcpStream::connect(listener.local_addr().expect("its address"))
+            .await
+            .expect("the local client's socket");
+        let (mut local, _) = listener.accept().await.expect("the local socket");
+        app.shutdown().await.expect("the local client's EOF");
+
+        let mut tunnel = Tunnel::new(&activity);
+        let carry = tunnel.carry(
+            &mut connection,
+            &link,
+            "example.com:443",
+            &mut local,
+            b"hello",
+        );
+        let serve = async {
+            let rejected_req = first_half.accept().await.expect("first request");
+            let (_, stream) = rejected_req.resolve().await.expect("first CONNECT");
+            let (mut w, mut r) = stream.split();
+            w.reset(Code::H3_REQUEST_REJECTED);
+            r.stop_receiving(Code::H3_REQUEST_REJECTED);
+            first_half.shutdown().await.expect("send GOAWAY");
+
+            let mut second_half = next_half(&mut accepted).await;
+            let req = second_half.accept().await.expect("retried request");
+            let (_, mut stream) = req.resolve().await.expect("retried CONNECT");
+            stream
+                .respond_within(Status::OK, Fields::new())
+                .await
+                .expect("200 OK");
+            let (mut writer, mut reader) = stream.split();
+            let mut got = Vec::new();
+            while let Some(chunk) = reader.recv_data().await.expect("read body") {
+                got.extend_from_slice(&chunk);
+            }
+            assert_eq!(got, b"hello");
+            writer.finish().expect("finish response");
+            (second_half, reader)
+        };
+        let (carried, (_second_half, _reader)) =
+            tokio::time::timeout(TIMEOUT, async { tokio::join!(carry, serve) })
+                .await
+                .expect("retry completes");
+        assert!(carried.is_ok(), "{}", Outcome(&carried));
+        assert_eq!(tunnel.sent.bytes, 5);
 
         link.close();
         serving.abort();

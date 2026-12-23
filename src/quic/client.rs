@@ -414,8 +414,6 @@ pub(crate) fn interface_index(name: &str) -> Result<NonZeroU32> {
     anyhow::bail!("looking up the network interface {name} needs macOS")
 }
 
-/// The retarget of the plain datapath, and the socket it binds. macOS only, as a server named by a
-/// host name is.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,6 +518,8 @@ mod tests {
     }
 }
 
+/// The retarget of the plain datapath, and the socket it binds. macOS only, as a server named by a
+/// host name is.
 #[cfg(all(test, target_os = "macos"))]
 mod plain_retarget {
     use super::*;

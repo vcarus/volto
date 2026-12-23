@@ -40,23 +40,6 @@ use crate::quicapi;
 /// attempt, where one flight made 4, each of at least two datagrams of 1200 bytes, and one padded
 /// CONNECTION_CLOSE for each flight closed at the end.
 ///
-/// Measured on the plain socket datapath with a loopback forwarder that lost every datagram for
-/// the first d seconds of the attempt: the seconds from the return to the connection, without
-/// these flights and with them, and the flights of the attempt that connected (2026-12-14, load
-/// averages 15 to 6 and 8 to 4). At 8 s the attempt without them ran out of its 10 s, and the 50
-/// requests that had waited for it were refused. At 12 s the first attempt ran out of its 10 s with
-/// them or without, and so were its 50 requests.
-///
-/// | d (s) | without | with | flights sent |
-/// |---|---|---|---|
-/// | 0.5 | 0.62 | 0.62 | 1 |
-/// | 1 | 0.21 | 0.12 | 1 |
-/// | 2 | 1.12 | 0.92 | 2 |
-/// | 3 | 4.11 | 0.12 | 2 |
-/// | 5 | 2.11 | 0.62 | 3 |
-/// | 8 | 2.12, after a failed attempt | 0.62 | 3 |
-/// | 12 | 1.18, after a failed attempt | 0.99, after a failed attempt | 2 |
-///
 /// While nothing has come back, no server holds state for the flights that are lost, and a flight
 /// that arrives costs the server one accept. After a datagram has come back the path works, and a
 /// second flight would only add a second handshake on the server.

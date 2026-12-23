@@ -202,6 +202,7 @@ impl Decide {
                 self.failed_in_row = 0;
             }
             Report::Broken(why) => {
+                flow.silent_until = None;
                 flow.failed.get_or_insert(why);
             }
             Report::Event(event) => match event {
@@ -215,6 +216,7 @@ impl Decide {
                     flow.silent_until = None;
                 }
                 Event::Failed(_) => {
+                    flow.silent_until = None;
                     flow.failed.get_or_insert("the framework failed the flow");
                 }
                 Event::Viable(viable) => flow.viable = viable,

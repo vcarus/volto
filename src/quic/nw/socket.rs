@@ -481,7 +481,8 @@ impl State {
             Event::Waiting(_) => self.phase = Phase::Waiting,
             Event::Failed(_) => self.failed = true,
             Event::Viable(viable) => self.viable = *viable,
-            Event::BetterPath(_) | Event::ReceiveError(_) => {}
+            Event::BetterPath(_) => {}
+            Event::ReceiveError(_) => unreachable!("handled above"),
         }
         Some(Report::Event(event))
     }

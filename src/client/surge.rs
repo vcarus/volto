@@ -102,7 +102,10 @@ fn primary_interface(text: &str, ipv6: bool) -> Result<String> {
         .with_context(|| format!("expected a line `{label}` from `dump summary`"))?
         .trim();
     ensure!(
-        !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
         "expected an interface name after `{label}` from `dump summary`, and found {name:?}"
     );
     Ok(name.to_owned())
@@ -209,6 +212,11 @@ mod tests {
         assert_eq!(
             primary_interface(SUMMARY, true).expect("an interface"),
             "en1"
+        );
+        let cellular = SUMMARY.replace("IPv4 interface: en0", "IPv4 interface: pdp_ip0");
+        assert_eq!(
+            primary_interface(&cellular, false).expect("cellular interface"),
+            "pdp_ip0"
         );
     }
 

@@ -121,30 +121,110 @@ pub(super) struct Link {
 
 /// The connection and the record of failed attempts.
 #[derive(Default)]
-struct State {
-    /// The connection new tunnels go to, with its sleep rule. A GOAWAY clears it, but a request may
-    /// arrive before that has happened, and the connection may also have ended;
-    /// [`ClientConnection::takes_requests`] says whether it takes one.
-    current: Option<Current>,
-    /// The wait after a failed attempt.
-    retry: Option<Retry>,
-    /// The reason of the last failure that was logged. A failure with the same reason is not logged
-    /// again until an attempt succeeds.
-    logged: Option<String>,
-    /// The run of failed attempts since the last attempt that succeeded, while the last attempt
-    /// failed.
-    outage: Option<Outage>,
+enum State {
+    /// No active connection and no active outage (initial state or after GOAWAY / close).
+    #[default]
+    Idle,
+    /// An active connection with its sleep rule.
+    Connected(Current),
+    /// A run of failed attempts since the last attempt that succeeded.
+    Failing {
+        outage: Outage,
+        /// The reason of the last failure that was logged. A failure with the same reason is not
+        /// logged again until an attempt succeeds.
+        logged: String,
+        /// The wait after a failed attempt, or `None` after an `Asker::Start` failure or once the
+        /// wait has been cleared.
+        retry: Option<Retry>,
+    },
 }
 
 impl State {
     /// Gives `asker` no connection. A request is counted against the run of failures.
     fn refuse(&mut self, asker: Asker) -> Option<Arc<ClientConnection>> {
         if asker == Asker::Request
-            && let Some(outage) = &mut self.outage
+            && let Self::Failing { outage, .. } = self
         {
             outage.refused += 1;
         }
         None
+    }
+
+    fn outage(&self) -> Option<Outage> {
+        match self {
+            Self::Failing { outage, .. } => Some(*outage),
+            Self::Idle | Self::Connected(_) => None,
+        }
+    }
+
+    /// Drops any retry wait that no longer holds and returns whether a wait is still active now.
+    fn retry_waiting(&mut self, path_events: u64, now: Reading) -> bool {
+        let Self::Failing { retry, .. } = self else {
+            return false;
+        };
+        *retry = retry.filter(|wait| wait.holds(path_events, now));
+        retry.is_some_and(|wait| Instant::now() < wait.at)
+    }
+
+    /// Records a failed attempt and returns `Some(reason)` when the failure should be logged.
+    fn record_failure(
+        &mut self,
+        asker: Asker,
+        path_events: u64,
+        began: Reading,
+        reason: String,
+    ) -> Option<&str> {
+        match self {
+            Self::Failing {
+                outage,
+                logged,
+                retry,
+            } => {
+                if asker == Asker::Request {
+                    *retry = Some(Retry::after(*retry, path_events, began));
+                }
+                outage.attempts += 1;
+                if *logged != reason {
+                    *logged = reason;
+                    Some(logged.as_str())
+                } else {
+                    None
+                }
+            }
+            Self::Idle | Self::Connected(_) => {
+                let retry =
+                    (asker == Asker::Request).then(|| Retry::after(None, path_events, began));
+                *self = Self::Failing {
+                    outage: Outage {
+                        since: Instant::now(),
+                        attempts: 1,
+                        refused: 0,
+                    },
+                    logged: reason,
+                    retry,
+                };
+                let Self::Failing { logged, .. } = self else {
+                    unreachable!("just assigned Failing");
+                };
+                Some(logged.as_str())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn current(&self) -> Option<&Current> {
+        match self {
+            Self::Connected(current) => Some(current),
+            Self::Idle | Self::Failing { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn logged(&self) -> Option<&str> {
+        match self {
+            Self::Failing { logged, .. } => Some(logged.as_str()),
+            Self::Idle | Self::Connected(_) => None,
+        }
     }
 }
 
@@ -349,13 +429,13 @@ impl Link {
         // Read before the wait. The lock orders the read after the wait with the increment.
         let failures = self.failures.load(Ordering::Relaxed);
         let mut state = self.state.lock().await;
-        if let Some(current) = &state.current
-            && current.connection.takes_requests()
+        if let State::Connected(current) = &*state {
             // A connection the machine slept through is closed here, and the request goes on to an
             // attempt.
-            && !current.rule.check()
-        {
-            return Some(current.connection.clone());
+            if current.connection.takes_requests() && !current.rule.check() {
+                return Some(current.connection.clone());
+            }
+            *state = State::Idle;
         }
         if self.failures.load(Ordering::Relaxed) != failures {
             return state.refuse(asker);
@@ -363,12 +443,11 @@ impl Link {
         let path_events = self.endpoint.path_events();
         let now = self.endpoint.received().now();
         // A wait that no longer holds is dropped, so the wait after the next failure is the first.
-        state.retry = state.retry.filter(|retry| retry.holds(path_events, now));
-        if state.retry.is_some_and(|retry| Instant::now() < retry.at) {
+        if state.retry_waiting(path_events, now) {
             return state.refuse(asker);
         }
 
-        match self.open(state.outage, now).await {
+        match self.open(state.outage(), now).await {
             Ok(connection) => {
                 let rule = Arc::new(SleepRule::new(
                     self.endpoint.received().clone(),
@@ -378,65 +457,44 @@ impl Link {
                 self.release_after_goaway(&connection);
                 let connection = Arc::new(connection);
                 self.protect(&connection);
-                *state = State {
-                    current: Some(Current {
-                        connection: connection.clone(),
-                        rule,
-                    }),
-                    ..State::default()
-                };
+                *state = State::Connected(Current {
+                    connection: connection.clone(),
+                    rule,
+                });
                 Some(connection)
             }
             Err(failed) => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
                 // Surge's first request comes about half a second after the start, inside the
                 // first wait, so a failure at the start leaves it to make its own attempt.
-                if asker == Asker::Request {
-                    state.retry = Some(Retry::after(state.retry, path_events, now));
+                let reason = format!("{:#}", failed.error);
+                if let Some(reason) = state.record_failure(asker, path_events, now, reason) {
+                    let rx_datagrams = failed.received.map(|(datagrams, _)| datagrams);
+                    let rx_bytes = failed.received.map(|(_, bytes)| bytes);
+                    error!(
+                        log_id = "sb751up7",
+                        server = %self.server,
+                        reason = %reason,
+                        step = %failed.step.name(),
+                        flights = failed.flights,
+                        rx_datagrams,
+                        rx_bytes,
+                        "cannot connect to the server; further failures are logged only when \
+                         the reason changes or after a connection succeeds"
+                    );
                 }
-                state
-                    .outage
-                    .get_or_insert(Outage {
-                        since: Instant::now(),
-                        attempts: 0,
-                        refused: 0,
-                    })
-                    .attempts += 1;
-                self.log_failure(&mut state.logged, &failed);
                 state.refuse(asker)
             }
         }
     }
 
-    /// Writes the line of the failed attempt `failed`, unless its reason is `logged`, the reason of
-    /// the last failure written, and keeps its reason there.
-    fn log_failure(&self, logged: &mut Option<String>, failed: &Failed) {
-        let reason = format!("{:#}", failed.error);
-        if logged.as_ref() != Some(&reason) {
-            let rx_datagrams = failed.received.map(|(datagrams, _)| datagrams);
-            let rx_bytes = failed.received.map(|(_, bytes)| bytes);
-            error!(
-                log_id = "sb751up7",
-                server = %self.server,
-                reason = %reason,
-                step = %failed.step.name(),
-                flights = failed.flights,
-                rx_datagrams,
-                rx_bytes,
-                "cannot connect to the server; further failures are logged only when \
-                 the reason changes or after a connection succeeds"
-            );
-            *logged = Some(reason);
-        }
-    }
-
     /// The run of failed attempts, while the last attempt failed.
     pub(super) async fn outage(&self) -> Option<Outage> {
-        self.state.lock().await.outage
+        self.state.lock().await.outage()
     }
 
-    /// Starts a task that clears [`State::current`] once `connection` has received GOAWAY, if it is
-    /// still stored there.
+    /// Starts a task that clears [`State::Connected`] once `connection` has received GOAWAY, if it
+    /// is still stored there.
     ///
     /// The task holds no reference to the connection, so after the GOAWAY only the connection's
     /// tunnels hold it. The watch receiver reports its sender gone once the connection and every
@@ -464,12 +522,11 @@ impl Link {
             };
             let mut state = state.lock().await;
             // A newer connection stored meanwhile takes requests and stays.
-            if state
-                .current
-                .as_ref()
-                .is_some_and(|current| !current.connection.takes_requests())
-            {
-                state.current = None;
+            if matches!(
+                &*state,
+                State::Connected(current) if !current.connection.takes_requests()
+            ) {
+                *state = State::Idle;
             }
         });
     }

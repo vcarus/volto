@@ -130,6 +130,13 @@ struct Auth {
     password: String,
 }
 
+impl Drop for Auth {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.password.zeroize();
+    }
+}
+
 /// `[socks5]`: the local listener.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,7 +190,7 @@ pub(crate) enum Address {
 
 impl Address {
     /// The port of the server.
-    pub(crate) fn port(&self) -> u16 {
+    pub(super) fn port(&self) -> u16 {
         match self {
             Self::Ip(address) => address.port(),
             Self::Name { port, .. } => *port,
@@ -235,9 +242,13 @@ pub struct Config {
 impl Config {
     /// Reads and checks the configuration at `path`.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read config file {}", path.display()))?;
-        let mut config = Self::parse(path, &text)
+        let raw = zeroize::Zeroizing::new(
+            std::fs::read(path)
+                .with_context(|| format!("failed to read config file {}", path.display()))?,
+        );
+        let text = std::str::from_utf8(&raw)
+            .with_context(|| format!("config file {} is not valid UTF-8", path.display()))?;
+        let mut config = Self::parse(path, text)
             .with_context(|| format!("invalid config file {}", path.display()))?;
         #[cfg(unix)]
         {
@@ -406,6 +417,10 @@ fn fec_ceiling(server: &Server) -> Result<Option<Ceiling>> {
 /// an IPv6 address takes IPv6 only, so it would receive nothing from the server.
 fn parse_address(text: &str, surge: Surge) -> Result<Address> {
     if let Ok(address) = text.parse::<SocketAddr>() {
+        ensure!(
+            address.port() != 0,
+            "server.address = {text:?} has port 0, which cannot reach a server"
+        );
         return Ok(Address::Ip(match address.ip().to_canonical() {
             IpAddr::V4(ip) => SocketAddr::new(ip.into(), address.port()),
             IpAddr::V6(_) => address,
@@ -417,6 +432,10 @@ fn parse_address(text: &str, surge: Surge) -> Result<Address> {
         .with_context(|| {
             format!("server.address = {text:?} is neither an IP address and a port nor a host name and a port")
         })?;
+    ensure!(
+        port != 0,
+        "server.address = {text:?} has port 0, which cannot reach a server"
+    );
     ensure!(
         crate::names::host_name(name).is_some(),
         "server.address = {text:?} does not start with a DNS host name"
@@ -465,8 +484,17 @@ fn basic_credentials(auth: &Auth) -> Result<Fields> {
         !auth.username.contains(':'),
         "auth.username contains a colon, which HTTP Basic does not allow in a user-id"
     );
-    let token = crate::base64::encode(format!("{}:{}", auth.username, auth.password).as_bytes());
-    let value = FieldValue::from_vec(format!("Basic {token}").into_bytes())
+    let mut raw = zeroize::Zeroizing::new(String::with_capacity(
+        auth.username.len() + 1 + auth.password.len(),
+    ));
+    raw.push_str(&auth.username);
+    raw.push(':');
+    raw.push_str(&auth.password);
+    let token = zeroize::Zeroizing::new(crate::base64::encode(raw.as_bytes()));
+    let mut header = zeroize::Zeroizing::new(Vec::with_capacity("Basic ".len() + token.len()));
+    header.extend_from_slice(b"Basic ");
+    header.extend_from_slice(token.as_bytes());
+    let value = FieldValue::from_vec(std::mem::take(&mut *header))
         .context("the credentials do not form a field value")?;
     Ok(Fields::from_iter([("proxy-authorization", value)]))
 }

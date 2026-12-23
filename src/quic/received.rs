@@ -26,9 +26,8 @@
 //!
 //! The reading costs, for each datagram on the plain socket that is in the short header form, one
 //! reading of the two clocks, which is two calls of `clock_gettime`, and the lock of an
-//! uncontended mutex: 190 to 290 ns on the dev host at load averages of 12 to 14. quinn reads
-//! one datagram per receive call there on macOS. A call that brings only long headers, or none,
-//! reads no clock.
+//! uncontended mutex. quinn reads one datagram per receive call there on macOS. A call that brings
+//! only long headers, or none, reads no clock.
 //!
 //! The layer sits over the mask and the protection, so it reads each datagram as quinn does. The
 //! client's mask unmasks every datagram it receives.
@@ -121,6 +120,17 @@ impl Received {
         (stamps.last, stamps.gap)
     }
 
+    /// Seeds the last-received reading with `opened` when no short-header datagram has arrived on
+    /// this endpoint yet, so a sleep before the first held 1-RTT packet still records a [`Gap`].
+    pub(crate) fn anchor(&self, opened: Reading) {
+        self.0
+            .stamps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last
+            .get_or_insert(opened);
+    }
+
     /// Reads the clocks the layer reads.
     pub(crate) fn now(&self) -> Reading {
         self.0.clocks.read()
@@ -147,10 +157,6 @@ impl fmt::Debug for Recorded {
     }
 }
 
-/// RFC 9000 §17.2: "The most significant bit (0x80) of byte 0 (the first byte) is set to 1 for long
-/// headers."
-const LONG_HEADER: u8 = 0x80;
-
 /// How many of the datagrams in `meta`'s entry of `buf` are in the long header form, and how many
 /// in the short header form. An entry holds one datagram per `stride` bytes.
 fn forms(buf: &[u8], meta: &RecvMeta) -> (u64, u64) {
@@ -158,7 +164,7 @@ fn forms(buf: &[u8], meta: &RecvMeta) -> (u64, u64) {
     let (mut long, mut short) = (0, 0);
     for datagram in entry.chunks(meta.stride.max(1)) {
         match datagram.first() {
-            Some(byte) if byte & LONG_HEADER != 0 => long += 1,
+            Some(byte) if byte & crate::gate::LONG_HEADER_FORM != 0 => long += 1,
             Some(_) => short += 1,
             None => {}
         }

@@ -90,6 +90,10 @@ impl Client {
         for warning in &config.warnings {
             warn!(log_id = "9yb31u25", "{warning}");
         }
+        crate::config::copy_hidden_warnings(
+            &config.warnings,
+            tracing::enabled!(target: "volto", tracing::Level::WARN),
+        );
         // A name has no address until an attempt asks Surge, and each attempt then retargets the
         // endpoint to the answer.
         let server = match config.server {
@@ -122,9 +126,7 @@ impl Client {
             log_id = "rsrl181d",
             version = VERSION,
             listen = %client.local_addr()?,
-            // Whether every datagram to the server is masked.
             obfuscation,
-            // Whether the client asks the server for forward error correction.
             fec = config.fec.is_some(),
             "bauta is listening for SOCKS5 clients"
         );
@@ -210,6 +212,7 @@ impl Client {
         // A first attempt still running ends here, so the close below does not fail it and write a
         // failure that the stop caused.
         opening.abort();
+        let _ = opening.await;
         // The connections close before any task is aborted. An aborted task drops its request
         // stream, and on an open connection that drop finishes the stream: the server would pass a
         // clean end to the target, and a UDP flow could leave half a capsule followed by a FIN.
