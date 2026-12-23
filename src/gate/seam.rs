@@ -13,6 +13,7 @@ use super::{
     Classified, Dropped, MIN_INITIAL_DATAGRAM, Memory, Names, Policy, Screened, Verdict, classify,
     flight_fragments, follow, judge, screen_one,
 };
+use crate::quicapi::crypto::{HeaderKey as _, PacketKey as _};
 use crate::quicapi::udp::RecvMeta;
 use crate::tls::{EchKey, EchKeySet};
 

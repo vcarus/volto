@@ -192,23 +192,42 @@ fn expand_label_prk(prk: &hkdf::Prk, label: &[u8], out: &mut [u8]) {
         .expect("HKDF-Expand-Label with a fixed label and a short output");
 }
 
+/// The longest traffic secret any supported TLS 1.3 cipher suite produces (SHA-384 is 48 bytes).
+const MAX_SECRET_LEN: usize = 48;
+
 /// One direction's traffic secret, with the suite that derived it.
 ///
-/// The bytes are cleared when the value is dropped, so a secret that libssl handed over and quinn
-/// no longer needs does not stay in freed memory. It is not `Clone`, so a secret is not copied by
-/// accident.
+/// Stored inline on the stack in a fixed 48-byte zeroizing buffer so `store_secret` and key
+/// updates never allocate on the heap. It is not `Clone`, so a secret is not copied by accident.
 pub(crate) struct Secret {
-    pub(crate) suite: Suite,
-    pub(crate) bytes: Zeroizing<Vec<u8>>,
+    suite: Suite,
+    bytes: Zeroizing<[u8; MAX_SECRET_LEN]>,
+    len: u8,
 }
 
 impl Secret {
+    /// Copies `raw` into a fixed-size zeroizing buffer, or returns `None` if `raw` exceeds
+    /// [`MAX_SECRET_LEN`] (avoiding any panic inside an AWS-LC FFI callback).
+    pub(crate) fn new(suite: Suite, raw: &[u8]) -> Option<Self> {
+        if raw.len() > MAX_SECRET_LEN {
+            return None;
+        }
+        let len = u8::try_from(raw.len()).ok()?;
+        let mut bytes = Zeroizing::new([0u8; MAX_SECRET_LEN]);
+        bytes[..raw.len()].copy_from_slice(raw);
+        Some(Self { suite, bytes, len })
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
     fn packet_key(&self) -> AeadPacketKey {
         let mut buf = Zeroizing::new([0u8; MAX_KEY_LEN]);
         let key = &mut buf[..self.suite.key_len()];
-        expand_label(self.suite.hkdf(), &self.bytes, b"quic key", key);
+        expand_label(self.suite.hkdf(), self.as_bytes(), b"quic key", key);
         let mut iv = [0u8; 12];
-        expand_label(self.suite.hkdf(), &self.bytes, b"quic iv", &mut iv);
+        expand_label(self.suite.hkdf(), self.as_bytes(), b"quic iv", &mut iv);
         AeadPacketKey {
             key: LessSafeKey::new(
                 UnboundKey::new(self.suite.aead(), key).expect("key length matches the suite"),
@@ -221,7 +240,7 @@ impl Secret {
     fn header_key(&self) -> AeadHeaderKey {
         let mut buf = Zeroizing::new([0u8; MAX_KEY_LEN]);
         let hp = &mut buf[..self.suite.key_len()];
-        expand_label(self.suite.hkdf(), &self.bytes, b"quic hp", hp);
+        expand_label(self.suite.hkdf(), self.as_bytes(), b"quic hp", hp);
         AeadHeaderKey(
             aead::quic::HeaderProtectionKey::new(self.suite.header(), hp)
                 .expect("key length matches the suite"),
@@ -230,11 +249,18 @@ impl Secret {
 
     /// RFC 9001 §6.1: the next generation's secret, "quic ku".
     pub(crate) fn updated(&self) -> Self {
-        let mut bytes = Zeroizing::new(vec![0u8; self.bytes.len()]);
-        expand_label(self.suite.hkdf(), &self.bytes, b"quic ku", &mut bytes);
+        let mut bytes = Zeroizing::new([0u8; MAX_SECRET_LEN]);
+        let len = usize::from(self.len);
+        expand_label(
+            self.suite.hkdf(),
+            self.as_bytes(),
+            b"quic ku",
+            &mut bytes[..len],
+        );
         Self {
             suite: self.suite,
             bytes,
+            len: self.len,
         }
     }
 }
@@ -275,19 +301,20 @@ fn initial_prk(version: Version, dst_cid: &[u8]) -> hkdf::Prk {
 
 /// One side's Initial secret, `label` being "client in" or "server in".
 fn initial_secret(prk: &hkdf::Prk, label: &[u8]) -> Secret {
-    let mut bytes = Zeroizing::new(vec![0u8; 32]);
-    expand_label_prk(prk, label, &mut bytes);
+    let mut bytes = Zeroizing::new([0u8; MAX_SECRET_LEN]);
+    expand_label_prk(prk, label, &mut bytes[..32]);
     Secret {
         suite: Suite::Aes128GcmSha256,
         bytes,
+        len: 32,
     }
 }
 
 /// The keys a client protects its Initial packets with: the half of the Initial keys a server reads
 /// with.
 pub(crate) struct ClientInitialKeys {
-    pub(crate) header: Box<dyn HeaderKey>,
-    pub(crate) packet: Box<dyn PacketKey>,
+    pub(crate) header: AeadHeaderKey,
+    pub(crate) packet: AeadPacketKey,
 }
 
 /// The client's Initial keys of `dst_cid`, without the server's.
@@ -298,8 +325,8 @@ pub(crate) struct ClientInitialKeys {
 pub(crate) fn client_initial_keys(version: Version, dst_cid: &[u8]) -> ClientInitialKeys {
     let client = initial_secret(&initial_prk(version, dst_cid), b"client in");
     ClientInitialKeys {
-        header: Box::new(client.header_key()),
-        packet: Box::new(client.packet_key()),
+        header: client.header_key(),
+        packet: client.packet_key(),
     }
 }
 
@@ -340,7 +367,7 @@ pub(crate) fn retry_tag(version: Version, orig_dst_cid: &[u8], parts: &[&[u8]]) 
 }
 
 /// A packet protection key: an AEAD key and the IV it is nonced from.
-struct AeadPacketKey {
+pub(crate) struct AeadPacketKey {
     key: LessSafeKey,
     /// A plain array rather than `Zeroizing`, unlike the key and the secrets. RFC 9001 §5.3 uses
     /// the IV only to form each packet's nonce: "The exclusive OR of the padded packet number and
@@ -404,7 +431,7 @@ impl PacketKey for AeadPacketKey {
 }
 
 /// A header protection key (RFC 9001 §5.4).
-struct AeadHeaderKey(aead::quic::HeaderProtectionKey);
+pub(crate) struct AeadHeaderKey(aead::quic::HeaderProtectionKey);
 
 impl AeadHeaderKey {
     /// Applies or removes the mask; the two differ only in when the packet number length is read
@@ -467,17 +494,17 @@ mod tests {
     fn initial_secrets_and_keys_match_appendix_a1() {
         let (client, server) = initial_secrets(Version::V1, &hex(CID));
         assert_eq!(
-            *client.bytes,
+            client.as_bytes(),
             hex("c00cf151ca5be075ed0ebfb5c80323c4 2d6b7db67881289af4008f1f6c357aea")
         );
         assert_eq!(
-            *server.bytes,
+            server.as_bytes(),
             hex("3c199828fd139efd216c155ad844cc81 fb82fa8d7446fa7d78be803acdda951b")
         );
 
         let expand = |secret: &Secret, label: &[u8], len: usize| {
             let mut out = vec![0u8; len];
-            expand_label(secret.suite.hkdf(), &secret.bytes, label, &mut out);
+            expand_label(secret.suite.hkdf(), secret.as_bytes(), label, &mut out);
             out
         };
         assert_eq!(
@@ -662,14 +689,13 @@ mod tests {
     /// update this provider performs.
     #[test]
     fn chacha20_short_header_and_key_update_match_appendix_a5() {
-        let secret = Secret {
-            suite: Suite::Chacha20Poly1305Sha256,
-            bytes: Zeroizing::new(hex(
-                "9ac312a7f877468ebe69422748ad00a1 5443f18203a07d6060f688f30f21632b",
-            )),
-        };
+        let secret = Secret::new(
+            Suite::Chacha20Poly1305Sha256,
+            &hex("9ac312a7f877468ebe69422748ad00a1 5443f18203a07d6060f688f30f21632b"),
+        )
+        .expect("32-byte secret fits");
         assert_eq!(
-            *secret.updated().bytes,
+            secret.updated().as_bytes(),
             hex("1223504755036d556342ee9361d25342 1a826c9ecdf3c7148684b36b714881f9")
         );
 

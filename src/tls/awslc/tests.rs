@@ -1783,6 +1783,8 @@ fn the_outer_client_hello_is_kept_only_for_the_debug_line() {
 /// by an earlier `aws-lc-rs` failure does not leak into its error message.
 #[test]
 fn has_ml_dsa_key_reports_no_stale_error() {
+    use crate::quicapi::crypto::PacketKey as _;
+
     let keys = super::client_initial_keys(&[0x51; 8]);
     let mut bad = bytes::BytesMut::from(&[0u8; 32][..]);
     assert!(keys.packet.decrypt(0, &[0xc0], &mut bad).is_err());

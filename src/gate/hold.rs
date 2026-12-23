@@ -19,7 +19,7 @@ use crate::hello;
 use crate::quicapi::ConnectionId;
 use crate::quicapi::udp::RecvMeta;
 
-use super::initial::{Packet, Refused, Stream, fragment_range};
+use super::initial::{Opened, Packet, Refused, Stream, fragment_range};
 use super::judge::judge_flight;
 use super::replay::Replay;
 use super::{Policy, Screened};
@@ -67,9 +67,9 @@ pub const HOLD_HELLO_BYTES: usize = hello::MAX_INITIAL_FLIGHT;
 /// The largest ClientHello the hold reassembles ([`HOLD_HELLO_BYTES`]) takes about fifteen Initial
 /// packets of 1200 bytes, which with its reassembly buffer is about 40 KiB; this leaves room above
 /// that for duplicates. A ClientHello of a client this server serves is under 2 KiB in two packets,
-/// or under 4 KiB in four from `bauta` with an ML-DSA pin.
-/// A flight that would grow past it is dropped. Our own value. The heap behind a flight is more
-/// than its count; [`HOLD_TOTAL_BYTES`] says how much more.
+/// or under 4 KiB in four from `bauta` with an ML-DSA pin. A flight that would grow past it is
+/// dropped. Our own value. The heap behind a flight is more than its count; [`HOLD_TOTAL_BYTES`]
+/// says how much more.
 pub const HOLD_FLIGHT_BYTES: usize = 64 * 1024;
 
 /// The most bytes the hold counts in all: every held flight as [`HOLD_FLIGHT_BYTES`] counts it, and
@@ -204,8 +204,17 @@ pub(super) struct Arrival<'a> {
     /// The Destination Connection ID of its first packet, which with the source address keys its
     /// flight.
     pub(super) dcid: ConnectionId,
-    /// Every Initial packet the hold reads in it, its first packet first.
-    pub(super) packets: &'a [Packet],
+    /// The first Initial packet of the datagram.
+    pub(super) first: &'a Packet,
+    /// Any additional Initial packets coalesced behind `first`.
+    pub(super) more: &'a [Opened],
+}
+
+impl<'a> Arrival<'a> {
+    /// Every Initial packet the hold reads in this datagram, its first packet first.
+    pub(super) fn packets(&self) -> impl Iterator<Item = &'a Packet> {
+        std::iter::once(self.first).chain(self.more.iter().map(|opened| &opened.packet))
+    }
 }
 
 impl Hold {
@@ -321,9 +330,8 @@ impl Hold {
         {
             report(oldest.from, Dropped::Evicted);
         }
-        let (scid, token) = arrival.packets.first().map_or((0..0, 0..0), |first| {
-            (first.scid.clone(), first.token.clone())
-        });
+        let scid = arrival.first.scid.clone();
+        let token = arrival.first.token.clone();
         self.flights.push_back(Flight {
             dcid: arrival.dcid,
             from: arrival.meta.addr,
@@ -562,6 +570,13 @@ mod tests {
         fragments: Result<&[(u64, &[u8])], Dropped>,
     ) -> (bool, Vec<(SocketAddr, Dropped)>) {
         let mut drops = Vec::new();
+        let first = Packet {
+            number: 0,
+            number_length: 1,
+            reserved: 0,
+            scid: 0..0,
+            token: 0..0,
+        };
         let arrival = Arrival {
             now: Instant::now(),
             meta: RecvMeta {
@@ -570,13 +585,8 @@ mod tests {
             },
             datagram,
             dcid: ConnectionId::new(&[dcid; 8]),
-            packets: &[Packet {
-                number: 0,
-                number_length: 1,
-                reserved: 0,
-                scid: 0..0,
-                token: 0..0,
-            }],
+            first: &first,
+            more: &[],
         };
         let screened = memory.take(&arrival, fragments, &mut |from, why| {
             drops.push((from, why));

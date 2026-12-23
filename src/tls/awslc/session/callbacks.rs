@@ -5,7 +5,6 @@ use std::ffi::{CStr, c_char, c_int};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use aws_lc_sys as sys;
-use zeroize::Zeroizing;
 
 use super::super::SESSION_INDEX;
 use super::super::boundary::{Callback, guarded};
@@ -145,13 +144,19 @@ unsafe fn store_secret(
     };
     // SAFETY: AWS-LC passes `secret_len` readable bytes at `secret`, valid for the duration of the
     // callback; they are copied out here.
-    let bytes = Zeroizing::new(unsafe { std::slice::from_raw_parts(secret, secret_len) }.to_vec());
+    let raw = unsafe { std::slice::from_raw_parts(secret, secret_len) };
+    let Some(secret) = Secret::new(suite, raw) else {
+        shared.failure = Some(format!(
+            "traffic secret length {secret_len} exceeds 48 bytes"
+        ));
+        return 0;
+    };
     let slot = if write {
         &mut shared.write[level.index()]
     } else {
         &mut shared.read[level.index()]
     };
-    *slot = Some(Secret { suite, bytes });
+    *slot = Some(secret);
     1
 }
 

@@ -7,7 +7,8 @@ use std::net::SocketAddr;
 use super::hold::{Dropped, HOLD_HELLO_BYTES};
 use super::initial::{
     INITIAL_PACKET_TYPE, InitialHeader, LONG_HEADER_FORM, LONG_PACKET_TYPE, Opened, QUIC_V1,
-    Refused, Stream, coalesced_frames, crypto_frames, decrypt,
+    Refused, Stream, coalesced_frames, crypto_frames, crypto_frames_into, decrypt, fragment_range,
+    visit_crypto_frames,
 };
 use super::replay::Replay;
 use super::{
@@ -25,9 +26,9 @@ pub(super) fn flight_fragments<'a>(
     frames: &'a [u8],
     more: &'a [Opened],
 ) -> Option<Vec<(u64, &'a [u8])>> {
-    let mut fragments = Vec::new();
-    for payload in std::iter::once(frames).chain(more.iter().map(|m| &m.frames[..])) {
-        fragments.extend(crypto_frames(payload)?);
+    let mut fragments = crypto_frames(frames)?;
+    for opened in more {
+        crypto_frames_into(&opened.frames, &mut fragments)?;
     }
     Some(fragments)
 }
@@ -164,25 +165,62 @@ pub(super) fn judge(datagram: &[u8], expected: &Names) -> Verdict {
         Classified::Opened { first, .. } => first.frames,
     };
 
-    // quinn closes a connection over a frame it cannot parse or one no Initial may carry, which is
-    // a reply. The hold drops the same shape.
-    let Some(fragments) = crypto_frames(&frames) else {
-        return Verdict::Refuse(Refusal::Frames);
-    };
+    // Walk CRYPTO frames without allocating a fragment Vec, and keep a single CRYPTO frame inline
+    // so the common single-packet ClientHello borrows directly from `frames` with zero Stream
+    // allocation. quinn closes a connection over a frame it cannot parse or one no Initial may
+    // carry, which is a reply; the hold drops the same shape.
+    enum Fragments<'a> {
+        None,
+        One(u64, &'a [u8]),
+        Many(Result<Stream, Refused>),
+    }
 
-    // The reassembly the hold uses, so one packet reads the same on both paths. quinn closes a
-    // connection whose Initial CRYPTO data ends past its 16 KiB crypto buffer, which is where
-    // `Refused::TooLong` begins.
-    let mut stream = Stream::default();
-    for (offset, bytes) in fragments {
-        if let Err(refused) = stream.insert(offset, bytes) {
+    let mut state = Fragments::None;
+    let parsed = visit_crypto_frames(&frames, |offset, bytes| {
+        state = match std::mem::replace(&mut state, Fragments::None) {
+            Fragments::None => Fragments::One(offset, bytes),
+            Fragments::One(first_offset, first_bytes) => {
+                let mut stream = Stream::default();
+                let res = stream
+                    .insert(first_offset, first_bytes)
+                    .and_then(|()| stream.insert(offset, bytes))
+                    .map(|()| stream);
+                Fragments::Many(res)
+            }
+            Fragments::Many(Ok(mut stream)) => {
+                let res = stream.insert(offset, bytes).map(|()| stream);
+                Fragments::Many(res)
+            }
+            Fragments::Many(Err(refused)) => Fragments::Many(Err(refused)),
+        };
+    });
+    if parsed.is_none() {
+        return Verdict::Refuse(Refusal::Frames);
+    }
+
+    let stream;
+    let crypto = match state {
+        Fragments::None => return Verdict::Pass,
+        Fragments::One(offset, bytes) => {
+            if fragment_range(offset, bytes.len()).is_err() {
+                return Verdict::Refuse(Refusal::TooLong);
+            }
+            if offset != 0 || bytes.is_empty() {
+                return Verdict::Pass;
+            }
+            bytes
+        }
+        Fragments::Many(Err(refused)) => {
             return Verdict::Refuse(match refused {
                 Refused::TooLong => Refusal::TooLong,
                 Refused::Conflict => Refusal::Conflict,
             });
         }
-    }
-    let crypto = stream.contiguous();
+        Fragments::Many(Ok(assembled)) => {
+            stream = assembled;
+            stream.contiguous()
+        }
+    };
     if crypto.is_empty() {
         // No CRYPTO frame at offset 0: an acknowledgement, or a later fragment of a first flight
         // whose beginning was already judged.
@@ -292,22 +330,18 @@ pub enum Refusal {
 ///
 /// D115's rule table, in the order a ClientHello answers it:
 ///
-/// 1. An ECH extension that opens under the key its config_id names is
-///    admitted, unless the replay record holds its `enc` from another address.
-///    The outer name is not consulted: the name a client asks for is the
-///    inner one, and the TLS layer judges that one against `expected_sni`.
-/// 2. An ECH extension that names neither key's config_id, that the named key
-///    does not open, or that is not a well-formed outer one, is dropped,
-///    whether or not `require_ech` is on. Our own rule and a
-///    deviation from RFC 9849 §7.1, which has the server go on with the outer
-///    ClientHello: "Otherwise, if all candidate ECHConfig values fail to
-///    decrypt the extension, the client-facing server MUST ignore the extension
-///    and proceed with the connection using ClientHelloOuter". Going on would
-///    send this server's ECHConfigList as `retry_configs` to a peer without
-///    the key (D115).
-/// 3. No ECH extension is dropped under `require_ech`, and otherwise judged by
-///    its name by [`by_name`], the stateless gate's rule, with an empty list
-///    admitting every name.
+/// 1. An ECH extension that opens under the key its config_id names is admitted, unless the replay
+///    record holds its `enc` from another address. The outer name is not consulted: the name a
+///    client asks for is the inner one, and the TLS layer judges that one against `expected_sni`.
+/// 2. An ECH extension that names neither key's config_id, that the named key does not open, or
+///    that is not a well-formed outer one, is dropped, whether or not `require_ech` is on. Our own
+///    rule and a deviation from RFC 9849 §7.1, which has the server go on with the outer
+///    ClientHello: "Otherwise, if all candidate ECHConfig values fail to decrypt the extension,
+///    the client-facing server MUST ignore the extension and proceed with the connection using
+///    ClientHelloOuter". Going on would send this server's ECHConfigList as `retry_configs` to a
+///    peer without the key (D115).
+/// 3. No ECH extension is dropped under `require_ech`, and otherwise judged by its name by
+///    [`by_name`], the stateless gate's rule, with an empty list admitting every name.
 ///
 /// A whole ClientHello whose extension block libssl would refuse to parse is dropped before any of
 /// that, because this gate cannot then say whether it carries an ECH extension, and libssl, which

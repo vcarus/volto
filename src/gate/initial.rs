@@ -10,6 +10,7 @@ use bytes::BytesMut;
 
 use super::MAX_CONNECTION_ID;
 use crate::hello::MAX_INITIAL_FLIGHT;
+use crate::quicapi::crypto::{HeaderKey as _, PacketKey as _};
 use crate::tls::ClientInitialKeys;
 use crate::varint::peek_varint;
 
@@ -184,9 +185,20 @@ fn open_with(keys: &ClientInitialKeys, datagram: &[u8], header: &InitialHeader) 
     // Only the header and the sample it is unmasked with are copied. Header protection reads up to
     // `sample_end` and writes five bytes inside it, the first byte and the packet number, so the
     // rest of the packet has no reason to be moved: the payload below is taken from the datagram
-    // where it already is, and the associated data the AEAD needs is inside this copy.
-    let mut head = datagram[..sample_end].to_vec();
-    keys.header.decrypt(header.packet_number_offset, &mut head);
+    // where it already is, and the associated data the AEAD needs is inside this copy. Most Initial
+    // headers with their 16-byte sample fit in 160 bytes on the stack; longer Retry or NEW_TOKEN
+    // tokens fall back to the heap.
+    let mut stack = [0u8; 160];
+    let mut heap = Vec::new();
+    let head = if sample_end <= stack.len() {
+        let slice = &mut stack[..sample_end];
+        slice.copy_from_slice(&datagram[..sample_end]);
+        slice
+    } else {
+        heap.extend_from_slice(&datagram[..sample_end]);
+        &mut heap[..]
+    };
+    keys.header.decrypt(header.packet_number_offset, head);
 
     // The two bits the header protection was hiding.
     let number_length = usize::from(head[0] & 0x03) + 1;
@@ -235,7 +247,7 @@ pub(super) struct Opened {
 
 /// What quinn-proto checks of an Initial packet before it reads the packet's frames into a
 /// connection, as the hold compares it between the packets of one flight (`hold::read_alike`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct Packet {
     /// The Packet Number field once header protection is removed, which the gate opened the packet
     /// under as the whole number.
@@ -333,14 +345,16 @@ impl InitialHeader {
     }
 }
 
-/// Walks an Initial packet's frames and returns its CRYPTO frames, each as its offset and data, in
-/// the order they came.
+/// Walks an Initial packet's frames and invokes `visit` for each CRYPTO frame's `(offset, data)`
+/// in arrival order without allocating.
 ///
 /// `None` is a frame whose fields do not fit the payload, or a frame type RFC 9000 §17.2.2 does not
 /// allow in an Initial packet. Frames are walked rather than searched for, because a frame's length
 /// is implied by its type and skipping one wrongly would find CRYPTO data that is not there.
-pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
-    let mut fragments: Vec<(u64, &[u8])> = Vec::new();
+pub(super) fn visit_crypto_frames<'a>(
+    payload: &'a [u8],
+    mut visit: impl FnMut(u64, &'a [u8]),
+) -> Option<()> {
     let mut at = 0usize;
 
     while at < payload.len() {
@@ -376,7 +390,7 @@ pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
                 let (length, read) = peek_varint(payload.get(at..)?)?;
                 at += read;
                 let end = at.checked_add(usize::try_from(length).ok()?)?;
-                fragments.push((offset, payload.get(at..end)?));
+                visit(offset, payload.get(at..end)?);
                 at = end;
             }
             FRAME_CONNECTION_CLOSE => {
@@ -395,6 +409,22 @@ pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
         }
     }
 
+    Some(())
+}
+
+/// Appends an Initial packet's CRYPTO frames into `out`, returning `None` if frame parsing fails.
+pub(super) fn crypto_frames_into<'a>(
+    payload: &'a [u8],
+    out: &mut Vec<(u64, &'a [u8])>,
+) -> Option<()> {
+    visit_crypto_frames(payload, |offset, bytes| out.push((offset, bytes)))
+}
+
+/// Walks an Initial packet's frames and returns its CRYPTO frames, each as its offset and data, in
+/// the order they came.
+pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
+    let mut fragments = Vec::new();
+    crypto_frames_into(payload, &mut fragments)?;
     Some(fragments)
 }
 

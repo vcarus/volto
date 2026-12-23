@@ -177,6 +177,8 @@ fn a_bad_key_file_is_refused_with_its_reason() {
 /// not open.
 #[test]
 fn a_refused_key_file_reports_no_stale_error() {
+    use crate::quicapi::crypto::PacketKey as _;
+
     let key = EchKey::generate("public.example", 1, 0).expect("generate");
     let other = EchKey::generate("public.example", 1, 0).expect("generate");
     let keys = crate::tls::client_initial_keys(&[0u8; 8]);

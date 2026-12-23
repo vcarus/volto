@@ -71,13 +71,13 @@ pub(super) fn follow(memory: &mut Memory, new: Arc<Policy>) {
 ///
 /// The policy sits under one lock with the hold and the replay record, which live here rather than
 /// in `Gate` because a reload has to reach the hold: a policy without a key clears it. A receive
-/// batch takes the lock once and reads the policy under it.
+/// batch takes the lock only if a datagram carries a long header, and reads the policy under it.
 ///
 /// The flag beside it answers "is the gate on at all" without taking the lock, because a gate that
-/// is off is the shipped default. A gate that is off then costs a receive batch three atomic loads
+/// is off is the shipped default. A gate that is off then costs a receive batch four atomic loads
 /// and no lock.
 #[derive(Clone)]
-pub struct Expected(pub(super) Arc<Held>);
+pub(crate) struct Expected(pub(super) Arc<Held>);
 
 /// The policy with the hold, and the flag that says whether it is on.
 pub(super) struct Held {

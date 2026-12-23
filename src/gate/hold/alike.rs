@@ -155,18 +155,15 @@ pub(super) fn read_alike(
             let (scid, token) = flight.first_packet();
             (scid, token, flight.numbers.clone())
         }
-        None => {
-            let Some(first) = arrival.packets.first() else {
-                return Ok(Some(Numbers::default()));
-            };
-            (
-                datagram.get(first.scid.clone()).unwrap_or_default(),
-                datagram.get(first.token.clone()).unwrap_or_default(),
-                Numbers::default(),
-            )
-        }
+        None => (
+            datagram.get(arrival.first.scid.clone()).unwrap_or_default(),
+            datagram
+                .get(arrival.first.token.clone())
+                .unwrap_or_default(),
+            Numbers::default(),
+        ),
     };
-    for packet in arrival.packets {
+    for packet in arrival.packets() {
         let alike = packet.reserved == 0
             && datagram.get(packet.scid.clone()) == Some(scid)
             && datagram.get(packet.token.clone()) == Some(token)

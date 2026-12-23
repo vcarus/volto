@@ -217,8 +217,9 @@ use initial::{INITIAL_PACKET_TYPE, LONG_PACKET_TYPE};
 use judge::{Classified, classify, flight_fragments, judge};
 #[doc(hidden)]
 pub use judge::{Refusal, Verdict};
+pub(crate) use policy::Expected;
+pub use policy::Policy;
 use policy::follow;
-pub use policy::{Expected, Policy};
 #[doc(hidden)]
 pub use seam::{
     FirstFlight, HOLD_FLIGHT_BYTES, HOLD_FLIGHTS, HOLD_HELLO_BYTES, HOLD_LIFETIME,
@@ -509,16 +510,13 @@ fn screen_one(
         Classified::Pass => Screened::Passed,
         Classified::Refuse(refusal) => Screened::Refused(refusal),
         Classified::Opened { dcid, first, more } => {
-            let packets: Vec<_> = std::iter::once(&first)
-                .chain(more.iter().flatten())
-                .map(|opened| opened.packet.clone())
-                .collect();
             let arrival = Arrival {
                 now: *now.get_or_insert_with(Instant::now),
                 meta: *meta,
                 datagram,
                 dcid,
-                packets: &packets,
+                first: &first.packet,
+                more: more.as_deref().unwrap_or(&[]),
             };
             let fragments = match &more {
                 Some(more) => flight_fragments(&first.frames, more).ok_or(Dropped::Frames),
@@ -678,11 +676,18 @@ impl Gate {
             return Poll::Ready(Ok(count));
         }
 
-        let mut memory = self.expected.memory();
+        // Short-header packets (over 99.99% of an active proxy's traffic) always pass without
+        // consulting policy, so lock `self.expected` lazily only when a long-header datagram
+        // appears in the batch.
+        let mut memory = None;
         let mut now = None;
         for (meta, buf) in metas.iter().zip(bufs.iter_mut()).take(count) {
             each_datagram(meta, buf, |datagram| {
-                self.screen_holding(meta, datagram, &mut memory, &mut now);
+                if datagram.first().is_none_or(|&b| b & LONG_HEADER_FORM == 0) {
+                    return;
+                }
+                let memory = memory.get_or_insert_with(|| self.expected.memory());
+                self.screen_holding(meta, datagram, memory, &mut now);
             });
         }
 
