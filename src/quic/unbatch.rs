@@ -57,13 +57,13 @@ struct Unbatched {
 }
 
 /// What the inner socket received and quinn has not taken yet.
-struct Held {
-    /// [`BATCH_SIZE`] buffers of `entry` bytes, which the inner socket receives into.
+struct Held<const SLOTS: usize = BATCH_SIZE> {
+    /// `SLOTS` buffers of `entry` bytes, which the inner socket receives into.
     buffers: Vec<u8>,
     /// One of the caller's buffers times the datagrams the inner socket joins in one: the size
     /// quinn gives its own buffers when it is told the inner socket's segment count.
     entry: usize,
-    metas: [RecvMeta; BATCH_SIZE],
+    metas: [RecvMeta; SLOTS],
     /// How many buffers the last receive filled.
     filled: usize,
     /// The buffer and the offset in it of the next datagram to hand up.
@@ -71,12 +71,12 @@ struct Held {
     offset: usize,
 }
 
-impl Default for Held {
+impl<const SLOTS: usize> Default for Held<SLOTS> {
     fn default() -> Self {
         Self {
             buffers: Vec::new(),
             entry: 0,
-            metas: [RecvMeta::default(); BATCH_SIZE],
+            metas: [RecvMeta::default(); SLOTS],
             filled: 0,
             next: 0,
             offset: 0,
@@ -84,7 +84,7 @@ impl Default for Held {
     }
 }
 
-impl Held {
+impl<const SLOTS: usize> Held<SLOTS> {
     fn holds(&self) -> bool {
         self.next < self.filled
     }
@@ -98,9 +98,9 @@ impl Held {
         slot: usize,
     ) -> Poll<io::Result<()>> {
         self.entry = (slot * inner.max_receive_segments()).max(1);
-        self.buffers.resize(self.entry * BATCH_SIZE, 0);
+        self.buffers.resize(self.entry * SLOTS, 0);
         let mut chunks = self.buffers.chunks_mut(self.entry);
-        let mut bufs: [IoSliceMut<'_>; BATCH_SIZE] =
+        let mut bufs: [IoSliceMut<'_>; SLOTS] =
             std::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap_or_default()));
         // No more than the buffers passed down, since `hand_up` indexes them by this count.
         self.filled =

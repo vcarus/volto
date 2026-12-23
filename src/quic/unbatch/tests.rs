@@ -429,18 +429,26 @@ fn multi_entry_batch_delivers_all_four_in_order_and_forwards_metadata() {
         Poll::Ready(Ok(0))
     ));
 
-    // Read all `count` entries back one at a time so on platforms with `BATCH_SIZE >= 4` (Linux)
-    // `self.next * self.entry` exercises indices 1..=3 from a single inner `poll_recv` call.
-    let count = expected.len().min(BATCH_SIZE);
+    // Exercise 4-slot `Held::<4>` directly so `self.entry * SLOTS` and `self.next * self.entry`
+    // run with `SLOTS = 4` and `next` in `0..4` even on macOS where `quinn_udp::BATCH_SIZE == 1`.
+    let inner = BatchFour {
+        payloads: expected.clone(),
+        served: std::sync::atomic::AtomicBool::new(false),
+        fragment: true,
+    };
+    let mut held = Held::<4>::default();
+    assert!(matches!(
+        held.receive(&mut cx, &inner, 64),
+        Poll::Ready(Ok(()))
+    ));
     let mut got = Vec::new();
-    for _ in 0..count {
+    for _ in 0..expected.len() {
         let mut storage = [0u8; 64];
         let mut bufs = [IoSliceMut::new(&mut storage)];
         let mut metas = [RecvMeta::default()];
-        let Poll::Ready(Ok(1)) = wrapped.poll_recv(&mut cx, &mut bufs, &mut metas) else {
-            panic!("expected one datagram per poll");
-        };
+        assert_eq!(held.hand_up(&mut bufs, &mut metas), 1);
         got.push(storage[..metas[0].len].to_vec());
     }
-    assert_eq!(got, &expected[..count]);
+    assert_eq!(got, expected);
+    assert!(!held.holds());
 }

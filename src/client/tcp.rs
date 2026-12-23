@@ -347,6 +347,9 @@ async fn upload(
         send(writer, initial).await?;
         sent.add(initial.len());
     }
+    if matches!(replay, Replay::Retrying(_)) {
+        *replay = Replay::Stopped;
+    }
     let mut block = BytesMut::new();
     loop {
         ready_for_read(&mut block);
@@ -392,19 +395,22 @@ async fn download(
             bytes += piece.len();
             batch.push(piece);
         }
-        let written = write_batch(local, &mut batch)
+        write_batch(local, &mut batch, &mut down.received)
             .await
             .map_err(Failure::Local)?;
-        down.received.add(written);
         down.first_byte.get_or_insert_with(|| started.elapsed());
     }
     local.shutdown().await.map_err(Failure::Local)
 }
 
 /// Writes every piece in `batch` to `local` in order, using `poll_write` for a single piece and
-/// stack-allocated `poll_write_vectored` for multiple pieces, and leaves `batch` empty.
-async fn write_batch(local: &mut WriteHalf<'_>, batch: &mut Vec<Bytes>) -> io::Result<usize> {
-    let mut total = 0;
+/// stack-allocated `poll_write_vectored` for multiple pieces, counting each accepted syscall write
+/// immediately in `received`, and leaving `batch` empty.
+async fn write_batch(
+    local: &mut WriteHalf<'_>,
+    batch: &mut Vec<Bytes>,
+    received: &mut Relayed<'_>,
+) -> io::Result<()> {
     let mut index = 0;
     while index < batch.len() {
         let written = std::future::poll_fn(|cx| {
@@ -427,7 +433,7 @@ async fn write_batch(local: &mut WriteHalf<'_>, batch: &mut Vec<Bytes>) -> io::R
                 "failed to write whole buffer",
             ));
         }
-        total += written;
+        received.add(written);
         let mut left = written;
         while left > 0 {
             let piece = &mut batch[index];
@@ -441,7 +447,7 @@ async fn write_batch(local: &mut WriteHalf<'_>, batch: &mut Vec<Bytes>) -> io::R
         }
     }
     batch.clear();
-    Ok(total)
+    Ok(())
 }
 
 /// How a tunnel ended, as its log line spells it.
