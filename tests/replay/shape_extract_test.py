@@ -442,6 +442,16 @@ class CloseOutcome(unittest.TestCase):
         named = set(re.findall(r'"(\w+)"', body))
         self.assertEqual(sorted(named), sorted(shape_extract.OUTCOMES))
 
+    def test_shape_compare_lists_every_outcome(self):
+        import shape_compare
+
+        compared = sorted(
+            path.removeprefix("connections/outcome_share/")
+            for _, path, _ in shape_compare.ROWS
+            if path and path.startswith("connections/outcome_share/")
+        )
+        self.assertEqual(compared, sorted(shape_extract.OUTCOMES))
+
 
 if __name__ == "__main__":
     unittest.main()

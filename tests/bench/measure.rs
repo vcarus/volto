@@ -456,6 +456,9 @@ pub(crate) fn report(name: &str, kind: Kind, reps: &[Rep]) {
 
 /// One repetition's rate in the unit `kind` reports: MB/s, pkt/s or cycles/s.
 fn rate(kind: Kind, rep: &Rep) -> f64 {
+    if rep.wall_s <= 0.0 {
+        return 0.0;
+    }
     match kind {
         Kind::Bytes => rep.units / 1e6 / rep.wall_s,
         Kind::Packets | Kind::Cycles => rep.units / rep.wall_s,
@@ -476,12 +479,17 @@ fn rate_spread(kind: Kind, reps: &[Rep]) -> (f64, f64, f64) {
     let rates: Vec<f64> = reps.iter().map(|rep| rate(kind, rep)).collect();
     let min = rates.iter().copied().fold(f64::INFINITY, f64::min);
     let max = rates.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    (min, max, (max - min) / median(rates))
+    let med = median(rates);
+    let spread = if med > 0.0 { (max - min) / med } else { 0.0 };
+    (min, max, spread)
 }
 
 /// A CPU time in seconds as the per-unit figure `kind` reports: seconds per GB, microseconds per
 /// packet or microseconds per cycle.
 fn per_unit(kind: Kind, cpu_s: f64, units: f64) -> f64 {
+    if units <= 0.0 {
+        return 0.0;
+    }
     match kind {
         Kind::Bytes => cpu_s / (units / 1e9),
         Kind::Packets | Kind::Cycles => cpu_s * 1e6 / units,
@@ -499,6 +507,15 @@ fn share_per_unit(kind: Kind, label: &str, value: f64) -> String {
     }
 }
 
+/// The percentage of total CPU `cpu` represents, or `0.0` when total CPU is zero.
+fn cpu_share_pct(cpu: f64, total_cpu_s: f64) -> f64 {
+    if total_cpu_s > 0.0 {
+        100.0 * cpu / total_cpu_s
+    } else {
+        0.0
+    }
+}
+
 /// The fields of the threads `label` names, whose CPU time is `cpu`, at the end of one repetition's
 /// line.
 fn share_fields(kind: Kind, label: &str, cpu: Option<f64>, rep: &Rep) -> String {
@@ -506,7 +523,7 @@ fn share_fields(kind: Kind, label: &str, cpu: Option<f64>, rep: &Rep) -> String 
         Some(cpu) => format!(
             ", {label} cpu {cpu:.3} s, {}, {label} {:.1}% of cpu",
             share_per_unit(kind, label, per_unit(kind, cpu, rep.units)),
-            100.0 * cpu / rep.cpu_s,
+            cpu_share_pct(cpu, rep.cpu_s),
         ),
         None => format!(", {label} cpu n/a"),
     }
@@ -539,7 +556,12 @@ fn share_medians(
                     .collect()
             ),
         ),
-        median(share.iter().map(|(r, cpu)| 100.0 * cpu / r.cpu_s).collect()),
+        median(
+            share
+                .iter()
+                .map(|(r, cpu)| cpu_share_pct(*cpu, r.cpu_s))
+                .collect()
+        ),
     )
 }
 
@@ -563,6 +585,10 @@ fn apart_medians(kind: Kind, reps: &[Rep]) -> String {
     }
 }
 
+fn ratio(num: f64, den: f64) -> f64 {
+    if den > 0.0 { num / den } else { 0.0 }
+}
+
 fn line(kind: Kind, rep: &Rep) -> String {
     let whole = match kind {
         Kind::Bytes => format!(
@@ -570,12 +596,12 @@ fn line(kind: Kind, rep: &Rep) -> String {
              {:.0} allocs/MiB, {:.2} alloc-KiB/MiB",
             rep.units / (1024.0 * 1024.0),
             rep.wall_s,
-            rep.units / 1e6 / rep.wall_s,
+            ratio(rep.units / 1e6, rep.wall_s),
             rep.cpu_s,
-            100.0 * rep.cpu_s / rep.wall_s,
-            rep.cpu_s / (rep.units / 1e9),
-            rep.allocs / (rep.units / (1024.0 * 1024.0)),
-            rep.alloc_bytes / 1024.0 / (rep.units / (1024.0 * 1024.0)),
+            ratio(100.0 * rep.cpu_s, rep.wall_s),
+            ratio(rep.cpu_s, rep.units / 1e9),
+            ratio(rep.allocs, rep.units / (1024.0 * 1024.0)),
+            ratio(rep.alloc_bytes / 1024.0, rep.units / (1024.0 * 1024.0)),
         ),
         Kind::Packets => format!(
             "{:.0} pkt in {:.3} s -> {:.0} pkt/s, {:.1} MB/s payload, cpu {:.3} s \
@@ -583,13 +609,13 @@ fn line(kind: Kind, rep: &Rep) -> String {
              loss {:.2}%",
             rep.units,
             rep.wall_s,
-            rep.units / rep.wall_s,
-            rep.payload_bytes / 1e6 / rep.wall_s,
+            ratio(rep.units, rep.wall_s),
+            ratio(rep.payload_bytes / 1e6, rep.wall_s),
             rep.cpu_s,
-            100.0 * rep.cpu_s / rep.wall_s,
-            rep.cpu_s * 1e6 / rep.units,
-            rep.allocs / rep.units,
-            rep.alloc_bytes / rep.units,
+            ratio(100.0 * rep.cpu_s, rep.wall_s),
+            ratio(rep.cpu_s * 1e6, rep.units),
+            ratio(rep.allocs, rep.units),
+            ratio(rep.alloc_bytes, rep.units),
             100.0 * (rep.sent - rep.delivered) / rep.sent.max(1.0),
         ),
         Kind::Cycles => format!(
@@ -598,12 +624,12 @@ fn line(kind: Kind, rep: &Rep) -> String {
              peak rss +{:.1} MiB",
             rep.units,
             rep.wall_s,
-            rep.units / rep.wall_s,
+            ratio(rep.units, rep.wall_s),
             rep.cpu_s,
-            100.0 * rep.cpu_s / rep.wall_s,
-            rep.cpu_s * 1e6 / rep.units,
-            rep.allocs / rep.units,
-            rep.alloc_bytes / 1024.0 / rep.units,
+            ratio(100.0 * rep.cpu_s, rep.wall_s),
+            ratio(rep.cpu_s * 1e6, rep.units),
+            ratio(rep.allocs, rep.units),
+            ratio(rep.alloc_bytes / 1024.0, rep.units),
             rep.rss_delta / (1024.0 * 1024.0),
         ),
     };
@@ -625,28 +651,28 @@ fn medians(kind: Kind, reps: &[Rep]) -> String {
     let whole = match kind {
         Kind::Bytes => format!(
             "{:.1} MB/s, {:.2} cpu-s/GB, {:.0} allocs/MiB",
-            pick(|r| r.units / 1e6 / r.wall_s),
-            pick(|r| r.cpu_s / (r.units / 1e9)),
-            pick(|r| r.allocs / (r.units / (1024.0 * 1024.0))),
+            pick(|r| ratio(r.units / 1e6, r.wall_s)),
+            pick(|r| ratio(r.cpu_s, r.units / 1e9)),
+            pick(|r| ratio(r.allocs, r.units / (1024.0 * 1024.0))),
         ),
         Kind::Packets => format!(
             "{:.0} pkt/s, {:.1} MB/s payload, {:.2} cpu-us/pkt, {:.2} allocs/pkt, loss {:.2}%",
-            pick(|r| r.units / r.wall_s),
-            pick(|r| r.payload_bytes / 1e6 / r.wall_s),
-            pick(|r| r.cpu_s * 1e6 / r.units),
-            pick(|r| r.allocs / r.units),
+            pick(|r| ratio(r.units, r.wall_s)),
+            pick(|r| ratio(r.payload_bytes / 1e6, r.wall_s)),
+            pick(|r| ratio(r.cpu_s * 1e6, r.units)),
+            pick(|r| ratio(r.allocs, r.units)),
             pick(|r| 100.0 * (r.sent - r.delivered) / r.sent.max(1.0)),
         ),
         Kind::Cycles => format!(
             "{:.0} cycles/s, {:.0} cpu-us/cycle, {:.0} allocs/cycle",
-            pick(|r| r.units / r.wall_s),
-            pick(|r| r.cpu_s * 1e6 / r.units),
-            pick(|r| r.allocs / r.units),
+            pick(|r| ratio(r.units, r.wall_s)),
+            pick(|r| ratio(r.cpu_s * 1e6, r.units)),
+            pick(|r| ratio(r.allocs, r.units)),
         ),
     };
     format!(
         "{whole}, {:.1}% of wall, invol {:.0}{}",
-        pick(|r| 100.0 * r.cpu_s / r.wall_s),
+        pick(|r| ratio(100.0 * r.cpu_s, r.wall_s)),
         pick(|r| r.involuntary),
         apart_medians(kind, reps)
     )
@@ -729,4 +755,26 @@ fn named_threads_read_the_cpu_their_workers_burn() {
         busy <= process + Duration::from_millis(1),
         "the workers read {busy:?}, more than the process's {process:?}"
     );
+}
+
+#[test]
+fn report_handles_zero_wall_cpu_and_units_without_nan() {
+    let zero = Rep {
+        wall_s: 0.0,
+        cpu_s: 0.0,
+        proxy_cpu_s: Some(0.0),
+        bauta_cpu_s: Some(Some(0.0)),
+        allocs: 0.0,
+        alloc_bytes: 0.0,
+        units: 0.0,
+        payload_bytes: 0.0,
+        sent: 0.0,
+        delivered: 0.0,
+        involuntary: 0.0,
+        rss_delta: 0.0,
+    };
+    let reps = [zero, zero];
+    for kind in [Kind::Bytes, Kind::Packets, Kind::Cycles] {
+        report("zero", kind, &reps);
+    }
 }

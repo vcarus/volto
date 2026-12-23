@@ -204,7 +204,7 @@ impl H3Client {
         Self::from_quic(endpoint, connection, datagrams).await
     }
 
-    /// Moves the client onto a fresh local socket while the connection lives on — the address
+    /// Moves the client onto a fresh local socket while the connection lives on: the address
     /// change a phone produces when it hops networks. The server must treat it as a QUIC migration
     /// (RFC 9000 §9), not a new peer.
     ///
@@ -317,7 +317,17 @@ impl H3Client {
         server: &TestServer,
         within: Duration,
     ) -> Result<Self, NoClient> {
-        let endpoint = client_endpoint(&server.ca, &["h3"]);
+        Self::try_connect_with_transport_within(server, quicapi::TransportConfig::default(), within)
+            .await
+    }
+
+    /// Like [`H3Client::try_connect_within`], with a caller-supplied QUIC transport configuration.
+    pub async fn try_connect_with_transport_within(
+        server: &TestServer,
+        transport: quicapi::TransportConfig,
+        within: Duration,
+    ) -> Result<Self, NoClient> {
+        let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
         let connecting = endpoint
             .connect(server.addr, "localhost")
             .expect("start connecting");

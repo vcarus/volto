@@ -600,9 +600,9 @@ pub fn plant_placeholder_certificates(dir: &Path) -> (PathBuf, PathBuf) {
 ///
 /// It answers `--help` the way clap does, without the flag, and treats anything it does not know
 /// the way clap does too: a usage error on stderr and a non-zero status. That second half is the
-/// trap both scripts have to get right — a script that tried the flag and read the failure as a
+/// trap both scripts have to get right (a script that tried the flag and read the failure as a
 /// verdict on the configuration would fail every install with an older binary, and would abandon
-/// `deploy.sh`'s rollback — so the stand-in fails loudly rather than quietly.
+/// `deploy.sh`'s rollback), so the stand-in fails loudly rather than quietly.
 ///
 /// The file name is the caller's because it is what a failure names: the installer's stand-in is
 /// the volto it would install, the deploy script's is the candidate it just unpacked.

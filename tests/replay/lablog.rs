@@ -20,8 +20,9 @@ pub(crate) struct LabLog {
     pub(crate) by_reason: HashMap<String, u64>,
     /// The peer's application closes with H3_GENERAL_PROTOCOL_ERROR: the ones the plan injects.
     pub(crate) violations: u64,
-    /// Closes this server decided on: a protocol violation it detected, or the authentication
-    /// budget. The only kind that would be news.
+    /// Closes this server decided on with a WARN (`9pds6tk6`), such as a protocol violation it
+    /// detected or the authentication failure budget. INFO close reasons (`receive_budget`,
+    /// `evicted`, `grace_expired`) land in `by_reason`.
     pub(crate) server_decided: Vec<String>,
     /// Closes the peer decided on with some code the plan never sends.
     pub(crate) unexpected_peer_codes: Vec<String>,

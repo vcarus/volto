@@ -52,37 +52,38 @@ struct Path {
     loss_ppm: u32,
 }
 
-/// What one leg did with each packet offered to it: microseconds since `origin`, the length, and
-/// whether the tail drop admitted it.
-#[derive(Clone)]
+/// Atomic counters for one leg: bytes offered to the tail-drop queue and bytes refused by it.
+#[derive(Clone, Default)]
 struct Record {
-    origin: Instant,
-    packets: Arc<Mutex<Vec<(u64, usize, bool)>>>,
+    offered: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+}
+
+/// Snapshot of a [`Record`] taken at the start of the probe window.
+#[derive(Clone, Copy)]
+struct RecordSnapshot {
+    offered: usize,
+    dropped: usize,
 }
 
 impl Record {
-    fn new(origin: Instant) -> Self {
-        Self {
-            origin,
-            packets: Arc::default(),
+    fn snapshot(&self) -> RecordSnapshot {
+        RecordSnapshot {
+            offered: self.offered.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
         }
     }
 
-    /// The share of the bytes offered from `from` to `to` that the tail drop refused.
-    fn dropped_share(&self, from: Instant, to: Instant) -> f64 {
-        // Microseconds of a test run, far inside a `u64`.
-        #[allow(clippy::as_conversions, clippy::cast_possible_truncation)]
-        let window = (from.saturating_duration_since(self.origin).as_micros() as u64)
-            ..(to.saturating_duration_since(self.origin).as_micros() as u64);
-        let (mut offered, mut dropped) = (0, 0);
-        for (at, length, admitted) in self.packets.lock().expect("record lock").iter() {
-            if window.contains(at) {
-                offered += length;
-                if !admitted {
-                    dropped += length;
-                }
-            }
-        }
+    /// The share of the bytes offered since `since` that the tail drop refused.
+    fn dropped_share_since(&self, since: RecordSnapshot) -> f64 {
+        let offered = self
+            .offered
+            .load(Ordering::Relaxed)
+            .saturating_sub(since.offered);
+        let dropped = self
+            .dropped
+            .load(Ordering::Relaxed)
+            .saturating_sub(since.dropped);
         // Byte counts of a test run, far inside an `f64`'s exact range.
         #[allow(clippy::as_conversions)]
         let share = dropped as f64 / offered.max(1) as f64;
@@ -90,13 +91,10 @@ impl Record {
     }
 
     fn note(&self, length: usize, admitted: bool) {
-        // Microseconds of a test run, far inside a `u64`.
-        #[allow(clippy::as_conversions, clippy::cast_possible_truncation)]
-        let at = self.origin.elapsed().as_micros() as u64;
-        self.packets
-            .lock()
-            .expect("record lock")
-            .push((at, length, admitted));
+        self.offered.fetch_add(length, Ordering::Relaxed);
+        if !admitted {
+            self.dropped.fetch_add(length, Ordering::Relaxed);
+        }
     }
 }
 
@@ -109,6 +107,7 @@ fn leg(
     to: impl Fn() -> Option<SocketAddr> + Send + 'static,
     carried: Arc<AtomicUsize>,
     record: Record,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> mpsc::UnboundedSender<Vec<u8>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (paced_tx, mut paced_rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
@@ -116,7 +115,7 @@ fn leg(
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
     // Admission: loss, then the tail drop.
-    tokio::spawn({
+    tasks.push(tokio::spawn({
         let queued = queued.clone();
         async move {
             while let Some(packet) = rx.recv().await {
@@ -138,9 +137,9 @@ fn leg(
                 }
             }
         }
-    });
+    }));
     // The pacer.
-    tokio::spawn(async move {
+    tasks.push(tokio::spawn(async move {
         let mut next = tokio::time::Instant::now();
         while let Some(packet) = in_rx.recv().await {
             // A bucket of 5 ms: the timer's grain is 1 ms, so a pacer that slept before every
@@ -163,9 +162,9 @@ fn leg(
                 return;
             }
         }
-    });
+    }));
     // The delay line.
-    tokio::spawn(async move {
+    tasks.push(tokio::spawn(async move {
         while let Some((due, packet)) = paced_rx.recv().await {
             tokio::time::sleep_until(due).await;
             if let Some(to) = to() {
@@ -173,11 +172,11 @@ fn leg(
                 carried.fetch_add(packet.len(), Ordering::Relaxed);
             }
         }
-    });
+    }));
     tx
 }
 
-/// A shaped path in front of `server`.
+/// A shaped path in front of `server`. Aborts all shaper tasks on drop so cells leak no sockets.
 struct Shaped {
     /// The address the client uses.
     addr: SocketAddr,
@@ -187,17 +186,27 @@ struct Shaped {
     up: Record,
     /// What the leg towards the client did with each packet.
     down: Record,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-async fn shaper(server: SocketAddr, path: Path, origin: Instant) -> Shaped {
+impl Drop for Shaped {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn shaper(server: SocketAddr, path: Path) -> Shaped {
     let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind front"));
     let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind back"));
     let addr = front.local_addr().expect("front address");
     let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
 
     let delivered = Arc::new(AtomicUsize::new(0));
-    let up_record = Record::new(origin);
-    let down_record = Record::new(origin);
+    let up_record = Record::default();
+    let down_record = Record::default();
+    let mut tasks = Vec::new();
     let up = leg(
         path,
         0x9e37_79b9_7f4a_7c15,
@@ -205,6 +214,7 @@ async fn shaper(server: SocketAddr, path: Path, origin: Instant) -> Shaped {
         move || Some(server),
         Arc::default(),
         up_record.clone(),
+        &mut tasks,
     );
     let down = leg(
         path,
@@ -216,9 +226,10 @@ async fn shaper(server: SocketAddr, path: Path, origin: Instant) -> Shaped {
         },
         delivered.clone(),
         down_record.clone(),
+        &mut tasks,
     );
 
-    tokio::spawn(async move {
+    tasks.push(tokio::spawn(async move {
         let mut buffer = vec![0u8; 65536];
         while let Ok((read, from)) = front.recv_from(&mut buffer).await {
             *client.lock().expect("client lock") = Some(from);
@@ -226,28 +237,41 @@ async fn shaper(server: SocketAddr, path: Path, origin: Instant) -> Shaped {
                 return;
             }
         }
-    });
-    tokio::spawn(async move {
+    }));
+    tasks.push(tokio::spawn(async move {
         let mut buffer = vec![0u8; 65536];
         while let Ok((read, _)) = back.recv_from(&mut buffer).await {
             if down.send(buffer[..read].to_vec()).is_err() {
                 return;
             }
         }
-    });
+    }));
     Shaped {
         addr,
         delivered,
         up: up_record,
         down: down_record,
+        tasks,
+    }
+}
+
+/// A TCP listener target whose accept loop is aborted on drop.
+struct OwnedTarget {
+    addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for OwnedTarget {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
 /// A TCP target that writes without end, as fast as the socket takes it.
-async fn spawn_endless_source() -> SocketAddr {
+async fn spawn_endless_source() -> OwnedTarget {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind source");
     let addr = listener.local_addr().expect("source address");
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             tokio::spawn(async move {
                 let chunk = vec![0x5au8; 64 * 1024];
@@ -255,7 +279,7 @@ async fn spawn_endless_source() -> SocketAddr {
             });
         }
     });
-    addr
+    OwnedTarget { addr, task }
 }
 
 /// What one cell sets up.
@@ -321,9 +345,9 @@ async fn cell(setup: Setup) -> Cell {
         "[limits]\nmax_targets_per_conn = 512\n{ALLOW_PRIVATE}"
     ))
     .await;
-    let shaped = shaper(server.addr, setup.path, Instant::now()).await;
+    let shaped = shaper(server.addr, setup.path).await;
     server.addr = shaped.addr;
-    let delivered = shaped.delivered;
+    let delivered = shaped.delivered.clone();
     let source = spawn_endless_source().await;
     let echo = spawn_echo_target().await;
 
@@ -337,7 +361,7 @@ async fn cell(setup: Setup) -> Cell {
     for _ in 0..setup.bulk {
         let mut stream = client
             .send
-            .send_request(connect_request(&source.to_string()))
+            .send_request(connect_request(&source.addr.to_string()))
             .await
             .expect("send the bulk CONNECT");
         stream.recv_response().await.expect("the bulk 200");
@@ -353,15 +377,21 @@ async fn cell(setup: Setup) -> Cell {
     tokio::time::sleep(setup.warm_up).await;
     let before = received.load(Ordering::Relaxed);
     let delivered_before = delivered.load(Ordering::Relaxed);
+    let down_before = shaped.down.snapshot();
+    let up_before = shaped.up.snapshot();
     let mark = log.mark();
     let started = Instant::now();
 
+    assert!(setup.burst >= 1, "burst must be >= 1");
     let mut waits = Vec::new();
     let mut timeouts = 0;
-    for _ in 0..setup.probes / setup.burst {
+    let mut remaining = setup.probes;
+    while remaining > 0 {
+        let batch = remaining.min(setup.burst);
+        remaining -= batch;
         let sent = Instant::now();
-        let mut streams = Vec::new();
-        for _ in 0..setup.burst {
+        let mut streams = Vec::with_capacity(batch);
+        for _ in 0..batch {
             streams.push(
                 client
                     .send
@@ -387,8 +417,8 @@ async fn cell(setup: Setup) -> Cell {
     let seconds = started.elapsed().as_secs_f64();
     let bulk_bytes = received.load(Ordering::Relaxed) - before;
     let path_bytes = delivered.load(Ordering::Relaxed) - delivered_before;
-    let dropped = shaped.down.dropped_share(started, Instant::now());
-    let dropped_up = shaped.up.dropped_share(started, Instant::now());
+    let dropped = shaped.down.dropped_share_since(down_before);
+    let dropped_up = shaped.up.dropped_share_since(up_before);
     for reader in readers {
         reader.abort();
     }
@@ -558,10 +588,16 @@ async fn relays_resume_when_an_answer_nobody_takes_lapses() {
 #[ignore = "a matrix that takes minutes"]
 async fn time_to_the_200_beside_bulk_downloads() {
     let only = std::env::var("VOLTO_CELLS").unwrap_or_default();
-    let burst: usize = std::env::var("VOLTO_BURST")
-        .ok()
-        .and_then(|burst| burst.parse().ok())
-        .unwrap_or(1);
+    let burst: usize = match std::env::var("VOLTO_BURST") {
+        Ok(value) => {
+            let n: usize = value
+                .parse()
+                .expect("VOLTO_BURST must be a positive integer");
+            assert!(n >= 1, "VOLTO_BURST must be >= 1");
+            n
+        }
+        Err(_) => 1,
+    };
     let bulks: Vec<usize> = std::env::var("VOLTO_BULK").map_or_else(
         |_| vec![0, 1, 6],
         |list| {

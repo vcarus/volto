@@ -140,7 +140,7 @@ pub fn client_endpoint(ca: &CertificateDer<'static>, alpn: &[&str]) -> quicapi::
 /// [`client_endpoint`] built on transport parameters the caller chose.
 ///
 /// The escape hatch for tests whose subject is what the *peer's* transport parameters do to the
-/// server — a client that grants no unidirectional streams, say, which is a legal QUIC peer and an
+/// server (a client that grants no unidirectional streams, say, which is a legal QUIC peer and an
 /// impossible HTTP/3 one.
 pub fn client_endpoint_with_transport(
     ca: &CertificateDer<'static>,
@@ -217,9 +217,9 @@ pub fn roots_of(ca: &CertificateDer<'static>) -> rustls::RootCertStore {
     roots
 }
 
-/// Sends a key share for the first group alone. rustls did that until 0.23.49, which sends one
-/// post-quantum and one classical share by default, and the tests that draw a HelloRetryRequest
-/// rest on it: a first group the server does not take, with no share for the group it does.
+/// Sends a key share for the first group alone. rustls sends both a post-quantum and a classical
+/// share by default, and the tests that draw a HelloRetryRequest rest on sending only the first
+/// group (one the server does not take, with no share for the group it does).
 #[derive(Debug)]
 struct FirstGroupOnly;
 
@@ -307,7 +307,7 @@ pub async fn connect_quic(server: &TestServer) -> (quicapi::Endpoint, quicapi::C
 /// Drives one QUIC handshake to `addr` to whatever end it reaches.
 ///
 /// The handshake's *outcome* is returned rather than asserted, because several tests are about one
-/// that must fail — a connection past `max_connections`, a client left trusting a certificate that
+/// that must fail (a connection past `max_connections`, a client left trusting a certificate that
 /// has been replaced. Only taking longer than [`TIMEOUT`] is a failure of the test rather than a
 /// result, and that is what panics.
 #[track_caller]
@@ -321,7 +321,7 @@ pub fn finish_connect(
 /// [`finish_connect`] asking for `server_name` instead of `localhost`.
 ///
 /// The name goes into the ClientHello's `server_name` extension and is also what the client
-/// verifies the certificate against, so a test using this is choosing both at once — which is what
+/// verifies the certificate against, so a test using this is choosing both at once, which is what
 /// makes it the way to drive the SNI gate.
 #[track_caller]
 pub fn finish_connect_as<'a>(

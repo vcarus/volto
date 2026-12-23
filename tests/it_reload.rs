@@ -22,7 +22,6 @@ mod scripts;
 
 use std::assert_matches;
 use std::net::SocketAddr;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::Bytes;

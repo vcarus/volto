@@ -176,15 +176,24 @@ func TestBulkTransferBothWays(t *testing.T) {
 	proxy := startBauta(t, j.config())
 
 	conn := open(t, proxy, target)
-	if _, err := conn.Write(up); err != nil {
-		t.Fatalf("writing %d bytes up: %v", len(up), err)
-	}
-	if err := conn.CloseWrite(); err != nil {
-		t.Fatalf("ending the upload: %v", err)
-	}
+	writeErr := make(chan error, 1)
+	go func() {
+		if _, err := conn.Write(up); err != nil {
+			writeErr <- fmt.Errorf("writing %d bytes up: %w", len(up), err)
+			return
+		}
+		if err := conn.CloseWrite(); err != nil {
+			writeErr <- fmt.Errorf("ending the upload: %w", err)
+			return
+		}
+		writeErr <- nil
+	}()
 	hash := sha256.New()
 	if n, err := io.Copy(hash, conn); err != nil || n != int64(len(down)) {
 		t.Fatalf("read %d bytes down (%v), want %d and a clean end", n, err, len(down))
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatal(err)
 	}
 	if [sha256.Size]byte(hash.Sum(nil)) != sha256.Sum256(down) {
 		t.Fatal("the bytes down differ from what the target sent")

@@ -139,8 +139,23 @@ async fn tcp_download(total: usize) -> Rep {
     Rep::new(totals, total as f64, total as f64, 0.0, 0.0)
 }
 
+/// Completes one tiny TCP exchange through `bauta` so its QUIC/TLS handshake is finished before a
+/// benchmark opens its measured window.
+async fn warm_link(bauta: &Bauta) {
+    let target = spawn_tcp_responder(1, 1).await;
+    let mut socket = tcp_connect(bauta, target).await;
+    socket.write_all(&[0x5a]).await.expect("write warm byte");
+    let mut reply = [0u8; 1];
+    socket
+        .read_exact(&mut reply)
+        .await
+        .expect("read warm reply");
+    let _ = socket.shutdown().await;
+}
+
 async fn tcp_upload(total: usize) -> Rep {
     let (_server, bauta) = start(ALLOW_PRIVATE).await;
+    warm_link(&bauta).await;
     let (target, mut done) = spawn_tcp_sink().await;
     let mut socket = tcp_connect(&bauta, target).await;
     let source = vec![0x5au8; 64 * 1024];
@@ -174,6 +189,7 @@ async fn tcp_exchange(count: u64) -> Rep {
         "[limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"
     ))
     .await;
+    warm_link(&bauta).await;
     let target = spawn_tcp_responder(EXCHANGE_REQUEST, EXCHANGE_RESPONSE).await;
     let request = [0x5au8; EXCHANGE_REQUEST];
     let mut response = vec![0u8; EXCHANGE_RESPONSE];
@@ -296,9 +312,9 @@ async fn udp_flow(size: usize, count: u64, budget: Option<Duration>) -> Rep {
         }
         received += 1;
         payload_bytes += (length - UDP_HEADER) as u64;
+        last_seen = Instant::now();
 
         if received.is_multiple_of(64) {
-            last_seen = Instant::now();
             idle.as_mut()
                 .reset(tokio::time::Instant::now() + Duration::from_millis(400));
             if budget.is_some_and(|budget| started.elapsed() >= budget) {
@@ -454,9 +470,9 @@ impl EchoSession {
             };
             received += 1;
             payload_bytes += (length - UDP_HEADER) as u64;
+            last_seen = Instant::now();
 
             if received.is_multiple_of(64) {
-                last_seen = Instant::now();
                 idle.as_mut()
                     .reset(tokio::time::Instant::now() + Duration::from_millis(400));
                 if budget.is_some_and(|budget| started.elapsed() >= budget) {

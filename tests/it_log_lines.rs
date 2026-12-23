@@ -1716,17 +1716,17 @@ fn statement_level(name: &str, items: &[&str]) -> Result<Level, String> {
 fn field_names_and_message(items: &[&str]) -> Result<(Vec<String>, String), String> {
     let mut names = Vec::new();
     for item in items {
-        if item.starts_with('"') || item.starts_with("r\"") || item.starts_with("r#") {
-            if let Some(len) = literal_len(item, 0) {
-                let after = item[len..].trim_start();
-                if item.starts_with('"') && after.starts_with('=') && !after.starts_with("==") {
-                    let text = item[1..len.saturating_sub(1).max(1)].chars();
-                    names.push(unescape(text));
-                    continue;
-                }
-                // The message: what follows is its format arguments.
-                return Ok((names, decode_string_literal(&item[..len])));
+        if (item.starts_with('"') || item.starts_with("r\"") || item.starts_with("r#"))
+            && let Some(len) = literal_len(item, 0)
+        {
+            let after = item[len..].trim_start();
+            if item.starts_with('"') && after.starts_with('=') && !after.starts_with("==") {
+                let text = item[1..len.saturating_sub(1).max(1)].chars();
+                names.push(unescape(text));
+                continue;
             }
+            // The message: what follows is its format arguments.
+            return Ok((names, decode_string_literal(&item[..len])));
         }
         if item.starts_with('{') {
             return Err(format!(

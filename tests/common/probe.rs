@@ -23,22 +23,7 @@ fn hold_port(socket: UdpSocket) {
 /// that does not costs the whole wait. The socket's port stays taken afterwards
 /// ([`PROBE_PORT_HELD`]).
 pub async fn udp_answer(addr: SocketAddr, bytes: &[u8], patience: Duration) -> Option<Vec<u8>> {
-    let socket = UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("bind a probing socket");
-    socket.send_to(bytes, addr).await.expect("send the probe");
-
-    let mut answer = vec![0u8; 2048];
-    let answered = match tokio::time::timeout(patience, socket.recv(&mut answer)).await {
-        Ok(Ok(read)) => {
-            answer.truncate(read);
-            Some(answer)
-        }
-        Ok(Err(error)) => panic!("the probing socket failed: {error}"),
-        Err(_elapsed) => None,
-    };
-    hold_port(socket);
-    answered
+    udp_first_answer(addr, &[bytes.to_vec()], patience).await
 }
 
 /// A 1200-byte long-header packet naming a QUIC version nobody speaks.
@@ -73,7 +58,7 @@ pub fn is_version_negotiation(datagram: &[u8]) -> bool {
 /// arrives within `patience`.
 ///
 /// Every datagram rather than the first, because "the server answered" and "the server answered
-/// twice" are different facts about how loud a shape is — and because proving silence takes the
+/// twice" are different facts about how loud a shape is, and because proving silence takes the
 /// whole wait. The socket's port stays taken afterwards ([`PROBE_PORT_HELD`]), so that a later
 /// probe is not given it and does not hear what a server still sends to this one.
 pub async fn udp_answers(

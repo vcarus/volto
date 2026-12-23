@@ -33,8 +33,7 @@ mod tls;
 mod wait;
 
 pub use h3client::{CONNECT_UDP, ClientStream, H3Client, Response};
-// Reached as `common::x`, as they were before the split. Each binary uses a part of them, so a
-// re-export some binary leaves unused is not a fault.
+// Re-exported at the common root; each binary uses a subset, so unused re-exports are expected.
 #[allow(unused_imports)]
 pub use {exchange::*, log::*, probe::*, server::*, targets::*, tls::*, wait::*};
 

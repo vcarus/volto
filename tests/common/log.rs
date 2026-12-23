@@ -37,7 +37,7 @@ impl SharedBuffer {
     /// How much has been logged so far, as an offset for [`Self::since`].
     ///
     /// Lines are written whole, so this is always a line boundary. Taking one before each scenario
-    /// is what stops a scenario from being satisfied by an earlier scenario's line — two of them
+    /// is what stops a scenario from being satisfied by an earlier scenario's line: two of them
     /// may close for the same reason.
     pub fn mark(&self) -> usize {
         self.0.lock().expect("buffer lock").len()

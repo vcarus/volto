@@ -243,10 +243,9 @@ pub const DENIED_TARGET: &str = "192.0.2.1:25";
 
 /// Opens a request stream and asserts the server answers it.
 ///
-/// The answer is a 403 rather than a 200 because the target is
-/// [`DENIED_TARGET`]: nothing has to be listening, and the answer still proves
-/// the connection is serving rather than merely unclosed -- which is the
-/// difference most hostile cases turn on.
+/// The answer is a 403 rather than a 200 because the target is [`DENIED_TARGET`]: nothing has to
+/// be listening, and the answer still proves the connection is serving rather than merely unclosed,
+/// which is the difference most hostile cases turn on.
 #[track_caller]
 pub fn still_serving(connection: &quicapi::Connection) -> impl Future<Output = ()> + '_ {
     expect_denied(
@@ -419,9 +418,8 @@ pub async fn open_uni_stream(
 /// buffering budget back.
 ///
 /// The write is expected to succeed, which is what tells this apart from
-/// `it_hostile::announce_frame`: that one sends a frame header alone, of any
-/// type, and tolerates a write failing because the connection going away is one
-/// of the answers it waits for.
+/// `it_hostile::announce_frame`: that one sends a frame header alone, of any type, and tolerates a
+/// write failing because the connection going away is one of the answers it waits for.
 pub async fn announce_full_sized_headers(
     connection: &quicapi::Connection,
 ) -> (quicapi::SendStream, quicapi::RecvStream) {

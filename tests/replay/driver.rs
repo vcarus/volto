@@ -632,34 +632,16 @@ pub(crate) struct Run {
 
 /// A client whose transport sends a keep-alive every `interval`, for a connection planned to
 /// outlive the run.
-///
-/// [`Ending::Outlive`] is a connection still open when the server shuts down. The replay's other
-/// clients use quinn's default transport, which sends no keep-alive, and the lab server sends none
-/// (`keep_alive_interval = 0`), so without one the server's idle timer ends the connection one lab
-/// idle timeout after its last tunnel, long before the shutdown, and the log calls it idle.
-///
-/// `tests/common` has no constructor that both takes a transport and returns a failed handshake as
-/// a value, so `H3Client::connect_on`, which panics on one, runs in a task of its own under the
-/// bound every handshake here has. A panic or the bound is a handshake that produced no client. A
-/// handshake still running at the bound is left to finish in its task, whose client then closes
-/// with code 0 as it drops.
+/// Connects a client with a QUIC keep-alive so an [`Ending::Outlive`] connection stays open until
+/// the server shuts down, cancelling the handshake cleanly at [`HANDSHAKE_TIMEOUT`] without
+/// spawning a detached task that holds `Arc<TestServer>`.
 async fn connect_kept_alive(
-    server: &Arc<TestServer>,
+    server: &TestServer,
     interval: Duration,
-) -> Result<H3Client, String> {
+) -> Result<H3Client, common::h3client::NoClient> {
     let mut transport = quicapi::TransportConfig::default();
     transport.keep_alive_interval(Some(interval));
-    let endpoint = common::client_endpoint_with_transport(&server.ca, &["h3"], transport);
-    let server = server.clone();
-    let handshake = tokio::spawn(async move { H3Client::connect_on(endpoint, &server).await });
-    match timeout(HANDSHAKE_TIMEOUT, handshake).await {
-        Ok(Ok(client)) => Ok(client),
-        Ok(Err(_panicked)) => Err("kept-alive client: handshake failed".to_owned()),
-        Err(_elapsed) => Err(format!(
-            "kept-alive client: no handshake within {}s",
-            HANDSHAKE_TIMEOUT.as_secs()
-        )),
-    }
+    H3Client::try_connect_with_transport_within(server, transport, HANDSHAKE_TIMEOUT).await
 }
 
 pub(crate) async fn run_connection(run: Run, plan: shape::ConnectionPlan, connection_tag: u64) {
@@ -700,20 +682,13 @@ pub(crate) async fn run_connection(run: Run, plan: shape::ConnectionPlan, connec
     let connected = if plan.ending == Ending::Outlive {
         connect_kept_alive(&server, keep_alive).await
     } else {
-        H3Client::try_connect_within(&server, HANDSHAKE_TIMEOUT)
-            .await
-            .map_err(|error| {
-                tally.no_client(&error);
-                String::new()
-            })
+        H3Client::try_connect_within(&server, HANDSHAKE_TIMEOUT).await
     };
     let mut client = match connected {
         Ok(client) => client,
-        Err(kind) => {
+        Err(error) => {
             tally.bump(&tally.handshakes_failed);
-            if !kind.is_empty() {
-                tally.no_client_named(kind);
-            }
+            tally.no_client(&error);
             skip_remaining(&tally, &plan, 0);
             tally.slot_given_back();
             return;

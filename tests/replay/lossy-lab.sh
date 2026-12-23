@@ -58,19 +58,19 @@ OUT=${OUT:-$REPO/target/lossy-replay}
 # target directory carrying another tree's build state produces green runs of
 # code that was never compiled.
 TARGET_VOLUME=${TARGET_VOLUME:-volto-lossy-replay-target}
-IMAGE=${IMAGE:-volto-lossy-lab:1}
+IMAGE=${IMAGE:-volto-lossy-lab:2}
 BASE_IMAGE=${BASE_IMAGE:-rust:1}
 
 mkdir -p "$OUT"
 
-# One image with the shaping tools in it, built once and reused, so a tier does
-# not spend its first half-minute in apt.
+# One image with the shaping and AWS-LC build tools in it, built once and
+# reused, so a tier does not spend its first half-minute in apt.
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "==> building $IMAGE"
     docker build -t "$IMAGE" - <<EOF
 FROM $BASE_IMAGE
 RUN apt-get update \
- && apt-get install -y --no-install-recommends iproute2 ethtool \
+ && apt-get install -y --no-install-recommends iproute2 ethtool cmake libclang-dev \
  && rm -rf /var/lib/apt/lists/*
 EOF
 fi

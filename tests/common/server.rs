@@ -2,7 +2,7 @@ use super::*;
 
 /// Config fragment opening up private address space.
 ///
-/// Every target in these tests is on loopback, which the destination policy refuses by default — as
+/// Every target in these tests is on loopback, which the destination policy refuses by default, as
 /// it must, since that default is what stops a client from reaching services that trust
 /// `127.0.0.1`. Tests that are *about* the policy build their own `[security]` section instead; see
 /// `it_policy`.
@@ -22,7 +22,7 @@ pub const IMPATIENT: &str = "[limits]\nmax_idle_timeout = 1\nkeep_alive_interval
 /// A 2s idle timeout, which is also how long any one response may take.
 ///
 /// Long enough that a deadline lapsing is a deliberate act rather than a slow machine, and short
-/// enough for a test to wait out — twice, where it has to be: the connection-level bound of D76 is
+/// enough for a test to wait out (twice, where it has to be): the connection-level bound of D76 is
 /// two of these, so a test can tell one deadline from the other.
 pub const DELIBERATE: &str = "[limits]\nmax_idle_timeout = 2\nkeep_alive_interval = 0\n";
 

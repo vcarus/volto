@@ -191,19 +191,19 @@ fn env_u64(name: &str, default: u64) -> u64 {
 }
 
 fn megabytes() -> usize {
-    env_u64("VOLTO_BENCH_MB", 128) as usize * 1024 * 1024
+    env_u64("VOLTO_BENCH_MB", 128).max(1) as usize * 1024 * 1024
 }
 
 fn packets() -> u64 {
-    env_u64("VOLTO_BENCH_PACKETS", 100_000)
+    env_u64("VOLTO_BENCH_PACKETS", 100_000).max(1)
 }
 
 fn cycles() -> u64 {
-    env_u64("VOLTO_BENCH_CYCLES", 2_000)
+    env_u64("VOLTO_BENCH_CYCLES", 2_000).max(1)
 }
 
 fn concurrent() -> usize {
-    env_u64("VOLTO_BENCH_CONCURRENT", 500) as usize
+    env_u64("VOLTO_BENCH_CONCURRENT", 500).max(1) as usize
 }
 
 fn sessions() -> usize {
@@ -738,6 +738,7 @@ async fn udp_downlink(
                 }
                 received += 1;
                 payload_bytes += decoded.payload.len() as u64;
+                last_seen = Instant::now();
 
                 while requested < requests
                     && requested * burst <= received + IN_FLIGHT as u64
@@ -749,7 +750,6 @@ async fn udp_downlink(
                 }
 
                 if received.is_multiple_of(64) {
-                    last_seen = Instant::now();
                     idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(400));
                     if let Some(budget) = budget
                         && started.elapsed() >= budget
@@ -879,9 +879,9 @@ impl EchoConnection {
                         .expect("an echo belongs to a session this client opened");
                     received += 1;
                     payload_bytes += decoded.payload.len() as u64;
+                    last_seen = Instant::now();
 
                     if received.is_multiple_of(64) {
-                        last_seen = Instant::now();
                         idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(400));
                         if let Some(budget) = budget
                             && started.elapsed() >= budget
@@ -1034,7 +1034,11 @@ async fn udp_one_shot(count: u64) -> Rep {
     let mut answered = 0u64;
     let mut payload_bytes = 0u64;
 
+    let idle = tokio::time::sleep(Duration::from_secs(2));
+    tokio::pin!(idle);
+
     let window = Window::open();
+    let mut last_seen = window.wall;
     let mut opened = 0u64;
     while opened < count {
         let at_once = (count - opened).min(ONE_SHOT_AT_ONCE as u64) as usize;
@@ -1050,23 +1054,35 @@ async fn udp_one_shot(count: u64) -> Rep {
         opened += at_once as u64;
 
         // A datagram loopback dropped has no retransmission, so the wait for a batch's answers is
-        // bounded and what did not arrive is reported as loss rather than ending the run.
+        // bounded by one reused timer and what did not arrive is reported as loss rather than
+        // charging the timeout wait to `wall_s`.
+        idle.as_mut()
+            .reset(tokio::time::Instant::now() + Duration::from_secs(2));
+        let mut batch_answered = 0usize;
         for _ in 0..at_once {
-            let Ok(Ok(raw)) =
-                tokio::time::timeout(Duration::from_secs(2), client.quic.read_datagram()).await
-            else {
-                break;
+            let raw = tokio::select! {
+                biased;
+                res = client.quic.read_datagram() => match res {
+                    Ok(raw) => raw,
+                    Err(_) => break,
+                },
+                _ = &mut idle => break,
             };
             let decoded = datagram::decode(raw).expect("the proxy encodes valid datagrams");
             answered += 1;
+            batch_answered += 1;
             payload_bytes += decoded.payload.len() as u64;
+            last_seen = Instant::now();
         }
 
         for stream in &mut streams {
             close_and_drain(stream).await;
         }
+        if batch_answered == at_once {
+            last_seen = Instant::now();
+        }
     }
-    let totals = window.close();
+    let totals = window.close_at(last_seen);
 
     Rep::new(
         totals,

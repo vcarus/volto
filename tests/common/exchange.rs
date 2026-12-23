@@ -314,7 +314,7 @@ pub fn assert_session_accepted(
 /// Queues one UDP payload for `quarter_stream_id` as an HTTP/3 datagram.
 ///
 /// The outbound half of a CONNECT-UDP exchange. Queuing is asserted rather than the round trip:
-/// what comes back — a reply, nothing, a drop counted somewhere — is what each caller is about, and
+/// what comes back (a reply, nothing, a drop counted somewhere) is what each caller is about, and
 /// only failing to hand the datagram to quinn at all is a failure of the test rather than a result.
 ///
 /// Takes the connection rather than an [`H3Client`] because the raw-stream tests have no client to
@@ -539,7 +539,7 @@ pub async fn echoes_at(
 /// The tail of a tunnel's life, and the shape of RFC 9114 §4.4's half-close as a client sees it:
 /// the FIN reaches the target as a write shutdown, the target answers its own EOF, and the server
 /// finishes the response stream. Returning only once that has happened is what makes a caller's
-/// next assertion — a slot given back, a file descriptor closed — about a tunnel that is really
+/// next assertion (a slot given back, a file descriptor closed) about a tunnel that is really
 /// over.
 ///
 /// Whatever arrived after the FIN is handed back, for the callers that assert nothing did.

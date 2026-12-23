@@ -172,6 +172,7 @@ def curl(url, *args, user=None):
     with tempfile.NamedTemporaryFile() as body:
         command = [
             env("VOLTO_CURL"),
+            "-q",
             "--silent",
             "--show-error",
             "--verbose",

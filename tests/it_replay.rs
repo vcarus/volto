@@ -734,6 +734,28 @@ async fn production_shapes_are_replayed() {
         tally.connections_started.load(Ordering::Relaxed),
     );
     assert_eq!(
+        summary
+            .by_reason
+            .get("receive_budget")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "an honest replay client must never be closed for exceeding the unauthenticated receive \
+         budget"
+    );
+    if shaper.is_none() {
+        assert_eq!(
+            summary.by_reason.get("evicted").copied().unwrap_or(0),
+            0,
+            "an unshaped replay must not evict honest clients"
+        );
+        assert_eq!(
+            summary.by_reason.get("grace_expired").copied().unwrap_or(0),
+            0,
+            "an unshaped replay must not expire shutdown grace"
+        );
+    }
+    assert_eq!(
         summary.server_decided,
         Vec::<String>::new(),
         "the server decided to close connections, having found fault with a \

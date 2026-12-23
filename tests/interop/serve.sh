@@ -165,7 +165,7 @@ wait_until_ready() {
     return 1
 }
 
-# The server log is judged rather than only printed. CLAUDE.md names the interop
+# The server log is judged rather than only printed. AGENTS.md names the interop
 # job as the only independent judge of src/h3, because the in-tree test client is
 # built on volto::h3; a run in which every foreign client is satisfied while the
 # server logs an error is exactly what that job exists to catch, and no

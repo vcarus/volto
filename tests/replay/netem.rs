@@ -364,7 +364,10 @@ impl Drop for Shaper {
     fn drop(&mut self) {
         let _ = run(&["qdisc", "del", "dev", DEVICE, "root"]);
         if let Some(mtu) = self.previous_mtu {
-            set_mtu(mtu);
+            let mtu = mtu.to_string();
+            let _ = Command::new("ip")
+                .args(["link", "set", "dev", DEVICE, "mtu", &mtu])
+                .output();
         }
         for (name, on) in &self.previous_offloads {
             let _ = Command::new("ethtool")

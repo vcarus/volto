@@ -54,8 +54,9 @@ WANT="$(shasum -a 256 "$SELF" | cut -d' ' -f1)"
 # The feature line is asked of the binary itself, so a stamp beside a curl
 # that no longer runs (a removed system library, a restored cache from another
 # image) is not believed.
+version="$("$PREFIX/bin/curl" --version 2>/dev/null || true)"
 if [ "$(cat "$STAMP" 2>/dev/null)" = "$WANT" ] \
-    && "$PREFIX/bin/curl" --version 2>/dev/null | grep -q 'proxy-HTTP3'; then
+    && grep -q 'proxy-HTTP3' <<< "$version"; then
     echo "curl with HTTP/3 proxy support is already built in $PREFIX"
     exit 0
 fi
@@ -144,12 +145,13 @@ step curl-configure cmake -S "$BUILD/curl" -B "$BUILD/curl/out" "${COMMON[@]}" \
     -DBUILD_EXAMPLES=OFF
 step curl-build cmake --build "$BUILD/curl/out" --parallel "$JOBS" --target install
 
-if ! "$PREFIX/bin/curl" --version | grep -q 'proxy-HTTP3'; then
+version="$("$PREFIX/bin/curl" --version)"
+if ! grep -q 'proxy-HTTP3' <<< "$version"; then
     echo "build.sh: the curl that was built does not report proxy-HTTP3" >&2
-    "$PREFIX/bin/curl" --version >&2
+    printf '%s\n' "$version" >&2
     exit 1
 fi
-"$PREFIX/bin/curl" --version | head -n 1
+printf '%s\n' "${version%%$'\n'*}"
 
 rm -rf "$BUILD"
 echo "$WANT" > "$STAMP"

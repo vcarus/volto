@@ -79,7 +79,7 @@ pub async fn spawn_silent_udp_target() -> (SocketAddr, Arc<AtomicU64>) {
 /// `period`.
 ///
 /// The shape of a subscription: one request, then traffic the target originates. It exists so a
-/// test can hold a session open with *inbound* progress alone — the client sends exactly once, and
+/// test can hold a session open with *inbound* progress alone: the client sends exactly once, and
 /// everything after that crosses the proxy in the other direction.
 pub async fn spawn_pushing_udp_target(period: Duration, count: usize) -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0")
@@ -214,7 +214,7 @@ pub async fn spawn_echo_target() -> SocketAddr {
 /// A TCP target that reads until EOF and only *then* replies.
 ///
 /// It can only answer if the client's stream FIN was translated into a TCP FIN on the write side
-/// alone — which is exactly the half-close behaviour under test. It appends `suffix` so the reply
+/// alone, which is exactly the half-close behaviour under test. It appends `suffix` so the reply
 /// is distinguishable from an echo.
 pub async fn spawn_drain_then_reply_target(suffix: &'static str) -> SocketAddr {
     spawn_tcp_target(move |mut socket| async move {
@@ -240,7 +240,6 @@ pub async fn spawn_reset_after_read_target() -> SocketAddr {
         if socket.read(&mut buf).await.is_err() {
             return;
         }
-        // A zero linger turns the close into a reset.
         let _ = socket.set_zero_linger();
         drop(socket);
     })
@@ -256,8 +255,8 @@ pub async fn spawn_reset_after_read_target() -> SocketAddr {
 /// Both halves of the proxy have to be pinned for that to be deterministic, because an RST makes
 /// the socket fail in both directions at once:
 ///
-/// * the flood — larger than the client's stream flow-control window, and the client under test
-///   does not read the tunnel while it lasts — parks the read pump inside `send_data_in_place`,
+/// * the flood (larger than the client's stream flow-control window, and the client under test
+///   does not read the tunnel while it lasts) parks the read pump inside `send_data_in_place`,
 ///   where it cannot see the socket fail at all;
 /// * never reading parks the write pump inside `write_all`, once the client's upload has filled
 ///   every buffer in between.
@@ -285,7 +284,6 @@ pub async fn spawn_flood_then_reset_target(flood: usize) -> SocketAddr {
             }
         }
 
-        // A zero linger turns the close into a reset.
         let _ = socket.set_zero_linger();
         drop(socket);
     })
@@ -335,8 +333,8 @@ pub enum ConnectionEnd {
 
 /// A TCP target that reports **how** its connection ended.
 ///
-/// Used to prove the proxy really closes the target socket instead of leaking it — nothing arrives
-/// on the receiver if the connection is never torn down — and, beyond that, to tell a clean end of
+/// Used to prove the proxy really closes the target socket instead of leaking it (nothing arrives
+/// on the receiver if the connection is never torn down) and, beyond that, to tell a clean end of
 /// stream from an abortive one rather than collapsing both into "closed".
 pub async fn spawn_end_reporting_target() -> (SocketAddr, tokio::sync::mpsc::Receiver<ConnectionEnd>)
 {
@@ -363,7 +361,7 @@ pub async fn spawn_end_reporting_target() -> (SocketAddr, tokio::sync::mpsc::Rec
 /// A UDP address with nothing bound to it.
 ///
 /// Sending here draws an ICMP port-unreachable, which a connected socket reports as `ECONNREFUSED`
-/// — the OS-level "socket is unusable" that RFC 9298 §3.1 requires the request stream to be closed
+/// (the OS-level "socket is unusable" that RFC 9298 §3.1 requires the request stream to be closed
 /// for.
 pub async fn closed_udp_address() -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
