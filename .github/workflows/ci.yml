@@ -452,7 +452,7 @@ jobs:
       # `-count=1` for the reason the masque-go step gives; the timeout covers
       # a cold build of sing-box as well as the tests.
       - name: Drive it with sing-box
-        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.ech-server.outcome == 'success' }}
         working-directory: tests/interop/singbox
         env:
           VOLTO_CERT: ${{ github.workspace }}/interop/cert.pem
@@ -501,10 +501,17 @@ jobs:
       # running fail the check.
       - name: The server log is clean
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        env:
+          ECH_OUTCOME: ${{ steps.ech-server.outcome }}
         run: |
           tests/interop/serve.sh check interop/server.log "$(cat interop/server.pid)"
-          tests/interop/serve.sh check interop/server-ech.log "$(cat interop/server-ech.pid)"
           tests/interop/serve.sh check interop/server-shutdown.log
+          if [ "$ECH_OUTCOME" = success ]; then
+            tests/interop/serve.sh check interop/server-ech.log "$(cat interop/server-ech.pid)"
+          else
+            echo "::error::the ECH server step did not succeed (outcome=$ECH_OUTCOME)" >&2
+            exit 1
+          fi
 
       # Runs even when an earlier step failed, including before the server was
       # started, so no file is assumed to exist. The log is the half of a

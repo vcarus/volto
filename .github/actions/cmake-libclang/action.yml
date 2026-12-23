@@ -92,10 +92,12 @@ runs:
           echo "::warning::refused the Actions cache (${refusal:-it did not install}), using apt"
           rm -rf "$debs"
         fi
-        # No entry for this image, or one that was refused or did not install. The packages apt
-        # downloads are kept and become the entry; a hit keeps its entry, which is immutable, and
-        # pays this path until the image version moves the key.
-        sudo apt-get install -y --no-install-recommends \
+        # No entry for this image, or one that was refused or did not install. Clear any stray
+        # `.deb` files first, then pass `-f` so a partial `dpkg -i` unpack recovers cleanly. The
+        # packages apt downloads are kept and become the entry; a hit keeps its entry, which is
+        # immutable, and pays this path until the image version moves the key.
+        sudo apt-get clean
+        sudo apt-get install -f -y --no-install-recommends \
           -o APT::Keep-Downloaded-Packages=true "${packages[@]}"
         mkdir -p "$debs"
         find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp {} "$debs"/ \;

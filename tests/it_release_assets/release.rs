@@ -1013,13 +1013,15 @@ fn a_restored_package_is_installed_only_after_the_signed_index_named_its_hash() 
     let matched = at("verified+=(\"$file\")");
     let extra = at("if [ \"$entries\" -ne \"${#verified[@]}\" ]; then");
     let dpkg = at("if [ -z \"$refusal\" ] && sudo dpkg -i \"${verified[@]}\" >/dev/null; then");
+    let clean = at("sudo apt-get clean");
     let fallback = install
         .iter()
-        .position(|line| line.starts_with("sudo apt-get install -y "))
+        .position(|line| line.starts_with("sudo apt-get install -f -y "))
         .unwrap_or_else(|| panic!("the install step no longer installs from apt:\n{text}"));
 
     let order = [
-        update, hit, uris, read, case, missing, compare, matched, listed, extra, dpkg, fallback,
+        update, hit, uris, read, case, missing, compare, matched, listed, extra, dpkg, clean,
+        fallback,
     ];
     assert!(
         order.windows(2).all(|pair| pair[0] < pair[1]),

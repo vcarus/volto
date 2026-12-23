@@ -67,6 +67,7 @@ async fn one_peer_cannot_buy_an_unbounded_number_of_production_log_lines() {
     a_policy_refusal_storm_is_sampled(&buffer).await;
     a_tunnel_limit_storm_is_sampled(&buffer).await;
     an_authentication_storm_is_bounded_by_the_failure_budget(&buffer).await;
+    a_concurrent_authentication_storm_is_bounded_by_the_failure_budget(&buffer).await;
     a_peer_close_reason_never_reaches_the_journal(&buffer).await;
     a_handshake_close_reason_never_forges_a_line(&buffer).await;
     a_udp_session_costs_exactly_one_line(&buffer).await;
@@ -245,6 +246,55 @@ async fn an_authentication_storm_is_bounded_by_the_failure_budget(buffer: &Share
          about it; got {}:\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+/// Concurrent wrong-credentials CONNECT requests on a single connection cannot bypass the failure
+/// budget or emit multiple connection-close warnings (`Q1-B1`).
+async fn a_concurrent_authentication_storm_is_bounded_by_the_failure_budget(buffer: &SharedBuffer) {
+    const BUDGET: usize = 5;
+    const CONCURRENT: usize = 16;
+
+    let server = TestServer::start_with(&format!(
+        "{}\n[security]\nmax_auth_failures = {BUDGET}\n",
+        auth_section(&[(USER, PASSWORD)])
+    ))
+    .await;
+    let mut client = H3Client::connect(&server).await;
+    let remote = format!("remote={}", client.local_addr());
+    let mark = buffer.mark();
+
+    let mut streams = Vec::with_capacity(CONCURRENT);
+    for _ in 0..CONCURRENT {
+        let request = authorized_connect(PROHIBITED, USER, "wrong-password");
+        match client.send.send_request(request).await {
+            Ok(stream) => streams.push(stream),
+            Err(_) => break,
+        }
+    }
+    for mut stream in streams {
+        let _ = tokio::time::timeout(TIMEOUT, stream.recv_response()).await;
+    }
+
+    let _ = buffer
+        .wait_for_own_line(mark, client.local_addr(), &["log_id=\"4fmkbtxl\""])
+        .await;
+    let _ = tokio::time::timeout(TIMEOUT, client.quic.closed()).await;
+
+    let failures = buffer.lines_since(mark, &["log_id=\"3gmzhaq7\"", &remote]);
+    assert!(
+        failures.len() <= BUDGET,
+        "concurrent storm of {CONCURRENT} bad requests bought {} `3gmzhaq7` warnings, \
+         exceeding budget {BUDGET}:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    let closes = buffer.lines_since(mark, &["log_id=\"4fmkbtxl\"", &remote]);
+    assert!(
+        closes.len() <= 1,
+        "concurrent storm bought {} `4fmkbtxl` close warnings (expected <= 1):\n{}",
+        closes.len(),
+        closes.join("\n")
     );
 }
 

@@ -244,14 +244,14 @@ volto-nwflow = { path = "nwflow" }
 name = "diff_oracle"
 path = "tests/interop/difforacle/oracle.rs"
 
-# Test binaries that hold no test `cargo test` can run: every test in the two
-# targets below is `#[ignore]`d, because each one is a deliberate run an
-# operator starts by hand and reads the output of, not an assertion a suite can
-# make. `it_bench` measures throughput, packet rates and churn over minutes and
-# wants `--release`; `it_resolver_pool` binds `127.0.0.1:53` and rewrites
-# `/etc/resolv.conf`, so it refuses to run outside a container it may modify.
-# Both are still worth compiling and still worth running -- just never as part
-# of a suite, which is what this feature says out loud.
+# Test binaries gated out of default `cargo test`: nearly every test in the two
+# targets below is `#[ignore]`d (aside from one unit test in `tests/bench/measure.rs`),
+# because each operator run is started by hand and its output read directly, not
+# an assertion a suite can make. `it_bench` measures throughput, packet rates and
+# churn over minutes and wants `--release`; `it_resolver_pool` binds `127.0.0.1:53`
+# and rewrites `/etc/resolv.conf`, so it refuses to run outside a container it may
+# modify. Both are still worth compiling and still worth running -- just never as
+# part of a suite, which is what this feature says out loud.
 #
 # Not "bench": `it_resolver_pool` is a fault injection, not a measurement, and
 # what the two have in common is the operator, not the benchmark.
@@ -263,10 +263,10 @@ path = "tests/interop/difforacle/oracle.rs"
 # them typechecked and linted, so they cannot rot behind the flag.
 #
 # `tests/it_replay.rs` is deliberately not here even though its one heavy test
-# is `#[ignore]`d too: its other 18 tests run in `cargo test` (8 in
-# `tests/replay/shape.rs`, 7 in `replay/netem.rs`, and 3 in the binary, one of
-# which runs the Python test of the shape extractor), and gating the binary
-# would take those out of CI.
+# is `#[ignore]`d too: its other 23 tests run in `cargo test` (8 in
+# `tests/replay/shape.rs`, 7 in `replay/netem.rs`, 6 in `replay/lablog.rs`, 1 in
+# `replay/driver.rs`, and 1 in the binary that runs the Python test of the shape
+# extractor), and gating the binary would take those out of CI.
 [features]
 operator-runs = []
 

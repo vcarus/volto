@@ -1850,8 +1850,11 @@ else
     fi
 
     tmp="$(mktemp)"
-    # shellcheck disable=SC2064  # $tmp must expand now, not at trap time.
-    trap "rm -f '$tmp'" EXIT
+    rm -f "$CONF.new"
+    cleanup_config_stage() {
+        rm -f "$tmp" "$CONF.new"
+    }
+    trap cleanup_config_stage EXIT
 
     generate_config >"$tmp"
     verify_config "$tmp"
@@ -1860,7 +1863,8 @@ else
     # paths in the file exist and are files.
     check_generated_config "$tmp"
 
-    install -o root -g volto -m 0640 "$tmp" "$CONF"
+    install -o root -g volto -m 0640 "$tmp" "$CONF.new"
+    mv -f "$CONF.new" "$CONF"
     rm -f "$tmp"
     trap - EXIT
     note "wrote $CONF"

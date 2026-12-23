@@ -424,6 +424,7 @@ release_signature_is_valid() {
 # an archive name, exactly one line must name this archive, and the digest is
 # compared as text.
 verify_release() {
+    local LC_ALL=C
     local line expected actual
 
     if [ -f "$TMP/SHA256SUMS.sig" ]; then

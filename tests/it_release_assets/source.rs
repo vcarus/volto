@@ -431,6 +431,112 @@ fn only_the_facade_names_quinn() {
     );
 }
 
+/// Whether `code` names `h3` as a Rust module path (`h3::`, `crate::h3`, `volto::h3`, `super::h3`,
+/// `self::h3`, or `use ... h3`), without matching string literals like `"h3"` or local variables.
+fn names_h3(code: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let ends_with_word = |text: &str, word: &str| {
+        text.strip_suffix(word)
+            .is_some_and(|before| !before.chars().next_back().is_some_and(ident))
+    };
+    code.match_indices("h3").any(|(at, _)| {
+        let before = &code[..at];
+        let after = &code[at + 2..];
+        if before.chars().next_back().is_some_and(ident) || after.chars().next().is_some_and(ident)
+        {
+            return false;
+        }
+        // Ignore quoted literals like `"h3"` or `b"h3"`.
+        if before.ends_with('"') || after.starts_with('"') {
+            return false;
+        }
+        let before_trimmed = before.trim_end();
+        let preceded_by_path = before_trimmed.ends_with("::");
+        let before_path = before_trimmed
+            .strip_suffix("::")
+            .unwrap_or(before_trimmed)
+            .trim_end();
+        after.trim_start().starts_with("::")
+            || preceded_by_path
+            || ends_with_word(before_path, "use")
+            || ((before_path.ends_with('{') || before_path.ends_with(',')) && is_use(code))
+    })
+}
+
+/// Only `src/h3api.rs` and `src/h3/` may name `h3` as a module path (D78).
+///
+/// Outside `src/h3/`, every HTTP/3 type comes through `crate::h3api`. Matching whole-word
+/// identifier `h3` in module-path position avoids false positives on identifiers like `h3api` or
+/// ALPN literals like `"h3"` while catching `crate::h3`, `volto::h3`, `use super::h3`, and `h3::`.
+/// `src/lib.rs` is exempt only for its `mod h3;` / `pub mod h3;` module declarations.
+#[test]
+fn only_the_facade_names_h3() {
+    const FACADE: &str = "src/h3api.rs";
+    let root = repo_root();
+    let mut offenders = Vec::new();
+    let mut facade_lines = 0;
+
+    for path in rust_files(&root.join("src")) {
+        let relative = path
+            .strip_prefix(&root)
+            .expect("under the checkout")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if relative.starts_with("src/h3/") {
+            continue;
+        }
+        let mut previous = String::new();
+        for (index, line) in scripts::code_lines(&read_text(&path)).iter().enumerate() {
+            let Some(line) = line.as_deref().filter(|line| !line.trim().is_empty()) else {
+                continue;
+            };
+            let named =
+                names_h3(line) || (!names_h3(&previous) && names_h3(&format!("{previous} {line}")));
+            previous = line.trim().to_owned();
+            if !named {
+                continue;
+            }
+            if relative == FACADE {
+                facade_lines += 1;
+                continue;
+            }
+            if relative == "src/lib.rs"
+                && matches!(
+                    line.trim(),
+                    "mod h3;" | "pub mod h3;" | "pub(crate) mod h3;"
+                )
+            {
+                continue;
+            }
+            offenders.push(format!("{relative}:{}: {}", index + 1, line.trim()));
+        }
+    }
+
+    assert!(
+        facade_lines > 0,
+        "{FACADE} names no `h3` path, so the scan has stopped reading code"
+    );
+    assert!(
+        offenders.is_empty(),
+        "only {FACADE} and src/h3/ may name `h3` (D78); take HTTP/3 items from `crate::h3api`:\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn names_h3_reads_each_spelling() {
+    assert!(names_h3("use crate::h3::Status;"));
+    assert!(names_h3("use super::h3;"));
+    assert!(names_h3("let _ = volto::h3::frame::DATA;"));
+    assert!(names_h3("let _ = h3::Status::OK;"));
+    assert!(names_h3("use crate::{h3, quicapi};"));
+    assert!(!names_h3("use crate::h3api::Status;"));
+    assert!(!names_h3("let alpn = \"h3\";"));
+    assert!(!names_h3(
+        "let h3 = crate::h3api::ClientConnection::handshake();"
+    ));
+}
+
 /// The longest inline `mod tests { ... }` a file under `src/` may hold, in lines, its two brace
 /// lines included. A module of this many lines or more lives in `tests.rs` beside its code (D133).
 const INLINE_TEST_MODULE_LINES: usize = 300;
@@ -616,7 +722,7 @@ fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
         let in_binding = relative.starts_with("tls/awslc/");
         for (index, line) in code.iter().enumerate() {
             let Some(line) = line else { continue };
-            if line.contains("allow(unsafe_code)") {
+            if line.contains("allow(unsafe_code)") || line.contains("expect(unsafe_code)") {
                 allows.push(format!("src/{relative}"));
             }
             if !has_word(line, "unsafe") {
@@ -626,39 +732,7 @@ fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
                 outside.push(format!("src/{relative}:{}: {}", index + 1, line.trim()));
                 continue;
             }
-            let explained = if line.contains("unsafe fn") || line.contains("unsafe extern") {
-                raw[..index]
-                    .iter()
-                    .rev()
-                    .take_while(|l| {
-                        l.trim_start().starts_with("///") || l.trim_start().starts_with("#[")
-                    })
-                    .any(|l| l.contains("# Safety"))
-            } else {
-                // Up through the lines of the same statement to the comment above it: stop at a
-                // line whose code ends one.
-                let mut found = false;
-                for back in (0..index).rev().take(20) {
-                    if raw[back].trim_start().starts_with("//") {
-                        if raw[back].contains("SAFETY") {
-                            found = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    match &code[back] {
-                        Some(previous)
-                            if previous.trim_end().ends_with(';')
-                                || previous.trim_end().ends_with('}') =>
-                        {
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                found
-            };
-            if !explained {
+            if !unsafe_line_is_explained(&raw, &code, index, line) {
                 unexplained.push(format!("src/{relative}:{}: {}", index + 1, line.trim()));
             }
         }
@@ -666,7 +740,7 @@ fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
     assert_eq!(
         allows,
         ["src/tls.rs"],
-        "allow(unsafe_code) outside the one argued place"
+        "allow(unsafe_code) or expect(unsafe_code) outside the one argued place"
     );
     assert!(
         outside.is_empty(),
@@ -679,22 +753,105 @@ fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
         unexplained.join("\n")
     );
 
-    let code_of = |file: &str| {
-        scripts::code_lines(&read_text(&root.join(file)))
+    let code_of = |file: &Path| {
+        scripts::code_lines(&read_text(file))
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
     };
     assert!(
-        code_of("bin/volto/main.rs")
+        code_of(&root.join("bin/volto/main.rs"))
             .iter()
             .any(|l| l.trim() == "#![forbid(unsafe_code)]")
     );
     assert!(
-        code_of("lib.rs")
+        code_of(&root.join("bin/bauta/main.rs"))
+            .iter()
+            .any(|l| l.trim() == "#![forbid(unsafe_code)]")
+    );
+    assert!(
+        code_of(&root.join("lib.rs"))
             .iter()
             .any(|l| l.trim() == "#![deny(unsafe_code)]")
     );
+
+    // `nwflow/src/` is the second FFI boundary: it denies `unsafe_op_in_unsafe_fn` and explains
+    // every `unsafe` block, `unsafe fn`, `unsafe impl`, and `unsafe extern` block.
+    let nwflow_src = repo_root().join("nwflow/src");
+    assert!(
+        code_of(&nwflow_src.join("lib.rs"))
+            .iter()
+            .any(|l| l.trim() == "#![deny(unsafe_op_in_unsafe_fn)]")
+    );
+    let mut nwflow_unexplained = Vec::new();
+    for path in rust_files(&nwflow_src) {
+        let relative = path
+            .strip_prefix(repo_root())
+            .expect("under repo root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = read_text(&path);
+        let raw: Vec<&str> = text.lines().collect();
+        let code = scripts::code_lines(&text);
+        for (index, line) in code.iter().enumerate() {
+            let Some(line) = line else { continue };
+            if !has_word(line, "unsafe") {
+                continue;
+            }
+            // Function-pointer field types (`pub cb: unsafe extern "C" fn(...)`) are type
+            // annotations, not unsafe operations or declarations.
+            if line.contains(": unsafe extern \"C\" fn") {
+                continue;
+            }
+            if !unsafe_line_is_explained(&raw, &code, index, line) {
+                nwflow_unexplained.push(format!("{relative}:{}: {}", index + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        nwflow_unexplained.is_empty(),
+        "`unsafe` in nwflow/src/ without a SAFETY comment or a # Safety section:\n{}",
+        nwflow_unexplained.join("\n")
+    );
+}
+
+/// Whether the `unsafe` keyword on `code[index]` carries a `# Safety` doc section (for `unsafe fn`
+/// and `unsafe extern "C" fn`) or a `// SAFETY:` comment (for `unsafe` blocks, `unsafe impl`, and
+/// `unsafe extern "C" {` blocks).
+fn unsafe_line_is_explained(
+    raw: &[&str],
+    code: &[Option<String>],
+    index: usize,
+    line: &str,
+) -> bool {
+    let is_fn_item =
+        line.contains("unsafe fn") || (line.contains("unsafe extern") && line.contains("fn "));
+    if is_fn_item {
+        return raw[..index]
+            .iter()
+            .rev()
+            .take_while(|l| l.trim_start().starts_with("///") || l.trim_start().starts_with("#["))
+            .any(|l| l.contains("# Safety"));
+    }
+    // Up through the lines of the same statement to the comment above it: stop at a line whose code
+    // ends a previous statement.
+    for back in (0..index).rev().take(20) {
+        if raw[back].trim_start().starts_with("//") {
+            if raw[back].contains("SAFETY") {
+                return true;
+            }
+            continue;
+        }
+        match &code[back] {
+            Some(previous)
+                if previous.trim_end().ends_with(';') || previous.trim_end().ends_with('}') =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[test]

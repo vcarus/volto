@@ -574,8 +574,10 @@ RestartSec=1"
 printf '%s\n' "$OLD_TIMER_SERVICE" | sudo tee "$RETRY_UNIT_FILE" >/dev/null
 sudo systemctl daemon-reload
 old_state="$(systemctl show -p LoadState --value "$UNIT")"
-if [ "$old_state" != loaded ]; then
+if [ "$SYSTEMD_VERSION" -le 255 ] && [ "$old_state" = bad-setting ]; then
     echo "systemd $SYSTEMD_VERSION: section 9 skipped: systemd $SYSTEMD_VERSION does not load the Type=oneshot unit of 2.5.0 and 2.6.0 (LoadState=$old_state), so no run starts under it"
+elif [ "$old_state" != loaded ]; then
+    fail "systemd $SYSTEMD_VERSION: expected $UNIT to load (LoadState=$old_state)"
 else
     start_under_old_unit 0 4
     deadline=$((SECONDS + 20))

@@ -1057,7 +1057,9 @@ fn page_anchors_in(line: &str) -> Vec<(String, String)> {
         if let Some(after) = tail[page_end..].strip_prefix(".md#") {
             let anchor: String = after
                 .chars()
-                .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+                .take_while(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')
+                })
                 .collect();
             if !page.is_empty() && !anchor.is_empty() {
                 found.push((format!("docs/{page}.md"), anchor));
@@ -1080,6 +1082,13 @@ fn a_link_whose_text_names_a_page_is_read_by_its_url() {
             "[docs/bauta.md](https://github.com/vcarus/volto/blob/main/docs/bauta.md#the-release-archive)"
         ),
         [("docs/bauta.md".to_owned(), "the-release-archive".to_owned())]
+    );
+    assert_eq!(
+        page_anchors_in("docs/configuration.md#ranges-refused-unless-allow_private_networks-is-on"),
+        [(
+            "docs/configuration.md".to_owned(),
+            "ranges-refused-unless-allow_private_networks-is-on".to_owned()
+        )]
     );
 }
 
@@ -1175,6 +1184,218 @@ fn every_documentation_anchor_resolves() {
             reference.page,
             reference.anchor
         );
+    }
+}
+
+/// Checks that `relative` exists under `base` with exact case on every path component, even on a
+/// case-insensitive filesystem such as macOS APFS.
+fn path_exists_exact_case(base: &Path, relative: &str) -> bool {
+    let mut current = base.to_path_buf();
+    for component in Path::new(relative).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !current.pop() {
+                    return false;
+                }
+            }
+            std::path::Component::Normal(want) => {
+                let Ok(entries) = fs::read_dir(&current) else {
+                    return false;
+                };
+                let found = entries
+                    .filter_map(Result::ok)
+                    .any(|entry| entry.file_name() == want);
+                if !found {
+                    return false;
+                }
+                current.push(want);
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    current.exists()
+}
+
+/// Every relative local Markdown link (anchored or unanchored, including images and assets) in
+/// `README.md`, `docs/SUMMARY.md`, and every `DOC_PAGES` entry resolves to a real file with exact
+/// case on every path segment.
+#[test]
+fn every_relative_markdown_link_resolves_with_exact_case() {
+    let root = repo_root();
+    let mut pages: Vec<(String, PathBuf)> = vec![
+        ("README.md".to_owned(), root.join("README.md")),
+        ("docs/SUMMARY.md".to_owned(), doc_path("SUMMARY.md")),
+    ];
+    for page in DOC_PAGES {
+        pages.push((format!("docs/{page}"), doc_path(page)));
+    }
+
+    let mut checked = 0usize;
+    let mut broken = Vec::new();
+    for (name, path) in pages {
+        let base = path.parent().expect("doc page has a parent directory");
+        let text = read_text(&path);
+        for (number, line) in prose_lines(&text) {
+            let mut rest = line;
+            while let Some(at) = rest.find("](") {
+                let tail = &rest[at + 2..];
+                let Some((raw_target, after)) = tail.split_once(')') else {
+                    break;
+                };
+                rest = after;
+                let target = raw_target.trim();
+                // Skip external URLs, mailto links, and same-page fragment links.
+                if target.is_empty()
+                    || target.starts_with('#')
+                    || target.starts_with("http://")
+                    || target.starts_with("https://")
+                    || target.starts_with("mailto:")
+                {
+                    continue;
+                }
+                let file_part = target.split('#').next().unwrap_or(target);
+                let file_part = file_part.split('?').next().unwrap_or(file_part);
+                if file_part.is_empty() {
+                    continue;
+                }
+                checked += 1;
+                if !path_exists_exact_case(base, file_part) {
+                    broken.push(format!("{name}:{number} -> `{raw_target}`"));
+                }
+            }
+        }
+    }
+
+    assert!(
+        checked >= 20,
+        "only {checked} relative markdown links checked; the reader is broken"
+    );
+    assert!(
+        broken.is_empty(),
+        "relative markdown links with missing or wrong-case target:\n{}",
+        broken.join("\n")
+    );
+}
+
+/// Every `bauta` configuration key in `src/client/config.rs` is documented in `docs/bauta.md`, and
+/// every documented key parses cleanly through `volto::client::Config::load` (using
+/// `datapath = "socket"` so Linux CI validates the exact same TOML).
+#[test]
+fn bauta_config_keys_match_bauta_md() {
+    let bauta_md = read_text(&doc_path("bauta.md"));
+    let start = bauta_md
+        .find("\n## The configuration file\n")
+        .expect("docs/bauta.md carries `## The configuration file`");
+    let section = &bauta_md[start + 1..];
+    let mut doc_keys = BTreeSet::new();
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        let Some(first_cell) = trimmed.split('|').nth(1) else {
+            continue;
+        };
+        let cell = first_cell.trim();
+        let Some(key) = cell.strip_prefix('`').and_then(|s| s.strip_suffix('`')) else {
+            continue;
+        };
+        if key.contains('.') {
+            doc_keys.insert(key.to_owned());
+        }
+    }
+    assert!(
+        doc_keys.len() >= 16,
+        "only {} keys found in docs/bauta.md; the table parser is broken: {doc_keys:?}",
+        doc_keys.len()
+    );
+
+    // Extract the serde struct fields from `src/client/config.rs` for the five config tables.
+    let config_rs = read_text(&repo_root().join("src/client/config.rs"));
+    let tables = [
+        ("Server", "server"),
+        ("Auth", "auth"),
+        ("Socks5", "socks5"),
+        ("Surge", "surge"),
+        ("Log", "log"),
+    ];
+    let mut code_keys = BTreeSet::new();
+    for (struct_name, table_name) in tables {
+        let header = format!("struct {struct_name} {{");
+        let pos = config_rs
+            .find(&header)
+            .unwrap_or_else(|| panic!("src/client/config.rs has no `{header}`"));
+        let body = &config_rs[pos + header.len()..];
+        let end = body
+            .find("\n}")
+            .unwrap_or_else(|| panic!("unclosed `struct {struct_name}` in src/client/config.rs"));
+        for line in body[..end].lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((field, _)) = trimmed.split_once(':') {
+                let field = field.trim().trim_start_matches("pub ").trim();
+                if !field.is_empty() {
+                    code_keys.insert(format!("{table_name}.{field}"));
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        doc_keys, code_keys,
+        "docs/bauta.md configuration keys and src/client/config.rs fields differ"
+    );
+
+    // Build two complete TOMLs exercising every documented key (one per mutually exclusive
+    // certificate fingerprint key) and validate both through `volto::client::Config::load`.
+    let ech = volto::tls::EchKey::generate("public.example", 7, 0)
+        .expect("generate ECH key")
+        .config_list_base64();
+    let fp = "00".repeat(32);
+    let obf = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let make_toml = |cert_key: &str| {
+        format!(
+            "[server]\n\
+             address = \"192.0.2.1:443\"\n\
+             sni = \"proxy.example.com\"\n\
+             {cert_key} = \"{fp}\"\n\
+             ech_config = \"{ech}\"\n\
+             datapath = \"socket\"\n\
+             obfuscation_key = \"{obf}\"\n\
+             fec = true\n\
+             fec_burst_mb = 4\n\
+             fec_rate_mbps = 8\n\
+             initial_rtt_ms = 150\n\
+             \n\
+             [auth]\n\
+             username = \"user1\"\n\
+             password = \"secret\"\n\
+             \n\
+             [socks5]\n\
+             listen = \"127.0.0.1:1080\"\n\
+             \n\
+             [surge]\n\
+             cli = \"/Applications/Surge.app/Contents/Applications/surge-cli\"\n\
+             \n\
+             [log]\n\
+             level = \"info\"\n"
+        )
+    };
+
+    let tmp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for (idx, cert_key) in ["certificate_sha256", "ml_dsa_certificate_sha256"]
+        .into_iter()
+        .enumerate()
+    {
+        let path = tmp_dir.join(format!("volto-it-docs-bauta-{pid}-{idx}.toml"));
+        fs::write(&path, make_toml(cert_key)).expect("write temp bauta config");
+        let result = volto::client::config::Config::load(&path);
+        let _ = fs::remove_file(&path);
+        result.unwrap_or_else(|err| panic!("bauta config with {cert_key} failed to load: {err:#}"));
     }
 }
 

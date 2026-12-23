@@ -207,7 +207,7 @@ struct Accounted {
 const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "2rquy1sk",
-        file: "conn.rs",
+        file: "conn/mod.rs",
         level: Level::Info,
         message: "sent GOAWAY, draining tunnels",
         fields: &["log_id", "remote", "live_tunnels"],
@@ -218,7 +218,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "2l3q6ors",
-        file: "conn.rs",
+        file: "conn/mod.rs",
         level: Level::Info,
         message: "every tunnel finished after GOAWAY",
         fields: &["log_id", "remote"],
@@ -229,7 +229,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "3gmzhaq7",
-        file: "conn.rs",
+        file: "conn/request.rs",
         level: Level::Warn,
         message: "authentication failed",
         fields: &["log_id", "stream_id", "remote", "username", "reason"],
@@ -240,7 +240,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "4fmkbtxl",
-        file: "conn.rs",
+        file: "conn/request.rs",
         level: Level::Warn,
         message: "closing the connection after repeated authentication failures",
         fields: &["log_id", "remote", "failures"],
@@ -251,7 +251,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "6qq80h9t",
-        file: "conn.rs",
+        file: "conn/request.rs",
         level: Level::Warn,
         message: "connection is at its tunnel limit; further refusals on this connection are \
                   logged at debug level until the count doubles",
@@ -263,14 +263,13 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "pwvkbp0x",
-        file: "conn.rs",
+        file: "conn/mod.rs",
         level: Level::Error,
         message: "the congestion controller stopped on a panic; closing the connection",
-        fields: &["log_id", "remote"],
-        bound: Bound::PerConnection,
-        reason: "The arm that writes it breaks the connection's loop, so once per \
-                 connection, and only after a panic in the controller or in its \
-                 task. No panic there is known to be reachable.",
+        fields: &["log_id", "remote", "panics"],
+        bound: Bound::Sampled,
+        reason: "Sampled across connections by `CONTROLLER_PANICS` on powers of two, \
+                 and the arm that writes it breaks the connection's loop.",
     },
     Accounted {
         id: "f9be058r",
@@ -1213,11 +1212,10 @@ const ACCOUNTED: &[Accounted] = &[
         file: "h3/handle.rs",
         level: Level::Error,
         message: "a task serving the HTTP/3 connection stopped on a panic; closing the connection",
-        fields: &["log_id", "remote", "task"],
-        bound: Bound::PerConnection,
-        reason: "Written only by the call that stored the connection's record of why \
-                 it closed, so at most once per connection however many of its tasks \
-                 panic.",
+        fields: &["log_id", "remote", "task", "panics"],
+        bound: Bound::Sampled,
+        reason: "Sampled across connections by `TASK_PANICS` on powers of two, and \
+                 written only by the call that stored the connection's close record.",
     },
 ];
 
@@ -1547,22 +1545,6 @@ fn line_at(code: &str, offset: usize) -> usize {
     code[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1
 }
 
-/// The index just past the string literal whose opening quote is at `open`.
-///
-/// Escapes are honoured, so a `\"` inside a message does not end it. Raw strings are not: this
-/// crate has none outside its test modules, which are blanked before anything gets here.
-fn string_end(chars: &[(usize, char)], open: usize) -> usize {
-    let mut index = open + 1;
-    while index < chars.len() {
-        match chars[index].1 {
-            '\\' => index += 2,
-            '"' => return index + 1,
-            _ => index += 1,
-        }
-    }
-    chars.len()
-}
-
 /// A string literal's text, with Rust's escapes resolved.
 ///
 /// The one that matters here is the line continuation: a long message is
@@ -1596,26 +1578,25 @@ fn unescape(chars: impl Iterator<Item = char>) -> String {
     out
 }
 
-/// The macro invocation whose opening delimiter is at `open`: the index just past its closing one,
-/// and the last string literal inside it.
+/// The index in `chars` just past the closing delimiter of the macro invocation opened at `open`.
 ///
-/// The last literal is the message: `tracing` takes the structured fields first and the message
-/// last, and every call in this crate is written that way. A literal in a field value (there is
-/// none today) would be overtaken by the message that follows it. The three kinds of bracket are
-/// counted as one depth, which the compiler's own balancing makes safe.
-fn invocation(chars: &[(usize, char)], open: usize) -> (usize, String) {
+/// Uses [`literal_len`] so character literals like `'"'`, raw strings, and byte strings cannot
+/// skew bracket balancing. The three kinds of bracket are counted as one depth, which the
+/// compiler's own balancing makes safe.
+fn invocation_end(code: &str, chars: &[(usize, char)], open: usize) -> usize {
     let mut depth = 0usize;
-    let mut message = String::new();
     let mut index = open;
 
     while index < chars.len() {
-        match chars[index].1 {
-            '"' => {
-                let end = string_end(chars, index);
-                let last = end.saturating_sub(1).max(index + 1);
-                message = unescape(chars[index + 1..last].iter().map(|(_, ch)| *ch));
-                index = end;
+        let byte_at = chars[index].0;
+        if let Some(len) = literal_len(code, byte_at) {
+            let after_byte = byte_at + len;
+            while index < chars.len() && chars[index].0 < after_byte {
+                index += 1;
             }
+            continue;
+        }
+        match chars[index].1 {
             '(' | '[' | '{' => {
                 depth += 1;
                 index += 1;
@@ -1624,14 +1605,33 @@ fn invocation(chars: &[(usize, char)], open: usize) -> (usize, String) {
                 depth -= 1;
                 index += 1;
                 if depth == 0 {
-                    return (index, message);
+                    return index;
                 }
             }
             _ => index += 1,
         }
     }
 
-    (chars.len(), message)
+    chars.len()
+}
+
+/// Decodes a Rust string or raw string literal into its string content.
+fn decode_string_literal(literal: &str) -> String {
+    if let Some(rest) = literal.strip_prefix('"') {
+        let inner = rest.strip_suffix('"').unwrap_or(rest);
+        return unescape(inner.chars());
+    }
+    if let Some(rest) = literal.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let after_open = &rest[hashes..];
+        if let Some(body) = after_open.strip_prefix('"') {
+            let suffix_len = 1 + hashes;
+            if body.len() >= suffix_len {
+                return body[..body.len() - suffix_len].to_owned();
+            }
+        }
+    }
+    String::new()
 }
 
 /// The top-level arguments of a macro invocation, `body` being the text between its delimiters:
@@ -1713,19 +1713,20 @@ fn statement_level(name: &str, items: &[&str]) -> Result<Level, String> {
 /// (`{ NAME } = value`), a `?` or `%` before something that is not a name, and a message that is
 /// not a string literal, such as a `format_args!` call or what is left of a value whose top-level
 /// comma [`arguments`] split.
-fn field_names(items: &[&str]) -> Result<Vec<String>, String> {
+fn field_names_and_message(items: &[&str]) -> Result<(Vec<String>, String), String> {
     let mut names = Vec::new();
     for item in items {
-        if item.starts_with('"') {
-            let len = literal_len(item, 0).expect("a literal starts here");
-            let after = item[len..].trim_start();
-            if after.starts_with('=') && !after.starts_with("==") {
-                let text = item[1..len.saturating_sub(1).max(1)].chars();
-                names.push(unescape(text));
-                continue;
+        if item.starts_with('"') || item.starts_with("r\"") || item.starts_with("r#") {
+            if let Some(len) = literal_len(item, 0) {
+                let after = item[len..].trim_start();
+                if item.starts_with('"') && after.starts_with('=') && !after.starts_with("==") {
+                    let text = item[1..len.saturating_sub(1).max(1)].chars();
+                    names.push(unescape(text));
+                    continue;
+                }
+                // The message: what follows is its format arguments.
+                return Ok((names, decode_string_literal(&item[..len])));
             }
-            // The message: what follows is its format arguments.
-            return Ok(names);
         }
         if item.starts_with('{') {
             return Err(format!(
@@ -1752,7 +1753,7 @@ fn field_names(items: &[&str]) -> Result<Vec<String>, String> {
              scanner cannot tell the fields from the message"
         ));
     }
-    Ok(names)
+    Ok((names, String::new()))
 }
 
 /// The field name at the start of `text`, as the formatter prints it, and the text after it:
@@ -1870,7 +1871,7 @@ fn read_file(file: &str, code: &str) -> FileScan {
                 index = open;
                 continue;
             }
-            let (end, message) = invocation(&chars, open);
+            let end = invocation_end(code, &chars, open);
             // The invocation's own source, for the field lookup: `end` is an index into `chars`
             // just past the closing delimiter, and the last invocation in a file ends at the end of
             // it.
@@ -1885,10 +1886,10 @@ fn read_file(file: &str, code: &str) -> FileScan {
                 // An `event!`'s first argument after the prefixes is its level.
                 let skip = usize::from(Level::of_macro(name).is_none());
                 let rest = after_prefixes(&items).get(skip..).unwrap_or_default();
-                field_names(rest).map(|fields| (level, fields))
+                field_names_and_message(rest).map(|(fields, message)| (level, fields, message))
             });
             match read {
-                Ok((level, fields)) => scanned.statements.push(Statement {
+                Ok((level, fields, message)) => scanned.statements.push(Statement {
                     file: file.to_string(),
                     line,
                     id: log_id(&code[offset..close]),
@@ -2438,9 +2439,16 @@ fn every_line_before_authentication_draws_on_the_budget() {
 #[test]
 fn a_sampled_entry_lives_beside_a_sampler() {
     let root = source_root();
-    let samplers = sampler_names();
+    let per_file: BTreeMap<&str, BTreeSet<String>> = production_sources()
+        .iter()
+        .map(|source| (source.file.as_str(), sampler_names_in(&source.code)))
+        .collect();
+    let shared_context_samplers = per_file
+        .get("tunnel/context.rs")
+        .cloned()
+        .unwrap_or_default();
     assert!(
-        !samplers.is_empty(),
+        per_file.values().any(|names| !names.is_empty()),
         "no `logfmt::Sampler` field or local found in {}: the reader is broken",
         root.display()
     );
@@ -2451,48 +2459,48 @@ fn a_sampled_entry_lives_beside_a_sampler() {
             .find(|source| source.file == entry.file)
             .unwrap_or_else(|| panic!("src/{} is not a production file", entry.file))
             .code;
-        let records = samplers.iter().any(|name| {
+        let local = per_file.get(entry.file).into_iter().flatten();
+        let allowed: BTreeSet<&String> = local.chain(shared_context_samplers.iter()).collect();
+        let records = allowed.iter().any(|name| {
             code.match_indices(&format!("{name}.record()"))
                 .any(|(at, _)| !code[..at].chars().next_back().is_some_and(is_identifier))
         });
         assert!(
             records,
             "src/{}: {:?} is marked as sampled, but nothing in that file records \
-             into a `logfmt::Sampler` (one of {samplers:?})",
+             into a `logfmt::Sampler` declared in that file or `tunnel/context.rs` \
+             (checked {allowed:?})",
             entry.file, entry.message
         );
     }
 }
 
-/// The names `src/` gives a `logfmt::Sampler`: a field typed as one, and a field or local bound to
-/// `Sampler::new()`.
-///
-/// Read from the text: the identifier before the `:` or `=` that precedes the type's name, its path
-/// stripped.
-fn sampler_names() -> BTreeSet<String> {
+/// The names `code` gives a `logfmt::Sampler`: a field, static, parameter, or local typed as one
+/// (including `&Sampler`), or bound to `Sampler::new()`.
+fn sampler_names_in(code: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    for Source { code, .. } in production_sources() {
-        for (at, _) in code.match_indices("Sampler") {
-            let before = code[..at]
-                .trim_end_matches("crate::logfmt::")
-                .trim_end_matches("logfmt::")
-                .trim_end();
-            let Some(before) = before
-                .strip_suffix(':')
-                .or_else(|| before.strip_suffix('='))
-            else {
-                continue;
-            };
-            let before = before.trim_end();
-            let start = before
-                .char_indices()
-                .rev()
-                .take_while(|(_, ch)| is_identifier(*ch))
-                .last()
-                .map_or(before.len(), |(at, _)| at);
-            if start < before.len() {
-                names.insert(before[start..].to_string());
-            }
+    for (at, _) in code.match_indices("Sampler") {
+        let before = code[..at]
+            .trim_end_matches("crate::logfmt::")
+            .trim_end_matches("logfmt::")
+            .trim_end()
+            .trim_end_matches('&')
+            .trim_end();
+        let Some(before) = before
+            .strip_suffix(':')
+            .or_else(|| before.strip_suffix('='))
+        else {
+            continue;
+        };
+        let before = before.trim_end();
+        let start = before
+            .char_indices()
+            .rev()
+            .take_while(|(_, ch)| is_identifier(*ch))
+            .last()
+            .map_or(before.len(), |(at, _)| at);
+        if start < before.len() {
+            names.insert(before[start..].to_string());
         }
     }
     names
@@ -2509,7 +2517,9 @@ fn the_scanner_reads_or_refuses_every_shape_that_writes_a_line() {
         "x.rs",
         "warn!{ log_id = \"aa11bb22\", \"braced\" };\n\
          warn![log_id = \"cc33dd44\", \"bracketed\"];\n\
-         warn! (log_id = \"ee55ff66\", \"spaced\");\n",
+         warn! (log_id = \"ee55ff66\", \"spaced\");\n\
+         info!(log_id = \"11223344\", sep = '\"', \"msg: {}\", \"arg\");\n\
+         info!(log_id = \"55667788\", r#\"raw ) \" msg\"#, \"trailing\");\n",
     );
     assert_eq!(
         delimited
@@ -2520,6 +2530,8 @@ fn the_scanner_reads_or_refuses_every_shape_that_writes_a_line() {
             (1, Some("aa11bb22"), "braced"),
             (2, Some("cc33dd44"), "bracketed"),
             (3, Some("ee55ff66"), "spaced"),
+            (4, Some("11223344"), "msg: {}"),
+            (5, Some("55667788"), "raw ) \" msg"),
         ]
     );
 

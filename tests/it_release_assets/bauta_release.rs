@@ -324,3 +324,56 @@ fn only_the_bauta_release_job_can_write() {
         "{BAUTA_RELEASE} grants a write permission outside its jobs' permission blocks"
     );
 }
+
+/// The `bauta` release workflow and its composite action restore no Actions cache and pin every
+/// external action to a 40-character commit SHA, mirroring `release.yml`.
+#[test]
+fn the_bauta_release_build_restores_no_cache_and_pins_every_action() {
+    let action_rel = ".github/actions/bauta-universal/action.yml";
+    let action_code = yaml_code(action_rel);
+    let workflow = workflow_code(BAUTA_RELEASE);
+    let uses_of = |line: &str| {
+        let line = line.trim();
+        line.strip_prefix("- uses: ")
+            .or_else(|| line.strip_prefix("uses: "))
+            .map(str::to_owned)
+    };
+
+    let action_uses: Vec<String> = action_code
+        .iter()
+        .filter_map(|line| uses_of(line.as_str()))
+        .collect();
+    assert!(
+        action_uses.is_empty(),
+        "{action_rel} names an action, which can restore a cache or fetch by a ref of its own: \
+         {action_uses:?}"
+    );
+
+    for line in &workflow {
+        let Some(uses) = uses_of(line.as_str()) else {
+            continue;
+        };
+        if uses.starts_with("./") {
+            continue;
+        }
+        let pin = uses
+            .split_once('@')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or_default();
+        assert!(
+            pin.len() == 40 && pin.chars().all(|c| c.is_ascii_hexdigit()),
+            "{BAUTA_RELEASE} names `{uses}`, which is not pinned to a full commit SHA"
+        );
+    }
+
+    let cached: Vec<String> = action_code
+        .iter()
+        .chain(workflow.iter())
+        .filter(|line| line.to_ascii_lowercase().contains("cache"))
+        .map(|line| line.trim().to_owned())
+        .collect();
+    assert!(
+        cached.is_empty(),
+        "the bauta release build names a cache in {action_rel} or {BAUTA_RELEASE}: {cached:?}"
+    );
+}

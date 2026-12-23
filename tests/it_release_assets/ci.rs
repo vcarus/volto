@@ -524,7 +524,9 @@ fn every_test_file_that_drives_the_client_runs_in_the_bauta_job() {
     let gated = feature_gated_tests();
     let driving: Vec<(String, PathBuf)> = test_targets()
         .into_iter()
-        .filter(|(name, _)| !gated.contains(name))
+        // `it_docs` parses `bauta` TOML with `datapath = "socket"` to verify `docs/bauta.md`; it
+        // runs in Linux `ci.yml` and never drives the client over Network.framework.
+        .filter(|(name, _)| !gated.contains(name) && name != "it_docs")
         .filter(|(_, root)| {
             target_files(root).iter().any(|file| {
                 let text = read_text(file);
@@ -631,7 +633,7 @@ fn the_bauta_workflow_runs_on_every_path_that_can_change_bauta() {
     if root.join("build.rs").is_file() {
         required.push("build.rs".to_owned());
     }
-    for directory in ["src", "nwflow", "tests/common"] {
+    for directory in ["src", "nwflow", "tests/common", "tests/fixtures"] {
         required.extend(
             files_under(&root.join(directory))
                 .iter()
@@ -700,14 +702,20 @@ fn the_systemd_check_runs_on_systemd_255_as_well() {
 /// file runs `apt-get` or `brew install` itself.
 #[test]
 fn the_cmake_libclang_action_runs_on_every_ubuntu_build_and_nowhere_else() {
-    const COMPILES: [&str; 5] = [
+    const COMPILES: [&str; 6] = [
         "cargo build",
         "cargo check",
         "cargo clippy",
         "cargo doc",
         "cargo test",
+        "cargo fuzz",
     ];
-    for (name, known) in [("ci.yml", "test"), (BAUTA_WORKFLOW, BAUTA_JOB)] {
+    for (name, known) in [
+        ("ci.yml", "test"),
+        (BAUTA_WORKFLOW, BAUTA_JOB),
+        ("asan.yml", "asan"),
+        ("fuzz.yml", "fuzz"),
+    ] {
         let jobs = job_ids(name);
         assert!(
             jobs.iter().any(|id| id == known),

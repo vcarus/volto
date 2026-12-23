@@ -34,7 +34,7 @@ fn the_fuzz_workflow_runs_every_target() {
         .collect();
 
     assert!(
-        files.len() >= 14,
+        files.len() >= 17,
         "fuzz/fuzz_targets holds {files:?}; the reader is broken, or targets were removed"
     );
     assert_eq!(
@@ -120,6 +120,18 @@ fn the_fuzz_smoke_job_runs_every_target() {
             "the `smoke` job of fuzz.yml no longer carries `{needle}`"
         );
     }
+
+    let smoke_steps = job_steps("fuzz.yml", "smoke");
+    let smoke_run = smoke_steps
+        .iter()
+        .find(|step| step[0] == "- name: Run every target on 256 inputs")
+        .expect("the `smoke` job of fuzz.yml has a `Run every target on 256 inputs` step");
+    assert_eq!(
+        run_block(smoke_run).first().map(String::as_str),
+        Some("set -euo pipefail"),
+        "the smoke run step must keep each target's own exit status through the withhold filter:\n{}",
+        smoke_run.join("\n")
+    );
 
     let fuzz = job_code("fuzz.yml", "fuzz");
     assert!(

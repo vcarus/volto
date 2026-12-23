@@ -158,8 +158,8 @@ jobs:
           workspaces: |
             .
             fuzz
-          # One entry for the fourteen jobs, written by the job that builds both
-          # workspaces. An entry for each job would be fourteen copies of the
+          # One entry for the seventeen jobs, written by the job that builds both
+          # workspaces. An entry for each job would be seventeen copies of the
           # same dependencies, and a full Actions cache evicts its oldest
           # entries, the corpus among them, without failing anything.
           shared-key: fuzz
