@@ -142,6 +142,25 @@ fn on_the_scales(test: impl Future<Output = ()>) {
     drop(runtime);
 }
 
+/// Disarms the global allocation tally on drop so a panic inside `while_holding` does not leave
+/// `ARMED` set across unwind.
+struct GlobalArmGuard;
+
+impl Drop for GlobalArmGuard {
+    fn drop(&mut self) {
+        ARMED.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Disarms the thread-local allocation tally on drop.
+struct LocalArmGuard;
+
+impl Drop for LocalArmGuard {
+    fn drop(&mut self) {
+        HERE_ARMED.set(false);
+    }
+}
+
 /// Runs `body` with the tally armed and reports what was still live at its end.
 ///
 /// The value `body` produces is read *after* the reading is taken, which is the whole arrangement:
@@ -150,9 +169,9 @@ fn on_the_scales(test: impl Future<Output = ()>) {
 async fn while_holding<F: Future>(body: F) -> (F::Output, i64) {
     LIVE.store(0, Ordering::Relaxed);
     ARMED.store(true, Ordering::Relaxed);
+    let _guard = GlobalArmGuard;
     let out = body.await;
     let held = LIVE.load(Ordering::Relaxed);
-    ARMED.store(false, Ordering::Relaxed);
     (out, held)
 }
 
@@ -164,9 +183,9 @@ async fn while_holding<F: Future>(body: F) -> (F::Output, i64) {
 fn while_holding_here<T>(body: impl FnOnce() -> T) -> (T, i64) {
     HERE_LIVE.store(0, Ordering::Relaxed);
     HERE_ARMED.set(true);
+    let _guard = LocalArmGuard;
     let out = body();
     let held = HERE_LIVE.load(Ordering::Relaxed);
-    HERE_ARMED.set(false);
     (out, held)
 }
 
@@ -485,30 +504,40 @@ impl Refused {
     /// that they are [`DEAF_CONNECTION_WINDOW`] bytes, so that a change of their length fails here
     /// rather than letting the answers leave and the test pass with the request held.
     async fn assert_the_answers_waited(&mut self, path: &str) {
+        // Wait once for the shared 200 ms silence window, then poll every stream without further
+        // delay so N streams do not add N * 200 ms of serial wall-clock sleep.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         for (index, (_, recv)) in self.streams.iter_mut().enumerate() {
-            let read = tokio::time::timeout(
-                Duration::from_millis(200),
-                recv.read_chunk(usize::MAX, true),
-            )
-            .await;
+            let read =
+                tokio::time::timeout(Duration::from_millis(1), recv.read_chunk(usize::MAX, true))
+                    .await;
             assert!(
                 read.is_err(),
                 "the {path} answer on request {index} did not wait: {read:?}"
             );
         }
-        let mut preface = 0;
+        let mut unis = Vec::with_capacity(3);
         for _ in 0..3 {
-            let mut uni = tokio::time::timeout(TIMEOUT, self.connection.accept_uni())
-                .await
-                .expect("the server's unidirectional streams")
-                .expect("a unidirectional stream");
+            unis.push(
+                tokio::time::timeout(TIMEOUT, self.connection.accept_uni())
+                    .await
+                    .expect("the server's unidirectional streams")
+                    .expect("a unidirectional stream"),
+            );
+        }
+        let drain_uni = |mut uni: quicapi::RecvStream| async move {
+            let mut total = 0;
             while let Ok(Ok(Some(chunk))) =
                 tokio::time::timeout(Duration::from_millis(200), uni.read_chunk(usize::MAX, true))
                     .await
             {
-                preface += chunk.bytes.len();
+                total += chunk.bytes.len();
             }
-        }
+            total
+        };
+        let [u0, u1, u2]: [quicapi::RecvStream; 3] = unis.try_into().expect("three uni streams");
+        let (a, b, c) = tokio::join!(drain_uni(u0), drain_uni(u1), drain_uni(u2));
+        let preface = a + b + c;
         assert_eq!(
             preface, DEAF_CONNECTION_WINDOW as usize,
             "the server's unidirectional streams open with {preface} bytes, not the window this \
@@ -631,10 +660,10 @@ fn a_request_is_dropped_before_its_200_or_503_waits() {
 
         let (mut streams, held_200) = while_holding(async {
             let streams = send_many_fielded(&connection, PARKED, &head, &[]).await;
-            let deadline = Instant::now() + TIMEOUT;
-            while accepted.load(Ordering::Relaxed) < PARKED && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            common::until("every parked 200 reached its target", || {
+                accepted.load(Ordering::Relaxed) >= PARKED
+            })
+            .await;
             assert_eq!(
                 accepted.load(Ordering::Relaxed),
                 PARKED,
@@ -826,6 +855,8 @@ fn a_session_holds_one_unfinished_capsule_and_no_more() {
         };
         let sent = SESSIONS as i64 * (MAX_CAPSULE_VALUE as i64 - 1);
 
+        let tx_before = client.quic.stats().udp_tx.bytes;
+        let expected_tx = (SESSIONS * stall.len()) as u64;
         let (sessions, held) = while_holding(async {
             for (index, session) in sessions.iter_mut().enumerate() {
                 session
@@ -836,10 +867,24 @@ fn a_session_holds_one_unfinished_capsule_and_no_more() {
                     });
             }
 
-            // `send_data` returns once quinn has the bytes, not once the server has read them, and
-            // an unfinished capsule produces no answer to wait for -- that being the point of it.
-            // So the tally is the signal.
+            // Wait until all 16 stalls have been transmitted on the wire, then wait for `LIVE` to
+            // cross `sent` and stabilize across two consecutive readings so an early subset of
+            // sessions cannot satisfy `live >= sent` while others are still decoding.
+            common::until("all 16 stalls transmitted", || {
+                client.quic.stats().udp_tx.bytes.saturating_sub(tx_before) >= expected_tx
+            })
+            .await;
             settle(|live| live >= sent).await;
+            let mut prev = LIVE.load(Ordering::Relaxed);
+            let stabilize_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < stabilize_deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let now = LIVE.load(Ordering::Relaxed);
+                if now == prev {
+                    break;
+                }
+                prev = now;
+            }
             sessions
         })
         .await;

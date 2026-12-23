@@ -258,7 +258,14 @@ fn parse_settings(payload: &[u8]) -> HashMap<u64, u64> {
         rest = &rest[consumed..];
         let (value, consumed) = decode_varint(rest).expect("setting value");
         rest = &rest[consumed..];
-        settings.insert(id, value);
+        assert!(
+            !(0x02..=0x05).contains(&id),
+            "server sent reserved HTTP/2 setting identifier {id:#x}"
+        );
+        assert!(
+            settings.insert(id, value).is_none(),
+            "server sent duplicate setting identifier {id:#x}"
+        );
     }
 
     settings
@@ -510,10 +517,10 @@ async fn a_session_set_up_once_the_settings_are_read_answers_on_datagrams() {
 /// the missing parameter as a limit of zero instead made every reply "too large" and the session a
 /// silent no-op.
 ///
-/// The client here can still *send* QUIC datagrams, because the server advertised the parameter; it
-/// is only the direction towards the client that has no datagram path. The exchange is repeated so
-/// that it spans the moment the server reads the client's SETTINGS: before that moment the fallback
-/// was already correct, and it is the packets after it that used to disappear.
+/// quinn ties the two directions together, so this client can neither receive nor send QUIC
+/// datagrams and everything travels as capsules. The exchange is repeated so that it spans the
+/// moment the server reads the client's SETTINGS: before that moment the fallback was already
+/// correct, and it is the packets after it that used to disappear.
 ///
 /// Five rounds, because nothing on the wire tells the states before and after the server reads the
 /// SETTINGS apart.

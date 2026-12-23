@@ -45,6 +45,7 @@ async fn a_storm_of_reset_requests_leaves_the_budget_where_it_was() {
             .await
             .expect("one announcement past the budget must be refused")
             .expect("the refusal arrives on a live stream");
+        let response = response.expect("the refusal must be a 431 response, not a bare reset");
         assert_eq!(
             status_of_response(&response),
             "431",
@@ -77,19 +78,25 @@ async fn a_storm_of_reset_requests_leaves_the_budget_where_it_was() {
         }
         let mut batch = collect_refusals(streams, FULL_SIZED_FRAMES_THAT_FIT);
 
-        let Ok(Some((_, response))) =
-            tokio::time::timeout(Duration::from_secs(1), batch.answers.recv()).await
-        else {
-            // Checked while `batch` still holds the sending halves: a dropped one would end its
-            // stream mid-frame, which is a verdict of its own.
-            stays_open(
-                &connection,
-                Duration::from_millis(200),
-                "a budget that survived the storm must not cost the connection",
-            )
-            .await;
-            return;
-        };
+        let response =
+            match tokio::time::timeout(Duration::from_secs(1), batch.answers.recv()).await {
+                Err(_elapsed) => {
+                    // Checked while `batch` still holds the sending halves: a dropped one would end its
+                    // stream mid-frame, which is a verdict of its own.
+                    stays_open(
+                        &connection,
+                        Duration::from_millis(200),
+                        "a budget that survived the storm must not cost the connection",
+                    )
+                    .await;
+                    return;
+                }
+                Ok(None) => panic!("every held stream ended unexpectedly without an answer"),
+                Ok(Some((index, Err(error)))) => {
+                    panic!("held stream {index} was reset unexpectedly: {error}")
+                }
+                Ok(Some((_, Ok(response)))) => response,
+            };
         assert!(
             attempt < ATTEMPTS,
             "the budget did not survive the storm: in each of {ATTEMPTS} attempts a full-sized \

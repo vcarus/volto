@@ -53,7 +53,7 @@ fn reload_capturing_logs(server: &TestServer) -> (anyhow::Result<()>, String) {
 
 /// Runs `body` with a subscriber of this thread's own, and returns everything `body` logged.
 fn capturing_logs<T>(body: impl FnOnce() -> T) -> (T, String) {
-    keep_two_dispatchers();
+    common::keep_two_dispatchers();
     let logs = SharedBuffer::default();
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter("volto=info")
@@ -63,23 +63,6 @@ fn capturing_logs<T>(body: impl FnOnce() -> T) -> (T, String) {
 
     let result = tracing::subscriber::with_default(subscriber, body);
     (result, logs.contents())
-}
-
-/// Keeps two dispatchers registered for the life of the process, so that a line another test
-/// reaches first is not lost to a capture.
-///
-/// tracing caches, per line, whether any subscriber wants it. While at most one dispatcher is
-/// registered, tracing-core 0.1.36 takes that answer from the default of the thread that reaches
-/// the line first (`Rebuilder::JustOne` in its `callsite.rs`), without a lock. The tests of this
-/// file run on threads of their own, and most reload with no subscriber, so their answer is
-/// "never". When such a test reached the reload line first while another test's capture was the
-/// one dispatcher, the capture stayed empty: the hosted macOS job saw that once. With two or more
-/// registered, tracing asks every registered dispatcher, under the lock a new one registers with.
-fn keep_two_dispatchers() {
-    static KEPT: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
-    KEPT.get_or_init(|| {
-        [(); 2].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
-    });
 }
 
 /// A capture holds a line that a thread without a subscriber reached first.

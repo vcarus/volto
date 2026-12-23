@@ -597,7 +597,9 @@ async fn a_connection_after_a_restart_whose_close_was_lost_starts_unframed() {
 
     let mark = log.mark();
     server.shutdown();
-    log.wait_for_line(mark, &["the server sent GOAWAY"]).await;
+    let server_tag = format!("server={} ", relay.addr);
+    log.wait_for_line(mark, &["the server sent GOAWAY", &server_tag])
+        .await;
     // The close at the end of the drain is lost, so the tunnel keeps the old connection open.
     silent.store(true, Ordering::Relaxed);
     server.restart().await;

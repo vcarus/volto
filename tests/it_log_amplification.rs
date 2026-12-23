@@ -645,7 +645,7 @@ async fn a_dependency_named_at_debug_writes_every_line() {
 /// summary counts the eight lines withheld, each under its id.
 #[tokio::test]
 async fn lines_before_authentication_are_withheld_past_the_budget() {
-    keep_two_dispatchers();
+    common::keep_two_dispatchers();
     let buffer = SharedBuffer::default();
     let (subscriber, filter) =
         volto::subscriber::level_subscriber("info", buffer.clone()).expect("the level is valid");
@@ -750,7 +750,7 @@ async fn answer(client: &mut H3Client, request: volto::h3api::Request) -> Option
 /// connection ID. The Initials with a token are then sent from the relay's socket, the address the
 /// server has for the client.
 async fn invalid_token_lines(level: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
-    keep_two_dispatchers();
+    common::keep_two_dispatchers();
     let buffer = SharedBuffer::default();
     let (subscriber, _filter) =
         volto::subscriber::level_subscriber(level, buffer.clone()).expect("the level is valid");
@@ -871,18 +871,4 @@ fn tokened_initial(keys: &quicapi::crypto::Keys, dcid: &[u8], scid: &[u8], numbe
         .encrypt(u64::from(number), &mut packet, header_len);
     keys.header.remote.encrypt(number_offset, &mut packet);
     packet
-}
-
-/// Keeps two dispatchers registered for the life of the process, so that a line another thread
-/// reaches first is not lost to a thread's own subscriber.
-///
-/// tracing caches, per line, whether any subscriber wants it. While at most one dispatcher is
-/// registered, tracing-core 0.1.36 takes that answer from the default of the thread that reaches
-/// the line first (`Rebuilder::JustOne` in its `callsite.rs`), without a lock. With two or more
-/// registered, it asks every registered dispatcher, under the lock a new one registers with.
-fn keep_two_dispatchers() {
-    static KEPT: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
-    KEPT.get_or_init(|| {
-        [(); 2].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
-    });
 }

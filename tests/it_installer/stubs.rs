@@ -202,6 +202,7 @@ pub(crate) fn plant_systemctl(stubs: &Path, service: Service<'_>) {
              if [ \"$1\" = show ]; then\n\
              \x20 printf '%s\\n' \"$*\" >> \"$dir/systemctl-show.log\"\n\
              \x20 [ \"$3\" = Environment ] && cat \"$dir/unit-environment\" 2>/dev/null\n\
+             \x20 [ \"$3\" = EnvironmentFiles ] && cat \"$dir/unit-environment-files\" 2>/dev/null\n\
              \x20 exit 0\n\
              fi\n\
              printf '%s\\n' \"$*\" >> \"$dir/systemctl.log\"\n\
@@ -239,11 +240,15 @@ pub(crate) fn restart_fails(stubs: &Path) {
     );
 }
 
-/// Whether a `python3` is on `PATH`. The tests that need one say so and are skipped without it.
+/// Whether a `python3` is on `PATH`. Panics on macOS or in CI so tests never silently skip there.
 pub(crate) fn python3_on_path(test: &str) -> bool {
     match Command::new("python3").arg("--version").output() {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            assert!(
+                !cfg!(target_os = "macos") && std::env::var_os("CI").is_none(),
+                "{test}: python3 must be on PATH in CI and on macOS"
+            );
             eprintln!("{test} skipped: no python3 on PATH");
             false
         }

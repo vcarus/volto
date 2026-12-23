@@ -1498,13 +1498,10 @@ async fn a_session_whose_200_never_landed_forwards_nothing() {
     }
     // Queued is not sent: wait until all four have left in packets, so the control below starts
     // after them. They are the only datagrams this connection sends.
-    tokio::time::timeout(TIMEOUT, async {
-        while connection.stats().frame_tx.datagram < 4 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    common::until("the four datagrams must leave the client", || {
+        connection.stats().frame_tx.datagram >= 4
     })
-    .await
-    .expect("the four datagrams must leave the client");
+    .await;
 
     let mut client = H3Client::connect(&server).await;
     let (control, _stream) = open_udp_session(&mut client, &server, target).await;

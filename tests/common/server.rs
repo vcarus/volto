@@ -119,6 +119,13 @@ impl TestServer {
         Self::start_with(ALLOW_PRIVATE).await
     }
 
+    /// Removes the server's temporary directory immediately, for `static` test harnesses whose
+    /// `Drop` never runs at process exit. Only call on servers that will not `reload()` or
+    /// `restart()`.
+    pub fn remove_dir_now(&self) {
+        let _ = std::fs::remove_dir_all(self.dir.path());
+    }
+
     /// Starts a server whose UDP sessions time out after `seconds`.
     ///
     /// Well below the RFC 9298 §3.1 recommendation, which the config layer warns about; tests

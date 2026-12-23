@@ -113,11 +113,16 @@ fn the_password_is_on_no_command_line_the_installer_runs() {
 #[test]
 fn the_installer_calls_no_tool_by_its_path() {
     let text = fs::read_to_string(installer_script()).expect("the installer must be readable");
-    let mut heredoc: Option<String> = None;
+    let mut heredoc: Option<(String, bool)> = None;
     let mut by_path = std::collections::BTreeSet::new();
     for line in text.lines() {
-        if let Some(end) = &heredoc {
-            if line == end {
+        if let Some((end, strip_tabs)) = &heredoc {
+            let candidate = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if candidate == end {
                 heredoc = None;
             }
             continue;
@@ -125,8 +130,16 @@ fn the_installer_calls_no_tool_by_its_path() {
         if line.trim_start().starts_with('#') {
             continue;
         }
-        if let Some((_, tag)) = line.split_once("<<").filter(|_| !line.contains("<<<")) {
-            heredoc = Some(tag.trim().trim_matches('\'').to_owned());
+        if let Some((_, after)) = line.split_once("<<").filter(|_| !line.contains("<<<")) {
+            let (rest, strip_tabs) = match after.strip_prefix('-') {
+                Some(rest) => (rest, true),
+                None => (after, false),
+            };
+            let token = rest.split_whitespace().next().unwrap_or("");
+            let delim = token.trim_matches(['\'', '"']);
+            if !delim.is_empty() {
+                heredoc = Some((delim.to_owned(), strip_tabs));
+            }
         }
         for word in command_words(line) {
             let unquoted = word.trim_matches(['"', '\'']);
@@ -153,6 +166,10 @@ fn the_installer_calls_no_tool_by_its_path() {
             }
         }
     }
+    assert!(
+        heredoc.is_none(),
+        "unclosed heredoc in installer script: {heredoc:?}"
+    );
     assert_eq!(
         by_path,
         ["\"$1\"", "\"$BIN\"", "\"$BINARY\""]

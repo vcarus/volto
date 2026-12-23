@@ -47,12 +47,7 @@ fn only_initial_packets(datagram: &[u8]) -> bool {
 /// Where the packet that starts at `at` in `datagram` ends, if it is an Initial packet.
 fn initial_packet_end(datagram: &[u8], mut at: usize) -> Option<usize> {
     fn varint(bytes: &[u8], at: &mut usize) -> Option<usize> {
-        let first = *bytes.get(*at)?;
-        let len = 1usize << (first >> 6);
-        let mut value = u64::from(first & 0x3f);
-        for byte in bytes.get(*at + 1..*at + len)? {
-            value = (value << 8) | u64::from(*byte);
-        }
+        let (value, len) = volto::varint::peek_varint(bytes.get(*at..)?)?;
         *at += len;
         usize::try_from(value).ok()
     }

@@ -32,14 +32,32 @@ fn obfuscation_key_of(config: &str) -> Option<String> {
     })
 }
 
-/// Whether `key` is the base64 of exactly 32 bytes: 43 characters of the standard alphabet, the
-/// last of which carries four zero bits, and one `=`.
+/// Whether `key` is the canonical standard base64 of exactly 32 bytes: 43 characters of the
+/// standard alphabet, the last of which carries two trailing zero bits, and one `=`.
 fn is_a_32_byte_key(key: &str) -> bool {
     key.len() == 44
         && key.ends_with('=')
         && key[..43]
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
+        && matches!(
+            key.as_bytes()[42],
+            b'A' | b'E'
+                | b'I'
+                | b'M'
+                | b'Q'
+                | b'U'
+                | b'Y'
+                | b'c'
+                | b'g'
+                | b'k'
+                | b'o'
+                | b's'
+                | b'w'
+                | b'0'
+                | b'4'
+                | b'8'
+        )
 }
 
 /// The SHA-256 fingerprint of the PEM certificate at `path`, as `openssl x509 -fingerprint` prints

@@ -39,6 +39,7 @@ async fn the_control_stream_does_not_share_the_request_buffering_budget() {
         .await
         .expect("one request past the budget must be refused")
         .expect("the refusal arrives on a live stream");
+    let response = response.expect("the refusal must be a 431 response, not a bare reset");
     assert_eq!(
         status_of_response(&response),
         "431",

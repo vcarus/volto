@@ -204,6 +204,20 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuffer {
     }
 }
 
+/// Keeps two dispatchers registered for the life of the process, so that a line another thread
+/// reaches first is not lost to a thread's own subscriber.
+///
+/// tracing caches, per line, whether any subscriber wants it. While at most one dispatcher is
+/// registered, tracing-core takes that answer from the default of the thread that reaches the line
+/// first (`Rebuilder::JustOne` in its `callsite.rs`), without a lock. With two or more registered,
+/// it asks every registered dispatcher, under the lock a new one registers with.
+pub fn keep_two_dispatchers() {
+    static KEPT: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+    KEPT.get_or_init(|| {
+        [(); 2].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
+    });
+}
+
 /// The names of the fields on a formatted log line, in the order they appear.
 ///
 /// A field is `name=` at the start of the line or after whitespace, the rule [`field_text`] finds

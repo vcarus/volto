@@ -1387,6 +1387,11 @@ async fn an_answer_while_a_first_payload_waits_for_credit_is_recorded_as_before(
         send(&socket, relay, reset, &[4; 1200]).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    assert!(
+        asked.elapsed() >= Duration::from_secs(4),
+        "the reset target must not be retried before RETRY_AFTER (5 s); retried after {:?}",
+        asked.elapsed()
+    );
     send(&socket, relay, refused, &[3; 1200]).await;
     tokio::time::sleep(SILENCE).await;
     assert_eq!(count("192.0.2.1"), 1, "a refused target is not asked again");

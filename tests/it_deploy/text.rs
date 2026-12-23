@@ -188,6 +188,12 @@ fn mask_quoted_text(line: &str) -> String {
                     depth.pop();
                 }
             }
+            (Context::Double, '\\') => {
+                out.push('_');
+                if chars.next().is_some() {
+                    out.push('_');
+                }
+            }
             (Context::Double, '"') => {
                 out.push(c);
                 stack.pop();

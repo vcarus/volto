@@ -17,14 +17,12 @@ pub(super) struct Peer {
     /// rule and not the RFC's default of no limit. A test's first request is then judged the same
     /// way as its later ones.
     pub(super) max_field_section_size: AtomicU64,
-    /// Whether the server has sent GOAWAY (RFC 9114 §5.2).
-    pub(super) closing: AtomicBool,
     /// The identifier the server's GOAWAY carried, or [`NO_GOAWAY`].
     ///
-    /// Kept as well as [`Self::closing`] because the identifier is the part a test can hold the
-    /// server to: it names the first request that will be rejected, and `it_shutdown` opens a
-    /// stream past it to prove the server really rejects it rather than trusting this client's own
-    /// bookkeeping.
+    /// No valid 62-bit QUIC varint equals [`NO_GOAWAY`], so this single atomic also answers
+    /// [`Self::closing`]. Kept because the identifier is the part a test can hold the server to:
+    /// it names the first request that will be rejected, and `it_shutdown` opens a stream past it
+    /// to prove the server really rejects it rather than trusting this client's own bookkeeping.
     pub(super) goaway: AtomicU64,
     /// The first rule the server broke on its unidirectional streams, if it broke one.
     ///
@@ -51,7 +49,6 @@ impl Default for Peer {
     fn default() -> Self {
         Self {
             max_field_section_size: AtomicU64::new(volto::h3::MAX_FIELD_SECTION_SIZE),
-            closing: AtomicBool::new(false),
             goaway: AtomicU64::new(NO_GOAWAY),
             fault: Mutex::new(None),
             control_seen: AtomicBool::new(false),
@@ -62,6 +59,11 @@ impl Default for Peer {
 }
 
 impl Peer {
+    /// Whether the server has sent a valid GOAWAY frame.
+    pub(super) fn closing(&self) -> bool {
+        self.goaway.load(Ordering::Relaxed) != NO_GOAWAY
+    }
+
     /// Records that the server broke `rule` on a unidirectional stream, and panics.
     ///
     /// Only the first rule is kept: everything after a broken critical stream is a consequence of
@@ -331,8 +333,12 @@ async fn read_control(mut recv: quicapi::RecvStream, peer: Arc<Peer>, quic: quic
             }
             frame::SETTINGS => {
                 settings_seen = true;
-                if let Some(size) = max_field_section_size(&payload) {
-                    peer.max_field_section_size.store(size, Ordering::Relaxed);
+                match validate_settings(&payload) {
+                    Ok(Some(size)) => {
+                        peer.max_field_section_size.store(size, Ordering::Relaxed);
+                    }
+                    Ok(None) => {}
+                    Err(reason) => peer.broke(reason),
                 }
             }
 
@@ -365,6 +371,25 @@ async fn read_control(mut recv: quicapi::RecvStream, peer: Arc<Peer>, quic: quic
                 ));
             }
 
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
+            //# A server MUST NOT send a MAX_PUSH_ID frame. A client MUST treat
+            //# the receipt of a MAX_PUSH_ID frame as a connection error of type
+            //# H3_FRAME_UNEXPECTED.
+            frame::MAX_PUSH_ID => {
+                peer.broke(
+                    "the server sent MAX_PUSH_ID on its control stream (RFC 9114 §7.2.7)".into(),
+                );
+            }
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+            // No push ID is ever authorized by this client, so CANCEL_PUSH is always H3_ID_ERROR.
+            frame::CANCEL_PUSH => {
+                peer.broke(
+                    "the server sent CANCEL_PUSH when no push ID was authorized (RFC 9114 §7.2.3)"
+                        .into(),
+                );
+            }
+
             //= https://www.rfc-editor.org/rfc/rfc9114#section-5.2
             //# Requests or pushes with the indicated identifier or greater are
             //# rejected (Section 4.1.1) by the sender of the GOAWAY.
@@ -372,12 +397,25 @@ async fn read_control(mut recv: quicapi::RecvStream, peer: Arc<Peer>, quic: quic
             // Every request this client could still open would be past it: the identifier is the
             // next stream it has not used yet. The identifier itself is recorded so a test can open
             // a stream past it and hold the server to that sentence on the wire.
-            frame::GOAWAY => {
-                if let Some((identifier, _)) = peek_varint(&payload) {
+            frame::GOAWAY => match peek_varint(&payload) {
+                None => peer.broke("the server sent a truncated GOAWAY frame".into()),
+                Some((_, used)) if used != payload.len() => peer.broke(format!(
+                    "the server sent a GOAWAY frame with {} trailing bytes",
+                    payload.len() - used
+                )),
+                Some((identifier, _)) if identifier % 4 != 0 => peer.broke(format!(
+                    "the server sent a GOAWAY with non-client-bidirectional stream ID {identifier}"
+                )),
+                Some((identifier, _)) => {
+                    let previous = peer.goaway.load(Ordering::Relaxed);
+                    if previous != NO_GOAWAY && identifier > previous {
+                        peer.broke(format!(
+                            "the server sent an increasing GOAWAY stream ID ({identifier} > {previous})"
+                        ));
+                    }
                     peer.goaway.store(identifier, Ordering::Relaxed);
                 }
-                peer.closing.store(true, Ordering::Relaxed);
-            }
+            },
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-9
             //# Implementations MUST ignore unknown or unsupported values in all
@@ -387,24 +425,37 @@ async fn read_control(mut recv: quicapi::RecvStream, peer: Arc<Peer>, quic: quic
     }
 }
 
-/// Reads `SETTINGS_MAX_FIELD_SECTION_SIZE` out of a SETTINGS payload.
-///
-/// Decoded here rather than through [`volto::h3::frame`], whose parser keeps only the one setting
-/// the *server* acts on. Everything the server sends is still validated by that parser -- on the
-/// server's own connections, and in `it_settings`, which decodes these bytes independently of both.
-fn max_field_section_size(mut payload: &[u8]) -> Option<u64> {
+/// Validates a server SETTINGS payload per RFC 9114 §7.2.4 and returns
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE` if present.
+fn validate_settings(mut payload: &[u8]) -> Result<Option<u64>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut max_field = None;
     while !payload.is_empty() {
-        let (identifier, used) = peek_varint(payload)?;
+        let Some((identifier, used)) = peek_varint(payload) else {
+            return Err("the server sent a SETTINGS frame with a truncated identifier".into());
+        };
         payload = &payload[used..];
-        let (value, used) = peek_varint(payload)?;
+        let Some((value, used)) = peek_varint(payload) else {
+            return Err(format!(
+                "the server sent a SETTINGS frame with a truncated value for {identifier:#x}"
+            ));
+        };
         payload = &payload[used..];
-
+        if (0x02..=0x05).contains(&identifier) {
+            return Err(format!(
+                "the server sent reserved HTTP/2 setting identifier {identifier:#x}"
+            ));
+        }
+        if !seen.insert(identifier) {
+            return Err(format!(
+                "the server sent duplicate setting identifier {identifier:#x}"
+            ));
+        }
         if identifier == SETTING_MAX_FIELD_SECTION_SIZE {
-            return Some(value);
+            max_field = Some(value);
         }
     }
-
-    None
+    Ok(max_field)
 }
 
 /// Reads one QUIC variable-length integer from a stream (RFC 9000 §16).

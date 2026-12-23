@@ -150,11 +150,12 @@ async fn a_session_that_never_drains_its_queue_does_not_stall_the_router() {
 
     // Waited for rather than read once: a close sent a moment after the neighbour's reply would
     // still be in flight when the reply arrived.
-    let closed = tokio::time::timeout(Duration::from_millis(300), client.quic.closed()).await;
-    assert!(
-        closed.is_err(),
-        "a full queue on one session is met with drops, never with a close: {closed:?}"
-    );
+    common::rawstream::stays_open(
+        &client.quic,
+        Duration::from_millis(300),
+        "a full queue on one session is met with drops, never with a close",
+    )
+    .await;
 }
 
 /// A client, and a CONNECT-UDP session on it whose task is parked in its write to that client.

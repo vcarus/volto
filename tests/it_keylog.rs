@@ -2,47 +2,53 @@
 //!
 //! Debugging sovereignty sits on the server: Surge cannot export its TLS secrets, so the only way
 //! to read a real session's frames is for the server to write the secrets itself. This test proves
-//! the switch actually produces a usable file rather than silently doing nothing — the failure mode
+//! the switch actually produces a usable file rather than silently doing nothing: the failure mode
 //! that would only be discovered while trying to debug something else.
 //!
-//! Its own test binary because it sets a process-wide environment variable, which must happen
-//! before the server's TLS configuration is built and must not race other tests. The tests here
-//! serialize against each other explicitly, so the guarantee does not depend on how the runner is
-//! invoked.
-
-// An argued exception to the package's `unsafe_code = "deny"`: the two `set_var` calls are the
-// process-wide write edition 2024 makes explicit, and the `ENV` mutex below is the argument for why
-// they are sound here.
-#![allow(unsafe_code)]
+//! Each test re-execs the current test binary with `SSLKEYLOGFILE` set in the child process's
+//! environment before `main` starts, avoiding `unsafe { std::env::set_var(...) }` in a
+//! multi-threaded test runner.
 
 mod common;
 
-use std::sync::LazyLock;
+use std::path::Path;
+use std::process::Command;
 
 use common::{
     ALLOW_PRIVATE, H3Client, TempDir, TestServer, echoes, open_tcp_tunnel, spawn_echo_target,
 };
-use tokio::sync::Mutex;
 
-/// Serializes the tests: `SSLKEYLOGFILE` is process-wide, and the server's TLS (`KeyLog::from_env`
-/// in `tls::awslc`) reads it when a server's TLS configuration is built, so a concurrent test would
-/// see the other's value.
-///
-/// An async mutex because the guard is deliberately held across awaits — the whole test, from
-/// setting the variable to reading the file, is the critical section.
-static ENV: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+const CHILD_ENV: &str = "VOLTO_KEYLOG_CHILD";
+
+fn run_in_child(test_name: &str, keylog: &Path) {
+    let exe = std::env::current_exe().expect("current test executable");
+    let output = Command::new(exe)
+        .env(CHILD_ENV, "1")
+        .env("SSLKEYLOGFILE", keylog)
+        .args(["--exact", test_name, "--nocapture"])
+        .output()
+        .expect("spawn keylog child test");
+    assert!(
+        output.status.success(),
+        "child test {test_name} failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
 #[tokio::test]
 async fn enabling_keylog_writes_the_tls_secrets() {
-    let _guard = ENV.lock().await;
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let dir = TempDir::new("keylog");
+        let keylog = dir.path().join("keys.log");
+        run_in_child("enabling_keylog_writes_the_tls_secrets", &keylog);
+        return;
+    }
 
-    let dir = TempDir::new("keylog");
-    let keylog = dir.path().join("keys.log");
-
-    // `KeyLog::from_env` reads this once, when the server's TLS configuration is built, so it has
-    // to be set before the server starts. Sound because `ENV` serializes every access to the
-    // environment in this binary.
-    unsafe { std::env::set_var("SSLKEYLOGFILE", &keylog) };
+    let keylog = std::path::PathBuf::from(
+        std::env::var_os("SSLKEYLOGFILE").expect("SSLKEYLOGFILE set by parent"),
+    );
 
     let server = TestServer::start_with_log(ALLOW_PRIVATE, "keylog = true\n").await;
 
@@ -99,13 +105,19 @@ async fn enabling_keylog_writes_the_tls_secrets() {
 /// down with it.
 #[tokio::test]
 async fn a_keylog_file_that_cannot_be_opened_leaves_the_server_serving() {
-    let _guard = ENV.lock().await;
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let dir = TempDir::new("keylog-missing");
+        let keylog = dir.path().join("no-such-directory").join("keys.log");
+        run_in_child(
+            "a_keylog_file_that_cannot_be_opened_leaves_the_server_serving",
+            &keylog,
+        );
+        return;
+    }
 
-    let dir = TempDir::new("keylog-missing");
-    let keylog = dir.path().join("no-such-directory").join("keys.log");
-    // Safe for the same reason as above: serialized by `ENV`, set before the server builds its TLS
-    // configuration.
-    unsafe { std::env::set_var("SSLKEYLOGFILE", &keylog) };
+    let keylog = std::path::PathBuf::from(
+        std::env::var_os("SSLKEYLOGFILE").expect("SSLKEYLOGFILE set by parent"),
+    );
 
     let server = TestServer::start_with_log(ALLOW_PRIVATE, "keylog = true\n").await;
     let target = spawn_echo_target().await;
@@ -119,17 +131,20 @@ async fn a_keylog_file_that_cannot_be_opened_leaves_the_server_serving() {
     );
 }
 
-/// With the switch off — the default — nothing is written even though the environment variable is
+/// With the switch off (the default), nothing is written even though the environment variable is
 /// set.
 #[tokio::test]
 async fn keylog_is_off_unless_asked_for() {
-    let _guard = ENV.lock().await;
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let dir = TempDir::new("keylog-off");
+        let keylog = dir.path().join("must-not-appear.log");
+        run_in_child("keylog_is_off_unless_asked_for", &keylog);
+        return;
+    }
 
-    let dir = TempDir::new("keylog-off");
-    let keylog = dir.path().join("must-not-appear.log");
-    // Safe for the same reason as above: serialized by `ENV`, set before the server builds its TLS
-    // configuration.
-    unsafe { std::env::set_var("SSLKEYLOGFILE", &keylog) };
+    let keylog = std::path::PathBuf::from(
+        std::env::var_os("SSLKEYLOGFILE").expect("SSLKEYLOGFILE set by parent"),
+    );
 
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
     let target = spawn_echo_target().await;

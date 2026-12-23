@@ -6,13 +6,11 @@ mod common;
 use std::net::SocketAddr;
 use std::panic::Location;
 
-use bytes::BytesMut;
 use common::rawstream::{H3_MESSAGE_ERROR, QPACK_DECOMPRESSION_FAILED, close_reason};
 use common::{
     ALLOW_PRIVATE, H3Client, TIMEOUT, TestServer, auth_section, authorize, basic_credentials,
     echoes_at, respond_to, spawn_echo_target,
 };
-use volto::h3::frame;
 use volto::h3api::{FieldValue, Method, Request, Status, peer_reset_code};
 
 /// The user the requests below authenticate as.
@@ -188,13 +186,7 @@ async fn a_dynamic_table_reference_closes_the_connection() {
         // accept, so nothing but the prefix is at fault.
         0xcf,
     ];
-    let mut request = BytesMut::new();
-    frame::put_header(
-        &mut request,
-        frame::HEADERS,
-        u64::try_from(block.len()).expect("a short block"),
-    );
-    request.extend_from_slice(&block);
+    let request = common::rawstream::frame(common::rawstream::FRAME_HEADERS, &block);
     send.write_all(&request)
         .await
         .expect("send the HEADERS frame");

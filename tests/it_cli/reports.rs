@@ -410,9 +410,6 @@ fn the_check_judges_rust_log_by_the_rule_startup_applies() {
     );
 }
 
-/// A `SIGHUP` that arrives while the server is still starting is a reload, not the end of the
-/// process.
-///
 /// A legal configuration that deserves a word still passes.
 ///
 /// The warnings are the ones `Config::warnings` already produces at startup; what this pins is that
@@ -648,6 +645,8 @@ fn the_reports_end_without_a_panic_when_their_reader_has_gone() {
     let key = dir.join("ech.pem");
     assert!(keygen(&key).status.success());
     let fresh = dir.join("ech-fresh.pem");
+    let ml_dsa_cert = dir.join("ml-dsa-cert.pem");
+    let ml_dsa_key = dir.join("ml-dsa-key.pem");
 
     for args in [
         &["--diagnostics", "--config", path][..],
@@ -659,6 +658,15 @@ fn the_reports_end_without_a_panic_when_their_reader_has_gone() {
             "public.example",
             "--out",
             fresh.to_str().unwrap(),
+        ],
+        &[
+            "ml-dsa-keygen",
+            "--name",
+            "volto.internal",
+            "--cert",
+            ml_dsa_cert.to_str().unwrap(),
+            "--key",
+            ml_dsa_key.to_str().unwrap(),
         ],
     ] {
         let output = run_with_a_closed("stdout", args);
@@ -684,6 +692,8 @@ fn the_reports_end_without_a_panic_when_their_reader_has_gone() {
         "[security]\nallow_private_networks = true\n",
     );
     let other = dir.join("ech-other.pem");
+    let ml_dsa_cert_err = dir.join("ml-dsa-cert-err.pem");
+    let ml_dsa_key_err = dir.join("ml-dsa-key-err.pem");
     for args in [
         &["--check-config", "--config", warned.to_str().unwrap()][..],
         &[
@@ -692,6 +702,15 @@ fn the_reports_end_without_a_panic_when_their_reader_has_gone() {
             "public.example",
             "--out",
             other.to_str().unwrap(),
+        ],
+        &[
+            "ml-dsa-keygen",
+            "--name",
+            "volto.internal",
+            "--cert",
+            ml_dsa_cert_err.to_str().unwrap(),
+            "--key",
+            ml_dsa_key_err.to_str().unwrap(),
         ],
     ] {
         let output = run_with_a_closed("stderr", args);

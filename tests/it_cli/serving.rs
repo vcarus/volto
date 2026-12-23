@@ -807,18 +807,20 @@ fn a_start_whose_file_is_corrected_before_the_second_reading_exits_1() {
     let listen = "127.0.0.1:0";
     let path = write_start_config(&dir, "config.toml", pair, listen, "shutdown_grace = 3601\n");
 
-    let mut child = Command::new(real_binary())
-        .env_remove("JOURNAL_STREAM")
-        .env_remove("RUST_LOG")
-        .env(PAUSE_BEFORE_THE_SECOND_READING, "1")
-        .args(["--config", path.to_str().unwrap()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the volto binary must be runnable");
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let stderr = child.stderr.take().expect("stderr is piped");
+    let mut child = Reaped(
+        Command::new(real_binary())
+            .env_remove("JOURNAL_STREAM")
+            .env_remove("RUST_LOG")
+            .env(PAUSE_BEFORE_THE_SECOND_READING, "1")
+            .args(["--config", path.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the volto binary must be runnable"),
+    );
+    let mut stdin = child.0.stdin.take().expect("stdin is piped");
+    let stderr = child.0.stderr.take().expect("stderr is piped");
     let (lines, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines() {
@@ -836,7 +838,6 @@ fn a_start_whose_file_is_corrected_before_the_second_reading_exits_1() {
         match received.recv_timeout(left) {
             Ok(line) => seen.push(line),
             Err(_) => {
-                let _ = child.kill();
                 panic!("no error on stderr within 20 s: {seen:?}");
             }
         }
@@ -849,13 +850,13 @@ fn a_start_whose_file_is_corrected_before_the_second_reading_exits_1() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
         if let Some(status) = child
+            .0
             .try_wait()
             .expect("the child's status must be readable")
         {
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
             panic!("volto had not exited 20 s after the second reading was let go: {seen:?}");
         }
         std::thread::sleep(Duration::from_millis(20));

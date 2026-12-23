@@ -449,9 +449,9 @@ pub struct Refusals {
     /// Reachable so a caller can reset one, or ask which code stopped it. A caller that only reads
     /// answers still has to keep the whole value alive.
     pub held: Vec<quicapi::SendStream>,
-    /// One entry per stream the server answered, with the index of the stream it came from, in the
-    /// order the answers arrived.
-    pub answers: tokio::sync::mpsc::Receiver<(usize, Vec<u8>)>,
+    /// One entry per stream whose read ended (either a complete response or a stream reset/error),
+    /// with the index of the stream it came from, in arrival order.
+    pub answers: tokio::sync::mpsc::Receiver<(usize, Result<Vec<u8>, quicapi::ReadToEndError>)>,
 }
 
 /// Reads every stream in `streams` to its end at once, collecting the answers.
@@ -491,9 +491,8 @@ pub fn collect_refusals(
 
         let sender = sender.clone();
         tokio::spawn(async move {
-            if let Ok(response) = recv.read_to_end(ANSWER_LIMIT).await {
-                let _ = sender.send((index, response)).await;
-            }
+            let outcome = recv.read_to_end(ANSWER_LIMIT).await;
+            let _ = sender.send((index, outcome)).await;
         });
     }
     drop(sender);
@@ -702,11 +701,18 @@ pub fn stays_open<'a>(
     within: Duration,
     what: impl std::fmt::Display + 'a,
 ) -> impl Future<Output = ()> + 'a {
-    let caller = Location::caller();
-    async move {
-        if let Ok(error) = tokio::time::timeout(within, connection.closed()).await {
-            panic!("at {caller}: {what}: the connection was closed within {within:?}: {error}");
-        }
+    stays_open_at(Location::caller(), connection, within, what)
+}
+
+/// [`stays_open`] with a caller captured by an asserting helper.
+pub async fn stays_open_at(
+    caller: &'static Location<'static>,
+    connection: &quicapi::Connection,
+    within: Duration,
+    what: impl std::fmt::Display,
+) {
+    if let Ok(error) = tokio::time::timeout(within, connection.closed()).await {
+        panic!("at {caller}: {what}: the connection was closed within {within:?}: {error}");
     }
 }
 
@@ -827,11 +833,12 @@ pub fn withheld_200_is_reset(
         // One request that could not be answered is not a reason to drop everything else on the
         // connection. Waited for rather than read once: a close sent a moment after the reset would
         // still be in flight when the reset arrived.
-        let closed = tokio::time::timeout(Duration::from_millis(300), connection.closed()).await;
-        assert!(
-            closed.is_err(),
-            "at {caller}: the connection must survive a request whose 200 could not be \
-             delivered: {closed:?}"
-        );
+        stays_open_at(
+            caller,
+            &connection,
+            Duration::from_millis(300),
+            "the connection must survive a request whose 200 could not be delivered",
+        )
+        .await;
     }
 }

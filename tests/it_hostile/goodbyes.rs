@@ -142,13 +142,29 @@ async fn interleaved_requests_delivered_a_byte_at_a_time_are_both_served() {
         streams.push(connection.open_bi().await.expect("open a request stream"));
     }
 
-    // One byte to each stream in turn, so neither request is ever whole while the other is being
-    // written.
+    // One byte to each stream in turn, waiting for quinn to flush each STREAM frame onto the wire
+    // so neither request is coalesced and the two-byte frame length header straddles reads.
+    let frames_before = connection.stats().frame_tx.stream;
     for byte in &request {
         for (send, _) in &mut streams {
+            let before = connection.stats().frame_tx.stream;
             send.write_all(&[*byte]).await.expect("send one byte");
+            let deadline = Instant::now() + TIMEOUT;
+            while connection.stats().frame_tx.stream == before {
+                assert!(
+                    Instant::now() < deadline,
+                    "quinn did not flush a single-byte STREAM frame within {TIMEOUT:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
     }
+    let frames_sent = connection.stats().frame_tx.stream - frames_before;
+    assert!(
+        frames_sent >= (2 * request.len()) as u64,
+        "expected at least {} STREAM frames for byte-at-a-time interleaving, got {frames_sent}",
+        2 * request.len()
+    );
 
     for (index, (send, recv)) in streams.iter_mut().enumerate() {
         let (frame_type, payload) = read_frame(recv).await;

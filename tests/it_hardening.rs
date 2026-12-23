@@ -942,6 +942,7 @@ async fn headers_buffered_across_a_connection_are_bounded() {
             .await
             .expect("a stream past the buffering budget must be refused")
             .expect("the refusals arrive on live streams");
+        let response = response.expect("the refusal must be a 431 response, not a bare reset");
         assert_eq!(
             status_of_response(&response),
             "431",
@@ -1106,6 +1107,7 @@ async fn a_request_past_the_buffering_budget_costs_only_that_request() {
         .await
         .expect("one of seventeen full-sized requests must be refused")
         .expect("the refusal arrives on a live stream");
+    let response = response.expect("the refusal must be a 431 response, not a bare reset");
     assert_eq!(
         status_of_response(&response),
         "431",

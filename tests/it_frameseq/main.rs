@@ -106,8 +106,11 @@ fn lab() -> &'static Lab {
             .enable_all()
             .build()
             .expect("a tokio runtime");
-        let (server, echo) =
-            runtime.block_on(async { (TestServer::start().await, spawn_echo_target().await) });
+        let (server, echo) = runtime.block_on(async {
+            let server = TestServer::start().await;
+            server.remove_dir_now();
+            (server, spawn_echo_target().await)
+        });
         Lab {
             runtime,
             server,

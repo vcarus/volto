@@ -475,7 +475,7 @@ impl SendRequest {
     pub async fn send_request(&mut self, request: Request) -> Result<ClientStream, StreamError> {
         self.peer.check();
 
-        if self.peer.closing.load(Ordering::Relaxed) {
+        if self.peer.closing() {
             return Err(StreamError::Local(Violation::stream(
                 Code::H3_REQUEST_REJECTED,
                 "the server has sent GOAWAY",

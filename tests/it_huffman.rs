@@ -11,14 +11,12 @@
 
 mod common;
 
-use bytes::BytesMut;
 use common::rawstream::QPACK_DECOMPRESSION_FAILED;
 use common::{
     ALLOW_PRIVATE, H3Client, TIMEOUT, TestServer, auth_section, authorized_connect, echoes,
     huffman, open_tcp_tunnel, open_udp_session, respond_to, spawn_echo_target,
     spawn_udp_echo_target, udp_round_trip,
 };
-use volto::h3::frame;
 use volto::h3api::Status;
 use volto::quicapi;
 
@@ -191,9 +189,7 @@ async fn assert_reset_and_survives(literal: &[u8]) {
     let (mut send, mut recv) = client.quic.open_bi().await.expect("open a request stream");
 
     let block = field_section_with_huffman_value(literal);
-    let mut request = BytesMut::new();
-    frame::put_header(&mut request, frame::HEADERS, block.len() as u64);
-    request.extend_from_slice(&block);
+    let request = common::rawstream::frame(common::rawstream::FRAME_HEADERS, &block);
     send.write_all(&request)
         .await
         .expect("send the HEADERS frame");

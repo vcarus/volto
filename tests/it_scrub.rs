@@ -8,7 +8,7 @@
 //!
 //! The gate scans what the next commit can carry: the working copy of every file git tracks or
 //! would add (`git ls-files --cached --others --exclude-standard`), and the staged copy of every
-//! file whose index entry differs from its working copy. Ignored files, `dev_docs/` and `CLAUDE.md`
+//! file whose index entry differs from its working copy. Ignored files, `dev_docs/` and `AGENTS.md`
 //! among them, are outside it. Two checks run over the path of each file as well as its contents:
 //!
 //! * CJK characters and the scripts written alongside them, which are self-describing and can be
@@ -111,7 +111,7 @@ const TRACKED_FLOOR: usize = 100;
 /// not share.
 const CANONICAL_REPOSITORY_ID: &str = "1333836681";
 
-/// The word list on the dev host, a path `CLAUDE.md` fixes.
+/// The word list on the dev host, a path `AGENTS.md` fixes.
 const WORD_LIST: &str = "dev_docs/scrub-patterns.txt";
 
 /// Where the gate runs and what it is told.
@@ -247,7 +247,15 @@ fn listing(gate: &Gate) -> Result<Option<Vec<Listed>>, String> {
 
     let mut files = Vec::new();
     for path_bytes in paths {
-        let path = String::from_utf8_lossy(&path_bytes).into_owned();
+        let path = match std::str::from_utf8(&path_bytes) {
+            Ok(valid) => valid.to_owned(),
+            Err(error) => {
+                return Err(format!(
+                    "non-UTF-8 tracked path {:?}: {error}",
+                    String::from_utf8_lossy(&path_bytes)
+                ));
+            }
+        };
         let on_disk = gate.root.join(&path);
         let mut copies = Vec::new();
         // A symbolic link is committed as the text of its target, which is what is read here;
@@ -409,7 +417,12 @@ fn cjk_violations(files: &[Listed]) -> Vec<String> {
             let name = file.name(label);
             let text = match std::str::from_utf8(bytes) {
                 Ok(text) => text,
-                Err(_) if file.is_binary() => continue,
+                Err(_) if file.is_binary() => {
+                    if let Err(reason) = png_validate_and_scan_cjk(&name, bytes, &mut violations) {
+                        violations.push(reason);
+                    }
+                    continue;
+                }
                 Err(error) => {
                     violations.push(format!(
                         "{name}: not UTF-8 ({error}), and its extension is not one of \
@@ -435,14 +448,69 @@ fn cjk_violations(files: &[Listed]) -> Vec<String> {
     violations
 }
 
-/// Whether a PNG carries a chunk whose text is compressed: `zTXt`, or `iTXt` with its compression
-/// flag set. A byte search cannot see into either.
-fn png_has_compressed_text(bytes: &[u8]) -> bool {
-    let mut at = 8;
+/// The 8-byte PNG file signature (ISO/IEC 15948 §5.2).
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Validates the PNG signature and scans uncompressed `tEXt` and `iTXt` chunks for CJK characters.
+fn png_validate_and_scan_cjk(
+    name: &str,
+    bytes: &[u8],
+    violations: &mut Vec<String>,
+) -> Result<(), String> {
+    if bytes.get(..8) != Some(PNG_SIGNATURE.as_slice()) {
+        return Err(format!(
+            "{name}: binary .png file lacks a valid PNG signature"
+        ));
+    }
+    let mut at = 8usize;
     while let Some(header) = bytes.get(at..at + 8) {
         let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
         let Ok(length) = usize::try_from(length) else {
-            return false;
+            return Err(format!("{name}: PNG chunk length overflows usize"));
+        };
+        let Some(data_end) = at.checked_add(8).and_then(|s| s.checked_add(length)) else {
+            return Err(format!("{name}: PNG chunk offset overflows"));
+        };
+        let Some(next) = data_end.checked_add(4) else {
+            return Err(format!("{name}: PNG chunk CRC offset overflows"));
+        };
+        let kind = &header[4..8];
+        let data = bytes
+            .get(at + 8..data_end.min(bytes.len()))
+            .unwrap_or_default();
+        if kind == b"tEXt" || kind == b"iTXt" {
+            let text = String::from_utf8_lossy(data);
+            for (column, ch) in text.chars().enumerate() {
+                if is_cjk(ch) {
+                    violations.push(format!(
+                        "{name} (PNG {} chunk, offset {}): U+{:04X}",
+                        String::from_utf8_lossy(kind),
+                        column + 1,
+                        u32::from(ch)
+                    ));
+                }
+            }
+        }
+        at = next;
+    }
+    Ok(())
+}
+
+/// Whether a PNG lacks a valid signature, has overflowing chunk bounds, or carries a chunk whose
+/// text is compressed: `zTXt`, or `iTXt` with its compression flag set. A byte search cannot see
+/// into compressed text.
+fn png_has_compressed_text(bytes: &[u8]) -> bool {
+    if bytes.get(..8) != Some(PNG_SIGNATURE.as_slice()) {
+        return true;
+    }
+    let mut at = 8usize;
+    while let Some(header) = bytes.get(at..at + 8) {
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let Ok(length) = usize::try_from(length) else {
+            return true;
+        };
+        let Some(next) = at.checked_add(12).and_then(|s| s.checked_add(length)) else {
+            return true;
         };
         let kind = &header[4..8];
         let data = bytes.get(at + 8..).unwrap_or_default();
@@ -456,7 +524,7 @@ fn png_has_compressed_text(bytes: &[u8]) -> bool {
         if kind == b"zTXt" || compressed_itxt {
             return true;
         }
-        at += 12 + length;
+        at = next;
     }
     false
 }
