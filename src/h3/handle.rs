@@ -3,7 +3,7 @@
 //! ([`PeerSettings`]), and the handshake both halves run ([`Handle::start`]).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
@@ -52,6 +52,11 @@ pub(super) enum Role {
     Client,
 }
 
+/// Bit flags in [`Shared::peer_flags`] / [`PeerSettings::flags`].
+const PEER_DATAGRAMS: u8 = 1 << 0;
+const PEER_CONNECT_PROTOCOL: u8 = 1 << 1;
+const PEER_FEC: u8 = 1 << 2;
+
 /// What the peer's SETTINGS say about HTTP Datagrams and extended CONNECT, and whether the frame
 /// has been read.
 ///
@@ -60,15 +65,9 @@ pub(super) enum Role {
 /// context.
 #[derive(Clone, Debug)]
 pub struct PeerSettings {
-    /// Whether the peer advertised `SETTINGS_H3_DATAGRAM = 1`. The connection's own flag,
-    /// [`Shared::peer_datagrams`].
-    datagrams: Arc<AtomicBool>,
-    /// Whether the peer advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`. The connection's own
-    /// flag, [`Shared::peer_connect_protocol`].
-    connect_protocol: Arc<AtomicBool>,
-    /// Whether the peer advertised `SETTING_VOLTO_FEC = 1`. The connection's own flag,
-    /// [`Shared::peer_fec`].
-    fec: Arc<AtomicBool>,
+    /// Bitmask of the peer's advertised SETTINGS (`PEER_DATAGRAMS`, `PEER_CONNECT_PROTOCOL`,
+    /// `PEER_FEC`), shared with [`Shared::peer_flags`].
+    flags: Arc<AtomicU8>,
     /// True once the peer's SETTINGS frame has been read, whatever it said.
     read: watch::Receiver<bool>,
     /// When [`Self::read`] stops waiting: [`PEER_SETTINGS_WAIT`] after the handshake.
@@ -87,7 +86,7 @@ impl PeerSettings {
     /// Until the peer's SETTINGS have been read it is `false`, which is the safe direction to be
     /// wrong in. One atomic load, because a session asks for every packet.
     pub(crate) fn datagrams(&self) -> bool {
-        self.datagrams.load(Ordering::Relaxed)
+        self.flags.load(Ordering::Acquire) & PEER_DATAGRAMS != 0
     }
 
     /// Whether the peer advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`.
@@ -105,13 +104,13 @@ impl PeerSettings {
     ///
     /// Until the peer's SETTINGS have been read it is `false`, as [`Self::datagrams`] is.
     pub(crate) fn connect_protocol(&self) -> bool {
-        self.connect_protocol.load(Ordering::Relaxed)
+        self.flags.load(Ordering::Acquire) & PEER_CONNECT_PROTOCOL != 0
     }
 
     /// Whether the peer advertised our own `SETTING_VOLTO_FEC = 1` (`super::settings`): it takes
     /// forward error correction (D150). Until the peer's SETTINGS have been read it is `false`.
     pub(crate) fn fec(&self) -> bool {
-        self.fec.load(Ordering::Relaxed)
+        self.flags.load(Ordering::Acquire) & PEER_FEC != 0
     }
 
     /// Waits until the peer's SETTINGS frame has been read, or until the connection's bound on that
@@ -145,10 +144,9 @@ impl PeerSettings {
     #[cfg(test)]
     pub(crate) fn for_tests(datagrams: bool) -> Self {
         let (_, read) = watch::channel(true);
+        let flags = if datagrams { PEER_DATAGRAMS } else { 0 };
         Self {
-            datagrams: Arc::new(AtomicBool::new(datagrams)),
-            connect_protocol: Arc::new(AtomicBool::new(false)),
-            fec: Arc::new(AtomicBool::new(false)),
+            flags: Arc::new(AtomicU8::new(flags)),
             read,
             wait_until: tokio::time::Instant::now(),
         }
@@ -169,19 +167,10 @@ pub(crate) struct Shared {
     pub(super) role: Role,
     /// Whether this endpoint sends `SETTING_VOLTO_FEC = 1` (`super::settings`).
     fec: bool,
-    /// Whether the peer's SETTINGS enabled HTTP Datagrams (RFC 9297 §2.1.1).
-    ///
-    /// Its own `Arc` because every [`PeerSettings`] holds it.
-    peer_datagrams: Arc<AtomicBool>,
-    /// Whether the peer's SETTINGS enabled extended CONNECT (RFC 8441 §3).
-    ///
-    /// Both roles write it from the peer's SETTINGS, true for the value 1 and false otherwise. Only
-    /// the client reads it.
-    /// Its own `Arc` because every [`PeerSettings`] holds it.
-    peer_connect_protocol: Arc<AtomicBool>,
-    /// Whether the peer's SETTINGS carried `SETTING_VOLTO_FEC = 1`. Its own `Arc` because every
-    /// [`PeerSettings`] holds it.
-    peer_fec: Arc<AtomicBool>,
+    /// Bitmask of the peer's advertised SETTINGS (`PEER_DATAGRAMS`, `PEER_CONNECT_PROTOCOL`,
+    /// `PEER_FEC`). Its own `Arc` because every [`PeerSettings`] holds it; written once on
+    /// SETTINGS arrival so readers never observe a half-published frame.
+    peer_flags: Arc<AtomicU8>,
     /// The identifier of the last GOAWAY the peer sent, if it sent one.
     ///
     /// The one record of it: the control stream's rule that the identifier never grows reads it
@@ -237,9 +226,7 @@ impl Shared {
     /// latest.
     pub(super) fn peer_settings(&self, wait_until: tokio::time::Instant) -> PeerSettings {
         PeerSettings {
-            datagrams: self.peer_datagrams.clone(),
-            connect_protocol: self.peer_connect_protocol.clone(),
-            fec: self.peer_fec.clone(),
+            flags: self.peer_flags.clone(),
             read: self.settings_read.subscribe(),
             wait_until,
         }
@@ -263,11 +250,17 @@ impl Shared {
     /// Records the peer's SETTINGS: whether they enabled HTTP Datagrams, extended CONNECT and
     /// forward error correction, and then that the frame has been read.
     pub(super) fn settings_arrived(&self, settings: &Settings) {
-        self.peer_datagrams
-            .store(settings.datagrams, Ordering::Relaxed);
-        self.peer_connect_protocol
-            .store(settings.connect_protocol == 1, Ordering::Relaxed);
-        self.peer_fec.store(settings.fec, Ordering::Relaxed);
+        let mut flags = 0;
+        if settings.datagrams {
+            flags |= PEER_DATAGRAMS;
+        }
+        if settings.connect_protocol == 1 {
+            flags |= PEER_CONNECT_PROTOCOL;
+        }
+        if settings.fec {
+            flags |= PEER_FEC;
+        }
+        self.peer_flags.store(flags, Ordering::Release);
         // After the flags, so a request this wakes reads them as the frame set them.
         self.settings_read.send_replace(true);
     }

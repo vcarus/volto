@@ -139,7 +139,7 @@ impl Recv {
     /// Cancel-safe, as quinn's read is.
     pub(super) async fn readable(&mut self) -> Result<bool, quicapi::ReadError> {
         let read = self.stream.read_chunk(0, true);
-        let chunk = match &self.tunnel {
+        let chunk = match &mut self.tunnel {
             None => read.await,
             Some(tunnel) => tunnel.woken.when_woken(read).await,
         };
@@ -213,6 +213,9 @@ struct Woken {
     /// [`Self::signal`] as the waker every read of the stream is polled with. Made once, so a read
     /// clones it and allocates nothing.
     waker: Waker,
+    /// The task waker last stored in `signal.task`, cached locally so steady-state polls from the
+    /// same task skip the mutex lock and waker clone.
+    last: Option<Waker>,
 }
 
 /// The state behind a [`Woken`], shared with the waker quinn holds.
@@ -256,6 +259,7 @@ impl Woken {
         Self {
             waker: Waker::from(signal.clone()),
             signal,
+            last: None,
         }
     }
 
@@ -265,7 +269,7 @@ impl Woken {
     }
 
     /// `read`, polled only while the record counts as woken.
-    async fn when_woken<F: Future>(&self, read: F) -> F::Output {
+    async fn when_woken<F: Future>(&mut self, read: F) -> F::Output {
         let mut read = std::pin::pin!(read);
         std::future::poll_fn(|cx| self.poll(cx, read.as_mut())).await
     }
@@ -275,22 +279,24 @@ impl Woken {
     ///
     /// A read that completes leaves the record woken: quinn may have more, and only a read that
     /// returns `Pending` has stored the waker in quinn.
-    fn poll<F: Future>(&self, cx: &mut Context<'_>, read: Pin<&mut F>) -> Poll<F::Output> {
+    fn poll<F: Future>(&mut self, cx: &mut Context<'_>, read: Pin<&mut F>) -> Poll<F::Output> {
+        if !self
+            .last
+            .as_ref()
+            .is_some_and(|known| known.will_wake(cx.waker()))
         {
-            let mut task = self
+            let waker = cx.waker().clone();
+            *self
                 .signal
                 .task
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !task
-                .as_ref()
-                .is_some_and(|known| known.will_wake(cx.waker()))
-            {
-                *task = Some(cx.waker().clone());
-            }
+                .unwrap_or_else(PoisonError::into_inner) = Some(waker.clone());
+            self.last = Some(waker);
         }
 
-        if !self.signal.fired.swap(false, Ordering::AcqRel) {
+        if !self.signal.fired.load(Ordering::Acquire)
+            || !self.signal.fired.swap(false, Ordering::AcqRel)
+        {
             return Poll::Pending;
         }
 
@@ -344,7 +350,7 @@ mod tests {
     /// wake reaches the task that polled last.
     #[test]
     fn a_read_is_polled_only_after_its_waker_fired() {
-        let woken = Woken::new();
+        let mut woken = Woken::new();
         let task = Arc::new(Counter::default());
         let task_waker = Waker::from(task.clone());
         let mut cx = Context::from_waker(&task_waker);
@@ -375,7 +381,7 @@ mod tests {
     /// wake.
     #[test]
     fn the_read_after_one_that_completed_is_polled_at_once() {
-        let woken = Woken::new();
+        let mut woken = Woken::new();
         let task_waker = Waker::from(Arc::new(Counter::default()));
         let mut cx = Context::from_waker(&task_waker);
 
@@ -393,7 +399,7 @@ mod tests {
     /// `mark` is what `Recv::stop` relies on: the next poll reads although no waker fired.
     #[test]
     fn a_marked_record_reads_without_a_wake() {
-        let woken = Woken::new();
+        let mut woken = Woken::new();
         let task_waker = Waker::from(Arc::new(Counter::default()));
         let mut cx = Context::from_waker(&task_waker);
         let mut read = std::pin::pin!(Read::default());
@@ -410,7 +416,7 @@ mod tests {
     /// A wake goes to the task that polled last, not to one that polled earlier with another waker.
     #[test]
     fn a_wake_goes_to_the_task_that_polled_last() {
-        let woken = Woken::new();
+        let mut woken = Woken::new();
         let first = Arc::new(Counter::default());
         let second = Arc::new(Counter::default());
         let first_waker = Waker::from(first.clone());

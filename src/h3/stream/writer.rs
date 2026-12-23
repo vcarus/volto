@@ -166,13 +166,16 @@ impl Writer {
         } = self;
         let mut frame = [frame::seal_data(block)];
         while !frame[0].is_empty() {
-            // An error means the count's sender is gone, so the connection is gone and the count
-            // was zero when it went: an answer being written holds the connection's handle. The
-            // write below then fails with the connection's error.
-            let _ = answers.wait_for(|count| *count == 0).await.map(drop);
-            // `None` is an answer that started first: go round and wait.
+            // Fast path when no answer is in flight: take the watch read lock once instead of
+            // calling `wait_for` first. `None` means an answer is in flight, so wait until the
+            // count returns to zero before trying again.
             if let Some(written) = write_unless_answering(send, answers, &mut frame).await {
                 written.map_err(|error| handle.interpret_stream(error))?;
+            } else {
+                // An error means the count's sender is gone, so the connection is gone and the
+                // count was zero when it went: an answer being written holds the connection's
+                // handle. The next write then fails with the connection's error.
+                let _ = answers.wait_for(|count| *count == 0).await.map(drop);
             }
         }
         Ok(())

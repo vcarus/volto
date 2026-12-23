@@ -182,11 +182,10 @@ fn target_form(
 
 /// Checks a `:protocol` value (RFC 8441 §4).
 ///
-/// The value names a registered upgrade token, and an upgrade token is a
-/// `token`: RFC 9110 §16.7 says the registry "defines the namespace for
-/// protocol-name tokens", and §7.8 defines `protocol-name = token`. So a value
-/// that is not a token names nothing that could be in the registry, which makes
-/// it an invalid pseudo-header field and the message malformed.
+/// The value names a registered upgrade token, and an upgrade token is a `token`: RFC 9110 §16.7
+/// says the registry "defines the namespace for protocol-name tokens", and §7.8 defines
+/// `protocol-name = token`. So a value that is not a token names nothing that could be in the
+/// registry, which makes it an invalid pseudo-header field and the message malformed.
 ///
 /// `:method`, `:scheme`, `:authority` and `:path` each have a character-set check, and this is the
 /// one for `:protocol`. Without it a value carrying CR or LF would be answered 501, as a protocol
@@ -237,7 +236,7 @@ fn uri_scheme(scheme: &[u8]) -> Result<&str, Violation> {
 pub(super) fn uri_authority(authority: &[u8]) -> Result<&str, Violation> {
     let invalid = || malformed("an :authority that is not an authority");
 
-    // RFC 9114 §4.3.1 requires a non-empty one, and this is the only pseudo- header where emptiness
+    // RFC 9114 §4.3.1 requires a non-empty one, and this is the only pseudo-header where emptiness
     // has to be said: an empty :scheme is not a scheme and an empty :path is not an absolute path,
     // so the syntax below refuses both on its own. Every character an authority may contain is
     // optional, so nothing here would refuse the empty string.

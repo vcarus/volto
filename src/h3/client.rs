@@ -3,6 +3,7 @@
 //! Datagrams may be sent before it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -11,6 +12,7 @@ use crate::datagram::{self, UdpPayloadBuf};
 use crate::quicapi;
 
 use super::MAX_FIELD_SECTION_SIZE;
+use super::answers::Answering;
 use super::error::{Code, ConnectionError, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
 use super::handle::{Established, Handle, PeerSettings, Role};
@@ -223,10 +225,7 @@ impl ClientConnection {
             writer,
             response,
             inbound,
-            outbound: DatagramSender {
-                quic: self.core.handle.quic.clone(),
-                quarter_stream_id,
-            },
+            outbound: DatagramSender::new(self.core.handle.quic.clone(), quarter_stream_id),
         })
     }
 
@@ -273,6 +272,7 @@ impl ClientConnection {
             ),
         );
 
+        let _answering = Answering::start(&self.core.handle);
         let mut guard = ResetOnDrop::new(&mut send, Some(&mut frames));
         let written =
             tokio::time::timeout(self.core.handle.idle, guard.send().write_chunk(frame)).await;
@@ -369,9 +369,23 @@ pub(crate) struct ExtendedConnect {
 pub(crate) struct DatagramSender {
     quic: quicapi::Connection,
     quarter_stream_id: u64,
+    prefix_len: usize,
+    /// Cached `max_datagram_size()`, or `0` when the peer does not accept datagrams. Refreshed on
+    /// oversize sends (to pick up PMTUD growth) and on `SendDatagramError::TooLarge` (shrink).
+    limit: AtomicUsize,
 }
 
 impl DatagramSender {
+    fn new(quic: quicapi::Connection, quarter_stream_id: u64) -> Self {
+        let limit = AtomicUsize::new(quic.max_datagram_size().unwrap_or(0));
+        Self {
+            quic,
+            quarter_stream_id,
+            prefix_len: datagram::udp_payload_prefix_len(quarter_stream_id),
+            limit,
+        }
+    }
+
     /// Sends `payload` with Context ID 0 in one QUIC DATAGRAM frame, encoded in its own buffer.
     ///
     /// Gives the buffer back when the datagram does not fit in a frame, or the server's transport
@@ -381,14 +395,27 @@ impl DatagramSender {
     /// or when the path's datagram size fell in between. That datagram is lost, as UDP may lose it,
     /// and the request learns of an ended connection from its stream.
     pub(crate) fn send(&self, payload: UdpPayloadBuf) -> Result<(), UdpPayloadBuf> {
-        let len =
-            datagram::udp_payload_prefix_len(self.quarter_stream_id) + payload.payload().len();
-        if !self.quic.max_datagram_size().is_some_and(|max| len <= max) {
+        let len = self.prefix_len + payload.payload().len();
+        let limit = self.limit.load(Ordering::Relaxed);
+        if limit == 0 {
             return Err(payload);
         }
-        let _ = self
+        if len > limit {
+            let fresh = self.quic.max_datagram_size().unwrap_or(0);
+            self.limit.store(fresh, Ordering::Relaxed);
+            if len > fresh {
+                return Err(payload);
+            }
+        }
+        if let Err(quicapi::SendDatagramError::TooLarge) = self
             .quic
-            .send_datagram(payload.encode(self.quarter_stream_id));
+            .send_datagram(payload.encode(self.quarter_stream_id))
+        {
+            self.limit.store(
+                self.quic.max_datagram_size().unwrap_or(0),
+                Ordering::Relaxed,
+            );
+        }
         Ok(())
     }
 }

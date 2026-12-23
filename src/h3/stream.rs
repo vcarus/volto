@@ -399,9 +399,8 @@ impl Stream {
     ///
     /// The write is the one step in answering a request that depends on the peer. A client that
     /// grants no flow-control window never takes the fifty-odd bytes of a 407, and without a
-    /// deadline the task waits for that window until the connection ends. Every such request leaves
-    /// a task holding the whole decoded request, and the count of authentication failures that
-    /// makes a guesser pay a handshake is recorded around one of these calls.
+    /// deadline the task waits for that window until the connection ends, leaving the request task
+    /// and its pending slot pinned until then.
     ///
     /// The bound is the connection's own idle timeout, read from the connection rather than passed
     /// in (see `handle::Handle::idle`).

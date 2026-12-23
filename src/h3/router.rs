@@ -23,24 +23,25 @@ use super::error::{Code, Violation};
 
 /// Which way an inbound HTTP Datagram was dropped, and so which of [`Router`]'s samplers keeps its
 /// schedule and which count of [`DatagramDrops`] it adds to.
+///
+/// The discriminant is the kind's index in `Router::drop_samplers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropKind {
     /// A Context ID this server has no extension for (RFC 9298 §5).
-    UnknownContext,
+    UnknownContext = 0,
     /// A datagram the full hold refused, or one held for a session that did not claim it in time:
     /// expired, or let go with the connection.
-    Early,
+    Early = 1,
     /// A Quarter Stream ID at or below the mark that no session has claimed (see
-    /// [`Routes::highest_claimed`]): a request a later stream's claim overtook, or one that never
-    /// claims.
-    Unclaimed,
+    /// [`Routes::claimed`]): a request a later stream's claim overtook, or one that never claims.
+    Unclaimed = 2,
     /// A Quarter Stream ID whose session had claimed it and ended, one further below the mark than
     /// [`CLAIMED_WINDOW`], or any datagram with no session once the connection has been dropped.
-    Ended,
+    Ended = 3,
     /// A session whose inbound queue was full.
-    QueueFull,
+    QueueFull = 4,
     /// A datagram cut short of its Context ID.
-    Malformed,
+    Malformed = 5,
 }
 
 /// The inbound HTTP Datagrams one connection dropped, by kind, for the closing line in
@@ -137,14 +138,10 @@ pub(super) struct Router {
     drops: Arc<DatagramDrops>,
     /// How often each way of dropping has been reported, on a doubling schedule.
     ///
-    /// One [`crate::logfmt::Sampler`] per [`DropKind`], so a flood of one shape cannot silence the
-    /// first report of another. These bound the debug lines, not the counts.
-    unknown_context_drops: crate::logfmt::Sampler,
-    early_drops: crate::logfmt::Sampler,
-    unclaimed_drops: crate::logfmt::Sampler,
-    ended_drops: crate::logfmt::Sampler,
-    queue_full_drops: crate::logfmt::Sampler,
-    malformed_drops: crate::logfmt::Sampler,
+    /// One [`crate::logfmt::Sampler`] per [`DropKind`], indexed by the kind, so a flood of one
+    /// shape cannot silence the first report of another. These bound the debug lines, not the
+    /// counts.
+    drop_samplers: [crate::logfmt::Sampler; 6],
 }
 
 impl Router {
@@ -326,14 +323,9 @@ impl Router {
     /// published through either atomic: each is a single read-modify-write ordered against nothing
     /// else.
     fn count_drop(&self, kind: DropKind, report: impl FnOnce(u64)) {
-        let sampler = match kind {
-            DropKind::UnknownContext => &self.unknown_context_drops,
-            DropKind::Early => &self.early_drops,
-            DropKind::Unclaimed => &self.unclaimed_drops,
-            DropKind::Ended => &self.ended_drops,
-            DropKind::QueueFull => &self.queue_full_drops,
-            DropKind::Malformed => &self.malformed_drops,
-        };
+        // A fieldless enum's discriminant in `0..6`, so the cast is exact and in bounds.
+        #[allow(clippy::as_conversions)]
+        let sampler = &self.drop_samplers[kind as usize];
         if let Some(drops) = sampler.record() {
             report(drops);
         }
@@ -467,10 +459,11 @@ struct Routes {
     /// Arrival order is time order, because only the router adds to it and reads the clock under
     /// this lock, so expiry only ever looks at the front.
     early: VecDeque<Early>,
-    /// The highest Quarter Stream ID any session on this connection has claimed.
+    /// The highest Quarter Stream ID any session on this connection has claimed, together with the
+    /// [`CLAIMED_WINDOW`] bitmap at or below that mark (`None` until the first claim).
     ///
-    /// A datagram at or below it is never held. Its stream has been accepted already, because quinn
-    /// hands out request streams in stream id order and a stream is claimed only after it was
+    /// A datagram at or below the mark is never held. Its stream has been accepted already, because
+    /// quinn hands out request streams in stream id order and a stream is claimed only after it was
     /// accepted. So the stream has claimed its id, and the datagram was routed, or it has closed,
     /// or it will never claim (a TCP tunnel, a refused request), or it is a CONNECT-UDP request
     /// still on its way to a claim that a later stream overtook. The last case is the one this mark
@@ -481,10 +474,7 @@ struct Routes {
     /// that is a case the hold is for (D114). The price is that a datagram for a TCP tunnel or a
     /// refused request above the mark is held, then dropped when its hold time ends, rather than
     /// dropped at once.
-    highest_claimed: Option<u64>,
-    /// Which Quarter Stream IDs of the last [`CLAIMED_WINDOW`] at or below the mark have been
-    /// claimed, for the count of a datagram dropped there: [`Routes::unroutable`].
-    claimed_window: ClaimedWindow,
+    claimed: Option<Box<ClaimedWindow>>,
     /// Set when the connection is dropped; nothing is held after that.
     closed: bool,
 }
@@ -502,14 +492,14 @@ const CLAIMED_WINDOW: u64 = 4096;
 const CLAIMED_WORDS: usize = 64;
 const _: () = assert!(CLAIMED_WINDOW == 64 * 64 && CLAIMED_WORDS == 64);
 
-/// A bit for each Quarter Stream ID from `mark - CLAIMED_WINDOW + 1` to the mark: set when that id
-/// was claimed.
+/// The highest claimed Quarter Stream ID and a bit for each id from `highest - CLAIMED_WINDOW + 1`
+/// to `highest`: set when that id was claimed.
 ///
-/// Indexed by the id modulo [`CLAIMED_WINDOW`]. As the mark moves up, the bits of the ids it
+/// Indexed by the id modulo [`CLAIMED_WINDOW`]. As `highest` moves up, the bits of the ids it
 /// passes are cleared, since each slot held an id that has just left the window.
-#[derive(Default)]
 struct ClaimedWindow {
-    bits: Option<Box<[u64; CLAIMED_WORDS]>>,
+    highest: u64,
+    bits: [u64; CLAIMED_WORDS],
 }
 
 impl ClaimedWindow {
@@ -520,41 +510,45 @@ impl ClaimedWindow {
         (word, 1 << (index % 64))
     }
 
-    /// Records the claim of `quarter_stream_id`, made when the mark was `before` and is now
-    /// `after`.
-    fn claimed(&mut self, quarter_stream_id: u64, before: Option<u64>, after: u64) {
-        let bits = self
-            .bits
-            .get_or_insert_with(|| Box::new([0; CLAIMED_WORDS]));
-        // The ids the mark passed: none for a claim below it.
-        let first = before.map_or(0, |before| before + 1);
-        if first <= after {
-            if after - first >= CLAIMED_WINDOW - 1 {
-                bits.fill(0);
+    /// A window opened by the connection's first claim.
+    fn first(quarter_stream_id: u64) -> Box<Self> {
+        let mut window = Box::new(Self {
+            highest: quarter_stream_id,
+            bits: [0; CLAIMED_WORDS],
+        });
+        let (word, bit) = Self::slot(quarter_stream_id);
+        window.bits[word] = bit;
+        window
+    }
+
+    /// Records the claim of `quarter_stream_id`, advancing `highest` when it is above the mark.
+    fn record(&mut self, quarter_stream_id: u64) {
+        if quarter_stream_id > self.highest {
+            let first = self.highest + 1;
+            if quarter_stream_id - first >= CLAIMED_WINDOW - 1 {
+                self.bits.fill(0);
             } else {
-                for id in first..=after {
+                for id in first..=quarter_stream_id {
                     let (word, bit) = Self::slot(id);
-                    bits[word] &= !bit;
+                    self.bits[word] &= !bit;
                 }
             }
+            self.highest = quarter_stream_id;
         }
-        if after - quarter_stream_id < CLAIMED_WINDOW {
+        if self.highest - quarter_stream_id < CLAIMED_WINDOW {
             let (word, bit) = Self::slot(quarter_stream_id);
-            bits[word] |= bit;
+            self.bits[word] |= bit;
         }
     }
 
-    /// Whether `quarter_stream_id`, at or below the mark `mark`, was claimed, as far as the window
+    /// Whether `quarter_stream_id`, at or below `self.highest`, was claimed, as far as the window
     /// remembers. An id below the window counts as claimed.
-    fn was_claimed(&self, quarter_stream_id: u64, mark: u64) -> bool {
-        let Some(bits) = &self.bits else {
-            return false;
-        };
-        if mark - quarter_stream_id >= CLAIMED_WINDOW {
+    fn was_claimed(&self, quarter_stream_id: u64) -> bool {
+        if self.highest - quarter_stream_id >= CLAIMED_WINDOW {
             return true;
         }
         let (word, bit) = Self::slot(quarter_stream_id);
-        bits[word] & bit != 0
+        self.bits[word] & bit != 0
     }
 }
 
@@ -572,30 +566,27 @@ impl Routes {
     fn may_hold(&self, quarter_stream_id: u64) -> bool {
         !self.closed
             && self
-                .highest_claimed
-                .is_none_or(|highest| quarter_stream_id > highest)
+                .claimed
+                .as_deref()
+                .is_none_or(|window| quarter_stream_id > window.highest)
     }
 
     /// Records a claim, which moves the mark.
     fn claimed(&mut self, quarter_stream_id: u64) {
-        let before = self.highest_claimed;
-        // `None` orders below every `Some`.
-        let after = before
-            .max(Some(quarter_stream_id))
-            .unwrap_or(quarter_stream_id);
-        self.highest_claimed = Some(after);
-        self.claimed_window
-            .claimed(quarter_stream_id, before, after);
+        match &mut self.claimed {
+            Some(window) => window.record(quarter_stream_id),
+            None => self.claimed = Some(ClaimedWindow::first(quarter_stream_id)),
+        }
     }
 
     /// What becomes of a datagram for `quarter_stream_id` that no session claims and that may not
     /// be held: which kind of drop it is.
     fn unroutable(&self, quarter_stream_id: u64) -> Routed {
-        match self.highest_claimed {
-            Some(mark)
+        match self.claimed.as_deref() {
+            Some(window)
                 if !self.closed
-                    && quarter_stream_id <= mark
-                    && !self.claimed_window.was_claimed(quarter_stream_id, mark) =>
+                    && quarter_stream_id <= window.highest
+                    && !window.was_claimed(quarter_stream_id) =>
             {
                 Routed::Unclaimed
             }
@@ -679,8 +670,7 @@ fn enqueue(inbound: &mpsc::Sender<Bytes>, payload: Bytes) -> bool {
 /// payload it is sending to the target, the target receive block of `crate::tunnel`'s UDP path,
 /// and one DATAGRAM capsule value ([`crate::capsule::MAX_DATAGRAM_CAPSULE_VALUE`]). The payload in
 /// hand can be a slice, and the queue it left empty takes another uncopied while the send waits, so
-/// a session keeps at most two received datagrams. All four are
-/// released by dropping what owns them
+/// a session keeps at most two received datagrams. All four are released by dropping what owns them
 /// (`tests/it_bounds.rs::a_connection_keeps_nothing_for_the_sessions_it_has_closed`). Registering
 /// a session before its target socket exists does not raise the bound. D99 holds the ledger and
 /// its totals at the shipped limits; the per-connection early-datagram hold is [`EARLY_DATAGRAMS`].

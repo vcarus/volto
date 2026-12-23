@@ -100,8 +100,8 @@ pub(super) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
             }
 
             // After SETTINGS, DATA, HEADERS, PUSH_PROMISE and a second SETTINGS are refused from
-            // the header at every length: the type is the offence, and charging the budget for them
-            // would let a peer hold it with frames it may not send.
+            // the header at every length: the type is the offence, and the control stream has its
+            // own unshared budget so rejecting them before buffering avoids reading their payload.
             match kind {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.1
                 //# If a DATA frame is received on a control stream, the

@@ -200,13 +200,12 @@ fn settings_error(detail: impl Into<std::borrow::Cow<'static, str>>) -> Violatio
 //= https://www.rfc-editor.org/rfc/rfc9204#section-5
 //# SETTINGS_QPACK_MAX_TABLE_CAPACITY (0x01):  The default value is zero.
 ///
-///   and the same section gives `SETTINGS_QPACK_BLOCKED_STREAMS` a default of
-///   zero as well. So sending them changes nothing on the wire's meaning. They
-///   are sent so that the client's frame states the zero table its decoder
-///   relies on ([`super::qpack`]), as the server's does.
-/// * `SETTINGS_MAX_FIELD_SECTION_SIZE` is what the client enforces on every
-///   response field section, the same [`MAX_FIELD_SECTION_SIZE`] the server
-///   enforces on requests. RFC 9114 §4.2.2 is how a peer learns of it:
+///   and the same section gives `SETTINGS_QPACK_BLOCKED_STREAMS` a default of zero as well. So
+///   sending them changes nothing on the wire's meaning. They are sent so that the client's frame
+///   states the zero table its decoder relies on ([`super::qpack`]), as the server's does.
+/// * `SETTINGS_MAX_FIELD_SECTION_SIZE` is what the client enforces on every response field section,
+///   the same [`MAX_FIELD_SECTION_SIZE`] the server enforces on requests. RFC 9114 §4.2.2 is how a
+///   peer learns of it:
 ///
 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
 //# If an implementation wishes to advise its peer of this limit, it can
@@ -234,7 +233,7 @@ fn settings_error(detail: impl Into<std::borrow::Cow<'static, str>>) -> Violatio
 /// With `fec`, [`SETTING_VOLTO_FEC`] `= 1` follows the rest, so the payload without it is the same
 /// bytes in the same order.
 ///
-/// Not public: [`super::connection`] is the one caller.
+/// Not public: [`super::handle`] is the one caller.
 pub(super) fn settings_payload(role: Role, fec: bool) -> BytesMut {
     /// One reserved identifier of the form 0x1f * N + 0x21, which RFC 9114 §7.2.4.1 says endpoints
     /// SHOULD send so that peers keep exercising the rule that unknown identifiers are ignored.
