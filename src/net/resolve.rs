@@ -257,17 +257,23 @@ fn kept(
     family: Option<Family>,
 ) -> Vec<SocketAddr> {
     let mut addresses: Vec<SocketAddr> = Vec::new();
+    let mut counts = [0usize; 2];
+    let target_total = match family {
+        Some(_) => MAX_ADDRESSES_PER_FAMILY,
+        None => 2 * MAX_ADDRESSES_PER_FAMILY,
+    };
     for mut address in answers.filter_map(Result::ok) {
         address.set_port(port);
-        let of_its_family = addresses
-            .iter()
-            .filter(|kept| kept.is_ipv6() == address.is_ipv6())
-            .count();
+        let slot = usize::from(address.is_ipv6());
         if family.is_none_or(|family| family.holds(&address))
-            && of_its_family < MAX_ADDRESSES_PER_FAMILY
+            && counts[slot] < MAX_ADDRESSES_PER_FAMILY
             && !addresses.contains(&address)
         {
+            counts[slot] += 1;
             addresses.push(address);
+            if addresses.len() == target_total {
+                break;
+            }
         }
     }
     addresses

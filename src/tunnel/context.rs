@@ -92,11 +92,11 @@ pub(crate) struct Context {
     ///
     /// Counted once per request that gets past [`Quota::acquire`], TCP and CONNECT-UDP alike, so
     /// this is slots taken rather than requests made: a request refused before the slot never
-    /// reaches it. That is a 407, a malformed message, the tunnel limit itself, and a 501 for a
-    /// method other than CONNECT or a `:protocol` this server does not serve, since the request is
-    /// routed before the slot is taken. A request whose tunnel then refuses it is counted: the 400
-    /// for a malformed authority or a malformed CONNECT-UDP request is decided inside the tunnel,
-    /// after the slot. It is *not* tunnels that carried anything either: the slot is taken before
+    /// reaches it. That is a 407, a malformed message, an overlong TCP `:authority`, the tunnel
+    /// limit itself, and a 501 for a method other than CONNECT or a `:protocol` this server does
+    /// not serve, since the request is routed before the slot is taken. A request refused after
+    /// the slot is counted: the 400 for a malformed TCP authority or a malformed CONNECT-UDP
+    /// request is decided after the slot. It is *not* tunnels that carried anything either: the slot is taken before
     /// the target is judged, so a destination the policy rejects and a target that cannot be
     /// reached are both counted here. Owned by [`crate::quic`], which reads it once when the
     /// connection ends to report it on the closing line (D72); nothing here ever reads it back.

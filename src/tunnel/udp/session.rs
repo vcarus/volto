@@ -192,7 +192,8 @@ impl<'a> Session<'a> {
                 _ => None,
             };
 
-            let mut step = self.handle(event, &mut packets).await;
+            let mut touched = false;
+            let mut step = self.handle(event, &mut packets, &mut touched).await;
             let mut handled = 1;
             while let Some(source) = source
                 && burst_continues(handled, step)
@@ -200,8 +201,11 @@ impl<'a> Session<'a> {
                 let Some(event) = self.ready(source, &mut packets) else {
                     break;
                 };
-                step = self.handle(event, &mut packets).await;
+                step = self.handle(event, &mut packets, &mut touched).await;
                 handled += 1;
+            }
+            if touched {
+                self.touch();
             }
 
             match step {
@@ -280,14 +284,19 @@ impl<'a> Session<'a> {
     ///
     /// Every rule that applies to a packet is applied here, one packet at a time, whether the event
     /// came from the wait or from a burst.
-    async fn handle(&mut self, event: Event, packets: &mut PacketBlock) -> Step {
+    async fn handle(
+        &mut self,
+        event: Event,
+        packets: &mut PacketBlock,
+        touched: &mut bool,
+    ) -> Step {
         match event {
-            Event::Inbound(Some(payload)) => self.forward_to_target(payload).await,
+            Event::Inbound(Some(payload)) => self.forward_to_target(payload, touched).await,
             // Unreachable: `DatagramReceiver::recv` does not return `None` while the receiver
             // exists, and the session owns `inbound`. Handled rather than asserted, as an ending
             // neither peer chose, so the record calls it a cut.
             Event::Inbound(None) => Step::Stop(Ended::Cut),
-            Event::Socket(Ok(len)) => self.forward_to_client(packets, len).await,
+            Event::Socket(Ok(len)) => self.forward_to_client(packets, len, touched).await,
             Event::Socket(Err(error)) => {
                 let per_packet = is_per_packet_error(&error);
                 debug!(
@@ -302,9 +311,9 @@ impl<'a> Session<'a> {
                     Step::Stop(Ended::TargetError)
                 }
             }
-            Event::Stream(chunk) => self.handle_stream_chunk(chunk).await,
+            Event::Stream(chunk) => self.handle_stream_chunk(chunk, touched).await,
             Event::Stopped(h3api::StreamError::RemoteTerminate { code, .. }) => {
-                self.client_stopped(code).await
+                self.client_stopped(code, touched).await
             }
             // The connection ended under the stream. The stream read reports the same ending;
             // whichever arm the wait takes, the record is the same.
@@ -391,7 +400,7 @@ impl<'a> Session<'a> {
     }
 
     /// Forwards a payload received from the client to the target.
-    async fn forward_to_target(&mut self, payload: Bytes) -> Step {
+    async fn forward_to_target(&mut self, payload: Bytes, touched: &mut bool) -> Step {
         // The capsule reader applies this rule to a capsule; this is the same rule for a QUIC
         // datagram.
         if payload.len() > MAX_UDP_PAYLOAD {
@@ -440,7 +449,7 @@ impl<'a> Session<'a> {
         match self.socket.send(&payload).await {
             Ok(_) => {
                 self.record.to_target.add(payload.len());
-                self.touch();
+                *touched = true;
                 Step::Continue
             }
             Err(error) if is_per_packet_error(&error) => {
@@ -466,7 +475,12 @@ impl<'a> Session<'a> {
     }
 
     /// Forwards the packet in `packets`, of `len` payload bytes, to the client.
-    async fn forward_to_client(&mut self, packets: &mut PacketBlock, len: usize) -> Step {
+    async fn forward_to_client(
+        &mut self,
+        packets: &mut PacketBlock,
+        len: usize,
+        touched: &mut bool,
+    ) -> Step {
         // The socket is connected, so this is the target answering: the cap is lifted and what this
         // session charged goes back (RFC 9298 §7).
         if let Amplification::Unanswered { charged } =
@@ -474,7 +488,7 @@ impl<'a> Session<'a> {
         {
             self.ctx.unanswered.refund(charged);
         }
-        self.touch();
+        *touched = true;
 
         let ctx = self.ctx;
         if let Some(datagrams) = self.datagram_path() {
@@ -501,13 +515,12 @@ impl<'a> Session<'a> {
         match tokio::time::timeout(self.ctx.stall_budget, sent).await {
             Ok(Ok(())) => {
                 self.record.to_client.add(len);
-                // The packet has crossed now. The `touch` above counted its arrival; this one keeps
-                // the write's own time out of the next wait's budget.
-                self.touch();
+                // `run` calls `touch()` once after this turn returns, keeping the write's own time
+                // out of the next wait's budget.
                 Step::Continue
             }
             Ok(Err(h3api::StreamError::RemoteTerminate { code, .. })) => {
-                self.client_stopped(code).await
+                self.client_stopped(code, touched).await
             }
             Ok(Err(error)) => {
                 debug!(
@@ -537,7 +550,7 @@ impl<'a> Session<'a> {
     /// longer of interest". Both halves carry the client's code, except when a paired FIN is
     /// already buffered on the request stream (as `bauta` sends when closing an association): drain
     /// up to `BURST` ready chunks first so a clean FIN is reported as `Ended::Finished`.
-    async fn client_stopped(&mut self, code: h3api::Code) -> Step {
+    async fn client_stopped(&mut self, code: h3api::Code, touched: &mut bool) -> Step {
         for _ in 0..BURST {
             let ready = tokio::select! {
                 biased;
@@ -545,7 +558,7 @@ impl<'a> Session<'a> {
                 () = std::future::ready(()) => None,
             };
             let Some(chunk) = ready else { break };
-            let step = self.handle_stream_chunk(chunk).await;
+            let step = self.handle_stream_chunk(chunk, touched).await;
             if step != Step::Continue {
                 return step;
             }
@@ -565,6 +578,7 @@ impl<'a> Session<'a> {
     async fn handle_stream_chunk(
         &mut self,
         chunk: Result<Option<Bytes>, h3api::StreamError>,
+        touched: &mut bool,
     ) -> Step {
         let stream_id = self.stream_id;
 
@@ -575,7 +589,7 @@ impl<'a> Session<'a> {
                 loop {
                     match self.decoder.next_udp_capsule() {
                         Ok(Some(UdpCapsule::Payload(payload))) => {
-                            match self.forward_to_target(payload).await {
+                            match self.forward_to_target(payload, touched).await {
                                 Step::Continue => {}
                                 over => return over,
                             }

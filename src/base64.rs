@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 ///
 /// That clears this one copy and no other. The configured password is a plain `String` in
 /// `config::User`, which every `Config` holds; [`crate::auth::Authenticator`] keeps a clone of it;
-/// and the base64 text this decodes stays in the request's `Fields`, which `conn::handle_request`
-/// holds until the tunnel the request opened has ended. None of those is cleared when dropped.
+/// and the base64 text this decodes lives in the request's `Fields` until `conn::handle_request`
+/// drops the request before opening the tunnel. None of those is cleared when dropped.
 pub(crate) fn decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if input.is_empty() || !input.len().is_multiple_of(4) {
         return None;

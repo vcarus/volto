@@ -217,26 +217,8 @@ mod tests {
     /// A context on a loopback connection whose peer accepts QUIC datagrams, and the peer's end of
     /// it, kept open.
     async fn datagram_context() -> (Context, quicapi::Connection) {
-        let config: crate::config::Config = toml::from_str(
-            r#"
-                [server]
-                listen = "127.0.0.1:0"
-                cert = "unused.pem"
-                key = "unused.pem"
-            "#,
-        )
-        .expect("the test configuration must parse");
         let (peer, ours) = crate::quic::tests::default_loopback_pair().await;
-
-        let ctx = Context::new(
-            ours,
-            crate::h3api::PeerSettings::for_tests(true),
-            crate::tunnel::Shares::for_tests(std::sync::Arc::new(crate::tunnel::Generation::new(
-                std::sync::Arc::new(config),
-            ))),
-            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            std::sync::Arc::new(crate::tunnel::FailedSetups::default()),
-        );
+        let ctx = crate::tunnel::lab::test_context(ours, true, "");
         (ctx, peer)
     }
 

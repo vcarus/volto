@@ -4,7 +4,6 @@ use crate::quicapi;
 use crate::tunnel::lab::Answer;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
@@ -163,11 +162,6 @@ async fn setup_on(
     limits: &str,
     stop_first: bool,
 ) -> Setup {
-    let config: crate::config::Config = toml::from_str(&format!(
-        "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"unused.pem\"\nkey = \"unused.pem\"\n\
-         [security]\nallow_private_networks = true\n[limits]\n{limits}"
-    ))
-    .expect("the test configuration must parse");
     let (mut send, mut recv) = client.open_bi().await.expect("open a request stream");
     send.write_all(&[0x00, 0x00])
         .await
@@ -188,14 +182,10 @@ async fn setup_on(
     }
     let stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
 
-    let ctx = crate::tunnel::Context::new(
+    let ctx = crate::tunnel::lab::test_context(
         server,
-        crate::h3api::PeerSettings::for_tests(true),
-        crate::tunnel::Shares::for_tests(std::sync::Arc::new(crate::tunnel::Generation::new(
-            std::sync::Arc::new(config),
-        ))),
-        std::sync::Arc::new(AtomicU64::new(0)),
-        std::sync::Arc::new(crate::tunnel::FailedSetups::default()),
+        true,
+        &format!("[security]\nallow_private_networks = true\n[limits]\n{limits}"),
     );
     Setup {
         ctx,
@@ -677,34 +667,7 @@ pub(super) async fn the_target_reads_a_reset(target: &mut TcpStream) {
 /// `tests/it_setup_under_load.rs` builds one. A 200 is a HEADERS frame of five bytes
 /// ([`ANSWERED_200`]), so its write stays one byte short and parks.
 async fn narrow_loopback_pair() -> (quicapi::Connection, quicapi::Connection) {
-    let (server_config, mut client_config) =
-        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
-    let mut transport = quicapi::TransportConfig::default();
-    transport.stream_receive_window(4u32.into());
-    client_config.transport_config(std::sync::Arc::new(transport));
-
-    let bind = "127.0.0.1:0".parse().expect("bind address");
-    let server = quicapi::Endpoint::server(server_config, bind).expect("server endpoint");
-    let address = server.local_addr().expect("local address");
-    let mut client = quicapi::Endpoint::client(bind).expect("client endpoint");
-    client.set_default_client_config(client_config);
-    let (connection, accepted) = tokio::join!(
-        client
-            .connect(address, "localhost")
-            .expect("start connecting"),
-        async {
-            server
-                .accept()
-                .await
-                .expect("an incoming connection")
-                .await
-                .expect("the server side of the handshake")
-        }
-    );
-    (
-        connection.expect("the client side of the handshake"),
-        accepted,
-    )
+    crate::tunnel::lab::loopback_pair_with_client_window(4).await
 }
 
 /// With the key off, a setup cut while its 200 is being written closes the target it reached with a

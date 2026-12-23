@@ -93,14 +93,10 @@ async fn the_other_familys_address_the_policy_refuses_is_not_dialled() {
         .expect("write an empty DATA frame");
     let (server_send, server_recv) = server.accept_bi().await.expect("accept the stream");
     let mut stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
-    let config: crate::config::Config = toml::from_str(
-        "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"unused.pem\"\nkey = \"unused.pem\"\n\
-         [security]\nallow_private_networks = true\n",
-    )
-    .expect("the test configuration must parse");
-    let ctx = Context::new(
+    let config = crate::tunnel::lab::test_config("[security]\nallow_private_networks = true\n");
+    let ctx = crate::tunnel::lab::test_context_with_shares(
         server,
-        crate::h3api::PeerSettings::for_tests(true),
+        true,
         tunnel::Shares {
             resolver: Lab::new(
                 Answer::Addresses(ms(0), vec!["192.0.2.1"]),
@@ -112,8 +108,6 @@ async fn the_other_familys_address_the_policy_refuses_is_not_dialled() {
                 std::sync::Arc::new(config),
             )))
         },
-        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        std::sync::Arc::new(tunnel::FailedSetups::default()),
     );
     let mut request = connect_udp_request();
     request.path = Some("/.well-known/masque/udp/example.test/443/".into());

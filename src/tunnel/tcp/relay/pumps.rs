@@ -1,11 +1,13 @@
 //! Directional TCP relay pumps and read/write batching helpers.
 
 use std::io::{self, IoSlice};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use bytes::{Buf, Bytes, BytesMut};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
@@ -232,17 +234,13 @@ fn gather(first: Bytes, reader: &mut Reader, batch: &mut Vec<Bytes>) {
 
 /// Writes every byte of `batch` to the target, in order, and leaves it empty.
 ///
-/// `write_vectored` may take any prefix of what it is offered, and `IoSlice::advance_slices` drops
-/// what it took before the rest is offered again. A TCP write half reports `is_write_vectored`, so
-/// each call is one `writev`. On a writer that did not, tokio would write the first piece per call,
-/// and the loop would still write every byte in order, one `write` per piece. [`gather`] never
-/// makes a batch of more than [`WRITE_BATCH_PIECES`] pieces.
+/// Uses `poll_write` directly when one piece remains and a stack-local `IoSlice` array with
+/// `poll_write_vectored` when more than one piece remains, keeping the 1 KiB `[IoSlice; 64]` array
+/// off the async future state. Each non-zero syscall write adds what it took to `sent` immediately,
+/// so a write abandoned part-way has counted the bytes the kernel accepted and no others.
 ///
-/// Each call that completes adds what it took to `sent`, so a write abandoned part-way has counted
-/// the bytes the kernel accepted and no others.
-///
-/// Not cancel-safe: abandoned part-way, some of `batch` has been written and all of it is still
-/// there. `client_to_target` says why the places that abandon it may, and each of them drops
+/// Not cancel-safe: abandoned part-way, some of `batch` has been written and the rest stays in
+/// `batch`. `client_to_target` says why the places that abandon it may, and each of them drops
 /// `batch`.
 pub(super) async fn write_batch(
     tcp: &mut OwnedWriteHalf,
@@ -255,23 +253,51 @@ pub(super) async fn write_batch(
         batch.len() <= WRITE_BATCH_PIECES,
         "gather made a longer batch"
     );
-    let mut storage = [IoSlice::new(&[]); WRITE_BATCH_PIECES];
-    for (slice, piece) in storage.iter_mut().zip(batch.iter()) {
-        *slice = IoSlice::new(piece);
-    }
-    let mut slices = &mut storage[..batch.len()];
-
-    while !slices.is_empty() {
-        let written = tcp.write_vectored(slices).await?;
-        if written == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
+    let mut index = 0;
+    std::future::poll_fn(|cx| {
+        while index < batch.len() {
+            if batch[index].is_empty() {
+                index += 1;
+                continue;
+            }
+            let remaining = &batch[index..];
+            let written = if remaining.len() == 1 {
+                match Pin::new(&mut *tcp).poll_write(cx, &remaining[0]) {
+                    Poll::Ready(Ok(n)) => n,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            } else {
+                let mut storage = [IoSlice::new(&[]); WRITE_BATCH_PIECES];
+                for (slice, piece) in storage.iter_mut().zip(remaining.iter()) {
+                    *slice = IoSlice::new(piece);
+                }
+                match Pin::new(&mut *tcp).poll_write_vectored(cx, &storage[..remaining.len()]) {
+                    Poll::Ready(Ok(n)) => n,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            };
+            if written == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            sent.fetch_add(
+                u64::try_from(written).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            let mut left = written;
+            while left > 0 && index < batch.len() {
+                let take = left.min(batch[index].len());
+                batch[index].advance(take);
+                left -= take;
+                if batch[index].is_empty() {
+                    index += 1;
+                }
+            }
         }
-        sent.fetch_add(
-            u64::try_from(written).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-        IoSlice::advance_slices(&mut slices, written);
-    }
+        Poll::Ready(Ok(()))
+    })
+    .await?;
     batch.clear();
     Ok(())
 }
@@ -315,12 +341,11 @@ pub(super) async fn target_to_client(
     let stopped = writer.stopped();
     tokio::pin!(stopped);
 
-    // Every teardown leaves the loop with its reason, as in
-    // `client_to_target`: one the other pump raised, noticed in the wait for
-    // the target's next read or in the write of the bytes already in hand, and
-    // one this pump raises itself. The two exceptions are the client aborts
-    // that arrive on the response direction (`stopped` and a failed send),
-    // which return without closing it, because the client has ended it.
+    // Every teardown leaves the loop with its reason, as in `client_to_target`: one the other pump
+    // raised, noticed in the wait for the target's next read or in the write of the bytes already
+    // in hand, and one this pump raises itself. The two exceptions are the client aborts that
+    // arrive on the response direction (`stopped` and a failed send), which return without closing
+    // it, because the client has ended it.
     let reason = loop {
         ready_for_read(&mut buf);
 

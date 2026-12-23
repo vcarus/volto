@@ -215,10 +215,10 @@ where
     // The remembered addresses this walk has moved and reported.
     let mut moved = Vec::new();
     hold_back(&mut addresses, &remembered, &mut moved);
-    let (mut started, mut lookup) = match later {
-        Some(later) => (later.started, Some(Box::pin(later.addresses))),
-        None => (false, None),
-    };
+    let mut later = later.map(|later| Later {
+        started: later.started,
+        addresses: Box::pin(later.addresses),
+    });
     let mut waited = Duration::ZERO;
     let mut last = None;
     // The first address not started yet. Each address is started once, so this is also the number
@@ -271,15 +271,15 @@ where
         if in_flight.is_empty() {
             // Every known address has failed. What is left is the other family, and nothing else is
             // in flight while the walk waits.
-            let Some(mut pending) = lookup.take() else {
+            let Some(mut pending) = later.take() else {
                 break;
             };
             let (found, took) = timed(async {
                 match deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline, pending.as_mut())
+                    Some(deadline) => tokio::time::timeout_at(deadline, pending.addresses.as_mut())
                         .await
                         .unwrap_or_default(),
-                    None => pending.as_mut().await,
+                    None => pending.addresses.as_mut().await,
                 }
             })
             .await;
@@ -289,7 +289,9 @@ where
             continue;
         }
 
-        let beside = lookup.is_some() && (started || next == addresses.len());
+        let beside = later
+            .as_ref()
+            .is_some_and(|later| later.started || next == addresses.len());
         let more = next < addresses.len() && in_flight.len() < MAX_ATTEMPTS_IN_FLIGHT;
         tokio::select! {
             biased;
@@ -332,13 +334,12 @@ where
             }
             () = expiry(deadline) => {}
             found = async {
-                match lookup.as_mut() {
-                    Some(pending) => pending.as_mut().await,
+                match later.as_mut() {
+                    Some(pending) => pending.addresses.as_mut().await,
                     None => std::future::pending().await,
                 }
             }, if beside => {
-                lookup = None;
-                started = true;
+                later = None;
                 addresses.extend(found);
                 hold_back(&mut addresses[next..], &remembered, &mut moved);
             }

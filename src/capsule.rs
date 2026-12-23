@@ -33,8 +33,8 @@ pub const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
 
 /// Largest DATAGRAM capsule value accepted.
 ///
-/// A DATAGRAM capsule value is a Context ID varint followed by the payload (RFC 9297 §3.5), and
-/// beyond this the payload could not be a UDP datagram.
+/// A DATAGRAM capsule value (RFC 9297 §3.5) for CONNECT-UDP is a Context ID varint followed by the
+/// payload (RFC 9298 §5), and beyond this the payload could not be a UDP datagram.
 ///
 /// The refusal is this crate's own, not the RFC's. RFC 9298 §5 says: "An endpoint that receives an
 /// HTTP Datagram using Context ID zero whose UDP Proxying Payload field is longer than 65527 MUST
@@ -51,19 +51,16 @@ pub const MAX_DATAGRAM_CAPSULE_VALUE: u64 = 8 + varint::len_u64(MAX_UDP_PAYLOAD)
 
 /// Why a capsule sequence could not be decoded.
 ///
-/// Both ends of a CONNECT-UDP tunnel answer each of these by resetting the
-/// stream, and the variant decides the code (`Error::code`).
-/// [`Error::MalformedDatagram`] draws
-/// `H3_MESSAGE_ERROR`: RFC 9297 §3.3 says "a Capsule payload that terminates
-/// before the end of the identified fields MUST be treated as it if were a
-/// malformed or incomplete message", and RFC 9114 §4.1.2 answers one with that
-/// code. [`Error::DatagramTooLarge`] is this crate's own bound and draws
-/// `H3_DATAGRAM_ERROR` (0x33), which RFC 9297 §5.2 registers for a "Datagram or
-/// Capsule Protocol parse error". [`Error::PayloadTooLarge`] is RFC 9298 §5's
-/// rule, which `CapsuleDecoder::next_udp_capsule` applies, and draws the
-/// same code. A stream that ends part-way through a capsule is not one of
-/// these: the tunnel learns of it from [`CapsuleDecoder::at_capsule_boundary`]
-/// and answers with `H3_MESSAGE_ERROR`.
+/// Both ends of a CONNECT-UDP tunnel answer each of these by resetting the stream, and the variant
+/// decides the code (`Error::code`). [`Error::MalformedDatagram`] draws `H3_MESSAGE_ERROR`: RFC
+/// 9297 §3.3 says "a Capsule payload that terminates before the end of the identified fields MUST
+/// be treated as it if were a malformed or incomplete message", and RFC 9114 §4.1.2 answers one
+/// with that code. [`Error::DatagramTooLarge`] is this crate's own bound and draws
+/// `H3_DATAGRAM_ERROR` (0x33), which RFC 9297 §5.2 registers for a "Datagram or Capsule Protocol
+/// parse error". [`Error::PayloadTooLarge`] is RFC 9298 §5's rule, which
+/// `CapsuleDecoder::next_udp_capsule` applies, and draws the same code. A stream that ends
+/// part-way through a capsule is not one of these: the tunnel learns of it from
+/// [`CapsuleDecoder::at_capsule_boundary`] and answers with `H3_MESSAGE_ERROR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// A DATAGRAM capsule declared more bytes than a UDP payload can hold.
@@ -124,7 +121,7 @@ pub enum Capsule {
 /// A DATAGRAM capsule as the request stream of a CONNECT-UDP tunnel carries it
 /// ([`CapsuleDecoder::next_udp_capsule`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum UdpCapsule {
+pub enum UdpCapsule {
     /// A UDP payload: Context ID 0, and at most [`MAX_UDP_PAYLOAD`] bytes.
     Payload(Bytes),
     /// A capsule with another Context ID, which the tunnel drops. The id is for a log line.
@@ -298,7 +295,7 @@ impl CapsuleDecoder {
     /// an unknown Context ID is received, the receiver SHALL either drop that datagram silently or
     /// buffer it temporarily (on the order of a round trip) while awaiting the registration of the
     /// corresponding Context ID."
-    pub(crate) fn next_udp_capsule(&mut self) -> Result<Option<UdpCapsule>, Error> {
+    pub fn next_udp_capsule(&mut self) -> Result<Option<UdpCapsule>, Error> {
         match self.next_capsule()? {
             None => Ok(None),
             Some(Capsule::Datagram {

@@ -178,34 +178,7 @@ async fn a_timer_set_later_than_the_deadline_is_set_back() {
 async fn loopback_pair_with_client_window(
     window: u32,
 ) -> (crate::quicapi::Connection, crate::quicapi::Connection) {
-    use crate::quicapi;
-
-    let (server_config, mut client_config) =
-        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
-    let mut transport = quicapi::TransportConfig::default();
-    transport.stream_receive_window(quicapi::VarInt::from_u32(window));
-    client_config.transport_config(std::sync::Arc::new(transport));
-
-    let bind = "127.0.0.1:0".parse().expect("bind address");
-    let server = quicapi::Endpoint::server(server_config, bind).expect("server endpoint");
-    let addr = server.local_addr().expect("local address");
-    let mut client = quicapi::Endpoint::client(bind).expect("client endpoint");
-    client.set_default_client_config(client_config);
-    let (connection, accepted) = tokio::join!(
-        client.connect(addr, "localhost").expect("start connecting"),
-        async {
-            server
-                .accept()
-                .await
-                .expect("an incoming connection")
-                .await
-                .expect("the server side of the handshake")
-        }
-    );
-    (
-        connection.expect("the client side of the handshake"),
-        accepted,
-    )
+    crate::tunnel::lab::loopback_pair_with_client_window(window).await
 }
 
 /// The context of a session on `server` whose peer sent no SETTINGS_H3_DATAGRAM, so every packet
@@ -216,24 +189,7 @@ fn capsule_context(server: crate::quicapi::Connection) -> Context {
 
 /// The context of a session on `server`, whose peer sent SETTINGS_H3_DATAGRAM or did not.
 fn context(server: crate::quicapi::Connection, h3_datagram: bool) -> Context {
-    let config: crate::config::Config = toml::from_str(
-        r#"
-            [server]
-            listen = "127.0.0.1:0"
-            cert = "unused.pem"
-            key = "unused.pem"
-        "#,
-    )
-    .expect("the test configuration must parse");
-    Context::new(
-        server,
-        crate::h3api::PeerSettings::for_tests(h3_datagram),
-        crate::tunnel::Shares::for_tests(std::sync::Arc::new(crate::tunnel::Generation::new(
-            std::sync::Arc::new(config),
-        ))),
-        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        std::sync::Arc::new(crate::tunnel::FailedSetups::default()),
-    )
+    crate::tunnel::lab::test_context(server, h3_datagram, "")
 }
 
 /// A DATAGRAM capsule with Context ID 0 and a payload one byte longer than a UDP datagram can carry

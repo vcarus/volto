@@ -15,16 +15,14 @@
 //!
 //! # Two buckets
 //!
-//! * **Never allowed**: the unspecified address, the IPv4 broadcast address and
-//!   all multicast. These are not unicast targets at all; sending to them is an
-//!   amplification primitive, so `allow_private_networks` does not unlock them.
-//! * **Private**: the special-purpose space this proxy might actually reach,
-//!   drawn from the IANA registries that RFC 6890 set up, the IPv6 space the
-//!   IANA address space registry reserves, and one cloud vendor's platform
-//!   address. The list is one table,
-//!   `PRIVATE_PREFIXES`: each row is a prefix with its name, its source and, in
-//!   the comment above it, the reason it is refused. Denied by default, unlocked
-//!   by `allow_private_networks`.
+//! * **Never allowed**: the unspecified address, the IPv4 broadcast address and all multicast.
+//!   These are not unicast targets at all; sending to them is an amplification primitive, so
+//!   `allow_private_networks` does not unlock them.
+//! * **Private**: the special-purpose space this proxy might actually reach, drawn from the IANA
+//!   registries that RFC 6890 set up, the IPv6 space the IANA address space registry reserves, and
+//!   one cloud vendor's platform address. The list is one table, `PRIVATE_PREFIXES`: each row is a
+//!   prefix with its name, its source and, in the comment above it, the reason it is refused.
+//!   Denied by default, unlocked by `allow_private_networks`.
 //!
 //! # Transition addresses are judged as IPv4
 //!

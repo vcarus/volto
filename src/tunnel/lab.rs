@@ -344,3 +344,74 @@ pub(crate) fn reached(walk: &Walk<SocketAddr>) -> SocketAddr {
         Err(failure) => panic!("nothing was reached: {}", failure.error),
     }
 }
+
+/// A loopback QUIC pair whose client side advertises `window` bytes of stream receive window per
+/// stream, returned as `(client, server)`.
+pub(crate) async fn loopback_pair_with_client_window(
+    window: u32,
+) -> (crate::quicapi::Connection, crate::quicapi::Connection) {
+    use crate::quicapi;
+
+    let (server_config, mut client_config) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let mut transport = quicapi::TransportConfig::default();
+    transport.stream_receive_window(quicapi::VarInt::from_u32(window));
+    client_config.transport_config(Arc::new(transport));
+
+    let bind = "127.0.0.1:0".parse().expect("bind address");
+    let server = quicapi::Endpoint::server(server_config, bind).expect("server endpoint");
+    let addr = server.local_addr().expect("local address");
+    let mut client = quicapi::Endpoint::client(bind).expect("client endpoint");
+    client.set_default_client_config(client_config);
+    let (connection, accepted) = tokio::join!(
+        client.connect(addr, "localhost").expect("start connecting"),
+        async {
+            server
+                .accept()
+                .await
+                .expect("an incoming connection")
+                .await
+                .expect("the server side of the handshake")
+        }
+    );
+    (
+        connection.expect("the client side of the handshake"),
+        accepted,
+    )
+}
+
+/// Minimal test [`crate::config::Config`] with `extra_toml` appended after the `[server]` table.
+pub(crate) fn test_config(extra_toml: &str) -> crate::config::Config {
+    toml::from_str(&format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"unused.pem\"\nkey = \"unused.pem\"\n\
+         {extra_toml}"
+    ))
+    .expect("the test configuration must parse")
+}
+
+/// A [`super::Context`] over `server` with `h3_datagram` peer settings and `shares`.
+pub(crate) fn test_context_with_shares(
+    server: crate::quicapi::Connection,
+    h3_datagram: bool,
+    shares: super::Shares,
+) -> super::Context {
+    super::Context::new(
+        server,
+        crate::h3api::PeerSettings::for_tests(h3_datagram),
+        shares,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        Arc::new(super::FailedSetups::default()),
+    )
+}
+
+/// A [`super::Context`] over `server` with `h3_datagram` peer settings and [`test_config`].
+pub(crate) fn test_context(
+    server: crate::quicapi::Connection,
+    h3_datagram: bool,
+    extra_toml: &str,
+) -> super::Context {
+    let shares = super::Shares::for_tests(Arc::new(super::Generation::new(Arc::new(test_config(
+        extra_toml,
+    )))));
+    test_context_with_shares(server, h3_datagram, shares)
+}
