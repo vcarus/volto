@@ -661,9 +661,10 @@ fn a_first_install_writes_the_root_owned_layout() {
         install
             .lines()
             .any(|line| line.starts_with("-o root -g volto -m 0640 ")
-                && line.ends_with(&format!(" {}", dir.join("config.toml").display()))),
-        "the config must be installed root:volto 0640: {install}"
+                && line.ends_with(&format!(" {}", dir.join("config.toml.new").display()))),
+        "the config must be staged root:volto 0640 before atomic rename: {install}"
     );
+    assert!(!dir.join("config.toml.new").exists());
     assert!(!install.contains("-o volto"), "{install}");
     let mode = |name: &str| {
         fs::metadata(dir.join(name))
