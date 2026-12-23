@@ -8,7 +8,9 @@
 //!
 //! The table also keeps the association's one timer for the entries' expiries.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +21,87 @@ use tokio::time::{Instant, Sleep};
 use super::FLOW_TIMEOUT;
 use super::flow::Outcome;
 use super::permits::Permit;
-use crate::client::socks5::Address;
+use crate::client::socks5::{Address, AddressRef, Host, HostRef};
 use crate::datagram::UdpPayloadBuf;
+
+/// Lookup key shared by owned [`Target`] entries and borrowed [`AddressRef`] / [`Address`] queries
+/// so domain-addressed UDP hits allocate nothing.
+trait Key {
+    fn port(&self) -> u16;
+    fn host(&self) -> HostRef<'_>;
+}
+
+impl Key for Address {
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn host(&self) -> HostRef<'_> {
+        match &self.host {
+            Host::Ip(ip) => HostRef::Ip(*ip),
+            Host::Name(name) => HostRef::Name(name),
+        }
+    }
+}
+
+impl Key for AddressRef<'_> {
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn host(&self) -> HostRef<'_> {
+        self.host
+    }
+}
+
+/// Owned map key wrapping `Arc<Address>` with `Borrow<dyn Key>` for zero-allocation lookups.
+#[derive(Clone)]
+struct Target(Arc<Address>);
+
+impl Key for Target {
+    fn port(&self) -> u16 {
+        self.0.port()
+    }
+
+    fn host(&self) -> HostRef<'_> {
+        self.0.host()
+    }
+}
+
+impl<'a> Borrow<dyn Key + 'a> for Target {
+    fn borrow(&self) -> &(dyn Key + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn Key + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.port() == other.port() && self.host() == other.host()
+    }
+}
+
+impl Eq for dyn Key + '_ {}
+
+impl Hash for dyn Key + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.port().hash(state);
+        self.host().hash(state);
+    }
+}
+
+impl PartialEq for Target {
+    fn eq(&self, other: &Self) -> bool {
+        (self as &dyn Key) == (other as &dyn Key)
+    }
+}
+
+impl Eq for Target {}
+
+impl Hash for Target {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self as &dyn Key).hash(state);
+    }
+}
 
 /// The most targets one association keeps in its table, refused ones included.
 ///
@@ -41,7 +122,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// The flows of one association.
 #[derive(Default)]
 pub(super) struct Table {
-    entries: HashMap<Arc<Address>, Entry>,
+    entries: HashMap<Target, Entry>,
     /// The id the next flow gets.
     next_id: u64,
     timer: Timer,
@@ -120,7 +201,7 @@ impl Entry {
 }
 
 /// What [`Table::deliver`] did with a payload.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Delivery {
     /// It is in the flow's queue.
     Queued,
@@ -128,38 +209,57 @@ pub(super) enum Delivery {
     Full,
     /// The target was refused, so it was dropped.
     Refused,
-    /// The target has no flow. The payload comes back for a new one.
-    NoFlow(UdpPayloadBuf),
+    /// The target has no flow.
+    NoFlow,
+    /// The flow's queue is closed, but its outcome has not yet been recorded by [`Table::ended`].
+    Closed,
 }
 
 impl Table {
-    /// Puts `payload` in the queue of the flow for `target`.
+    /// Puts `payload` in the queue of the flow for `target`, allocating only once a queue slot is
+    /// reserved.
     ///
-    /// A flow that has ended but whose end has not been recorded yet counts as no flow, so the
-    /// payload can open the next one.
+    /// A flow whose queue closed returns [`Delivery::Closed`] without removing the entry so the
+    /// caller can reap the flow's [`Outcome`] first and preserve refusal or failure holds.
     pub(super) fn deliver(
         &mut self,
-        target: &Address,
-        payload: UdpPayloadBuf,
+        target: AddressRef<'_>,
+        payload: &[u8],
         now: Instant,
     ) -> Delivery {
-        let Some(entry) = self.entries.get_mut(target) else {
-            return Delivery::NoFlow(payload);
+        let Some(entry) = self.entries.get_mut(&target as &dyn Key) else {
+            return Delivery::NoFlow;
         };
         let State::Open(queue, permit) = &entry.state else {
             return Delivery::Refused;
         };
-        match queue.try_send(payload) {
-            Ok(()) => {
+        match queue.try_reserve() {
+            Ok(slot) => {
+                slot.send(UdpPayloadBuf::copy_from(payload));
                 entry.used = now;
                 permit.touch(now);
                 Delivery::Queued
             }
-            Err(TrySendError::Full(_)) => Delivery::Full,
-            Err(TrySendError::Closed(payload)) => {
-                self.entries.remove(target);
-                Delivery::NoFlow(payload)
-            }
+            Err(TrySendError::Full(())) => Delivery::Full,
+            Err(TrySendError::Closed(())) => Delivery::Closed,
+        }
+    }
+
+    /// Whether `target` currently has an open flow entry.
+    pub(super) fn is_open(&self, target: AddressRef<'_>) -> bool {
+        matches!(
+            self.entries.get(&target as &dyn Key),
+            Some(Entry {
+                state: State::Open(..),
+                ..
+            })
+        )
+    }
+
+    /// Removes an open flow entry whose queue closed without an [`Outcome`] (e.g. panicked task).
+    pub(super) fn remove_closed(&mut self, target: AddressRef<'_>) {
+        if self.is_open(target) {
+            self.entries.remove(&target as &dyn Key);
         }
     }
 
@@ -189,23 +289,23 @@ impl Table {
         // This sets the timer only when it is unset. Every entry already in the table expires no
         // later than this one.
         self.timer.by(entry.expiry());
-        self.entries.insert(target, entry);
+        self.entries.insert(Target(target), entry);
         id
     }
 
-    /// Ends the open flow used the longest time ago, and returns its permit for a new flow. `None`
-    /// when no flow is open.
+    /// Ends the open flow used the longest time ago, and returns its permit refreshed to `now` for
+    /// a new flow. `None` when no flow is open.
     ///
     /// A flow whose permit another association has taken is ended on the way and passed over, so
     /// after `None` the table holds no open flow.
-    pub(super) fn end_oldest_flow(&mut self) -> Option<Permit> {
+    pub(super) fn end_oldest_flow(&mut self, now: Instant) -> Option<Permit> {
         loop {
             let oldest = self.oldest(true)?;
             if let Some(Entry {
                 state: State::Open(_, permit),
                 ..
             }) = self.entries.remove(&oldest)
-                && permit.held()
+                && permit.reuse(now)
             {
                 return Some(permit);
             }
@@ -215,17 +315,14 @@ impl Table {
     /// Ends the open flow whose permit has the key `key`, which another association has taken. A
     /// flow that has already left the table changes nothing.
     pub(super) fn evicted(&mut self, key: u64) {
-        let taken =
-            |entry: &Entry| matches!(&entry.state, State::Open(_, permit) if permit.key() == key);
-        let found = self.entries.iter().find(|(_, entry)| taken(entry));
-        if let Some(target) = found.map(|(target, _)| target.clone()) {
-            self.entries.remove(&target);
-        }
+        self.entries.retain(
+            |_, entry| !matches!(&entry.state, State::Open(_, permit) if permit.key() == key),
+        );
     }
 
     /// The target whose entry was used the longest time ago, among the open flows only when
     /// `open_only`.
-    fn oldest(&self, open_only: bool) -> Option<Arc<Address>> {
+    fn oldest(&self, open_only: bool) -> Option<Target> {
         self.entries
             .iter()
             .filter(|(_, entry)| !open_only || matches!(entry.state, State::Open(..)))
@@ -235,7 +332,7 @@ impl Table {
 
     /// Records that a payload from `target` crossed its flow.
     pub(super) fn used(&mut self, target: &Address, now: Instant) {
-        if let Some(entry) = self.entries.get_mut(target) {
+        if let Some(entry) = self.entries.get_mut(target as &dyn Key) {
             entry.used = now;
             if let State::Open(_, permit) = &entry.state {
                 permit.touch(now);
@@ -250,14 +347,18 @@ impl Table {
     /// payload. After [`Outcome::Ended`] the entry leaves at once. A flow that has already left the
     /// table, or been followed by another, changes nothing.
     pub(super) fn ended(&mut self, target: &Address, id: u64, outcome: Outcome, now: Instant) {
-        let Some(entry) = self.entries.get_mut(target).filter(|entry| entry.id == id) else {
+        let Some(entry) = self
+            .entries
+            .get_mut(target as &dyn Key)
+            .filter(|entry| entry.id == id)
+        else {
             return;
         };
         let hold = match outcome {
             Outcome::Refused => FLOW_TIMEOUT,
             Outcome::Failed => RETRY_AFTER,
             Outcome::Ended => {
-                self.entries.remove(target);
+                self.entries.remove(target as &dyn Key);
                 return;
             }
         };

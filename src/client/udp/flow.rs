@@ -18,11 +18,11 @@
 //! loopback with flows opening together. A capsule travels on the stream behind the request, so
 //! the server reads it once the request's session starts, and a lost packet is sent again.
 //!
-//! The capsules of one flow reach the target in the order they were sent, as the datagrams that
-//! reached the server's hold did before. Only the change of path at the 2xx can reorder: a payload
-//! sent as a datagram right after the 2xx may reach the target before a capsule sent just before
-//! it, when the capsule's packet was lost and sent again, or when both reach the server's session
-//! at the same moment. A capsule that is late in this way is one a QUIC datagram could have lost.
+//! The capsules of one flow reach the target in the order they were sent. Only the change of path
+//! at the 2xx can reorder: a payload sent as a datagram right after the 2xx may reach the target
+//! before a capsule sent just before it, when the capsule's packet was lost and sent again, or
+//! when both reach the server's session at the same moment. A capsule that is late in this way is
+//! one a QUIC datagram could have lost.
 //!
 //! While a capsule waits for the stream's flow-control credit, the response is still read
 //! ([`Flow::send_before_response`]), so a refusal that comes meanwhile is recorded as a refusal.
@@ -157,14 +157,12 @@ pub(super) enum Outcome {
     Ended,
 }
 
-/// The outcome of a request that ended without a response: [`Outcome::Failed`] while no tunnel has
-/// opened, and [`Outcome::Ended`] after.
-fn cut_off(tunnel: &Option<Reader>) -> Outcome {
-    if tunnel.is_some() {
-        Outcome::Ended
-    } else {
-        Outcome::Failed
-    }
+/// How a single CONNECT-UDP request attempt ended.
+enum RequestEnd {
+    Done(Outcome),
+    /// Refused after a GOAWAY: locally before sending or by the server with H3_REQUEST_REJECTED
+    /// before its response.
+    Rejected,
 }
 
 /// The outcome of a response that opens no tunnel: [`Outcome::Refused`] for a 4xx, and
@@ -195,25 +193,36 @@ pub(super) async fn run(
     let Some(mut connection) = link.connection().await else {
         return Outcome::Failed;
     };
-    let (outcome, turned_away) =
-        request(&link, &connection, &target, &path, &mut queue, &replies).await;
-    if !turned_away {
-        return outcome;
+    match request(&link, &connection, &target, &path, &mut queue, &replies).await {
+        RequestEnd::Done(outcome) => return outcome,
+        RequestEnd::Rejected => {}
     }
     let Some(next) = link.after_rejection(&connection).await else {
-        return outcome;
+        return Outcome::Failed;
     };
     // The rejecting connection is let go here, so that it can close once its last tunnel ends.
     connection = next;
-    request(&link, &connection, &target, &path, &mut queue, &replies)
-        .await
-        .0
+    match request(&link, &connection, &target, &path, &mut queue, &replies).await {
+        RequestEnd::Done(outcome) => outcome,
+        RequestEnd::Rejected => Outcome::Failed,
+    }
 }
 
 /// Sends the CONNECT-UDP request for `target`, whose path is `path`, on `connection`, and carries
-/// the payloads `queue` gives on it until it ends. Returns how it ended, and whether it was refused
-/// after a GOAWAY: here with nothing sent, or by the server with H3_REQUEST_REJECTED ([`rejected`])
-/// before its response.
+/// the payloads `queue` gives on it until it ends.
+///
+//= https://www.rfc-editor.org/rfc/rfc9298#section-3.4
+//# *  The :method pseudo-header field SHALL be "CONNECT".
+//#
+//# *  The :protocol pseudo-header field SHALL be "connect-udp".
+//#
+//# *  The :authority pseudo-header field SHALL contain the authority of
+//#    the UDP proxy.
+//#
+//# *  The :path and :scheme pseudo-header fields SHALL NOT be empty.
+//#    Their values SHALL contain the scheme and path from the URI
+//#    Template after the URI Template expansion process has been
+//#    completed.
 async fn request(
     link: &Link,
     connection: &ClientConnection,
@@ -221,19 +230,7 @@ async fn request(
     path: &str,
     queue: &mut mpsc::Receiver<UdpPayloadBuf>,
     replies: &mpsc::Sender<Reply>,
-) -> (Outcome, bool) {
-    //= https://www.rfc-editor.org/rfc/rfc9298#section-3.4
-    //# *  The :method pseudo-header field SHALL be "CONNECT".
-    //#
-    //# *  The :protocol pseudo-header field SHALL be "connect-udp".
-    //#
-    //# *  The :authority pseudo-header field SHALL contain the authority of
-    //#    the UDP proxy.
-    //#
-    //# *  The :path and :scheme pseudo-header fields SHALL NOT be empty.
-    //#    Their values SHALL contain the scheme and path from the URI
-    //#    Template after the URI Template expansion process has been
-    //#    completed.
+) -> RequestEnd {
     let request = connection
         .extended_connect("connect-udp", link.proxy(), path, link.udp_fields())
         .await;
@@ -246,7 +243,11 @@ async fn request(
         Ok(request) => request,
         Err(error) => {
             debug!(%target, error = %AsClient(&error), "a CONNECT-UDP request could not be sent");
-            return (Outcome::Failed, refused_after_goaway(&error));
+            return if refused_after_goaway(&error) {
+                RequestEnd::Rejected
+            } else {
+                RequestEnd::Done(Outcome::Failed)
+            };
         }
     };
     let mut flow = Flow {
@@ -254,19 +255,18 @@ async fn request(
         writer,
         decoder: CapsuleDecoder::new(),
         replies: replies.clone(),
-        rejected: false,
     };
 
     let response = response.response();
     tokio::pin!(response);
     let mut tunnel: Option<Reader> = None;
-    let outcome = loop {
+    'outer: loop {
         tokio::select! {
             payload = queue.recv() => {
                 let Some(payload) = payload else {
                     // The association ended this flow.
                     let _ = flow.writer.finish();
-                    break Outcome::Ended;
+                    break RequestEnd::Done(Outcome::Ended);
                 };
                 // "Before the response" in the module documentation says why a capsule.
                 if tunnel.is_none() {
@@ -276,10 +276,36 @@ async fn request(
                     {
                         break ended;
                     }
-                } else if let Err(payload) = outbound.send(payload)
-                    && !flow.send_capsule(payload.payload()).await
-                {
-                    break cut_off(&tunnel);
+                } else {
+                    match outbound.send(payload) {
+                        Ok(()) => {
+                            // Drain up to 31 more ready packets while synchronous datagram sends
+                            // succeed; on the first capsule fallback, await that one write and
+                            // return to `select!` so downlink reads never stall.
+                            for _ in 0..31 {
+                                match queue.try_recv() {
+                                    Ok(next) => {
+                                        if let Err(next) = outbound.send(next) {
+                                            if !flow.send_capsule(next.payload()).await {
+                                                break 'outer RequestEnd::Done(Outcome::Ended);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        let _ = flow.writer.finish();
+                                        break 'outer RequestEnd::Done(Outcome::Ended);
+                                    }
+                                }
+                            }
+                        }
+                        Err(payload) => {
+                            if !flow.send_capsule(payload.payload()).await {
+                                break RequestEnd::Done(Outcome::Ended);
+                            }
+                        }
+                    }
                 }
             }
             answered = &mut response, if tunnel.is_none() => match answer(answered) {
@@ -289,19 +315,18 @@ async fn request(
             },
             Some(payload) = inbound.recv() => {
                 if !flow.reply(payload).await {
-                    break Outcome::Ended;
+                    break RequestEnd::Done(Outcome::Ended);
                 }
             }
             chunk = next_chunk(&mut tunnel) => {
                 // `next_chunk` waits for ever without a tunnel.
                 let Some(reader) = tunnel.as_mut() else { continue };
                 if !flow.read_capsules(reader, chunk).await {
-                    break Outcome::Ended;
+                    break RequestEnd::Done(Outcome::Ended);
                 }
             }
         }
-    };
-    (outcome, flow.rejected)
+    }
 }
 
 /// What a response means for the flow.
@@ -350,25 +375,23 @@ struct Flow {
     /// The request stream's body after a 2xx is a capsule sequence (RFC 9297 §3.2).
     decoder: CapsuleDecoder,
     replies: mpsc::Sender<Reply>,
-    /// Whether the server rejected the request with H3_REQUEST_REJECTED ([`Flow::reject`]).
-    rejected: bool,
 }
 
 impl Flow {
     /// Ends the request after a response that opens no tunnel, and returns `outcome`.
-    fn abort(&mut self, refused: Option<Reader>, outcome: Outcome) -> Outcome {
+    fn abort(&mut self, refused: Option<Reader>, outcome: Outcome) -> RequestEnd {
         if let Some(mut reader) = refused {
             reader.stop_receiving(Code::H3_REQUEST_CANCELLED);
         }
         self.writer.reset(Code::H3_REQUEST_CANCELLED);
-        outcome
+        RequestEnd::Done(outcome)
     }
 
-    /// Ends the request the server rejected, and records the rejection for `run`, which may send
-    /// the request once more. The server has reset the stream and stopped reading it already.
-    fn reject(&mut self) -> Outcome {
-        self.rejected = true;
-        self.abort(None, Outcome::Failed)
+    /// Ends the request the server rejected so `run` may send it once more. The server has reset
+    /// the stream and stopped reading it already.
+    fn reject(&mut self) -> RequestEnd {
+        self.writer.reset(Code::H3_REQUEST_CANCELLED);
+        RequestEnd::Rejected
     }
 
     /// Sends `payload` as a DATAGRAM capsule on the request stream before the response has come,
@@ -399,7 +422,7 @@ impl Flow {
         payload: &[u8],
         mut response: Pin<&mut R>,
         tunnel: &mut Option<Reader>,
-    ) -> Option<Outcome>
+    ) -> Option<RequestEnd>
     where
         R: Future<Output = Result<ConnectResponse, StreamError>>,
     {
@@ -438,10 +461,10 @@ impl Flow {
                     self.writer.reset(Code::H3_REQUEST_CANCELLED);
                 }
                 if tunnel.is_some() {
-                    return Some(Outcome::Ended);
+                    return Some(RequestEnd::Done(Outcome::Ended));
                 }
                 Some(match answer(response.await) {
-                    Answer::Opens(_) => Outcome::Ended,
+                    Answer::Opens(_) => RequestEnd::Done(Outcome::Ended),
                     Answer::Refused(reader, outcome) => self.abort(reader, outcome),
                     Answer::Rejected => self.reject(),
                 })

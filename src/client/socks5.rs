@@ -51,22 +51,22 @@ pub const MAX_DOMAIN: usize = 253;
 pub const MAX_HANDSHAKE: usize = (2 + 255) + (4 + 1 + 255 + 2);
 
 /// The answer to a greeting that offers "no authentication".
-pub(crate) const METHOD_ACCEPTED: [u8; 2] = [VERSION, NO_AUTHENTICATION];
+pub(super) const METHOD_ACCEPTED: [u8; 2] = [VERSION, NO_AUTHENTICATION];
 
 /// The answer to a greeting that does not.
-pub(crate) const METHOD_REFUSED: [u8; 2] = [VERSION, NO_ACCEPTABLE_METHOD];
+pub(super) const METHOD_REFUSED: [u8; 2] = [VERSION, NO_ACCEPTABLE_METHOD];
 
 /// Reply codes.
-pub(crate) const SUCCEEDED: u8 = 0x00;
-pub(crate) const GENERAL_FAILURE: u8 = 0x01;
-pub(crate) const COMMAND_NOT_SUPPORTED: u8 = 0x07;
-pub(crate) const ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
+pub(super) const SUCCEEDED: u8 = 0x00;
+pub(super) const GENERAL_FAILURE: u8 = 0x01;
+pub(super) const COMMAND_NOT_SUPPORTED: u8 = 0x07;
+pub(super) const ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 
 /// The bound address of a reply that has none to name: 0.0.0.0, port 0.
 ///
 /// A `CONNECT` reply would name the server's side of the target connection, which `bauta` does not
 /// know. A SOCKS5 client does not need it to use the tunnel.
-pub(crate) const NO_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+pub(super) const NO_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 /// Why a greeting is refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -90,6 +90,32 @@ pub struct Address {
 pub enum Host {
     Ip(IpAddr),
     Name(Box<str>),
+}
+
+/// Borrowed form of [`Address`] for zero-allocation UDP table lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct AddressRef<'a> {
+    pub(super) host: HostRef<'a>,
+    pub(super) port: u16,
+}
+
+/// Borrowed form of [`Host`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum HostRef<'a> {
+    Ip(IpAddr),
+    Name(&'a str),
+}
+
+impl AddressRef<'_> {
+    pub(super) fn to_owned(self) -> Address {
+        Address {
+            host: match self.host {
+                HostRef::Ip(ip) => Host::Ip(ip),
+                HostRef::Name(name) => Host::Name(name.into()),
+            },
+            port: self.port,
+        }
+    }
 }
 
 /// The host as text: an IPv6 address without brackets.
@@ -178,19 +204,25 @@ pub fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
     Ok(Some((command, 3 + length)))
 }
 
-/// Reads the header of a datagram from the SOCKS5 client, and returns the target it names and the
-/// payload behind it.
-pub fn udp_header(datagram: &[u8]) -> Result<(Address, &[u8]), Unusable> {
+/// Reads the header of a datagram from the SOCKS5 client, returning a borrowed target and the
+/// payload behind it without allocating.
+pub(super) fn udp_header_ref(datagram: &[u8]) -> Result<(AddressRef<'_>, &[u8]), Unusable> {
     let Some(&[_, _, fragment]) = datagram.first_chunk::<3>() else {
         return Err(Unusable::Malformed);
     };
     if fragment != 0 {
         return Err(Unusable::Fragment);
     }
-    match address(&datagram[3..]) {
+    match address_ref(&datagram[3..]) {
         Ok(Some((address, length))) => Ok((address, &datagram[3 + length..])),
         Ok(None) | Err(_) => Err(Unusable::Malformed),
     }
+}
+
+/// Reads the header of a datagram from the SOCKS5 client, and returns the target it names and the
+/// payload behind it.
+pub fn udp_header(datagram: &[u8]) -> Result<(Address, &[u8]), Unusable> {
+    udp_header_ref(datagram).map(|(address, payload)| (address.to_owned(), payload))
 }
 
 /// Writes the header of a datagram to the SOCKS5 client that names `address`.
@@ -217,16 +249,21 @@ pub fn reply(code: u8, bound: SocketAddr) -> Vec<u8> {
 /// `Ok(None)` when more bytes are needed, and `Ok(Some((address, length)))` when they are all here.
 /// `Err` carries the reply code that refuses them.
 fn address(bytes: &[u8]) -> Result<Option<(Address, usize)>, u8> {
+    Ok(address_ref(bytes)?.map(|(address, length)| (address.to_owned(), length)))
+}
+
+/// Borrowed variant of [`address`] that avoids allocating domain names.
+fn address_ref(bytes: &[u8]) -> Result<Option<(AddressRef<'_>, usize)>, u8> {
     let Some((&address_type, rest)) = bytes.split_first() else {
         return Ok(None);
     };
     let (host, rest) = match address_type {
         IPV4 => match rest.split_first_chunk::<4>() {
-            Some((octets, rest)) => (Host::Ip(Ipv4Addr::from(*octets).into()), rest),
+            Some((octets, rest)) => (HostRef::Ip(Ipv4Addr::from(*octets).into()), rest),
             None => return Ok(None),
         },
         IPV6 => match rest.split_first_chunk::<16>() {
-            Some((octets, rest)) => (Host::Ip(Ipv6Addr::from(*octets).into()), rest),
+            Some((octets, rest)) => (HostRef::Ip(Ipv6Addr::from(*octets).into()), rest),
             None => return Ok(None),
         },
         DOMAIN => {
@@ -236,14 +273,14 @@ fn address(bytes: &[u8]) -> Result<Option<(Address, usize)>, u8> {
             let Some(name) = rest.get(..usize::from(length)) else {
                 return Ok(None);
             };
-            (Host::Name(domain(name)?.into()), &rest[name.len()..])
+            (HostRef::Name(domain(name)?), &rest[name.len()..])
         }
         _ => return Err(ADDRESS_TYPE_NOT_SUPPORTED),
     };
     let Some((port, rest)) = rest.split_first_chunk::<2>() else {
         return Ok(None);
     };
-    let address = Address {
+    let address = AddressRef {
         host,
         port: u16::from_be_bytes(*port),
     };

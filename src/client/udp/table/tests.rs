@@ -13,6 +13,14 @@ fn target(port: u16) -> Arc<Address> {
     })
 }
 
+/// Borrowed form of [`target`].
+fn target_ref(port: u16) -> AddressRef<'static> {
+    AddressRef {
+        host: HostRef::Ip(Ipv4Addr::new(192, 0, 2, 1).into()),
+        port,
+    }
+}
+
 /// The sending end of a channel of evictions that nothing reads.
 fn owner() -> Owner {
     mpsc::unbounded_channel().0
@@ -51,7 +59,7 @@ async fn the_oldest_open_flow_gives_up_its_permit() {
     table.ended(&target(1), refused, Outcome::Refused, start);
     assert_eq!(link.available(), 1, "the refusal gave its permit back");
 
-    let permit = table.end_oldest_flow().expect("an open flow");
+    let permit = table.end_oldest_flow(start).expect("an open flow");
     assert!(oldest.recv().await.is_none(), "port 2 was used longest ago");
     assert!(
         newest
@@ -62,12 +70,12 @@ async fn the_oldest_open_flow_gives_up_its_permit() {
     drop(permit);
     assert_eq!(link.available(), 2);
 
-    assert!(table.end_oldest_flow().is_some());
-    assert!(table.end_oldest_flow().is_none(), "no open flow is left");
-    assert!(matches!(
-        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), start),
-        Delivery::Refused
-    ));
+    assert!(table.end_oldest_flow(start).is_some());
+    assert!(
+        table.end_oldest_flow(start).is_none(),
+        "no open flow is left"
+    );
+    assert_eq!(table.deliver(target_ref(1), b"", start), Delivery::Refused);
 }
 
 /// Every way an entry leaves the table gives its permit back.
@@ -85,10 +93,64 @@ async fn an_entry_that_leaves_gives_its_permit_back() {
     table.ended(&target(1), ended, Outcome::Ended, start);
     assert_eq!(link.available(), 1);
     drop(closed);
-    let _ = table.deliver(&target(2), UdpPayloadBuf::copy_from(b""), start);
+    assert_eq!(table.deliver(target_ref(2), b"", start), Delivery::Closed);
+    table.remove_closed(target_ref(2));
     assert_eq!(link.available(), 2);
     table.expire(start + FLOW_TIMEOUT);
     assert_eq!(link.available(), 3);
+}
+
+/// Reusing a permit from `end_oldest_flow` refreshes its timestamp under the permits lock so
+/// another association calling `take_oldest` steals the next-oldest flow instead of the reused one.
+#[tokio::test]
+async fn a_reused_permit_refreshes_its_timestamp_under_the_lock() {
+    let start = Instant::now();
+    let link = Arc::new(Permits::new(2));
+    let (mine, mut evictions) = mpsc::unbounded_channel();
+    let other = owner();
+    let mut table = Table::default();
+    let (_, _first) = open_with(&mut table, &link, &mine, 1, start);
+    let (_, mut second) = open_with(&mut table, &link, &mine, 2, start + Duration::from_secs(1));
+
+    let later = start + Duration::from_secs(10);
+    let permit = table.end_oldest_flow(later).expect("reused permit");
+    let _stolen = link.take_oldest(&other, later).expect("other takes oldest");
+    let (queue, mut third) = mpsc::channel(1);
+    table.open(target(3), queue, permit, later);
+    while let Ok(key) = evictions.try_recv() {
+        table.evicted(key);
+    }
+
+    assert!(
+        third
+            .try_recv()
+            .is_err_and(|error| error == mpsc::error::TryRecvError::Empty),
+        "new flow keeps its reused permit"
+    );
+    assert!(second.recv().await.is_none(), "port 2 was evicted instead");
+}
+
+/// Domain-addressed targets can be looked up by borrowed `AddressRef` without allocating.
+#[tokio::test]
+async fn domain_target_delivers_via_borrowed_ref() {
+    let now = Instant::now();
+    let mut table = Table::default();
+    let domain = Arc::new(Address {
+        host: Host::Name("dns.example.test".into()),
+        port: 53,
+    });
+    let permit = Arc::new(Permits::new(1))
+        .free(&owner(), now)
+        .expect("a permit");
+    let (queue, mut rx) = mpsc::channel(1);
+    table.open(domain, queue, permit, now);
+
+    let key = AddressRef {
+        host: HostRef::Name("dns.example.test"),
+        port: 53,
+    };
+    assert_eq!(table.deliver(key, b"query", now), Delivery::Queued);
+    assert_eq!(rx.try_recv().unwrap().payload(), b"query");
 }
 
 /// A flow whose permit another association took ends when the association reads its key, and the
@@ -117,7 +179,9 @@ async fn a_flow_whose_permit_was_taken_ends_and_hands_over_nothing() {
 
     let _again = link.take_oldest(&other, start + Duration::from_secs(3));
     assert!(
-        table.end_oldest_flow().is_none(),
+        table
+            .end_oldest_flow(start + Duration::from_secs(3))
+            .is_none(),
         "port 2's permit was taken too"
     );
     assert!(
@@ -135,10 +199,7 @@ async fn a_payload_reaches_its_targets_flow_and_no_other() {
     let (_, mut first) = open(&mut table, 1, now);
     let (_, mut second) = open(&mut table, 2, now);
 
-    assert!(matches!(
-        table.deliver(&target(2), UdpPayloadBuf::copy_from(b"two"), now),
-        Delivery::Queued
-    ));
+    assert_eq!(table.deliver(target_ref(2), b"two", now), Delivery::Queued);
     assert_eq!(
         second
             .try_recv()
@@ -147,32 +208,25 @@ async fn a_payload_reaches_its_targets_flow_and_no_other() {
         Some(b"two".to_vec())
     );
     assert!(first.try_recv().is_err());
-    assert!(matches!(
-        table.deliver(&target(3), UdpPayloadBuf::copy_from(b"three"), now),
-        Delivery::NoFlow(payload) if payload.payload() == b"three"
-    ));
+    assert_eq!(
+        table.deliver(target_ref(3), b"three", now),
+        Delivery::NoFlow
+    );
 }
 
 #[tokio::test]
-async fn a_full_queue_drops_and_a_closed_one_opens_the_next_flow() {
+async fn a_full_queue_drops_and_a_closed_one_waits_for_outcome() {
     let now = Instant::now();
     let mut table = Table::default();
-    let (_, flow) = open(&mut table, 1, now);
+    let (id, flow) = open(&mut table, 1, now);
 
-    assert!(matches!(
-        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now),
-        Delivery::Queued
-    ));
-    assert!(matches!(
-        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now),
-        Delivery::Full
-    ));
+    assert_eq!(table.deliver(target_ref(1), b"", now), Delivery::Queued);
+    assert_eq!(table.deliver(target_ref(1), b"", now), Delivery::Full);
     drop(flow);
-    assert!(matches!(
-        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now),
-        Delivery::NoFlow(_)
-    ));
-    assert_eq!(table.next_expiry(), None, "the ended flow left the table");
+    assert_eq!(table.deliver(target_ref(1), b"", now), Delivery::Closed);
+    assert!(table.is_open(target_ref(1)));
+    table.ended(&target(1), id, Outcome::Refused, now);
+    assert_eq!(table.deliver(target_ref(1), b"", now), Delivery::Refused);
 }
 
 #[tokio::test]
@@ -183,25 +237,17 @@ async fn a_4xx_refusal_stays_until_the_timeout() {
 
     let refused_at = start + Duration::from_secs(5);
     table.ended(&target(1), id, Outcome::Refused, refused_at);
-    assert!(matches!(
-        table.deliver(
-            &target(1),
-            UdpPayloadBuf::copy_from(b""),
-            refused_at + FLOW_TIMEOUT / 2
-        ),
+    assert_eq!(
+        table.deliver(target_ref(1), b"", refused_at + FLOW_TIMEOUT / 2),
         Delivery::Refused
-    ));
+    );
     assert_eq!(table.next_expiry(), Some(refused_at + FLOW_TIMEOUT));
 
     table.expire(refused_at + FLOW_TIMEOUT);
-    assert!(matches!(
-        table.deliver(
-            &target(1),
-            UdpPayloadBuf::copy_from(b""),
-            refused_at + FLOW_TIMEOUT
-        ),
-        Delivery::NoFlow(_)
-    ));
+    assert_eq!(
+        table.deliver(target_ref(1), b"", refused_at + FLOW_TIMEOUT),
+        Delivery::NoFlow
+    );
 }
 
 #[tokio::test]
@@ -212,25 +258,17 @@ async fn a_failure_that_may_pass_is_held_for_a_short_time() {
 
     let failed_at = start + Duration::from_secs(5);
     table.ended(&target(1), id, Outcome::Failed, failed_at);
-    assert!(matches!(
-        table.deliver(
-            &target(1),
-            UdpPayloadBuf::copy_from(b""),
-            failed_at + RETRY_AFTER / 2
-        ),
+    assert_eq!(
+        table.deliver(target_ref(1), b"", failed_at + RETRY_AFTER / 2),
         Delivery::Refused
-    ));
+    );
     assert_eq!(table.next_expiry(), Some(failed_at + RETRY_AFTER));
 
     table.expire(failed_at + RETRY_AFTER);
-    assert!(matches!(
-        table.deliver(
-            &target(1),
-            UdpPayloadBuf::copy_from(b""),
-            failed_at + RETRY_AFTER
-        ),
-        Delivery::NoFlow(_)
-    ));
+    assert_eq!(
+        table.deliver(target_ref(1), b"", failed_at + RETRY_AFTER),
+        Delivery::NoFlow
+    );
 }
 
 #[tokio::test]
@@ -240,10 +278,7 @@ async fn a_flow_that_ended_after_its_tunnel_leaves_at_once() {
     let (id, _flow) = open(&mut table, 1, now);
 
     table.ended(&target(1), id, Outcome::Ended, now);
-    assert!(matches!(
-        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now),
-        Delivery::NoFlow(_)
-    ));
+    assert_eq!(table.deliver(target_ref(1), b"", now), Delivery::NoFlow);
     assert_eq!(table.next_expiry(), None);
 }
 
@@ -253,14 +288,11 @@ async fn the_end_of_an_earlier_flow_leaves_the_next_one_alone() {
     let mut table = Table::default();
     let (first, first_flow) = open(&mut table, 1, now);
     drop(first_flow);
-    let _ = table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now);
+    assert_eq!(table.deliver(target_ref(1), b"", now), Delivery::Closed);
     let (_, mut second) = open(&mut table, 1, now);
 
     table.ended(&target(1), first, Outcome::Ended, now);
-    assert!(matches!(
-        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now),
-        Delivery::Queued
-    ));
+    assert_eq!(table.deliver(target_ref(1), b"", now), Delivery::Queued);
     assert!(second.try_recv().is_ok());
 }
 
@@ -364,19 +396,19 @@ async fn a_failure_recorded_under_a_later_timer_is_forgotten_after_retry_after()
         failed_at + RETRY_AFTER - Duration::from_millis(1),
     )
     .await;
-    assert!(matches!(
-        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), Instant::now()),
+    assert_eq!(
+        table.deliver(target_ref(1), b"", Instant::now()),
         Delivery::Refused
-    ));
+    );
     serve_until(
         &mut table,
         failed_at + RETRY_AFTER + Duration::from_millis(1),
     )
     .await;
-    assert!(matches!(
-        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), Instant::now()),
-        Delivery::NoFlow(_)
-    ));
+    assert_eq!(
+        table.deliver(target_ref(1), b"", Instant::now()),
+        Delivery::NoFlow
+    );
     assert!(
         other
             .try_recv()

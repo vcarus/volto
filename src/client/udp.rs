@@ -284,6 +284,10 @@ impl Association {
         let mut datagram = vec![0; MAX_UDP_PAYLOAD];
         let mut ignored = [0; 64];
         loop {
+            self.reap_finished();
+            while let Ok(key) = evictions.try_recv() {
+                self.table.evicted(key);
+            }
             tokio::select! {
                 // The association ends with its TCP connection. Bytes on it mean nothing.
                 read = local.read(&mut ignored) => {
@@ -292,7 +296,7 @@ impl Association {
                     }
                 }
                 received = self.socket.recv_from(&mut datagram) => match received {
-                    Ok((length, from)) => self.take(&datagram[..length], from),
+                    Ok((length, from)) => self.take(&datagram[..length], from).await,
                     // A reply that the client's closed port refused comes back once as this error,
                     // and the loop goes on. Our rule is that the association ends with its TCP
                     // connection and with nothing else. RFC 1928 §6 states the first half:
@@ -327,8 +331,17 @@ impl Association {
         while self.flows.join_next().await.is_some() {}
     }
 
+    /// Reaps every flow task that has already finished and records its outcome.
+    fn reap_finished(&mut self) {
+        while let Some(ended) = self.flows.try_join_next() {
+            if let Ok((target, id, outcome)) = ended {
+                self.table.ended(&target, id, outcome, Instant::now());
+            }
+        }
+    }
+
     /// Takes one datagram from `from`, and hands its payload to the flow for its target.
-    fn take(&mut self, datagram: &[u8], from: SocketAddr) {
+    async fn take(&mut self, datagram: &[u8], from: SocketAddr) {
         if matches!(self.client, Peer::Unknown) && from.ip().is_loopback() {
             self.connect(from);
         }
@@ -336,7 +349,7 @@ impl Association {
             self.record.dropped.foreign += 1;
             return;
         }
-        let (target, payload) = match socks5::udp_header(datagram) {
+        let (target, payload) = match socks5::udp_header_ref(datagram) {
             Ok(parsed) => parsed,
             Err(Unusable::Fragment) => {
                 self.record.dropped.fragment += 1;
@@ -348,10 +361,30 @@ impl Association {
             }
         };
         let now = Instant::now();
-        match self
-            .table
-            .deliver(&target, UdpPayloadBuf::copy_from(payload), now)
-        {
+        let delivery = loop {
+            match self.table.deliver(target, payload, now) {
+                Delivery::Closed => {
+                    self.reap_finished();
+                    if !self.table.is_open(target) {
+                        continue;
+                    }
+                    match self.flows.join_next().await {
+                        Some(Ok((ended_target, id, outcome))) => {
+                            self.table.ended(&ended_target, id, outcome, Instant::now());
+                        }
+                        Some(Err(_)) => {
+                            self.reap_finished();
+                            if self.table.is_open(target) && self.flows.is_empty() {
+                                self.table.remove_closed(target);
+                            }
+                        }
+                        None => self.table.remove_closed(target),
+                    }
+                }
+                other => break other,
+            }
+        };
+        match delivery {
             Delivery::Queued => {}
             Delivery::Full => {
                 self.record.dropped.full += 1;
@@ -361,12 +394,13 @@ impl Association {
                 self.record.dropped.refused += 1;
                 return;
             }
-            Delivery::NoFlow(first) => {
-                if !self.open(Arc::new(target), first, now) {
+            Delivery::NoFlow => {
+                if !self.open(Arc::new(target.to_owned()), payload, now) {
                     self.record.dropped.no_slot += 1;
                     return;
                 }
             }
+            Delivery::Closed => unreachable!("handled in loop above"),
         }
         self.record.sent.add(payload.len());
         self.activity.touch();
@@ -396,11 +430,11 @@ impl Association {
     ///
     /// Only this path, taken once per new target, locks the link's record of the flows. A datagram
     /// for a target that has a flow does not reach it.
-    fn open(&mut self, target: Arc<Address>, first: UdpPayloadBuf, now: Instant) -> bool {
+    fn open(&mut self, target: Arc<Address>, first: &[u8], now: Instant) -> bool {
         let permits = self.link.udp_flows();
         let permit = match permits.free(&self.owner, now) {
             Some(permit) => permit,
-            None => match self.table.end_oldest_flow() {
+            None => match self.table.end_oldest_flow(now) {
                 Some(permit) => {
                     self.record.evicted.own += 1;
                     permit
@@ -416,7 +450,7 @@ impl Association {
         };
         let (queue, taken) = mpsc::channel(QUEUE);
         // A new queue has room.
-        let _ = queue.try_send(first);
+        let _ = queue.try_send(UdpPayloadBuf::copy_from(first));
         let id = self.table.open(target.clone(), queue, permit, now);
         let flow = flow::run(
             self.link.clone(),
