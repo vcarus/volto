@@ -115,9 +115,9 @@ jobs:
     # so the claim that AWS-LC finds the CPU's features there without
     # `/proc/cpuinfo` is tested and not read from its source.
     #
-    # On the same host it then runs what tests/it_installer/ and tests/it_deploy/ check with a
-    # stand-in for systemctl under a temporary root: `script/deploy.sh --enable-timer`, the load
-    # state of the timer's units, a second run of the installer, a run that writes a new config
+    # On the same host it then runs what tests/it_installer/ and tests/it_installer/deploy/ check
+    # with a stand-in for systemctl under a temporary root: `script/deploy.sh --enable-timer`, the
+    # load state of the timer's units, a second run of the installer, a run that writes a new config
     # beside the kept certificate, and last one run of the timer's service. The ubuntu-24.04
     # runner has systemd 255, which refuses the timer service that 2.5.0 and 2.6.0 wrote, and the
     # ubuntu-26.04 runners have systemd 259, which loads it.
@@ -483,13 +483,13 @@ jobs:
     # `script/deploy.sh` on a real systemd with real releases: the first install of the second
     # newest server release (OLD), an update to the newest (NEW) that cannot start and is rolled
     # back, one that starts and dies and is rolled back by the health check, the same update when it
-    # can start and stay up, and a run with nothing to do. tests/it_deploy/ makes the same decisions
-    # against a stand-in for systemctl and no network. The deploy.sh that runs is this checkout's in
-    # every step, by hand or as the timer's copy. The binaries, the installer of the first install
-    # and the service's unit are the releases', apart from the comment lines the job appends to the
-    # installed unit. The job builds nothing. It needs GitHub's release downloads, so a network
-    # failure fails it with the script's own line, and it is here and not in ci.yml, whose run the
-    # release gate reads.
+    # can start and stay up, and a run with nothing to do. tests/it_installer/deploy/ makes the same
+    # decisions against a stand-in for systemctl and no network. The deploy.sh that runs is this
+    # checkout's in every step, by hand or as the timer's copy. The binaries, the installer of the
+    # first install and the service's unit are the releases', apart from the comment lines the job
+    # appends to the installed unit. The job builds nothing. It needs GitHub's release downloads, so
+    # a network failure fails it with the script's own line, and it is here and not in ci.yml, whose
+    # run the release gate reads.
     name: deployed (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15

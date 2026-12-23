@@ -14,7 +14,7 @@
 //! family first, one family at a time (`net::Family`), so the order `getaddrinfo` would have given
 //! decides nothing.
 
-mod common;
+use crate::common;
 
 use std::collections::HashSet;
 use std::panic::Location;

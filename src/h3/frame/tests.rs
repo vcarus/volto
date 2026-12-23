@@ -488,7 +488,8 @@ fn control_stream_type_rules_are_decided_before_the_cap() {
 
     // Once SETTINGS has opened the stream, those three belong there: under the cap they are
     // buffered and parsed, and past it the cap is their only bound. A payload error can then come
-    // before a state rule, because RFC 9114 ranks neither (the ordering `it_frameseq` models).
+    // before a state rule, because RFC 9114 ranks neither (the ordering `it_fuzz::frameseq`
+    // models).
     for kind in [GOAWAY, CANCEL_PUSH, MAX_PUSH_ID] {
         for length in BUFFERED {
             assert_matches!(

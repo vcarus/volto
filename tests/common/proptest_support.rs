@@ -1,7 +1,6 @@
 //! Generators and knobs shared by the property-test binaries.
 //!
-//! `it_props`, `it_fuzz` and `it_frameseq` each drive `proptest` at a different subject. What they
-//! share is here.
+//! `it_props` and `it_fuzz` each drive `proptest` at a different subject. What they share is here.
 //!
 //! Reached with `#[path = "common/proptest_support.rs"] mod props;` rather than declared
 //! inside `common`: `tests/common/mod.rs` does not name this file, so `mod common;` does not

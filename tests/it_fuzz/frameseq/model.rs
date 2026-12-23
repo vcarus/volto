@@ -6,7 +6,7 @@
 
 use bytes::BytesMut;
 
-use crate::FILL;
+use super::FILL;
 use crate::common::rawstream::{
     FRAME_CANCEL_PUSH, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_MAX_PUSH_ID,
     FRAME_PUSH_PROMISE, FRAME_SETTINGS, H3_CLOSED_CRITICAL_STREAM, H3_FRAME_ERROR,

@@ -39,17 +39,13 @@
 //! # Run as a longer exploration
 //!
 //! ```sh
-//! PROPTEST_CASES=2000 cargo test --release --test it_frameseq
+//! PROPTEST_CASES=2000 cargo test --release --test it_fuzz frameseq
 //! ```
 //!
 //! Every property honours `PROPTEST_CASES`; the committed defaults keep the file to a few seconds.
 //! Every case is bounded by [`CASE_TIMEOUT`], so a hang is a failure rather than an orphaned run.
 
-#[path = "../common/mod.rs"]
-mod common;
-
-#[path = "../common/proptest_support.rs"]
-mod props;
+use crate::{common, props};
 
 mod model;
 
@@ -198,10 +194,10 @@ enum Delivery {
 //
 // `control::Control` is a state machine -- whether SETTINGS has been seen, the GOAWAY floor, the
 // MAX_PUSH_ID ceiling -- and its unit tests plus the
-// `it_hostile`/`it_settings`/`it_critical_streams` rows pin single transitions. What none of them
-// state is the *sequence* property: for any interleaving of legal and offending control frames, the
-// connection closes with the code of the first offence and not before it. The generator walks that
-// space; the model below computes the verdict independently.
+// `it_hostile`/`it_settings`/`it_tcp::critical_streams` rows pin single transitions. What none of
+// them state is the *sequence* property: for any interleaving of legal and offending control
+// frames, the connection closes with the code of the first offence and not before it. The
+// generator walks that space; the model below computes the verdict independently.
 
 /// What the server's reason phrase says when the sentinel draws the close.
 ///

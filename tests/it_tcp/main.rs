@@ -1,6 +1,16 @@
 //! TCP CONNECT tunnels (RFC 9114 §4.4) and request dispatch.
 
+#[path = "../common/mod.rs"]
 mod common;
+
+mod critical_streams;
+mod extended_connect;
+mod family;
+mod h3_client;
+mod isolation;
+// Transport parameter values written out as literals in `transport.rs`.
+#[allow(clippy::as_conversions)]
+mod transport;
 
 use std::assert_matches;
 use std::net::SocketAddr;

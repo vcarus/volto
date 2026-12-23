@@ -68,7 +68,7 @@ fn unexpected(detail: &'static str) -> Violation {
 ///
 /// `settings_seen` is whether the decoder has already handed out a SETTINGS frame. Only the two
 /// control-stream kinds read it; the comments in the [`StreamKind::ServerControl`] arm state the
-/// ordering, which `it_frameseq` models.
+/// ordering, which `it_fuzz::frameseq` models.
 ///
 /// The control stream's first-frame rule (RFC 9114 §6.2.1) is decided before the length cap and
 /// before any payload is parsed. Otherwise an oversized HEADERS or PUSH_PROMISE sent first would

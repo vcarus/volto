@@ -18,8 +18,8 @@ pub async fn spawn_udp_target(
 
 /// [`spawn_udp_target`] on a socket that is already bound.
 ///
-/// The variant a caller needs when the address is the point: `it_family` binds the same port on
-/// both loopback families, which no `bind` inside a helper can arrange.
+/// The variant a caller needs when the address is the point: `it_tcp::family` binds the same port
+/// on both loopback families, which no `bind` inside a helper can arrange.
 pub fn spawn_udp_target_on(
     socket: UdpSocket,
     mut reply: impl FnMut(&[u8]) -> Option<Vec<u8>> + Send + 'static,
@@ -394,7 +394,8 @@ pub async fn closed_address() -> SocketAddr {
 /// without judging anything: a differently tuned host must not make the suite red. That is a pass
 /// that tested nothing, so it is allowed only where nobody relies on the run. On macOS, the
 /// platform that must stay green, and on a CI runner (`CI=true`), every way of failing to arm is a
-/// failure here, with its reason, as `it_family` treats a host without both loopback families.
+/// failure here, with its reason, as `it_tcp::family` treats a host without both loopback
+/// families.
 pub async fn arm_a_blackholed_address() -> Option<(SocketAddr, Vec<TcpStream>, TcpListener)> {
     let reason = match try_to_arm_a_blackholed_address().await {
         Ok(armed) => return Some(armed),

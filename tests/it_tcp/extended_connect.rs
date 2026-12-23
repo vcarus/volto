@@ -1,7 +1,7 @@
 //! Extended CONNECT requests this server does not serve or cannot accept, and a field section it
 //! cannot decode, judged on the wire.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::panic::Location;

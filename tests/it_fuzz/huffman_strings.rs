@@ -1,16 +1,17 @@
 //! The HPACK Huffman code, `h3::huffman`.
 
 use super::*;
+use volto::h3::huffman;
 
 // ---------------------------------------------------------------------------
 // Huffman
 // ---------------------------------------------------------------------------
 //
-// `it_huffman` round-trips every one of the 256 symbols through the server's decoder and sends real
-// Huffman-coded requests over the wire; the two padding rules are pinned there by one hand-built
-// literal each. What this adds is the same rules over *arbitrary* input: any byte string, coded by
-// the independent encoder in `tests/common/huffman.rs`, and then the two ways RFC 7541 §5.2 says
-// the padding can be wrong applied to whatever encoding that produced.
+// `super::huffman` round-trips every one of the 256 symbols through the server's decoder and sends
+// real Huffman-coded requests over the wire; the two padding rules are pinned there by one
+// hand-built literal each. What this adds is the same rules over *arbitrary* input: any byte
+// string, coded by the independent encoder in `tests/common/huffman.rs`, and then the two ways RFC
+// 7541 §5.2 says the padding can be wrong applied to whatever encoding that produced.
 
 /// How many bits of padding the encoder puts after `input`.
 ///
@@ -30,10 +31,10 @@ proptest! {
 
     /// The independent encoder's output decodes back to what went in, for any byte string.
     ///
-    /// `it_huffman` states this one symbol at a time, which catches a mistyped table entry; this
-    /// states it for sequences, which is where the bit accumulator lives -- a code is up to 30 bits
-    /// wide and crosses as many as four octet boundaries, and nothing about that is exercised by a
-    /// single-symbol literal.
+    /// `super::huffman` states this one symbol at a time, which catches a mistyped table entry;
+    /// this states it for sequences, which is where the bit accumulator lives -- a code is up to 30
+    /// bits wide and crosses as many as four octet boundaries, and nothing about that is exercised
+    /// by a single-symbol literal.
     #[test]
     fn the_independent_encoder_round_trips_through_the_decoder(
         input in prop_oneof![

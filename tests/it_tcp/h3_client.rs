@@ -5,7 +5,7 @@
 //! one production runs, so these tests check that the two halves agree on the wire. They do not
 //! check the client against an independent server.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

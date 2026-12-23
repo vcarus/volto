@@ -18,8 +18,7 @@
 //! therefore runs on its own, with a test key, as do `acquire_lock` and
 //! `refuse_automatic_downgrade`.
 
-#[path = "../common/scripts.rs"]
-mod scripts;
+use crate::scripts;
 
 mod decision;
 mod functions;

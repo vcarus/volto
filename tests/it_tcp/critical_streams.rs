@@ -7,7 +7,7 @@
 //! refused" from "an earlier, harmless one was": several cases send something the server must
 //! accept first, and only the phrase shows it was read past rather than tripped over.
 
-mod common;
+use crate::common;
 
 use common::rawstream::{
     FRAME_SETTINGS, H3_CLOSED_CRITICAL_STREAM, H3_REQUEST_CANCELLED, QPACK_DECODER_STREAM_ERROR,

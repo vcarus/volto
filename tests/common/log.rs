@@ -10,23 +10,27 @@ impl SharedBuffer {
     /// The buffer of the process-wide subscriber, which the first call installs at `filter`.
     ///
     /// `init` panics on a second call in a process, so every later call returns that same buffer
-    /// and its filter stays the first caller's. Every caller in a binary passes the same filter.
-    /// Lines from every test of the binary land in it, so a test finds its own by a field only its
-    /// own server or client can produce, such as the `remote` that [`Self::wait_for_own_line`]
-    /// reads.
+    /// and its filter stays the first caller's. Every caller in one binary must pass the same
+    /// filter; a mismatch panics. Lines from every test of the binary land in it, so a test finds
+    /// its own by a field only its own server or client can produce, such as the `remote` that
+    /// [`Self::wait_for_own_line`] reads.
     pub fn shared(filter: &str) -> Self {
-        static SHARED: std::sync::OnceLock<SharedBuffer> = std::sync::OnceLock::new();
-        SHARED
-            .get_or_init(|| {
-                let buffer = Self::default();
-                tracing_subscriber::fmt()
-                    .with_env_filter(filter)
-                    .with_writer(buffer.clone())
-                    .with_ansi(false)
-                    .init();
-                buffer
-            })
-            .clone()
+        static SHARED: std::sync::OnceLock<(SharedBuffer, String)> = std::sync::OnceLock::new();
+        let (buffer, installed) = SHARED.get_or_init(|| {
+            let buffer = Self::default();
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(buffer.clone())
+                .with_ansi(false)
+                .init();
+            (buffer, filter.to_owned())
+        });
+        assert_eq!(
+            installed, filter,
+            "SharedBuffer::shared called with conflicting filters in one test binary: \
+             {installed:?} vs {filter:?}"
+        );
+        buffer.clone()
     }
 
     /// Everything logged so far.

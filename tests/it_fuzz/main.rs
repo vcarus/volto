@@ -55,6 +55,9 @@ mod props;
 mod capsules;
 mod fec;
 mod frames;
+#[deny(clippy::as_conversions)]
+mod frameseq;
+mod huffman;
 mod huffman_strings;
 mod messages;
 mod obfuscation;
@@ -76,12 +79,12 @@ use props::{config, pattern, payload, put_varint_in};
 
 use volto::capsule::{self, CapsuleDecoder};
 use volto::datagram::{self, DecodeError};
+use volto::h3::MAX_FIELD_SECTION_SIZE;
 use volto::h3::error::Code;
 use volto::h3::frame::{self, BufferBudget, Frame, FrameDecoder, FrameReader, Item, StreamKind};
 use volto::h3::message::{self, FieldValue, Fields, Method, Request, Status};
 use volto::h3::qpack::{self, Field};
 use volto::h3::request::build_request;
-use volto::h3::{MAX_FIELD_SECTION_SIZE, huffman};
 use volto::quicapi;
 use volto::varint::{self, VARINT_MAX};
 

@@ -5,11 +5,7 @@
 //! [`common::huffman`], a second transcription of RFC 7541 Appendix B, checked against the server's
 //! decoder first.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the frame
-// lengths are ones this file writes out itself.
-#![allow(clippy::as_conversions)]
-
-mod common;
+use crate::common;
 
 use common::rawstream::QPACK_DECOMPRESSION_FAILED;
 use common::{

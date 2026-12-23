@@ -18,7 +18,7 @@
 //!   its neighbours -- [`a_connection_out_of_stream_credit_keeps_its_datagrams_and_downloads`] and
 //!   the `#[ignore]`d [`measure_the_stalled_tunnel_crossover`].
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::panic::Location;
@@ -394,7 +394,7 @@ async fn a_connection_out_of_stream_credit_keeps_its_datagrams_and_downloads() {
 /// Run it when the windows move:
 ///
 /// ```text
-/// cargo test --test it_isolation -- --ignored --nocapture measure_the_stalled
+/// cargo test --test it_tcp -- --ignored --nocapture measure_the_stalled
 /// ```
 #[tokio::test]
 #[ignore = "a measurement, printed rather than asserted; see the doc comment"]

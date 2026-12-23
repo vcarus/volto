@@ -8,10 +8,10 @@
 //! # Why the table is copied rather than imported
 //!
 //! [`CODES`] is a second transcription of RFC 7541 Appendix B, independent of the one in
-//! `src/h3/huffman.rs`. That is the point: `it_huffman` round-trips every symbol of this table
-//! through the server's decoder, so the two transcriptions have to agree with each other *and* with
-//! the RFC. Deriving this table from the server's would make that check vacuous -- a mistyped entry
-//! would encode and decode to itself and nothing would notice.
+//! `src/h3/huffman.rs`. That is the point: `it_fuzz::huffman` round-trips every symbol of this
+//! table through the server's decoder, so the two transcriptions have to agree with each other
+//! *and* with the RFC. Deriving this table from the server's would make that check vacuous -- a
+//! mistyped entry would encode and decode to itself and nothing would notice.
 //!
 //! QPACK borrows the code unchanged: RFC 9204 §4.1.2 says "the Huffman table from Appendix B of
 //! \[RFC7541\] is used without modification".

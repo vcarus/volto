@@ -5,7 +5,10 @@
 //! to the listener, as Surge does. The server is volto's own, so these tests check that the two
 //! ends agree; they do not check the client against an independent server.
 
+#[path = "../common/mod.rs"]
 mod common;
+
+mod recover;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;

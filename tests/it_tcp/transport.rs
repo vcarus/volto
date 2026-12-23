@@ -7,11 +7,7 @@
 //! `keep_alive_interval` when the relay's conntrack timeout is shorter than the default, and
 //! `docs/configuration.md` says a reload carries it to new connections.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the transport
-// numbers are ones this file writes out itself.
-#![allow(clippy::as_conversions)]
-
-mod common;
+use crate::common;
 
 use std::assert_matches;
 use std::sync::Arc;

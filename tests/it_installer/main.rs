@@ -21,9 +21,10 @@
 //! key the generated config names.
 
 #[path = "../common/scripts.rs"]
-mod scripts;
+pub(crate) mod scripts;
 
 mod config;
+mod deploy;
 mod ech;
 mod interactive;
 mod name;

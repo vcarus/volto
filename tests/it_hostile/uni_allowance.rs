@@ -60,7 +60,7 @@ async fn sixteen_is_all_the_unidirectional_streams_a_peer_gets() {
 /// those sixteen streams for one idle timeout and nothing after it.
 ///
 /// Row d2's bound at row h's cap. The single-stream test
-/// (`it_hardening::a_unidirectional_stream_that_never_names_its_type_is_abandoned`) pins the
+/// (`hardening::a_unidirectional_stream_that_never_names_its_type_is_abandoned`) pins the
 /// deadline and this one pins its arithmetic: the deadlines have to run concurrently -- a server
 /// that read for one type at a time would abandon the sixteenth of these sixteen idle timeouts
 /// late, not one -- and once the peer answers the STOP_SENDING with the reset RFC 9000 §3.5

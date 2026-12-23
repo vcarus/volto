@@ -7,7 +7,7 @@
 //! Connection ID, which the client chooses for each connection and puts in every long header of it,
 //! and the server's answer to a flight carries that ID as its Destination Connection ID.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 
