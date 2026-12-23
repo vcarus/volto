@@ -47,8 +47,8 @@
 //! Ending the driver drops the state only once nothing else holds the connection. Every other
 //! holder is the connection's own task and what it spawned: the `quicapi::Connection` that
 //! `Server::serve` holds, the HTTP/3 connection of `conn::handle` with its two tasks (aborted by
-//! its `Drop`), and the request tasks with their streams (a `JoinSet` that `conn::handle` drops).
-//! All are gone or aborted when the connection's task has ended, and an aborted task lets go of
+//! its `Drop`), `conn::handle`'s controller watcher task (aborted when its `JoinSet` drops), and
+//! the request tasks with their streams (a `JoinSet` that `conn::handle` drops). All are gone or aborted when the connection's task has ended, and an aborted task lets go of
 //! what it holds at its next poll, well within the period. A holder that outlived the period would
 //! keep the state, without a driver, until it let go, and the endpoint would then be told. Until
 //! then nobody would read the connection's event channel, and the endpoint would keep queueing on
@@ -84,14 +84,22 @@ impl fmt::Debug for Runtime {
     }
 }
 
-/// The spawns made on this thread during an [`accepting`] call, when one is under way.
-struct Spawns {
-    count: usize,
-    task: Option<JoinHandle<()>>,
+/// State of the thread-local [`accepting`] call on this thread.
+#[derive(Default)]
+enum Accepting {
+    /// Not inside an [`accepting`] call.
+    #[default]
+    Idle,
+    /// Inside [`accepting`]; no task has been spawned yet.
+    None,
+    /// Inside [`accepting`]; exactly one task has been spawned.
+    One(JoinHandle<()>),
+    /// Inside [`accepting`]; two or more tasks were spawned, so none is kept.
+    Many,
 }
 
 thread_local! {
-    static ACCEPTING: RefCell<Option<Spawns>> = const { RefCell::new(None) };
+    static ACCEPTING: RefCell<Accepting> = const { RefCell::new(Accepting::Idle) };
 }
 
 impl quicapi::Runtime for Runtime {
@@ -103,15 +111,16 @@ impl quicapi::Runtime for Runtime {
     /// which is what quinn's Tokio runtime does, so that its task can be ended. The server's
     /// endpoint runs only on that runtime (`quicapi::default_runtime` inside Tokio).
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-        if ACCEPTING.with_borrow(Option::is_none) {
+        if ACCEPTING.with_borrow(|state| matches!(state, Accepting::Idle)) {
             return self.0.spawn(future);
         }
         let task = tokio::spawn(future);
-        ACCEPTING.with_borrow_mut(|accepting| {
-            if let Some(spawns) = accepting.as_mut() {
-                spawns.count += 1;
-                spawns.task = Some(task);
-            }
+        ACCEPTING.with_borrow_mut(|state| {
+            *state = match std::mem::take(state) {
+                Accepting::Idle => Accepting::Idle,
+                Accepting::None => Accepting::One(task),
+                Accepting::One(_) | Accepting::Many => Accepting::Many,
+            };
         });
     }
 
@@ -166,29 +175,23 @@ pub(super) fn accepting<T>(accept: impl FnOnce() -> T) -> (T, Option<Driver>) {
     /// Unmarks the thread however `accept` returns, and hands over what the mark saw.
     struct Mark;
     impl Mark {
-        fn take(self) -> Option<Spawns> {
-            ACCEPTING.with_borrow_mut(Option::take)
+        fn take(self) -> Accepting {
+            ACCEPTING.with_borrow_mut(std::mem::take)
         }
     }
     impl Drop for Mark {
         fn drop(&mut self) {
-            ACCEPTING.with_borrow_mut(|accepting| *accepting = None);
+            ACCEPTING.with_borrow_mut(|state| *state = Accepting::Idle);
         }
     }
 
-    ACCEPTING.with_borrow_mut(|accepting| {
-        *accepting = Some(Spawns {
-            count: 0,
-            task: None,
-        });
-    });
+    ACCEPTING.with_borrow_mut(|state| *state = Accepting::None);
     let mark = Mark;
     let accepted = accept();
-    let driver = mark
-        .take()
-        .filter(|spawns| spawns.count == 1)
-        .and_then(|spawns| spawns.task)
-        .map(Driver);
+    let driver = match mark.take() {
+        Accepting::One(task) => Some(Driver(task)),
+        Accepting::Idle | Accepting::None | Accepting::Many => None,
+    };
     (accepted, driver)
 }
 

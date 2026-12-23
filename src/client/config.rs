@@ -44,15 +44,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::config::{Bound, DEFAULT_INITIAL_RTT_MS, INITIAL_RTT_RANGE_MS, ObfuscationKey};
+use crate::config::{
+    Bound, DEFAULT_INITIAL_RTT_MS, DEFAULT_LOG_LEVEL, INITIAL_RTT_RANGE_MS, ObfuscationKey,
+};
 use crate::h3api::{FieldValue, Fields};
 use crate::quic::Datapath;
 use crate::quic::fec::{Ceiling, DEPTH, MOST_DEPTH, MOST_RATE, RATE};
 use crate::quicapi;
 use crate::tls::ClientSettings;
-
-/// The log filter when `[log] level` is absent, as on the server.
-const DEFAULT_LOG_LEVEL: &str = "info";
 
 /// The bytes in a megabyte of `server.fec_burst_mb`.
 const MEGABYTE: u32 = 1_000_000;

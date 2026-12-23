@@ -110,7 +110,7 @@ pub struct Server {
 ///   a policy to enforce, because the policy is reloadable and the socket is not: with none every
 ///   datagram passes through untouched, and a `SIGHUP` can then turn the gate on without a
 ///   restart.
-pub(super) fn layered(
+fn layered(
     socket: Arc<dyn quicapi::AsyncUdpSocket>,
     obfuscation_keys: Option<&Arc<obfuscation::Keys>>,
     fec: Option<Flows>,
@@ -161,7 +161,8 @@ impl Server {
             .as_ref()
             .map(|key| Arc::new(obfuscation::Keys::new(key)));
         // Validation refuses `fec` without the key, so the layer exists only under a mask. Its
-        // datagrams stay within `mtu_upper_bound` with the trailer, and a reload moves that bound.
+        // datagrams stay within `mtu_upper_bound` with the trailer, and a reload can only lower
+        // that bound.
         let fec = obfuscation_keys
             .as_ref()
             .filter(|_| config.server.fec)
@@ -177,6 +178,7 @@ impl Server {
         // quinn's default endpoint configuration, with the one change that the endpoint never sends
         // a Stateless Reset; `cid` says why and how. The endpoint and the slot start on the same
         // generation, which is the invariant `reload` then maintains.
+        //
         // quinn's runtime, which also keeps the task of each accepted connection's driver, so that
         // `serve` can end quinn's state of a connection that never authenticated; `drivers` says
         // why.
@@ -236,7 +238,7 @@ impl Server {
     /// Read from the live configuration rather than from a copy taken at bind, because
     /// `server.shutdown_grace` is a reloadable key: `Server::drain` bounds the drain with the value
     /// in force when the drain starts.
-    pub(crate) fn shutdown_grace(&self) -> Duration {
+    fn shutdown_grace(&self) -> Duration {
         self.config().server.shutdown_grace()
     }
 
@@ -363,11 +365,11 @@ impl Server {
                         break;
                     };
 
-                    let Some(incoming) = self.admit(incoming) else {
+                    let Some((incoming, live)) = self.admit(incoming) else {
                         continue;
                     };
 
-                    connections.spawn(self.serve(incoming));
+                    connections.spawn(self.serve(incoming, live));
                 }
 
                 // Cancel-safe, so losing this race costs nothing; the eager drain above is what
@@ -419,18 +421,22 @@ impl Server {
     /// authenticated in between on a connection that then lives on. An accept fails only on a first
     /// packet quinn refuses, and a peer that could send one could as well connect, so the order
     /// stays.
-    fn admit(&self, incoming: quicapi::Incoming) -> Option<quicapi::Incoming> {
+    fn admit(&self, incoming: quicapi::Incoming) -> Option<(quicapi::Incoming, Arc<Live>)> {
         // Read per accepted connection rather than snapshotted before the loop:
         // `docs/deployment.md#reloading` promises a reload applies to connections accepted from
         // then on, and lowering this cap during an incident is exactly the sort of thing that
-        // promise is for. Read under the slot's lock, which clones nothing, because a flood takes
-        // this path once per arrival.
-        let max_connections = self.live.hold().generation.config.limits.max_connections;
+        // promise is for. Held under the slot's lock without cloning until admission succeeds, so
+        // a refused flood clones nothing and an accepted connection takes one snapshot for both
+        // `max_connections` and `serve`.
+        let live_guard = self.live.hold();
+        let max_connections = live_guard.generation.config.limits.max_connections;
 
         // Zero is no cap at all, so nothing below is measured and the roster is not even asked for
         // its length.
         if max_connections == 0 {
-            return Some(incoming);
+            let live = Arc::clone(&live_guard);
+            drop(live_guard);
+            return Some((incoming, live));
         }
         // The roster counts in `usize`. A `u32` always fits on the supported targets, so the
         // saturation is never reached.
@@ -440,7 +446,9 @@ impl Server {
         // why the `JoinSet` is not asked. Both from one read.
         let (living, live) = self.roster.counts();
         if live < ceiling {
-            return Some(incoming);
+            let live = Arc::clone(&live_guard);
+            drop(live_guard);
+            return Some((incoming, live));
         }
 
         // Closing slots alone are over the cap, so taking them makes room; "Closing slots first"
@@ -448,13 +456,16 @@ impl Server {
         // grow before the call.
         if living < ceiling {
             self.roster.evict_until_below(ceiling);
-            return Some(incoming);
+            let live = Arc::clone(&live_guard);
+            drop(live_guard);
+            return Some((incoming, live));
         }
 
         // Taking somebody else's slot is a privilege, and a source address that has proved nothing
         // does not have it; [`retry_or_refuse`] says why. A first datagram the obfuscation layer
         // admitted has proved what a Retry would; [`Self::admitted_by_obfuscation`] says why.
         if !incoming.remote_address_validated() && !self.admitted_by_obfuscation(&incoming) {
+            drop(live_guard);
             retry_or_refuse(incoming, live, max_connections);
             return None;
         }
@@ -483,6 +494,7 @@ impl Server {
         // and nothing per-connection is built on our side. Logged at DEBUG because a flood is
         // exactly when this fires.
         if remaining >= ceiling {
+            drop(live_guard);
             debug!(
                 %remote,
                 live = remaining,
@@ -492,7 +504,9 @@ impl Server {
             incoming.refuse();
             return None;
         }
-        Some(incoming)
+        let live = Arc::clone(&live_guard);
+        drop(live_guard);
+        Some((incoming, live))
     }
 
     /// Whether `incoming` starts with a first datagram of `bauta`, which a full server treats as
@@ -512,8 +526,8 @@ impl Server {
 
     /// Runs one accepted connection to completion.
     ///
-    /// Split out of the accept loop so it can be a `'static` future for the
-    /// `JoinSet`: everything it needs is cloned up front.
+    /// Split out of the accept loop so it can be a `'static` future for the `JoinSet`: everything
+    /// it needs is cloned up front.
     ///
     /// # The handshake deadline
     ///
@@ -582,12 +596,15 @@ impl Server {
     /// and whose task reads the flag after `drain` set it, is logged `grace_expired` too. Its
     /// completed drain cannot be told from the one the endpoint's close causes without more state,
     /// because both reach this task as the same `Ok(())`.
-    fn serve(&self, incoming: quicapi::Incoming) -> impl std::future::Future<Output = ()> + use<> {
+    fn serve(
+        &self,
+        incoming: quicapi::Incoming,
+        live: Arc<Live>,
+    ) -> impl std::future::Future<Output = ()> + use<> {
         let remote = incoming.remote_address();
 
-        // Snapshotted per connection, not read live, from one read of `Live` (D22), and accepted
-        // here, before the task exists; "The configuration snapshot" above says why.
-        let live = self.live();
+        // Snapshotted per connection in [`Self::admit`] from one read of `Live` (D22), and
+        // accepted here, before the task exists; "The configuration snapshot" above says why.
         let generation = live.generation.clone();
         let (accepted, driver) = drivers::accepting(|| incoming.accept_with(live.quic.clone()));
 

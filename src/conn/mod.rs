@@ -47,7 +47,7 @@ pub(crate) struct Counts {
     /// Inbound HTTP Datagrams the connection's router dropped, by kind.
     pub(crate) dropped_datagrams: Arc<h3api::DatagramDrops>,
     /// The counts of the connection's last flow of forward error correction, if it had one.
-    pub(crate) fec: Arc<Mutex<Option<Tally>>>,
+    fec: Arc<Mutex<Option<Tally>>>,
 }
 
 impl Counts {
@@ -140,6 +140,15 @@ static CONTROLLER_PANICS: crate::logfmt::Sampler = crate::logfmt::Sampler::new()
 /// `fec` is the server's table of flows when `[server] fec` is on. Only then do the SETTINGS offer
 /// forward error correction and is a request for it served ([`Fec`]); without it the connection is
 /// served as it was before the key existed (D139).
+///
+/// # Controller failure
+///
+/// Under `bbr` the controller's watcher task ends only when a panic failed the controller or when
+/// the task itself panicked. Either way the connection's congestion control is gone, so the loop
+/// closes the connection with `H3_INTERNAL_ERROR` rather than run on a failed controller's fixed
+/// window. After the close a failed controller lets everything past its window so the
+/// CONNECTION_CLOSE is not held behind queued stream data
+/// (`congestion::silence::Failure::release_window`), and the driver is woken to send it.
 pub(crate) async fn handle(
     quic: quicapi::Connection,
     shares: tunnel::Shares,
@@ -254,15 +263,7 @@ pub(crate) async fn handle(
                 }
             }
 
-            // Under `bbr` the controller's task ends only when a panic failed the controller, or
-            // when the task itself panicked. Either way the connection's congestion control is
-            // gone, so the connection ends here rather than run on the fixed window of a failed
-            // controller. One line per connection, since the loop ends with it.
-            //
-            // After the close a failed controller lets everything past its window, so that the
-            // CONNECTION_CLOSE is not held behind stream data still queued
-            // (`congestion::silence::Failure::release_window`), and the driver is woken to send
-            // it.
+            // See "# Controller failure" above.
             Some(ended) = watcher.join_next(), if !watcher.is_empty() => {
                 let failure = match ended {
                     Ok(crate::congestion::Ended::Other) => continue,

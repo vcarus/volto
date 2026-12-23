@@ -65,12 +65,15 @@ pub(super) fn handle_request(
                 drop(context);
                 None
             }
-            Next::Refuse(slot, stream, status, fields) => Some(Box::pin(refuse(
-                context, fec, pending, slot, stream, status, fields,
-            ))),
+            Next::Refuse(slot, stream, status, fields) => {
+                drop(fec);
+                drop(context);
+                Some(Box::pin(refuse(pending, slot, stream, status, fields)))
+            }
             Next::Flow(stream) => Some(Box::pin(flow(context, fec, pending, stream))),
             Next::Tunnel(slot, target, stream) => {
-                Some(Box::pin(serve(context, fec, pending, slot, target, stream)))
+                drop(fec);
+                Some(Box::pin(serve(context, pending, slot, target, stream)))
             }
         };
         async move {
@@ -213,12 +216,9 @@ fn admit(mut req: Request, stream: h3api::Stream, context: &Context) -> Next {
 
 /// Writes a refusal [`judge`] decided, with [`tunnel::refuse_with`].
 ///
-/// It holds the task's `pending` until the write ends, as the task did when the write was inline,
-/// so the drain still counts the request. The arguments are in the order of [`serve`]'s, for the
-/// same reason.
+/// It holds the task's `pending` (and `slot`, for a refusal after the slot was taken) until the
+/// write ends, so the drain still counts the request.
 async fn refuse(
-    _context: Arc<Context>,
-    _fec: Option<Arc<Fec>>,
     _pending: Pending,
     _slot: Option<tunnel::Slot>,
     mut stream: h3api::Stream,
@@ -252,12 +252,10 @@ async fn flow(
 
 /// Runs a tunnel until it ends.
 ///
-/// The arguments are in the order in which [`handle_request`] declared them before this was split
-/// from it, so an abort drops them in the same order: the stream, the slot, `pending`, `fec`, then
-/// the context.
+/// The arguments are ordered so an abort drops the stream, the slot, `pending`, and then the
+/// context.
 async fn serve(
     context: Arc<Context>,
-    _fec: Option<Arc<Fec>>,
     _pending: Pending,
     _slot: tunnel::Slot,
     target: Tunnel,

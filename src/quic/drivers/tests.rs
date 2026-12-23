@@ -66,7 +66,7 @@ async fn the_accept_spawns_exactly_the_driver() {
 
 /// Whether the thread is marked as inside an [`accepting`] call.
 fn marked() -> bool {
-    ACCEPTING.with_borrow(Option::is_some)
+    ACCEPTING.with_borrow(|state| !matches!(state, Accepting::Idle))
 }
 
 /// A call that spawns no task, or more than one, gives no task to end; one that spawns one gives

@@ -412,10 +412,9 @@ const _: () = assert!(
 /// by this size: one-byte frames that nothing reads, 390 to a datagram of 1200 bytes, would fill it
 /// at about 37,900 frames and 2.26 MB of heap, a count of about 9.9 MB. At the budget such a
 /// connection holds about 2.2 MB, some 36,000 frames, and the check closes it there when it sends
-/// slower than about 0.45 Mbit/s. A
-/// faster peer can fill the queue within one 100 ms interval of the check, so it holds up to
-/// quinn's 2.26 MB before it is closed (D153). It is larger than the 1 MiB
-/// [`INITIAL_CONNECTION_RECEIVE_WINDOW`] beside it, and is still pinned rather than lowered:
+/// slower than about 0.45 Mbit/s. A faster peer can fill the queue within one 100 ms interval of
+/// the check, so it holds up to quinn's 2.26 MB before it is closed (D153). It is larger than the
+/// 1 MiB [`INITIAL_CONNECTION_RECEIVE_WINDOW`] beside it, and is still pinned rather than lowered:
 /// the HTTP/3 router drains it as it fills, so it holds what arrived since the last drain, and the
 /// same buffer carries an authenticated connection's CONNECT-UDP traffic.
 ///
@@ -426,11 +425,9 @@ const DATAGRAM_RECEIVE_BUFFER: usize = 1_250_000;
 
 /// Out-of-order CRYPTO frame bytes the transport buffers per connection.
 ///
-/// Pinned at quinn's own 16 KiB, on the same argument as
-/// [`DATAGRAM_RECEIVE_BUFFER`]: a peer that has authenticated nothing can fill
-/// it. 16 KiB is ample for the one client flight this server
-/// ever reassembles, a ClientHello, which is 1.2 KB and up with a
-/// post-quantum key share.
+/// Pinned at quinn's own 16 KiB, on the same argument as [`DATAGRAM_RECEIVE_BUFFER`]: a peer that
+/// has authenticated nothing can fill it. 16 KiB is ample for the one client flight this server
+/// ever reassembles, a ClientHello, which is 1.2 KB and up with a post-quantum key share.
 const CRYPTO_BUFFER_SIZE: usize = 16 * 1024;
 
 /// How many packet numbers behind the largest acknowledged one a packet must be for quinn to

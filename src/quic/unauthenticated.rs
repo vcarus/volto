@@ -126,7 +126,7 @@ impl AuthGate {
     /// it was open, `Evicted` if the accept loop had already taken the slot. A compare-and-swap
     /// names exactly one winner however many race. `SeqCst` because the release of the share that
     /// follows a win is ordered against [`AuthGate::count`], which reads this cell around its add.
-    pub(crate) fn mark(&self) -> MarkOutcome {
+    pub(super) fn mark(&self) -> MarkOutcome {
         match self.0.state.compare_exchange(
             UNKNOWN,
             AUTHENTICATED,
@@ -337,7 +337,7 @@ impl Received {
 /// Each connection adds to it through its [`AuthGate`], and only what it added is ever taken off,
 /// so the sum never goes below zero and holds nothing of a connection that has ended.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct UnauthenticatedTotal(Arc<AtomicU64>);
+pub(super) struct UnauthenticatedTotal(Arc<AtomicU64>);
 
 /// One connection's part of an [`UnauthenticatedTotal`].
 ///
