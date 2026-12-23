@@ -16,8 +16,9 @@
 //!
 //! The provider seams are where an upgrade is felt. They are the traits volto implements and the
 //! types their signatures carry: [`AsyncUdpSocket`] in `crate::gate`, in the obfuscation layer of
-//! `crate::quic`, in the layer that hands quinn one datagram per buffer (`quic/unbatch.rs`) and in
-//! the client's Network.framework flows (`quic/nw/socket.rs`), [`UdpPoller`] in those flows,
+//! `crate::quic`, in the layer that hands quinn one datagram per buffer (`quic/unbatch.rs`), in
+//! the client's SOCKS5 UDP relay socket (`client/proxy.rs`) and in the client's Network.framework
+//! flows (`quic/nw/socket.rs`), [`UdpPoller`] in those flows,
 //! [`congestion::Controller`] in `crate::congestion`, the [`crypto`] traits in `crate::tls`, and
 //! [`ConnectionIdGenerator`] in `crate::quic`. A change to one of them breaks its implementor, not
 //! this file.
@@ -57,8 +58,8 @@ pub use quinn::{
 #[doc(no_inline)]
 pub use quinn::{ClientConfig, ConnectError};
 
-// Provider seams: the socket the endpoint runs on, which `crate::gate`, the obfuscation layer and
-// the layer of `quic/unbatch.rs` wrap and the client's Network.framework flows implement.
+// Provider seams: the socket the endpoint runs on, which `crate::gate`, the obfuscation layer,
+// `quic/unbatch.rs` and `client/proxy.rs` wrap and the client's Network.framework flows implement.
 #[doc(no_inline)]
 pub use quinn::{AsyncUdpSocket, UdpPoller};
 

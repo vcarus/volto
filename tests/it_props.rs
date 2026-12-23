@@ -37,7 +37,7 @@ use props::{config, pattern, payload, put_varint_in};
 use volto::capsule::{
     self, CAPSULE_TYPE_DATAGRAM, Capsule, CapsuleDecoder, MAX_DATAGRAM_CAPSULE_VALUE,
 };
-use volto::client::socks5::{self, Address, Command, Host, MAX_DOMAIN, MAX_HANDSHAKE};
+use volto::client::socks5::{self, Address, Command, Host, MAX_DOMAIN, MAX_HANDSHAKE, MAX_REPLY};
 use volto::datagram::{
     self, CONTEXT_ID_UDP_PAYLOAD, DecodeError, MAX_QUARTER_STREAM_ID, MAX_UDP_PAYLOAD,
 };
@@ -1116,5 +1116,27 @@ proptest! {
         prop_assert_eq!(socks5::request(&request), Ok(Some((command, length))));
         greeting.extend_from_slice(&request);
         prop_assert_eq!(socks5::greeting(&greeting), Ok(Some(methods.len() + 2)));
+    }
+
+    /// Every strict prefix of a SOCKS5 `UDP ASSOCIATE` reply needs more bytes, the whole reply
+    /// parses back to its bound address regardless of trailing bytes, and any reply fits in
+    /// `MAX_REPLY` bytes.
+    #[test]
+    fn a_socks5_reply_needs_more_until_whole_and_round_trips_its_bound_address(
+        address in socks5_address(),
+        reserved in any::<u8>(),
+        after in payload(16),
+    ) {
+        let mut wire = Vec::new();
+        socks5::put_udp_header(&mut wire, &address);
+        wire[..3].copy_from_slice(&[5, 0, reserved]);
+
+        prop_assert!(wire.len() <= MAX_REPLY);
+        for end in 0..wire.len() {
+            prop_assert_eq!(socks5::parse_reply(&wire[..end]), Ok(None), "{} bytes", end);
+        }
+        let length = wire.len();
+        wire.extend_from_slice(&after);
+        prop_assert_eq!(socks5::parse_reply(&wire), Ok(Some((address, length))));
     }
 }

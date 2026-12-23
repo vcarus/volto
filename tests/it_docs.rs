@@ -1369,6 +1369,7 @@ fn bauta_config_keys_match_bauta_md() {
              fec_burst_mb = 4\n\
              fec_rate_mbps = 8\n\
              initial_rtt_ms = 150\n\
+             socks5_proxy = \"127.0.0.1:1089\"\n\
              \n\
              [auth]\n\
              username = \"user1\"\n\

@@ -527,3 +527,195 @@ async fn handshake(endpoint: &volto::quicapi::Endpoint) -> volto::h3api::Connect
     .await
     .expect("the HTTP/3 handshake")
 }
+
+/// An in-process SOCKS5 proxy supporting `UDP ASSOCIATE`, sitting between `bauta` and an upstream
+/// UDP server (`TestServer`).
+///
+/// Records every SOCKS5 target [`volto::client::socks5::Address`] `bauta` names on its outgoing
+/// datagrams, forwards unwrapped payloads to `upstream`, and wraps server replies back with an
+/// IPv4 SOCKS5 UDP header (`ATYP = 1`), matching how Surge and Shadowsocks return UDP replies.
+pub struct Socks5UdpRelay {
+    pub addr: SocketAddr,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<volto::client::socks5::Address>>>,
+    opened: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    accepting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    generation: tokio::sync::watch::Sender<u64>,
+    accept_task: JoinHandle<()>,
+}
+
+impl Socks5UdpRelay {
+    /// Starts a SOCKS5 `UDP ASSOCIATE` relay forwarding every association's datagrams to
+    /// `upstream`. When `unspecified_bound_ip` is true, the `UDP ASSOCIATE` reply names `0.0.0.0`
+    /// as `BND.ADDR` so `bauta` exercises its unspecified-address substitution.
+    pub async fn start(upstream: SocketAddr, unspecified_bound_ip: bool) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use volto::client::socks5::{
+            Address, CLIENT_GREETING, Command, Host, put_udp_header, reply, request, udp_header,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock SOCKS5 proxy");
+        let addr = listener.local_addr().expect("mock SOCKS5 proxy addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let accepting = Arc::new(AtomicBool::new(true));
+        let (generation, _) = tokio::sync::watch::channel(0u64);
+
+        let seen_accept = seen.clone();
+        let opened_accept = opened.clone();
+        let accepting_flag = accepting.clone();
+        let gen_tx = generation.clone();
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                if !accepting_flag.load(Ordering::Acquire) {
+                    drop(tcp);
+                    continue;
+                }
+                let mut gen_rx = gen_tx.subscribe();
+                let my_gen = *gen_rx.borrow_and_update();
+                let seen_conn = seen_accept.clone();
+                let opened_conn = opened_accept.clone();
+                tokio::spawn(async move {
+                    let mut greet_buf = [0u8; 3];
+                    if tcp.read_exact(&mut greet_buf).await.is_err() || greet_buf != CLIENT_GREETING
+                    {
+                        return;
+                    }
+                    if tcp.write_all(&[5, 0]).await.is_err() {
+                        return;
+                    }
+                    let mut req_buf = [0u8; 32];
+                    let Ok(n) = tcp.read(&mut req_buf).await else {
+                        return;
+                    };
+                    if !matches!(request(&req_buf[..n]), Ok(Some((Command::UdpAssociate, _)))) {
+                        let _ = tcp
+                            .write_all(&reply(0x07, "0.0.0.0:0".parse().expect("zero")))
+                            .await;
+                        return;
+                    }
+                    let client_facing = UdpSocket::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind relay client-facing UDP");
+                    let relay_port = client_facing
+                        .local_addr()
+                        .expect("relay UDP local addr")
+                        .port();
+                    let server_facing = UdpSocket::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind relay server-facing UDP");
+
+                    let advertised_ip = if unspecified_bound_ip {
+                        Ipv4Addr::UNSPECIFIED
+                    } else {
+                        Ipv4Addr::LOCALHOST
+                    };
+                    let rep = reply(0x00, SocketAddr::from((advertised_ip, relay_port)));
+                    if tcp.write_all(&rep).await.is_err() {
+                        return;
+                    }
+                    opened_conn.fetch_add(1, Ordering::Release);
+
+                    let return_addr = Address {
+                        host: Host::Ip(upstream.ip()),
+                        port: upstream.port(),
+                    };
+                    let mut client_peer: Option<SocketAddr> = None;
+                    let mut c_buf = vec![0u8; 4096];
+                    let mut s_buf = vec![0u8; 4096];
+                    let mut ctrl_buf = [0u8; 8];
+                    loop {
+                        tokio::select! {
+                            _ = gen_rx.changed() => {
+                                if *gen_rx.borrow() != my_gen {
+                                    break;
+                                }
+                            }
+                            read = tcp.read(&mut ctrl_buf) => {
+                                match read {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                            got = client_facing.recv_from(&mut c_buf) => {
+                                let Ok((len, src)) = got else { break };
+                                client_peer = Some(src);
+                                if let Ok((target, payload)) = udp_header(&c_buf[..len]) {
+                                    seen_conn.lock().expect("seen lock").push(target);
+                                    let _ = server_facing.send_to(payload, upstream).await;
+                                }
+                            }
+                            got = server_facing.recv_from(&mut s_buf) => {
+                                let Ok((len, _)) = got else { break };
+                                if let Some(dst) = client_peer {
+                                    let mut wrapped = Vec::with_capacity(16 + len);
+                                    put_udp_header(&mut wrapped, &return_addr);
+                                    wrapped.extend_from_slice(&s_buf[..len]);
+                                    let _ = client_facing.send_to(&wrapped, dst).await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            addr,
+            seen,
+            opened,
+            accepting,
+            generation,
+            accept_task,
+        }
+    }
+
+    /// Snapshot of every SOCKS5 target `Address` the client named on outgoing UDP datagrams.
+    pub fn seen_targets(&self) -> Vec<volto::client::socks5::Address> {
+        self.seen.lock().expect("seen lock").clone()
+    }
+
+    /// Number of `UDP ASSOCIATE` sessions completed so far.
+    pub fn associations_opened(&self) -> usize {
+        self.opened.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Simulates a proxy reload: drops every currently open `UDP ASSOCIATE` TCP control connection
+    /// and its UDP relay socket while keeping the listener open for new associations.
+    pub fn drop_associations(&self) {
+        self.generation.send_modify(|g| *g += 1);
+    }
+
+    /// Simulates a proxy reload with a brief listener reopen gap: refuses incoming SOCKS5
+    /// connections for `gap`, drops all active associations, then resumes accepting.
+    pub fn reload_with_gap(&self, gap: Duration) {
+        self.accepting
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.drop_associations();
+        let accepting = self.accepting.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(gap).await;
+            accepting.store(true, std::sync::atomic::Ordering::Release);
+        });
+    }
+
+    /// Stops accepting new SOCKS5 connections and drops all active associations, simulating the
+    /// upstream proxy shutting down completely.
+    pub fn shut_down(&self) {
+        self.accepting
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.accept_task.abort();
+        self.drop_associations();
+    }
+}
+
+impl Drop for Socks5UdpRelay {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}

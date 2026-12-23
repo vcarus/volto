@@ -759,6 +759,7 @@ async fn a_handshake_with_its_client_hello_in_two_datagrams_completes() {
         Some(&configured_key()),
         false,
         crate::config::Limits::default().initial_rtt(),
+        0,
     )
     .expect("a client");
     let handshake = async {
@@ -968,6 +969,7 @@ async fn a_masked_connection_survives_a_move_to_a_new_socket() {
         Some(&configured_key()),
         false,
         crate::config::Limits::default().initial_rtt(),
+        0,
     )
     .expect("a client");
 

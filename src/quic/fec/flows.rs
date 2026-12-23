@@ -98,7 +98,7 @@ impl Flows {
 
     /// The longest datagram the layer frames: one that the trailer keeps within the end's largest,
     /// and that the code takes.
-    pub(super) fn largest_source(&self) -> usize {
+    pub(in crate::quic) fn largest_source(&self) -> usize {
         let largest = self.0.largest.load(Ordering::Relaxed);
         largest.saturating_sub(TRAILER_LEN).min(MAX_DATAGRAM)
     }

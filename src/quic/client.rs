@@ -41,26 +41,52 @@ pub(crate) fn client_endpoint(
     obfuscation: Option<&crate::config::ObfuscationKey>,
     fec: bool,
     initial_rtt: Duration,
+    proxy_overhead: u16,
 ) -> Result<ClientEndpoint> {
-    client_endpoint_reading(
+    client_endpoint_with_clocks(
         server,
         tls,
         datapath,
         obfuscation,
         fec,
         initial_rtt,
+        proxy_overhead,
         SystemClocks::shared(),
     )
 }
 
 /// [`client_endpoint`], whose sockets read `clocks` ([`ClientEndpoint::received`]).
+#[cfg(test)]
 pub(crate) fn client_endpoint_reading(
+    server: Option<SocketAddr>,
+    tls: quicapi::ClientConfig,
+    datapath: Datapath,
+    obfuscation: Option<&crate::config::ObfuscationKey>,
+    fec: bool,
+    initial_rtt: Duration,
+    clocks: Arc<dyn Clocks>,
+) -> Result<ClientEndpoint> {
+    client_endpoint_with_clocks(
+        server,
+        tls,
+        datapath,
+        obfuscation,
+        fec,
+        initial_rtt,
+        0,
+        clocks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn client_endpoint_with_clocks(
     server: Option<SocketAddr>,
     mut tls: quicapi::ClientConfig,
     datapath: Datapath,
     obfuscation: Option<&crate::config::ObfuscationKey>,
     fec: bool,
     initial_rtt: Duration,
+    proxy_overhead: u16,
     clocks: Arc<dyn Clocks>,
 ) -> Result<ClientEndpoint> {
     let bound = Binding {
@@ -68,16 +94,18 @@ pub(crate) fn client_endpoint_reading(
         interface: None,
     };
     let keys = obfuscation.map(|key| Arc::new(obfuscation::Keys::new(key)));
-    // The bound the client's own packets were lowered from by the trailer, which a framed datagram
-    // keeps within.
-    let largest = transport::client_limits(false).mtu_upper_bound().into();
+    // The bound a framed datagram keeps within: the client's packet upper bound plus the trailer,
+    // so `Flows::largest_source` equals the client's packet upper bound even when the 1200-byte
+    // QUIC floor clamps `mtu_upper_bound`.
+    let largest = usize::from(transport::client_limits(fec, proxy_overhead).mtu_upper_bound())
+        + if fec { super::fec::TRAILER_LEN } else { 0 };
     let flows = keys
         .as_ref()
         .filter(|_| fec)
         .map(|keys| Flows::new(keys.clone(), largest));
     let sockets = ClientSockets::new(keys, flows, clocks)?;
     let fec = sockets.flows.is_some();
-    let config = endpoint_config(sockets.keys.as_deref(), fec)?;
+    let config = endpoint_config(sockets.keys.as_deref(), fec, proxy_overhead)?;
     let socket = sockets.open(bound)?;
     let mut endpoint =
         quicapi::Endpoint::new_with_abstract_socket(config, None, socket, sockets.runtime.clone())
@@ -85,6 +113,7 @@ pub(crate) fn client_endpoint_reading(
     tls.transport_config(Arc::new(transport::client_transport_config(
         initial_rtt,
         fec,
+        proxy_overhead,
     )?));
     if let Some(keys) = &sockets.keys {
         tls.initial_dst_cid_provider(keys.first_ids());
@@ -110,20 +139,25 @@ pub(crate) fn client_endpoint_reading(
 }
 
 /// The endpoint configuration of [`client_endpoint`]: quinn's default without `keys`, the one
-/// `obfuscation::Keys::client_endpoint_config` gives with them. With `fec` its
-/// `max_udp_payload_size` is the client's own upper bound, 14 bytes under the path's 1436. That
-/// value is the transport parameter that caps the server's packets from the handshake on (RFC 9000
-/// §18.2), so the server's are as small as the client's, and the trailer brings neither over 1436.
-/// quinn sizes the endpoint's receive buffers from the same value; the layer reads into buffers of
-/// its own while a flow is registered (`fec::Protected`).
-fn endpoint_config(keys: Option<&obfuscation::Keys>, fec: bool) -> Result<quicapi::EndpointConfig> {
+/// `obfuscation::Keys::client_endpoint_config` gives with them. With `fec` or `proxy_overhead`
+/// above 0 its `max_udp_payload_size` is the client's own upper bound, lowered below 1436 by those
+/// layers' bytes. That value is the transport parameter that caps the server's packets from the
+/// handshake on (RFC 9000 section 18.2), so the server's are as small as the client's, and neither
+/// direction exceeds the outer path ceiling. quinn sizes the endpoint's receive buffers from the
+/// same value; the FEC and SOCKS5 layers read into buffers of their own (`fec::Protected`,
+/// `client::proxy`).
+fn endpoint_config(
+    keys: Option<&obfuscation::Keys>,
+    fec: bool,
+    proxy_overhead: u16,
+) -> Result<quicapi::EndpointConfig> {
     let mut config = keys.map_or_else(
         quicapi::EndpointConfig::default,
         obfuscation::Keys::client_endpoint_config,
     );
-    if fec {
+    if fec || proxy_overhead > 0 {
         config
-            .max_udp_payload_size(transport::client_limits(fec).mtu_upper_bound())
+            .max_udp_payload_size(transport::client_limits(fec, proxy_overhead).mtu_upper_bound())
             .context("the client's largest UDP payload")?;
     }
     Ok(config)
@@ -319,6 +353,87 @@ impl ClientEndpoint {
     pub(crate) fn received(&self) -> &Received {
         &self.under.sockets.received
     }
+
+    /// Handle for `client::proxy` to open UDP sockets on the endpoint's runtime and move the
+    /// endpoint onto a new `AsyncUdpSocket` when a SOCKS5 `UDP ASSOCIATE` opens or renews.
+    pub(crate) fn proxy_rebinder(&self) -> ProxyRebinder {
+        ProxyRebinder {
+            under: self.under.clone(),
+            path_events: self.path_events.clone(),
+        }
+    }
+}
+
+/// Moves a [`ClientEndpoint`] onto a new SOCKS5 `UDP ASSOCIATE` socket (`client::proxy`).
+#[derive(Clone)]
+pub(crate) struct ProxyRebinder {
+    under: Under,
+    path_events: watch::Sender<u64>,
+}
+
+impl ProxyRebinder {
+    /// Opens an unconnected UDP socket that can send and receive datagrams to and from `relay`,
+    /// wrapped so it delivers one datagram per receive buffer. When `relay` is on loopback the
+    /// socket binds to loopback as well, so nothing off the host can address it.
+    pub(crate) fn open_udp(&self, relay: SocketAddr) -> Result<Arc<dyn quicapi::AsyncUdpSocket>> {
+        use socket2::{Domain, Socket, Type};
+
+        let (domain, bind_ip): (Domain, std::net::IpAddr) = match relay {
+            SocketAddr::V4(v4) => {
+                let ip = if v4.ip().is_loopback() {
+                    std::net::Ipv4Addr::LOCALHOST
+                } else {
+                    std::net::Ipv4Addr::UNSPECIFIED
+                };
+                (Domain::IPV4, ip.into())
+            }
+            SocketAddr::V6(v6) => {
+                let ip = if v6.ip().is_loopback() {
+                    std::net::Ipv6Addr::LOCALHOST
+                } else {
+                    std::net::Ipv6Addr::UNSPECIFIED
+                };
+                (Domain::IPV6, ip.into())
+            }
+        };
+        let socket = Socket::new(domain, Type::DGRAM, None)
+            .context("failed to open the SOCKS5 relay UDP socket")?;
+        if relay.is_ipv6() {
+            socket
+                .set_only_v6(true)
+                .context("failed to make the SOCKS5 relay UDP socket IPv6 only")?;
+        }
+        socket
+            .bind(&SocketAddr::new(bind_ip, 0).into())
+            .context("failed to bind the SOCKS5 relay UDP socket")?;
+        let socket = std::net::UdpSocket::from(socket);
+        SocketBuffers::request_for_client(&socket);
+        let wrapped = self
+            .under
+            .sockets
+            .runtime
+            .wrap_udp_socket(socket)
+            .context("failed to register the SOCKS5 relay UDP socket on the runtime")?;
+        Ok(unbatch::unbatched(wrapped))
+    }
+
+    /// Wraps `socket` in the endpoint's mask, FEC and receive-accounting layers and rebinds the
+    /// QUIC endpoint to it, advancing `path_events` when `notify` is set.
+    pub(crate) fn rebind(
+        &self,
+        socket: Arc<dyn quicapi::AsyncUdpSocket>,
+        notify: bool,
+    ) -> Result<()> {
+        let wrapped = self.under.sockets.wrap(socket);
+        self.under
+            .endpoint
+            .rebind_abstract(wrapped)
+            .context("failed to move the endpoint to the SOCKS5 relay UDP socket")?;
+        if notify {
+            self.path_events.send_modify(|count| *count += 1);
+        }
+        Ok(())
+    }
 }
 
 impl std::ops::Deref for ClientEndpoint {
@@ -479,19 +594,25 @@ mod tests {
     }
 
     /// Without `fec` a client sends what it did before the layer existed: an initial MTU of 1200
-    /// and a search up to 1436. With it the bound is 14 bytes smaller, and the initial MTU stays at
-    /// QUIC's floor.
+    /// and a search up to 1436. With `fec` or `proxy_overhead` the bound is lowered by those
+    /// bytes, and the initial MTU stays at QUIC's floor.
     #[test]
     fn a_client_with_fec_leaves_room_for_the_trailer() {
-        for (fec, upper_bound) in [(false, 1436), (true, 1422)] {
-            let limits = transport::client_limits(fec);
+        for (fec, overhead, upper_bound) in [
+            (false, 0, 1436),
+            (true, 0, 1422),
+            (false, 80, 1356),
+            (true, 80, 1342),
+            (true, 500, 1200),
+        ] {
+            let limits = transport::client_limits(fec, overhead);
             assert_eq!(
                 (limits.initial_mtu, limits.mtu_upper_bound()),
                 (1200, upper_bound)
             );
             let transport = format!(
                 "{:?}",
-                transport::client_transport_config(Duration::from_millis(150), fec)
+                transport::client_transport_config(Duration::from_millis(150), fec, overhead)
                     .expect("the client transport")
             );
             assert!(transport.contains("initial_mtu: 1200,"), "{transport}");
@@ -499,16 +620,27 @@ mod tests {
                 transport.contains(&format!("upper_bound: {upper_bound},")),
                 "{transport}"
             );
+            if fec {
+                let keys = Arc::new(obfuscation::Keys::derive(
+                    &[7; crate::config::OBFUSCATION_KEY_LEN],
+                ));
+                let largest =
+                    usize::from(limits.mtu_upper_bound()) + super::super::fec::TRAILER_LEN;
+                let flows = Flows::new(keys, largest);
+                assert_eq!(flows.largest_source(), usize::from(upper_bound));
+            }
         }
         let keys = obfuscation::Keys::derive(&[7; crate::config::OBFUSCATION_KEY_LEN]);
-        for (keys, fec, advertised) in [
-            (None, false, 1472),
-            (Some(&keys), false, 1472),
-            (Some(&keys), true, 1422),
+        for (keys, fec, overhead, advertised) in [
+            (None, false, 0, 1472),
+            (Some(&keys), false, 0, 1472),
+            (Some(&keys), true, 0, 1422),
+            (None, false, 80, 1356),
+            (Some(&keys), true, 80, 1342),
         ] {
             let config = format!(
                 "{:?}",
-                endpoint_config(keys, fec).expect("the configuration")
+                endpoint_config(keys, fec, overhead).expect("the configuration")
             );
             assert!(
                 config.contains(&format!("max_udp_payload_size: {advertised},")),

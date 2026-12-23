@@ -468,3 +468,88 @@ fn a_file_others_can_read_is_warned_about() {
         assert!(closed.warnings.is_empty());
     }
 }
+
+#[test]
+fn socks5_proxy_accepts_ip_and_host_name_targets_on_every_platform_and_defaults_to_socket() {
+    use crate::client::socks5::Host;
+
+    let with_ip = parse(&file("socks5_proxy = \"127.0.0.1:1089\"", "")).expect("valid ip target");
+    assert_eq!(with_ip.datapath, Datapath::Socket);
+    match &with_ip.server {
+        Address::Proxied { target, proxy } => {
+            assert_eq!(*proxy, "127.0.0.1:1089".parse().expect("proxy"));
+            assert_eq!(target.to_string(), "192.0.2.1:443");
+        }
+        _ => panic!("expected Address::Proxied"),
+    }
+
+    let explicit_socket = parse(&file(
+        "socks5_proxy = \"[::ffff:127.0.0.1]:1089\"\ndatapath = \"socket\"",
+        "",
+    ))
+    .expect("mapped ipv4 proxy canonicalizes");
+    match &explicit_socket.server {
+        Address::Proxied { proxy, .. } => {
+            assert_eq!(*proxy, "127.0.0.1:1089".parse().expect("canonical v4"));
+        }
+        _ => panic!("expected Address::Proxied"),
+    }
+
+    // A host name with a trailing root dot is accepted on Linux and macOS alike when
+    // `socks5_proxy` is set, and its root dot is stripped for the SOCKS5 UDP header.
+    let domain_toml = file_at("proxy.example.com.:8443", "").replace(
+        "[server]\n",
+        "[server]\nsocks5_proxy = \"127.0.0.1:1089\"\n",
+    );
+    let with_domain = parse(&domain_toml).expect("domain target allowed with socks5_proxy");
+    assert_eq!(with_domain.datapath, Datapath::Socket);
+    assert_eq!(with_domain.server.to_string(), "proxy.example.com:8443");
+    match &with_domain.server {
+        Address::Proxied { target, proxy } => {
+            assert_eq!(*proxy, "127.0.0.1:1089".parse().expect("proxy"));
+            assert_eq!(target.host, Host::Name("proxy.example.com".into()));
+            assert_eq!(target.port, 8443);
+        }
+        _ => panic!("expected Address::Proxied"),
+    }
+
+    // Cross-family target (IPv6 server behind an IPv4 SOCKS5 proxy) loads cleanly.
+    let v6_over_v4 = file_at("[2001:db8::1]:443", "").replace(
+        "[server]\n",
+        "[server]\nsocks5_proxy = \"127.0.0.1:1089\"\n",
+    );
+    let parsed = parse(&v6_over_v4).expect("IPv6 server over IPv4 SOCKS5 proxy");
+    assert_eq!(parsed.server.to_string(), "[2001:db8::1]:443");
+}
+
+#[test]
+fn socks5_proxy_refuses_port_zero_unspecified_self_loop_and_network_framework() {
+    let port_zero = refusal(&file("socks5_proxy = \"127.0.0.1:0\"", ""));
+    assert!(port_zero.contains("port 0"), "{port_zero}");
+
+    for unspecified in ["0.0.0.0:1089", "[::]:1089", "[::ffff:0.0.0.0]:1089"] {
+        let error = refusal(&file(&format!("socks5_proxy = \"{unspecified}\""), ""));
+        assert!(
+            error.contains("unspecified address"),
+            "{unspecified}: {error}"
+        );
+    }
+
+    for self_loop in ["127.0.0.1:1080", "[::ffff:127.0.0.1]:1080"] {
+        let error = refusal(&file(&format!("socks5_proxy = \"{self_loop}\""), ""));
+        assert!(error.contains("is socks5.listen"), "{self_loop}: {error}");
+    }
+
+    let v6_loop = file("socks5_proxy = \"[::1]:1080\"", "").replace("127.0.0.1:1080", "[::1]:1080");
+    let error = refusal(&v6_loop);
+    assert!(error.contains("is socks5.listen"), "{error}");
+
+    let nw_conflict = refusal(&file(
+        "socks5_proxy = \"127.0.0.1:1089\"\ndatapath = \"network-framework\"",
+        "",
+    ));
+    assert!(
+        nw_conflict.contains("cannot be used with server.socks5_proxy"),
+        "{nw_conflict}"
+    );
+}

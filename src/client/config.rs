@@ -6,6 +6,7 @@
 //! ```toml
 //! [server]
 //! address = "192.0.2.1:443"   # or "proxy.example.com:443"
+//! socks5_proxy = "127.0.0.1:1089" # optional; send QUIC via SOCKS5 UDP ASSOCIATE
 //! sni = "proxy.example.com"
 //! certificate_sha256 = "AB:CD:..."   # or ml_dsa_certificate_sha256, not both
 //! ech_config = "AEX+DQBB..."   # optional
@@ -23,7 +24,7 @@
 //! [socks5]
 //! listen = "127.0.0.1:1080"
 //!
-//! [surge]                      # read only when the address is a host name
+//! [surge]                      # read only when address is a host name without socks5_proxy
 //! cli = "/Applications/Surge.app/Contents/Applications/surge-cli"
 //!
 //! [log]
@@ -81,6 +82,10 @@ struct File {
 struct Server {
     /// An IP address and a port, or a host name and a port.
     address: String,
+    /// An optional upstream SOCKS5 proxy whose `UDP ASSOCIATE` carries every datagram to and from
+    /// `address`.
+    #[serde(default)]
+    socks5_proxy: Option<SocketAddr>,
     /// The name sent as SNI.
     sni: String,
     /// The SHA-256 fingerprint of the server's certificate, as
@@ -97,7 +102,7 @@ struct Server {
     ech_config: Option<String>,
     /// What carries the packets to the server.
     #[serde(default)]
-    datapath: Datapath,
+    datapath: Option<Datapath>,
     /// The key the server's `[server] obfuscation_key` also holds, or none.
     #[serde(default)]
     obfuscation_key: Option<ObfuscationKey>,
@@ -174,16 +179,23 @@ impl Default for Log {
     }
 }
 
-/// The server's address, as `server.address` gives it.
+/// The server's address, as `server.address` and `server.socks5_proxy` give it.
 pub(crate) enum Address {
-    /// An IP address and a port. An IPv4-mapped address is held as the IPv4 address it carries.
+    /// An IP address and a port, reached directly. An IPv4-mapped address is held as the IPv4
+    /// address it carries.
     Ip(SocketAddr),
-    /// A host name and a port. Every connection attempt asks Surge, through the program at `cli`,
-    /// for the name's address and for the interface to send through.
+    /// A host name and a port, reached directly on macOS. Every connection attempt asks Surge,
+    /// through the program at `cli`, for the name's address and for the interface to send through.
     Name {
         name: String,
         port: u16,
         cli: PathBuf,
+    },
+    /// An IP address or a host name and a port, reached through an upstream SOCKS5 proxy's
+    /// `UDP ASSOCIATE`.
+    Proxied {
+        target: super::socks5::Address,
+        proxy: SocketAddr,
     },
 }
 
@@ -193,16 +205,18 @@ impl Address {
         match self {
             Self::Ip(address) => address.port(),
             Self::Name { port, .. } => *port,
+            Self::Proxied { target, .. } => target.port,
         }
     }
 }
 
-/// As the file wrote it, with an IPv4-mapped address in its IPv4 form.
+/// As the file wrote `server.address`, with an IPv4-mapped address in its IPv4 form.
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ip(address) => address.fmt(f),
             Self::Name { name, port, .. } => write!(f, "{name}:{port}"),
+            Self::Proxied { target, .. } => target.fmt(f),
         }
     }
 }
@@ -276,7 +290,39 @@ impl Config {
             toml::from_str(text).map_err(|error| crate::config::parse_error(path, text, &error))?;
 
         let server = file.server;
-        let address = parse_address(&server.address, file.surge)?;
+        let listen = file.socks5.listen;
+        if !listen.ip().is_loopback() {
+            bail!(
+                "socks5.listen = {listen} is not a loopback address. The SOCKS5 listener has no \
+                 authentication, so it must not be reachable from another host"
+            );
+        }
+        ensure!(
+            listen.port() == 0 || listen.ip().is_loopback(),
+            "socks5.listen = {listen} must be on loopback"
+        );
+        let socks5_proxy = match server.socks5_proxy {
+            None => None,
+            Some(raw) => {
+                let proxy = canonical_socket_addr(raw);
+                ensure!(
+                    proxy.port() != 0,
+                    "server.socks5_proxy = {raw} has port 0, which cannot reach a proxy"
+                );
+                ensure!(
+                    !proxy.ip().is_unspecified(),
+                    "server.socks5_proxy = {raw} is an unspecified address, which cannot reach a \
+                     proxy"
+                );
+                ensure!(
+                    proxy != canonical_socket_addr(listen),
+                    "server.socks5_proxy = {raw} is socks5.listen, which would send bauta's \
+                     datagrams into its own listener"
+                );
+                Some(proxy)
+            }
+        };
+        let address = parse_address(&server.address, file.surge, socks5_proxy)?;
         ensure!(
             crate::names::host_name(&server.sni).is_some(),
             "server.sni = {:?} is not a DNS host name",
@@ -316,12 +362,23 @@ impl Config {
         // the context names only the table.
         let tls = crate::tls::client_config(settings)
             .context("the TLS configuration cannot be built from [server]")?;
-        ensure!(
-            cfg!(target_os = "macos") || server.datapath == Datapath::Socket,
-            "server.datapath = \"{}\" needs macOS, the only system with Network.framework. \
-             Give \"socket\" or leave the key out",
-            server.datapath
-        );
+        let datapath = match (server.datapath, socks5_proxy) {
+            (Some(Datapath::NetworkFramework), Some(_)) => bail!(
+                "server.datapath = \"network-framework\" cannot be used with server.socks5_proxy: \
+                 datagrams to a SOCKS5 proxy go over a plain UDP socket. Give \"socket\" or leave \
+                 server.datapath out"
+            ),
+            (None | Some(Datapath::Socket), Some(_)) => Datapath::Socket,
+            (written, None) => {
+                let datapath = written.unwrap_or_default();
+                ensure!(
+                    cfg!(target_os = "macos") || datapath == Datapath::Socket,
+                    "server.datapath = \"{datapath}\" needs macOS, the only system with \
+                     Network.framework. Give \"socket\" or leave the key out"
+                );
+                datapath
+            }
+        };
         Bound {
             key: "server.initial_rtt_ms",
             value: server.initial_rtt_ms,
@@ -336,21 +393,13 @@ impl Config {
 
         let credentials = basic_credentials(&file.auth)?;
 
-        let listen = file.socks5.listen;
-        if !listen.ip().is_loopback() {
-            bail!(
-                "socks5.listen = {listen} is not a loopback address. The SOCKS5 listener has no \
-                 authentication, so it must not be reachable from another host"
-            );
-        }
-
         crate::config::validate_log_level(&file.log.level)?;
 
         Ok(Self {
             server: address,
             sni: server.sni,
             tls,
-            datapath: server.datapath,
+            datapath,
             obfuscation_key: server.obfuscation_key,
             fec,
             initial_rtt: Duration::from_millis(server.initial_rtt_ms),
@@ -409,40 +458,67 @@ fn fec_ceiling(server: &Server) -> Result<Option<Ceiling>> {
     }))
 }
 
-/// `server.address` as an IP address and a port, or as a host name and a port. A host name takes
-/// the program of `surge` with it.
-///
-/// An IPv4-mapped address becomes the IPv4 address it carries, with its port. The plain socket for
-/// an IPv6 address takes IPv6 only, so it would receive nothing from the server.
-fn parse_address(text: &str, surge: Surge) -> Result<Address> {
+/// `address` with an IPv4-mapped IPv6 address rewritten to the IPv4 address it carries. The plain
+/// socket for an IPv6 address takes IPv6 only, so it would receive nothing on IPv4.
+fn canonical_socket_addr(address: SocketAddr) -> SocketAddr {
+    match address.ip().to_canonical() {
+        IpAddr::V4(ip) => SocketAddr::new(ip.into(), address.port()),
+        IpAddr::V6(_) => address,
+    }
+}
+
+/// `server.address` as an IP address and a port, or as a host name and a port. Without
+/// `socks5_proxy`, a host name takes the program of `surge` with it and is accepted on macOS only;
+/// with `socks5_proxy`, either an IP address or a DNS host name goes in the SOCKS5 UDP header on
+/// every platform.
+fn parse_address(text: &str, surge: Surge, socks5_proxy: Option<SocketAddr>) -> Result<Address> {
     if let Ok(address) = text.parse::<SocketAddr>() {
         ensure!(
             address.port() != 0,
             "server.address = {text:?} has port 0, which cannot reach a server"
         );
-        return Ok(Address::Ip(match address.ip().to_canonical() {
-            IpAddr::V4(ip) => SocketAddr::new(ip.into(), address.port()),
-            IpAddr::V6(_) => address,
-        }));
+        let canonical = canonical_socket_addr(address);
+        if let Some(proxy) = socks5_proxy {
+            return Ok(Address::Proxied {
+                target: super::socks5::Address {
+                    host: super::socks5::Host::Ip(canonical.ip()),
+                    port: canonical.port(),
+                },
+                proxy,
+            });
+        }
+        return Ok(Address::Ip(canonical));
     }
     let (name, port) = text
         .rsplit_once(':')
         .and_then(|(name, port)| Some((name, port.parse().ok()?)))
         .with_context(|| {
-            format!("server.address = {text:?} is neither an IP address and a port nor a host name and a port")
+            format!(
+                "server.address = {text:?} is neither an IP address and a port nor a host name \
+                 and a port"
+            )
         })?;
     ensure!(
         port != 0,
         "server.address = {text:?} has port 0, which cannot reach a server"
     );
-    ensure!(
-        crate::names::host_name(name).is_some(),
-        "server.address = {text:?} does not start with a DNS host name"
-    );
+    let Some(dns_name) = crate::names::host_name(name) else {
+        bail!("server.address = {text:?} does not start with a DNS host name");
+    };
+    if let Some(proxy) = socks5_proxy {
+        return Ok(Address::Proxied {
+            target: super::socks5::Address {
+                host: super::socks5::Host::Name(dns_name.as_ref().into()),
+                port,
+            },
+            proxy,
+        });
+    }
     ensure!(
         cfg!(target_os = "macos"),
-        "server.address = {text:?} is a host name, which needs macOS: bauta asks Surge for the \
-         name's address, and Surge runs on macOS. Give an IP address here"
+        "server.address = {text:?} is a host name, which needs macOS or server.socks5_proxy: \
+         without a SOCKS5 proxy bauta asks Surge for the name's address, and Surge runs on macOS. \
+         Give an IP address here, or set server.socks5_proxy"
     );
     Ok(Address::Name {
         name: name.to_owned(),

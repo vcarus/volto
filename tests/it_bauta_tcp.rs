@@ -1434,3 +1434,137 @@ fn version_names_the_binary_and_its_version() {
 fn path(path: &Path) -> &str {
     path.to_str().expect("a UTF-8 path")
 }
+
+/// Through `server.socks5_proxy`, `bauta` sends a host-name `server.address` verbatim in the
+/// SOCKS5 UDP header without local DNS or `surge-cli`, runs obfuscation, ECH and FEC end to end,
+/// accepts an unspecified `0.0.0.0` `BND.ADDR` in the `UDP ASSOCIATE` reply, and migrates an open
+/// tunnel across a proxy control-TCP drop without breaking the tunnel.
+#[tokio::test]
+async fn a_bauta_behind_a_socks5_proxy_carries_tunnels_with_a_name_mask_ech_and_fec_and_heals() {
+    use common::bauta::Socks5UdpRelay;
+    use volto::client::socks5::{Address, Host};
+
+    let dir = TempDir::new("bauta-socks5-proxy");
+    let ech_path = dir.path().join("ech.pem");
+    let ech_key = volto::tls::EchKey::generate("public.example", 7, 0).expect("generate ECH key");
+    volto::tls::write_new_key_file(&ech_path, &ech_key).expect("write ECH key");
+    let ech_list = ech_key.config_list_base64();
+
+    let server = TestServer::start_with(&format!(
+        "{}fec = true\n\
+         ech_key = {:?}\n\
+         [security]\n\
+         allow_private_networks = true\n\
+         require_ech = true\n",
+        obfuscation(OBFUSCATION_KEY),
+        path(&ech_path),
+    ))
+    .await;
+    let relay = Socks5UdpRelay::start(server.addr, true).await;
+    let target = spawn_echo_target().await;
+
+    // Leave `datapath` out on purpose so macOS exercises the automatic `"socket"` default under
+    // `socks5_proxy`, and give an unresolvable `.invalid` host name for `server.address`.
+    let base = config_text_on(server.addr, &server.ca, "unused", "127.0.0.1:0", None);
+    let proxy_cfg = format!(
+        "address = \"volto.proxy.invalid:{}\"\n\
+         socks5_proxy = \"{}\"\n\
+         ech_config = \"{ech_list}\"\n\
+         fec = true\n",
+        server.addr.port(),
+        relay.addr,
+    );
+    let text = with_obfuscation(&base, OBFUSCATION_KEY).replacen(
+        &format!("address = \"{}\"\n", server.addr),
+        &proxy_cfg,
+        1,
+    );
+    let mut bauta = start_bauta_with(dir, &text).await;
+
+    let (mut first, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut first, b"before-reload").await, b"before-reload");
+
+    let expected_target = Address {
+        host: Host::Name("volto.proxy.invalid".into()),
+        port: server.addr.port(),
+    };
+    let seen = relay.seen_targets();
+    assert!(
+        !seen.is_empty(),
+        "the proxy must observe outgoing datagrams"
+    );
+    assert!(
+        seen.iter().all(|addr| *addr == expected_target),
+        "unexpected SOCKS5 UDP targets: {seen:?}"
+    );
+    assert_eq!(relay.associations_opened(), 1);
+
+    // Simulate a Surge reload with an 80 ms reopen gap while a concurrent SOCKS5 `CONNECT`
+    // arrives inside the gap: neither the concurrent request nor the watcher tears down the live
+    // QUIC connection (`first` stays unbroken), and both tunnels succeed once the listener
+    // reopens.
+    relay.reload_with_gap(Duration::from_millis(80));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (mut second, reply2) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply2, SUCCEEDED);
+    assert_eq!(relay.associations_opened(), 2);
+
+    assert_eq!(echo(&mut first, b"after-reload").await, b"after-reload");
+    assert_eq!(echo(&mut second, b"second-tunnel").await, b"second-tunnel");
+
+    finish(&mut first).await;
+    finish(&mut second).await;
+    bauta.stop();
+    bauta.ends().await;
+}
+
+/// When the upstream SOCKS5 proxy shuts down after a connection has opened, the next request does
+/// not hang on the stranded QUIC connection: `heal` fails at once, closes the old connection,
+/// logs `step=retarget`, and refuses the SOCKS5 `CONNECT`.
+#[tokio::test]
+async fn a_stopped_socks5_proxy_refuses_new_tunnels_at_once_in_retarget() {
+    use common::bauta::Socks5UdpRelay;
+
+    let log = common::SharedBuffer::shared("volto=debug");
+    let server = TestServer::start().await;
+    let relay = Socks5UdpRelay::start(server.addr, false).await;
+    let target = spawn_echo_target().await;
+
+    let text = config_text_on(server.addr, &server.ca, "unused", "127.0.0.1:0", None).replacen(
+        "[server]\n",
+        &format!("[server]\nsocks5_proxy = \"{}\"\n", relay.addr),
+        1,
+    );
+    let mut bauta = start_bauta_with(TempDir::new("bauta-socks5-down"), &text).await;
+
+    let (mut first, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut first, b"ok").await, b"ok");
+    finish(&mut first).await;
+
+    let mark = log.mark();
+    relay.shut_down();
+    // Let the watcher notice the closed TCP control socket and exhaust its 200 ms quick retry.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let started = Instant::now();
+    let (_refused, code) = connect_to(bauta.addr, target).await;
+    assert_ne!(
+        code, SUCCEEDED,
+        "a dead upstream SOCKS5 proxy must refuse CONNECT"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "refusal took {:?}, expected fast retarget failure",
+        started.elapsed()
+    );
+    let own_server = format!("server={}", server.addr);
+    let line = log
+        .wait_for_line(mark, &["cannot connect to the server", &own_server])
+        .await;
+    assert!(line.contains("step=retarget"), "{line}");
+
+    bauta.stop();
+    bauta.ends().await;
+}

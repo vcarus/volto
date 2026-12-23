@@ -22,7 +22,9 @@ mod unbatch;
 
 #[cfg(test)]
 pub(crate) use client::client_endpoint_reading;
-pub(crate) use client::{ClientEndpoint, Datapath, Target, client_endpoint, interface_index};
+pub(crate) use client::{
+    ClientEndpoint, Datapath, ProxyRebinder, Target, client_endpoint, interface_index,
+};
 pub(crate) use close::client_ending;
 #[doc(hidden)]
 pub use fec::{FecFlow, FecReceiving, FecRoom, fec_messages};

@@ -1,15 +1,19 @@
-//! The SOCKS5 wire format `bauta` reads from programs on loopback: the greeting and the request
-//! that open a connection, and the header of each datagram of a UDP association.
+//! The SOCKS5 wire format `bauta` speaks on loopback: a client connection's greeting and request,
+//! an upstream SOCKS5 proxy's 2-byte method choice and reply, and the header of each datagram of a
+//! UDP association.
 //!
-//! The input is bytes a SOCKS5 client sends, read two ways. As a connection, it is a greeting and
-//! then a request on the bytes after the greeting, as `client::handshake` reads them. Both parsers
-//! start again from the first byte on every call, so each is given every prefix of its bytes, which
-//! is every way the reads can fall. As a datagram, it is a header and a payload.
+//! The input is read three ways. As an incoming connection, it is a greeting and then a request on
+//! the bytes after the greeting, as `client::handshake` reads them. As an upstream proxy's
+//! answer, it is a 2-byte method selection and then a reply, as `client::proxy` reads them. All
+//! streaming parsers start again from the first byte on every call, so each is given every prefix
+//! of its bytes, which is every way the reads can fall. As a datagram, it is a header and a
+//! payload.
 //!
 //! The oracles beyond "no panic":
 //!
 //! * "Need more" is answered only while the greeting and the request together are under
-//!   `MAX_HANDSHAKE` bytes, so the handshake's buffer always has room for the next read.
+//!   `MAX_HANDSHAKE` bytes, and while a proxy reply is under `MAX_REPLY` bytes, so each reader's
+//!   fixed buffer always has room for the next read.
 //! * The first other answer comes at the byte that completes the message, so a length is never more
 //!   than the bytes given. Bytes after that never change the answer, whether it accepts or refuses.
 //! * An address is written as it was read, from the address type to the port, and a header written
@@ -29,12 +33,13 @@ use std::net::SocketAddr;
 
 use libfuzzer_sys::fuzz_target;
 use volto::client::socks5::{
-    Address, Command, Host, MAX_DOMAIN, MAX_HANDSHAKE, greeting, put_udp_header, reply, request,
-    udp_header,
+    Address, Command, Host, MAX_DOMAIN, MAX_HANDSHAKE, MAX_REPLY, greeting, method_reply,
+    parse_reply, put_udp_header, reply, request, udp_header,
 };
 
 fuzz_target!(|data: &[u8]| {
     handshake(data);
+    proxy_response(data);
     datagram(data);
 });
 
@@ -49,6 +54,31 @@ fn handshake(data: &[u8]) {
     {
         // After the version, the command and the reserved byte.
         check(&address, &rest[3..length]);
+    }
+}
+
+/// Reads `data` as an upstream SOCKS5 proxy's 2-byte method choice followed by its reply.
+fn proxy_response(data: &[u8]) {
+    let Some(Ok(read)) = first_answer(data, 0, method_reply, |&length| length) else {
+        return;
+    };
+    assert_eq!(read, 2);
+    let rest = &data[read..];
+    for end in 0..=rest.len() {
+        let answer = parse_reply(&rest[..end]);
+        match &answer {
+            Ok(None) => {
+                assert!(end < MAX_REPLY, "{end} reply bytes still need more");
+                continue;
+            }
+            Ok(Some((bound, length))) => {
+                assert_eq!(*length, end, "a reply is complete at its last byte");
+                check(bound, &rest[3..*length]);
+            }
+            Err(_) => {}
+        }
+        assert_eq!(parse_reply(rest), answer, "more bytes changed the reply");
+        break;
     }
 }
 

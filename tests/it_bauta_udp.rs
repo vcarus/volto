@@ -1501,3 +1501,47 @@ async fn a_2xx_while_a_first_payload_waits_for_credit_opens_the_tunnel_and_the_w
     bauta.ends().await;
     server.abort();
 }
+
+/// CONNECT-UDP over `server.socks5_proxy` with a host-name `server.address`, `obfuscation_key` and
+/// `fec = true` carries both small UDP payloads and 1200-byte inner-QUIC-sized UDP payloads at the
+/// lowered proxy+FEC MTU ceiling.
+#[tokio::test]
+async fn udp_flows_work_over_an_upstream_socks5_proxy_with_fec_and_1200_byte_payloads() {
+    use common::bauta::Socks5UdpRelay;
+
+    let server = TestServer::start_with(&format!(
+        "{}fec = true\n{ALLOW_PRIVATE}",
+        obfuscation(OBFUSCATION_KEY),
+    ))
+    .await;
+    let relay = Socks5UdpRelay::start(server.addr, false).await;
+    let target = spawn_udp_echo_target().await;
+
+    let base = config_text_on(server.addr, &server.ca, "unused", "127.0.0.1:0", None);
+    let text = with_obfuscation(&base, OBFUSCATION_KEY).replacen(
+        &format!("address = \"{}\"\n", server.addr),
+        &format!(
+            "address = \"volto.udp-proxy.invalid:{}\"\nsocks5_proxy = \"{}\"\nfec = true\n",
+            server.addr.port(),
+            relay.addr,
+        ),
+        1,
+    );
+    let mut bauta = start_bauta_with(TempDir::new("bauta-socks5-udp"), &text).await;
+    let (control, assoc_relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+
+    send(&socket, assoc_relay, target, b"small-udp").await;
+    assert_eq!(
+        receive(&socket, assoc_relay).await,
+        (target, b"small-udp".to_vec())
+    );
+
+    let quic_sized = vec![0x5au8; 1200];
+    send(&socket, assoc_relay, target, &quic_sized).await;
+    assert_eq!(receive(&socket, assoc_relay).await, (target, quic_sized));
+
+    drop(control);
+    bauta.stop();
+    bauta.ends().await;
+}

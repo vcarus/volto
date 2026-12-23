@@ -7,6 +7,7 @@
 //! * `socks5`: the SOCKS5 wire format.
 //! * `handshake`: one SOCKS5 connection, up to its command.
 //! * `link`: the QUIC connection to the server, and its replacement.
+//! * `proxy`: carrying the QUIC datagrams through an upstream SOCKS5 proxy's `UDP ASSOCIATE`.
 //! * `quiet`: when the tunnels last relayed anything, for the stop at a quiet moment.
 //! * `sleep`: the rule that closes a connection the machine slept through, on the readings of
 //!   `crate::quic::clocks`.
@@ -18,6 +19,7 @@ mod as_client;
 pub mod config;
 mod handshake;
 mod link;
+mod proxy;
 mod quiet;
 mod sleep;
 #[doc(hidden)]
@@ -46,7 +48,7 @@ use quiet::Activity;
 ///
 /// It moves independently of the crate's version, which is the server's. It is never sent to the
 /// server.
-pub const VERSION: &str = "0.6.5";
+pub const VERSION: &str = "0.6.6";
 
 /// The pause after a failed accept, so that a listener out of file descriptors does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
@@ -94,11 +96,16 @@ impl Client {
             &config.warnings,
             tracing::enabled!(target: "volto", tracing::Level::WARN),
         );
-        // A name has no address until an attempt asks Surge, and each attempt then retargets the
-        // endpoint to the answer.
-        let server = match config.server {
-            config::Address::Ip(address) => Some(address),
-            config::Address::Name { .. } => None,
+        // A name without a SOCKS5 proxy has no address until an attempt asks Surge, and each
+        // attempt then retargets the endpoint to the answer. With `socks5_proxy`, the endpoint
+        // binds in the proxy's address family and reserves room below the path MTU ceiling for the
+        // outer proxy tunnel.
+        let (server, proxy_overhead) = match &config.server {
+            config::Address::Ip(address) => (Some(*address), 0),
+            config::Address::Name { .. } => (None, 0),
+            config::Address::Proxied { target, proxy } => {
+                (Some(*proxy), proxy::mtu_overhead(target))
+            }
         };
         let obfuscation = config.obfuscation_key.is_some();
         let endpoint = crate::quic::client_endpoint(
@@ -108,6 +115,7 @@ impl Client {
             config.obfuscation_key.as_ref(),
             config.fec.is_some(),
             config.initial_rtt,
+            proxy_overhead,
         )?;
         let listener = TcpListener::bind(config.listen)
             .await

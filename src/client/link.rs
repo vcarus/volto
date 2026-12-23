@@ -96,6 +96,7 @@ const SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// The connection to the server.
 pub(super) struct Link {
     endpoint: ClientEndpoint,
+    proxy_carrier: Option<super::proxy::Proxy>,
     server: Address,
     sni: String,
     /// The server's authority as a UDP proxy, which every CONNECT-UDP request names: the SNI and
@@ -361,8 +362,17 @@ impl Link {
         credentials: Fields,
         fec: Option<Ceiling>,
     ) -> Self {
+        let proxy_carrier = match &server {
+            Address::Proxied { target, proxy } => Some(super::proxy::Proxy::new(
+                endpoint.proxy_rebinder(),
+                *proxy,
+                target,
+            )),
+            Address::Ip(_) | Address::Name { .. } => None,
+        };
         Self {
             endpoint,
+            proxy_carrier,
             proxy: format!("{sni}:{}", server.port()),
             udp_fields: udp::request_fields(&credentials),
             credentials,
@@ -429,25 +439,60 @@ impl Link {
         // Read before the wait. The lock orders the read after the wait with the increment.
         let failures = self.failures.load(Ordering::Relaxed);
         let mut state = self.state.lock().await;
+        let mut heal_failed = None;
         if let State::Connected(current) = &*state {
             // A connection the machine slept through is closed here, and the request goes on to an
-            // attempt.
+            // attempt. When an upstream SOCKS5 proxy closed its UDP association, `heal` opens a
+            // replacement association and moves the connection onto it if the proxy answers now;
+            // otherwise the dead connection is closed and the proxy error is reported at once.
             if current.connection.takes_requests() && !current.rule.check() {
-                return Some(current.connection.clone());
+                match &self.proxy_carrier {
+                    None => return Some(current.connection.clone()),
+                    Some(carrier) if carrier.is_alive() => return Some(current.connection.clone()),
+                    Some(carrier) => {
+                        let before_heal =
+                            (self.endpoint.path_events(), self.endpoint.received().now());
+                        match carrier.heal().await {
+                            Ok(()) => return Some(current.connection.clone()),
+                            Err(error) => {
+                                current.connection.quic().close(
+                                    h3api::varint(Code::H3_NO_ERROR),
+                                    b"the SOCKS5 proxy ended its UDP association",
+                                );
+                                heal_failed = Some((
+                                    before_heal,
+                                    Failed {
+                                        error,
+                                        step: Step::Retarget,
+                                        flights: 0,
+                                        received: None,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             *state = State::Idle;
         }
-        if self.failures.load(Ordering::Relaxed) != failures {
-            return state.refuse(asker);
-        }
-        let path_events = self.endpoint.path_events();
-        let now = self.endpoint.received().now();
-        // A wait that no longer holds is dropped, so the wait after the next failure is the first.
-        if state.retry_waiting(path_events, now) {
-            return state.refuse(asker);
-        }
+        let ((path_events, now), result) = match heal_failed {
+            Some((before_heal, failed)) => (before_heal, Err(failed)),
+            None => {
+                if self.failures.load(Ordering::Relaxed) != failures {
+                    return state.refuse(asker);
+                }
+                let path_events = self.endpoint.path_events();
+                let now = self.endpoint.received().now();
+                // A wait that no longer holds is dropped, so the wait after the next failure is
+                // the first.
+                if state.retry_waiting(path_events, now) {
+                    return state.refuse(asker);
+                }
+                ((path_events, now), self.open(state.outage(), now).await)
+            }
+        };
 
-        match self.open(state.outage(), now).await {
+        match result {
             Ok(connection) => {
                 let rule = Arc::new(SleepRule::new(
                     self.endpoint.received().clone(),
@@ -683,15 +728,27 @@ impl Link {
                 let route = surge::route(cli, name).await?;
                 (SocketAddr::new(route.address, *port), Some(route))
             }
+            Address::Proxied { .. } => {
+                let peer = self
+                    .proxy_carrier
+                    .as_ref()
+                    .expect("Address::Proxied builds a proxy carrier")
+                    .quinn_peer();
+                (peer, None)
+            }
         };
-        let interface = route
-            .as_ref()
-            .map(|route| crate::quic::interface_index(&route.interface))
-            .transpose()?;
         progress().step = Step::Retarget;
-        // For an IP address the target never changes. On Network.framework, an endpoint whose
-        // fallback could not open its socket opens it here; otherwise this moves nothing.
-        self.endpoint.retarget(Target { remote, interface }).await?;
+        if let Some(carrier) = &self.proxy_carrier {
+            carrier.ensure_associated().await?;
+        } else {
+            let interface = route
+                .as_ref()
+                .map(|route| crate::quic::interface_index(&route.interface))
+                .transpose()?;
+            // For an IP address the target never changes. On Network.framework, an endpoint whose
+            // fallback could not open its socket opens it here; otherwise this moves nothing.
+            self.endpoint.retarget(Target { remote, interface }).await?;
+        }
         // A flow of an older connection to `remote` may be one the server process there no
         // longer holds, which would then read nothing of this handshake framed under it.
         if let Some(flows) = self.endpoint.fec() {
