@@ -1304,3 +1304,136 @@ async fn a_datagram_from_the_server_before_the_response_is_delivered() {
         .expect("a well-formed response");
     assert!(response.tunnel.is_some(), "a 2xx opens the tunnel");
 }
+
+/// Dropping `ClientConnection::connect` mid-`write_chunk` when the peer's stream receive window is
+/// smaller than the HEADERS frame must reset the stream with `H3_REQUEST_CANCELLED` rather than
+/// sending a clean FIN mid-HEADERS and killing the QUIC connection with `H3_FRAME_ERROR`.
+#[tokio::test]
+async fn dropping_connect_mid_headers_resets_the_stream_and_keeps_connection_alive() {
+    let mut transport = quicapi::TransportConfig::default();
+    transport.stream_receive_window(quicapi::VarInt::from_u32(32));
+    let (client_quic, server_quic) = crate::quic::tests::loopback_pair(transport).await;
+    let (client, mut server) =
+        tokio::join!(client_on(client_quic.clone()), server_on(server_quic));
+
+    // A large header ensures the HEADERS frame exceeds the 32-byte stream receive window.
+    let mut fields = Fields::new();
+    fields.append("x-pad", FieldValue::parse(&vec![b'a'; 256]).expect("valid"));
+
+    let mut connect_fut = Box::pin(client.connect(AUTHORITY, &fields));
+    // Poll until the stream is opened and the first 32 bytes are written and parked.
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..20 {
+        if connect_fut.as_mut().poll(&mut cx).is_ready() {
+            panic!("connect unexpectedly finished into a 32-byte window");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(connect_fut);
+
+    let resolver = tokio::time::timeout(TIMEOUT, server.accept())
+        .await
+        .expect("accept")
+        .expect("stream");
+    let Err(err) = tokio::time::timeout(TIMEOUT, resolver.resolve())
+        .await
+        .expect("resolve")
+    else {
+        panic!("cancelled request must fail to resolve");
+    };
+    assert_matches!(
+        err,
+        StreamError::RemoteTerminate { code } if code == Code::H3_REQUEST_CANCELLED,
+        "expected H3_REQUEST_CANCELLED reset, got {err}"
+    );
+    assert!(
+        client_quic.close_reason().is_none(),
+        "connection must stay alive after cancelled connect: {:?}",
+        client_quic.close_reason()
+    );
+}
+
+/// Dropping `Stream::respond_within` mid-`write_chunk` when the client's stream receive window is
+/// smaller than the response HEADERS frame must reset the stream with `H3_REQUEST_CANCELLED`
+/// rather than sending a clean FIN mid-HEADERS and killing the connection with `H3_FRAME_ERROR`.
+#[tokio::test]
+async fn dropping_respond_mid_headers_resets_the_stream_and_keeps_connection_alive() {
+    let (server_config, mut client_config) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let mut client_transport = quicapi::TransportConfig::default();
+    client_transport.stream_receive_window(quicapi::VarInt::from_u32(64));
+    client_config.transport_config(Arc::new(client_transport));
+
+    let bind = "127.0.0.1:0".parse().expect("bind");
+    let server_ep = quicapi::Endpoint::server(server_config, bind).expect("server endpoint");
+    let addr = server_ep.local_addr().expect("addr");
+    let mut client_ep = quicapi::Endpoint::client(bind).expect("client endpoint");
+    client_ep.set_default_client_config(client_config);
+    let (client_quic, server_quic) = tokio::join!(
+        async {
+            client_ep
+                .connect(addr, "localhost")
+                .expect("connect")
+                .await
+                .expect("client handshake")
+        },
+        async {
+            server_ep
+                .accept()
+                .await
+                .expect("incoming")
+                .await
+                .expect("server handshake")
+        }
+    );
+    let (client, mut server) =
+        tokio::join!(client_on(client_quic.clone()), server_on(server_quic));
+
+    let (_writer, pending) = client
+        .connect(AUTHORITY, &Fields::new())
+        .await
+        .expect("send small connect");
+    let resolver = tokio::time::timeout(TIMEOUT, server.accept())
+        .await
+        .expect("accept")
+        .expect("stream");
+    let (_, mut stream) = tokio::time::timeout(TIMEOUT, resolver.resolve())
+        .await
+        .expect("resolve")
+        .expect("resolved");
+
+    let mut fields = Fields::new();
+    fields.append(
+        "x-pad",
+        FieldValue::parse(&vec![b'b'; 4096]).expect("valid"),
+    );
+
+    {
+        let mut respond_fut = Box::pin(stream.respond_within(Status::OK, fields));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..20 {
+            if respond_fut.as_mut().poll(&mut cx).is_ready() {
+                panic!("respond_within unexpectedly finished into a 64-byte window");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(respond_fut);
+    }
+
+    let Err(err) = tokio::time::timeout(TIMEOUT, pending.response())
+        .await
+        .expect("response settles")
+    else {
+        panic!("cancelled response must fail");
+    };
+    assert_matches!(
+        err,
+        StreamError::RemoteTerminate { code } if code == Code::H3_REQUEST_CANCELLED,
+        "expected H3_REQUEST_CANCELLED reset, got {err}"
+    );
+    assert!(
+        client_quic.close_reason().is_none(),
+        "connection must stay alive after cancelled respond_within: {:?}",
+        client_quic.close_reason()
+    );
+}

@@ -177,12 +177,12 @@ impl Reader {
                 // wake it. Look again shortly.
                 Ok(true) => tokio::select! {
                     () = tokio::time::sleep(Self::RESET_PEEK_INTERVAL) => {}
-                    error = &mut closed => return StreamError::Connection(error.into()),
+                    error = &mut closed => return StreamError::Connection(self.handle.interpret(error)),
                 },
 
                 // The peer finished and quinn has handed over everything it sent; the read-ahead
                 // may still hold the last of it. That is not a reset and can no longer become one.
-                Ok(false) => return StreamError::Connection(closed.await.into()),
+                Ok(false) => return StreamError::Connection(self.handle.interpret(closed.await)),
 
                 Err(quicapi::ReadError::Reset(code)) => {
                     return StreamError::RemoteTerminate {
@@ -193,13 +193,13 @@ impl Reader {
                 // The connection under the stream went away, which is an ending this half can
                 // report: no reader is left to meet it either.
                 Err(quicapi::ReadError::ConnectionLost(error)) => {
-                    return StreamError::Connection(error.into());
+                    return StreamError::Connection(self.handle.interpret(error));
                 }
 
                 // A stream this endpoint has already stopped or finished with, and the
                 // ordered/unordered mix-up that cannot happen here: nothing a tunnel acts on, short
                 // of the connection's end.
-                Err(_) => return StreamError::Connection(closed.await.into()),
+                Err(_) => return StreamError::Connection(self.handle.interpret(closed.await)),
             }
         }
     }
@@ -457,6 +457,40 @@ mod tests {
             error,
             StreamError::Connection(_),
             "expected the lost connection, got {error}"
+        );
+    }
+
+    /// After a local violation close (`Handle::fail`), `Reader::reset_by_peer` and
+    /// `Reader::recv_data` must report `ConnectionError::Local` with the recorded violation code
+    /// rather than `ConnectionError::Transport(LocallyClosed)`.
+    #[tokio::test]
+    async fn local_violation_close_is_reported_as_local_by_reader() {
+        let mut upload = loopback::Upload::start(&[]).await;
+        let mut reader = tunnel_reader(&mut upload);
+        let _ = reader.handle.fail(Violation::connection(
+            Code::H3_FRAME_UNEXPECTED,
+            "bad frame",
+        ));
+
+        let err = tokio::time::timeout(loopback::TIMEOUT, reader.reset_by_peer())
+            .await
+            .expect("reset_by_peer resolves");
+        assert_matches!(
+            err,
+            StreamError::Connection(crate::h3::error::ConnectionError::Local(ref v))
+                if v.code() == Code::H3_FRAME_UNEXPECTED,
+            "expected Local(H3_FRAME_UNEXPECTED), got {err}"
+        );
+
+        let err = tokio::time::timeout(loopback::TIMEOUT, reader.recv_data())
+            .await
+            .expect("recv_data resolves")
+            .expect_err("recv_data fails on closed connection");
+        assert_matches!(
+            err,
+            StreamError::Connection(crate::h3::error::ConnectionError::Local(ref v))
+                if v.code() == Code::H3_FRAME_UNEXPECTED,
+            "expected Local(H3_FRAME_UNEXPECTED), got {err}"
         );
     }
 }

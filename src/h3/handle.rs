@@ -23,7 +23,7 @@ use super::connection::{Connection, PEER_SETTINGS_WAIT};
 #[cfg(doc)]
 use super::control::serve_stream;
 use super::control::{route_datagrams, serve_peer, stop_requested};
-use super::error::{Code, ConnectionError, Violation};
+use super::error::{Code, ConnectionError, StreamError, Violation};
 use super::frame::{self, BufferBudget};
 use super::router::{DatagramDrops, DatagramReceiver, Router};
 use super::settings::Settings;
@@ -400,6 +400,18 @@ impl Handle {
         ConnectionError::Local(stored)
     }
 
+    /// Translates a [`StreamError`] whose connection error is `LocallyClosed` through
+    /// [`Self::interpret`] so a recorded local violation or server close is never reported as a
+    /// generic transport close.
+    pub(super) fn interpret_stream(&self, error: StreamError) -> StreamError {
+        match error {
+            StreamError::Connection(ConnectionError::Transport(
+                quicapi::ConnectionError::LocallyClosed,
+            )) => StreamError::Connection(self.interpret(quicapi::ConnectionError::LocallyClosed)),
+            other => other,
+        }
+    }
+
     /// Ends the connection for a reason of this endpoint's own, and records it the way
     /// [`Self::fail`] records a violation.
     ///
@@ -663,7 +675,24 @@ const PANIC_REASON: &str = "an internal error";
 ///
 /// `AssertUnwindSafe`: after a panic `task` is dropped and never polled again. No allocation: the
 /// future is pinned in this one.
+/// Process-wide sampler for HTTP/3 connection-task panics (`7dbwuq34`), which can fire before
+/// authentication where `crate::subscriber`'s budget does not rate-limit `ERROR` lines (D97).
+static H3_PANICS: crate::logfmt::Sampler = crate::logfmt::Sampler::new();
+
+/// Runs `future` as a connection task, closing the connection and logging `7dbwuq34` through
+/// [`H3_PANICS`] if it panics.
 pub(super) async fn guarded(handle: Handle, task: &'static str, future: impl Future<Output = ()>) {
+    guarded_with(handle, task, &H3_PANICS, future).await;
+}
+
+/// [`guarded`] parameterized over its [`crate::logfmt::Sampler`] so unit tests do not collide on
+/// the process-wide counter.
+async fn guarded_with(
+    handle: Handle,
+    task: &'static str,
+    sampler: &crate::logfmt::Sampler,
+    future: impl Future<Output = ()>,
+) {
     let mut future = std::pin::pin!(future);
     let finished = std::future::poll_fn(|cx| {
         match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
@@ -677,11 +706,12 @@ pub(super) async fn guarded(handle: Handle, task: &'static str, future: impl Fut
         return;
     }
     let (_, first) = handle.close_recording(Code::H3_INTERNAL_ERROR, PANIC_REASON);
-    if first {
+    if first && let Some(panics) = sampler.record() {
         error!(
             log_id = "7dbwuq34",
             remote = %handle.quic.remote_address(),
             task,
+            panics,
             "a task serving the HTTP/3 connection stopped on a panic; closing the connection"
         );
     }
@@ -757,15 +787,26 @@ mod tests {
     async fn a_panic_in_a_task_serving_the_connection_closes_it() {
         let (client, server) = crate::quic::tests::default_loopback_pair().await;
         let handle = Handle::for_tests(server);
+        static TEST_SAMPLER: crate::logfmt::Sampler = crate::logfmt::Sampler::new();
 
-        tokio::spawn(guarded(handle.clone(), "a task that ends", async {}))
-            .await
-            .expect("the task ends");
+        tokio::spawn(guarded_with(
+            handle.clone(),
+            "a task that ends",
+            &TEST_SAMPLER,
+            async {},
+        ))
+        .await
+        .expect("the task ends");
         assert!(handle.quic.close_reason().is_none());
 
-        let task = tokio::spawn(guarded(handle.clone(), "a task that panics", async {
-            panic!("the test's panic in a connection task");
-        }));
+        let task = tokio::spawn(guarded_with(
+            handle.clone(),
+            "a task that panics",
+            &TEST_SAMPLER,
+            async {
+                panic!("the test's panic in a connection task");
+            },
+        ));
         assert!(task.await.is_ok(), "the panic is caught inside the task");
 
         let ConnectionError::Local(reported) =
@@ -791,10 +832,15 @@ mod tests {
     /// call stored one, not by their value.
     #[tokio::test]
     async fn a_connection_gets_one_panic_line_however_many_of_its_tasks_panic() {
-        fn panics_once(handle: &Handle) {
-            let mut task = std::pin::pin!(guarded(handle.clone(), "a task that panics", async {
-                panic!("the test's panic in a connection task");
-            }));
+        fn panics_once(handle: &Handle, sampler: &crate::logfmt::Sampler) {
+            let mut task = std::pin::pin!(guarded_with(
+                handle.clone(),
+                "a task that panics",
+                sampler,
+                async {
+                    panic!("the test's panic in a connection task");
+                },
+            ));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(
                 task.as_mut().poll(&mut cx).is_ready(),
@@ -804,17 +850,50 @@ mod tests {
 
         let (_client, server) = crate::quic::tests::default_loopback_pair().await;
         let handle = Handle::for_tests(server);
+        let sampler = crate::logfmt::Sampler::new();
         let logged = crate::logfmt::captured("volto=error", || {
-            panics_once(&handle);
-            panics_once(&handle);
+            panics_once(&handle, &sampler);
+            panics_once(&handle, &sampler);
         });
         assert_eq!(logged.matches("7dbwuq34").count(), 1, "{logged}");
 
         let (_client, server) = crate::quic::tests::default_loopback_pair().await;
         let handle = Handle::for_tests(server);
+        let sampler = crate::logfmt::Sampler::new();
         handle.close_for(Code::H3_INTERNAL_ERROR, PANIC_REASON);
-        let logged = crate::logfmt::captured("volto=error", || panics_once(&handle));
+        let logged = crate::logfmt::captured("volto=error", || panics_once(&handle, &sampler));
         assert!(!logged.contains("7dbwuq34"), "{logged}");
+    }
+
+    /// Across connections, `7dbwuq34` is sampled on powers of two (`panics=1`, `panics=2`, with
+    /// count 3 suppressed).
+    #[tokio::test]
+    async fn panic_lines_across_connections_are_sampled_by_powers_of_two() {
+        let sampler = crate::logfmt::Sampler::new();
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let (_client, server) = crate::quic::tests::default_loopback_pair().await;
+            handles.push(Handle::for_tests(server));
+        }
+
+        let logged = crate::logfmt::captured("volto=error", || {
+            for handle in &handles {
+                let mut task = std::pin::pin!(guarded_with(
+                    handle.clone(),
+                    "a task that panics",
+                    &sampler,
+                    async {
+                        panic!("the test's panic in a connection task");
+                    },
+                ));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(task.as_mut().poll(&mut cx).is_ready());
+            }
+        });
+        assert_eq!(logged.matches("7dbwuq34").count(), 2, "{logged}");
+        assert!(logged.contains("panics=1"), "{logged}");
+        assert!(logged.contains("panics=2"), "{logged}");
+        assert!(!logged.contains("panics=3"), "{logged}");
     }
 
     /// A close for a reason of this endpoint's own is the reason reported, even when a task finds a

@@ -366,7 +366,20 @@ impl FrameDecoder {
     }
 
     /// The next item, or `None` when more bytes are needed.
+    ///
+    /// Releases an exhausted `self.chunk` on every exit path so a consumed receive buffer is never
+    /// kept pinned between frames after `advance()`.
     pub fn next_item(&mut self) -> Result<Option<Item>, Error> {
+        let out = self.decode();
+        if self.chunk.is_empty() {
+            self.chunk = Bytes::new();
+        }
+        out
+    }
+
+    /// Advances the frame state machine until an item is ready, more bytes are needed, or a
+    /// protocol error is raised.
+    fn decode(&mut self) -> Result<Option<Item>, Error> {
         loop {
             match self.state {
                 State::Header => {

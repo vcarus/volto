@@ -5,9 +5,50 @@ use bytes::{Bytes, BytesMut};
 use tokio::sync::watch;
 
 use crate::h3::error::{Code, StreamError, Violation};
+use crate::h3::frame::{self, FrameReader};
 use crate::h3::handle::Handle;
-use crate::h3::{frame, qpack, varint};
+use crate::h3::{qpack, varint};
 use crate::quicapi;
+
+/// Resets `send` (and optionally stops `frames`) with `H3_REQUEST_CANCELLED` if dropped before
+/// [`Self::disarm`]. Prevents a cancelled HEADERS write from dropping `SendStream` with a clean
+/// FIN mid-frame (`H3_FRAME_ERROR` on the peer).
+pub(in crate::h3) struct ResetOnDrop<'a> {
+    send: Option<&'a mut quicapi::SendStream>,
+    frames: Option<&'a mut FrameReader>,
+}
+
+impl<'a> ResetOnDrop<'a> {
+    pub(in crate::h3) fn new(
+        send: &'a mut quicapi::SendStream,
+        frames: Option<&'a mut FrameReader>,
+    ) -> Self {
+        Self {
+            send: Some(send),
+            frames,
+        }
+    }
+
+    pub(in crate::h3) fn send(&mut self) -> &mut quicapi::SendStream {
+        self.send.as_deref_mut().expect("armed ResetOnDrop")
+    }
+
+    pub(in crate::h3) fn disarm(mut self) {
+        self.send = None;
+        self.frames = None;
+    }
+}
+
+impl Drop for ResetOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(send) = self.send.take() {
+            let _ = send.reset(varint(Code::H3_REQUEST_CANCELLED));
+        }
+        if let Some(frames) = self.frames.take() {
+            frames.stop(Code::H3_REQUEST_CANCELLED);
+        }
+    }
+}
 
 /// One HEADERS frame carrying the field section `lines`, QPACK-encoded, as one `Bytes`.
 ///
@@ -57,6 +98,7 @@ async fn write_unless_answering(
 
 /// The sending half of a split request stream.
 pub struct Writer {
+    handle: Handle,
     pub(super) send: quicapi::SendStream,
     /// The count of answers being written on the connection, which [`Self::send_data_in_place`]
     /// waits on and reads to give way to them (D136).
@@ -67,6 +109,7 @@ impl Writer {
     /// The sending side of a request stream on the connection of `handle`.
     pub(in crate::h3) fn new(handle: &Handle, send: quicapi::SendStream) -> Self {
         Self {
+            handle: handle.clone(),
             send,
             answers: handle.shared.answers.subscribe(),
         }
@@ -116,7 +159,11 @@ impl Writer {
     /// If `block` holds nothing behind its room: a caller with no payload has reached EOF and has
     /// no frame to send.
     pub async fn send_data_in_place(&mut self, block: BytesMut) -> Result<(), StreamError> {
-        let Self { send, answers } = self;
+        let Self {
+            handle,
+            send,
+            answers,
+        } = self;
         let mut frame = [frame::seal_data(block)];
         while !frame[0].is_empty() {
             // An error means the count's sender is gone, so the connection is gone and the count
@@ -125,7 +172,7 @@ impl Writer {
             let _ = answers.wait_for(|count| *count == 0).await.map(drop);
             // `None` is an answer that started first: go round and wait.
             if let Some(written) = write_unless_answering(send, answers, &mut frame).await {
-                written?;
+                written.map_err(|error| handle.interpret_stream(error))?;
             }
         }
         Ok(())
@@ -177,6 +224,7 @@ impl Writer {
         &self,
     ) -> impl std::future::Future<Output = StreamError> + Send + 'static + use<> {
         let stopped = self.send.stopped();
+        let handle = self.handle.clone();
 
         async move {
             match stopped.await {
@@ -188,7 +236,7 @@ impl Writer {
                     "the response stream is over",
                 )),
                 Err(quicapi::StoppedError::ConnectionLost(error)) => {
-                    StreamError::Connection(error.into())
+                    StreamError::Connection(handle.interpret(error))
                 }
                 // 0-RTT, which this server never accepts; see `error::internal`.
                 Err(other) => StreamError::Local(Violation::stream(

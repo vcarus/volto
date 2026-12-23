@@ -18,8 +18,10 @@ use super::qpack;
 use super::request::uri_authority;
 use super::response::build_response;
 use super::router::DatagramReceiver;
-use super::stream::{Reader, Writer, headers_frame};
-use super::{MAX_FIELD_SECTION_SIZE, varint};
+use super::stream::{Reader, ResetOnDrop, Writer, headers_frame};
+use super::MAX_FIELD_SECTION_SIZE;
+#[cfg(test)]
+use super::varint;
 
 /// An HTTP/3 connection on which this endpoint is the client.
 pub struct ClientConnection {
@@ -271,15 +273,20 @@ impl ClientConnection {
             ),
         );
 
-        match tokio::time::timeout(self.core.handle.idle, send.write_chunk(frame)).await {
-            Ok(Ok(())) => {}
+        let mut guard = ResetOnDrop::new(&mut send, Some(&mut frames));
+        let written = tokio::time::timeout(
+            self.core.handle.idle,
+            guard.send().write_chunk(frame),
+        )
+        .await;
+        match written {
+            Ok(Ok(())) => guard.disarm(),
             Ok(Err(error)) => {
-                frames.stop(Code::H3_REQUEST_CANCELLED);
-                return Err(error.into());
+                drop(guard);
+                return Err(self.core.handle.interpret_stream(error.into()));
             }
             Err(_elapsed) => {
-                let _ = send.reset(varint(Code::H3_REQUEST_CANCELLED));
-                frames.stop(Code::H3_REQUEST_CANCELLED);
+                drop(guard);
                 return Err(StreamError::Local(Violation::stream(
                     Code::H3_REQUEST_CANCELLED,
                     "the request headers could not be sent within one idle timeout",
@@ -406,7 +413,11 @@ impl PendingResponse {
         let (status, fields) =
             match tokio::time::timeout(self.handle.idle, read_response(frames)).await {
                 Ok(Ok(response)) => response,
-                Ok(Err(error)) => return Err(self.fail(error)),
+                Ok(Err(error)) => {
+                    let error = super::stream::answer(&self.handle, frames, None, error);
+                    self.frames = None;
+                    return Err(error);
+                }
                 // The drop stops the stream.
                 Err(_elapsed) => {
                     return Err(StreamError::Local(Violation::stream(
@@ -429,22 +440,6 @@ impl PendingResponse {
             fields,
             tunnel,
         })
-    }
-
-    /// Answers a frame-layer failure on the response stream.
-    fn fail(&mut self, error: frame::Error) -> StreamError {
-        match error {
-            // A reset by the server, or the connection's end. The drop's stop after it changes
-            // nothing.
-            frame::Error::Stream(error) => error,
-            frame::Error::Protocol(violation) if violation.is_connection_error() => {
-                StreamError::Connection(self.handle.fail(violation))
-            }
-            frame::Error::Protocol(violation) => {
-                self.stop(violation.code());
-                StreamError::Local(violation)
-            }
-        }
     }
 
     /// Stops the receiving side with `code`, unless it is already gone.

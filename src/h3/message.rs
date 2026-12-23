@@ -151,7 +151,7 @@ impl fmt::Display for Method {
 /// is not necessarily UTF-8. The single place this server reads a value as text is credentials,
 /// which uses [`Self::to_str`] and handles a value that is not UTF-8.
 #[derive(Clone, PartialEq, Eq)]
-pub struct FieldValue(Box<[u8]>);
+pub struct FieldValue(Vec<u8>);
 
 impl FieldValue {
     /// Wraps a value this server authored.
@@ -166,7 +166,7 @@ impl FieldValue {
             is_field_value(value.as_bytes()),
             "{value:?} is not a field value"
         );
-        Self(value.as_bytes().into())
+        Self(value.as_bytes().to_vec())
     }
 
     /// Reads a value that arrived from a peer, or one built at runtime.
@@ -182,15 +182,14 @@ impl FieldValue {
     /// space would turn a request that every other HTTP/3 implementation accepts into a stream
     /// error.
     pub fn parse(value: &[u8]) -> Option<Self> {
-        is_field_value(value).then(|| Self(value.into()))
+        is_field_value(value).then(|| Self(value.to_vec()))
     }
 
     /// [`Self::parse`] for a value that is already an owned buffer.
     ///
-    /// The same octets are accepted and refused. The buffer becomes the value. One with spare
-    /// capacity, such as a Huffman decoder's output, is shrunk to its length, which can reallocate.
+    /// The same octets are accepted and refused. The buffer becomes the value without shrinking.
     pub(crate) fn from_vec(value: Vec<u8>) -> Option<Self> {
-        is_field_value(&value).then(|| Self(value.into_boxed_slice()))
+        is_field_value(&value).then_some(Self(value))
     }
 
     /// The value as it appears on the wire.

@@ -1047,3 +1047,43 @@ fn frame_headers_round_trip() {
         assert_eq!(used + used_more, buf.len());
     }
 }
+
+/// Consuming a chunk via `advance` in `State::Buffering`, `State::Skipping`, or `State::Header`
+/// must release the backing `Bytes` reference as soon as the chunk is empty.
+#[test]
+fn a_drained_frame_decoder_keeps_no_chunk_alive() {
+    // State::Buffering (HEADERS).
+    let mut decoder = fresh_decoder(StreamKind::Request);
+    let chunk = Bytes::from(frame(HEADERS, &vec![0x5a; 4096]));
+    decoder.push(chunk.clone());
+    let item = decoder.next_item().expect("decodes");
+    assert_matches!(item, Some(Item::Frame(Frame::Headers(_))));
+    drop(item);
+    assert!(
+        chunk.is_unique(),
+        "empty chunk stayed pinned after State::Buffering"
+    );
+
+    // State::Skipping (unknown/GREASE frame).
+    let mut decoder = fresh_decoder(StreamKind::Request);
+    let chunk = Bytes::from(frame(0x1f21, &vec![0x5a; 1024]));
+    decoder.push(chunk.clone());
+    assert_matches!(
+        decoder.next_item().expect("decodes"),
+        Some(Item::Skipped { kind: 0x1f21 })
+    );
+    assert!(
+        chunk.is_unique(),
+        "empty chunk stayed pinned after State::Skipping"
+    );
+
+    // State::Header (chunk ending mid-header).
+    let mut decoder = fresh_decoder(StreamKind::Request);
+    let chunk = Bytes::from(vec![0x40u8]);
+    decoder.push(chunk.clone());
+    assert!(decoder.next_item().expect("decodes").is_none());
+    assert!(
+        chunk.is_unique(),
+        "empty chunk stayed pinned after partial State::Header"
+    );
+}

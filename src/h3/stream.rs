@@ -44,6 +44,7 @@ mod writer;
 
 pub use reader::Reader;
 pub use writer::Writer;
+pub(super) use writer::ResetOnDrop;
 pub(super) use writer::headers_frame;
 
 /// An accepted request stream whose headers have not been read yet.
@@ -240,7 +241,7 @@ async fn answer_too_large(mut stream: Stream, violation: Violation) -> StreamErr
 /// Left to its drop, `quinn::SendStream::drop` would finish it cleanly, and the peer would read an
 /// empty response that ended normally. On a lost connection the reset fails, which needs no
 /// reporting.
-fn answer(
+pub(super) fn answer(
     handle: &Handle,
     frames: &mut FrameReader,
     send: Option<&mut quicapi::SendStream>,
@@ -251,7 +252,7 @@ fn answer(
             if let Some(send) = send {
                 let _ = send.reset(varint(Code::H3_REQUEST_INCOMPLETE));
             }
-            error
+            handle.interpret_stream(error)
         }
         frame::Error::Protocol(violation) if violation.is_connection_error() => {
             StreamError::Connection(handle.fail(violation))
@@ -386,8 +387,10 @@ impl Stream {
                     .map(|(name, value)| (name.as_bytes(), value.as_bytes())),
             ),
         );
-        self.writer.send.write_chunk(frame).await?;
-        Ok(())
+        let mut guard = writer::ResetOnDrop::new(&mut self.writer.send, None);
+        let written = guard.send().write_chunk(frame).await;
+        guard.disarm();
+        written.map_err(|error| self.handle.interpret_stream(error.into()))
     }
 
     /// Sends a response with `fields`, bounded by the connection's idle timeout.
