@@ -30,9 +30,9 @@ use crate::shutdown::Shutdown;
 use crate::tunnel::{self, Context};
 
 mod request;
-use self::request::{Fec, handle_request};
 #[cfg(test)]
 use self::request::*;
+use self::request::{Fec, handle_request};
 
 /// What one connection counts for its closing line.
 ///

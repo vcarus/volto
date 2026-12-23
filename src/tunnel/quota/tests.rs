@@ -51,12 +51,12 @@ async fn waiting_for_idle_neither_spends_the_budget_nor_miscounts_it() {
     let quota = Quota::new(4);
     let held = quota.acquire().expect("first slot");
 
-    // Parked, exactly as the drain parks it: polled inside a `select!` that it loses.
+    // Parked, exactly as the drain parks it: one poll registers the waiter and stays pending.
     let mut waiting = std::pin::pin!(quota.wait_until_idle());
-    tokio::select! {
-        () = &mut waiting => panic!("one tunnel is still live"),
-        () = tokio::time::sleep(Duration::from_millis(20)) => {}
-    }
+    assert!(
+        crate::tunnel::poll_once(waiting.as_mut()).is_none(),
+        "one tunnel is still live"
+    );
 
     assert_eq!(quota.live(), 1, "the wait must not count as a tunnel");
     let during = quota
@@ -80,12 +80,14 @@ async fn the_idle_wait_survives_being_cancelled_repeatedly() {
 
     let mut slots = slots.into_iter();
     for _ in 0..3 {
-        // One pass of the loop: build the wait, lose the race, drop it -- and release a slot in
+        // One pass of the loop: build the wait, poll it once, drop it -- and release a slot in
         // between, which is the notification most easily lost.
-        tokio::select! {
-            () = quota.wait_until_idle() => panic!("tunnels are still live"),
-            () = tokio::time::sleep(Duration::from_millis(10)) => {}
-        }
+        let mut waiting = std::pin::pin!(quota.wait_until_idle());
+        assert!(
+            crate::tunnel::poll_once(waiting.as_mut()).is_none(),
+            "tunnels are still live"
+        );
+        drop(waiting);
         drop(slots.next().expect("a slot to release"));
     }
 
@@ -112,10 +114,10 @@ async fn a_request_that_has_not_taken_a_slot_still_holds_the_drain() {
     assert!(quota.is_busy(), "but the connection is not idle either");
 
     let mut waiting = std::pin::pin!(quota.wait_until_idle());
-    tokio::select! {
-        () = &mut waiting => panic!("a request is still being served"),
-        () = tokio::time::sleep(Duration::from_millis(20)) => {}
-    }
+    assert!(
+        crate::tunnel::poll_once(waiting.as_mut()).is_none(),
+        "a request is still being served"
+    );
 
     // The request reaches the quota, runs, and gives its slot back: still not idle, because the
     // task itself has not finished.

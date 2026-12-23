@@ -230,3 +230,42 @@ fn a_count_that_races_the_mark_leaves_nothing_in_the_total() {
         );
     }
 }
+
+/// Exact boundary checks for `budget_trip`: equality is allowed (`None`) and `+ 1` trips the
+/// corresponding bound.
+#[test]
+fn budget_trip_distinguishes_exact_equality_from_overshoot() {
+    assert_eq!(budget_trip(UNAUTHENTICATED_RECEIVE_BUDGET, 0), None);
+    assert_eq!(
+        budget_trip(UNAUTHENTICATED_RECEIVE_BUDGET + 1, 0),
+        Some(BudgetTrip::Connection)
+    );
+
+    assert_eq!(
+        budget_trip(
+            UNAUTHENTICATED_RECEIVE_FLOOR,
+            UNAUTHENTICATED_RECEIVE_TOTAL + 1
+        ),
+        None
+    );
+    assert_eq!(
+        budget_trip(
+            UNAUTHENTICATED_RECEIVE_FLOOR + 1,
+            UNAUTHENTICATED_RECEIVE_TOTAL
+        ),
+        None
+    );
+    assert_eq!(
+        budget_trip(
+            UNAUTHENTICATED_RECEIVE_FLOOR + 1,
+            UNAUTHENTICATED_RECEIVE_TOTAL + 1
+        ),
+        Some(BudgetTrip::Total)
+    );
+}
+
+/// Pins the D155 2 MiB unaccepted-datagram buffer total.
+#[test]
+fn unaccepted_buffer_total_is_two_mib() {
+    assert_eq!(UNACCEPTED_BUFFER_TOTAL, 2 * 1024 * 1024);
+}

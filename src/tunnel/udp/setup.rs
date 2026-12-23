@@ -104,21 +104,9 @@ where
     // The other family is read only once every address of the first one has failed to connect, and
     // inside what is left of the resolution budget.
     let later = later.map(|other| {
-        let tunnel::Later { started, addresses } =
-            tunnel::later_addresses(other, &ctx.resolver, |addresses| {
-                tunnel::usable_addresses(ctx, stream_id, &host, port, addresses).addresses
-            });
-        tunnel::Later {
-            started,
-            addresses: async move {
-                match deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline, addresses)
-                        .await
-                        .unwrap_or_default(),
-                    None => addresses.await,
-                }
-            },
-        }
+        tunnel::later_addresses(other, &ctx.resolver, deadline, |addresses| {
+            tunnel::usable_addresses(ctx, stream_id, &host, port, addresses).addresses
+        })
     });
 
     // The first address with a route wins, in the family order of resolution (D58); "The walk"

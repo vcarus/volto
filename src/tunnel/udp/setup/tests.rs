@@ -37,7 +37,8 @@ async fn udp_goes_on_to_the_other_family_only_when_every_preferred_address_fails
         let other = resolved
             .other
             .expect("the other family is still to be read");
-        let later = tunnel::later_addresses(other, &lab.resolver, <[std::net::SocketAddr]>::to_vec);
+        let later =
+            tunnel::later_addresses(other, &lab.resolver, None, <[std::net::SocketAddr]>::to_vec);
 
         let dial = |address: std::net::SocketAddr| async move {
             if address.is_ipv4() && !has_ipv4_route {
@@ -343,4 +344,61 @@ fn the_capsule_protocol_header_is_never_a_reason_to_refuse() {
 
         assert_eq!(validate(&request), Ok(()), "capsule-protocol: {value:?}");
     }
+}
+
+/// An unstarted `OtherFamily` lookup must not be spawned once the resolution deadline has passed.
+#[tokio::test(start_paused = true)]
+async fn udp_does_not_start_other_family_after_resolution_deadline() {
+    use crate::config::IpFamilyPreference;
+    use crate::net::Family;
+    use crate::tunnel::lab::{Answer, Lab, ms};
+
+    let budget = ms(100);
+    let lab = Lab::new(
+        Answer::Addresses(budget, vec!["192.0.2.1"]),
+        Answer::Addresses(ms(10), vec!["2001:db8::1"]),
+        Answer::Never,
+    );
+    let _held = lab.budget.hold_shared();
+    let deadline = tokio::time::Instant::now() + budget;
+
+    let resolved = tunnel::resolve_within(
+        "example.test",
+        443,
+        &lab.resolver,
+        Some(budget + ms(50)),
+        IpFamilyPreference::Ipv4,
+    )
+    .await
+    .expect("preferred family resolves at deadline");
+    let other = resolved.other.expect("other family pending");
+    assert!(!other.is_started(), "shared allowance kept it unstarted");
+
+    // `now == deadline`: polling `later_addresses` must return empty without spawning IPv6.
+    let later = tunnel::later_addresses(
+        other,
+        &lab.resolver,
+        Some(deadline),
+        <[std::net::SocketAddr]>::to_vec,
+    );
+    let walk = tunnel::first_reachable_then(
+        resolved.addresses,
+        Some(later),
+        None,
+        |_| async {
+            Err::<std::net::SocketAddr, _>(std::io::Error::from(
+                std::io::ErrorKind::NetworkUnreachable,
+            ))
+        },
+        tunnel::no_spare_slot,
+        tunnel::nothing_remembered,
+        "test",
+    )
+    .await;
+    assert!(walk.result.is_err());
+    assert_eq!(
+        lab.asked(),
+        vec![(Some(Family::Ipv4), ms(0))],
+        "unstarted IPv6 lookup must not be spawned past the deadline"
+    );
 }

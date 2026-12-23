@@ -43,8 +43,8 @@ mod reader;
 mod writer;
 
 pub use reader::Reader;
-pub use writer::Writer;
 pub(super) use writer::ResetOnDrop;
+pub use writer::Writer;
 pub(super) use writer::headers_frame;
 
 /// An accepted request stream whose headers have not been read yet.

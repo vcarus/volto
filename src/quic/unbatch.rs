@@ -186,6 +186,9 @@ impl AsyncUdpSocket for Unbatched {
         bufs: &mut [IoSliceMut<'_>],
         metas: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty() || metas.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if !held.holds() {
             let slot = bufs.first().map_or(0, |buf| buf.len());

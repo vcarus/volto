@@ -148,10 +148,20 @@ fn is_never_allowed(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             v6.is_unspecified()
                 || v6.is_multicast()
-                || translated_ipv4(v6).is_some_and(is_never_allowed_v4)
-                || compatible_ipv4(v6).is_some_and(is_never_allowed_v4)
+                || non_routed_ipv4(v6).is_some_and(is_never_allowed_v4)
         }
     }
+}
+
+/// The carried IPv4 address of an IPv6 transition form that [`routed_form`] does not unwrap:
+/// RFC 2765 IPv4-translated (`::ffff:0:a.b.c.d`) or RFC 4291 IPv4-compatible (`::a.b.c.d`,
+/// excluding `::` and `::1`). Shared by [`is_never_allowed`] and `admit::own_address_probes`.
+pub(crate) fn non_routed_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    translated_ipv4(v6).or_else(|| {
+        (!v6.is_unspecified() && !v6.is_loopback())
+            .then(|| compatible_ipv4(v6))
+            .flatten()
+    })
 }
 
 /// The IPv4 half of [`is_never_allowed`].

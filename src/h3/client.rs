@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use crate::datagram::{self, UdpPayloadBuf};
 use crate::quicapi;
 
+use super::MAX_FIELD_SECTION_SIZE;
 use super::error::{Code, ConnectionError, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
 use super::handle::{Established, Handle, PeerSettings, Role};
@@ -19,7 +20,6 @@ use super::request::uri_authority;
 use super::response::build_response;
 use super::router::DatagramReceiver;
 use super::stream::{Reader, ResetOnDrop, Writer, headers_frame};
-use super::MAX_FIELD_SECTION_SIZE;
 #[cfg(test)]
 use super::varint;
 
@@ -274,11 +274,8 @@ impl ClientConnection {
         );
 
         let mut guard = ResetOnDrop::new(&mut send, Some(&mut frames));
-        let written = tokio::time::timeout(
-            self.core.handle.idle,
-            guard.send().write_chunk(frame),
-        )
-        .await;
+        let written =
+            tokio::time::timeout(self.core.handle.idle, guard.send().write_chunk(frame)).await;
         match written {
             Ok(Ok(())) => guard.disarm(),
             Ok(Err(error)) => {

@@ -478,3 +478,50 @@ fn a_per_packet_error_on_the_read_side_does_not_end_the_session() {
         "an error with no OS number is not a per-packet verdict"
     );
 }
+
+/// On the capsule fallback path, a client `STOP_SENDING` caught while `send_data_in_place` is
+/// parked must propagate the client's error code onto the upload half rather than `H3_NO_ERROR`.
+#[tokio::test]
+async fn capsule_write_stop_sending_propagates_client_code_to_upload_half() {
+    let code = crate::h3api::varint(crate::h3api::Code::H3_REQUEST_CANCELLED);
+    let (client, server) = loopback_pair_with_client_window(1000).await;
+    let (mut send, mut recv) = client.open_bi().await.expect("open request stream");
+    send.write_all(&[0x00, 0x00])
+        .await
+        .expect("open stream on server");
+    let (server_send, server_recv) = server.accept_bi().await.expect("accept stream");
+    let mut stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
+    let inbound = stream.datagrams().expect("claim datagrams");
+    let mut ctx = capsule_context(server);
+    ctx.stall_budget = Duration::from_secs(5);
+
+    let (socket, target) = block::socket_pair().await;
+    let mut session = Session::new(stream, socket, inbound, &ctx);
+
+    // Send a 1200-byte UDP packet, larger than the 1000-byte client stream window, so the capsule
+    // write parks inside `send_data_in_place`.
+    target
+        .send(&[0x5a; 1200])
+        .await
+        .expect("send target packet");
+
+    let stopper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        recv.stop(code).expect("stop reading capsules");
+        recv
+    });
+    tokio::time::timeout(Duration::from_secs(5), session.run())
+        .await
+        .expect("session ends on STOP_SENDING during capsule write");
+    let _recv = stopper.await.expect("stopper");
+
+    assert_eq!(session.record.ended, Some(Ended::ClientAbort));
+    let stopped = tokio::time::timeout(Duration::from_secs(5), send.stopped())
+        .await
+        .expect("server stops upload half");
+    assert!(
+        matches!(stopped, Ok(Some(stop)) if stop == code),
+        "expected H3_REQUEST_CANCELLED on upload half, got {stopped:?}"
+    );
+    drop(client);
+}

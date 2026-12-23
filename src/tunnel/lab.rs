@@ -297,7 +297,7 @@ impl Lab {
             panic!("the target was not admitted: {judged:?}");
         };
         let later =
-            later.map(|other| later_addresses(other, &self.resolver, <[SocketAddr]>::to_vec));
+            later.map(|other| later_addresses(other, &self.resolver, None, <[SocketAddr]>::to_vec));
         let walk = self
             .slow
             .walk(

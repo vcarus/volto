@@ -333,3 +333,114 @@ impl AsyncUdpSocket for Single {
         unimplemented!()
     }
 }
+
+/// A fake inner socket that returns a 4-entry batch in a single `poll_recv` call and forwards a
+/// configurable `may_fragment` flag.
+#[derive(Debug)]
+struct BatchFour {
+    payloads: Vec<Vec<u8>>,
+    served: std::sync::atomic::AtomicBool,
+    fragment: bool,
+}
+
+impl AsyncUdpSocket for BatchFour {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        unimplemented!()
+    }
+
+    fn try_send(&self, _: &Transmit) -> io::Result<()> {
+        unimplemented!()
+    }
+
+    fn poll_recv(
+        &self,
+        _: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        if self.served.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return Poll::Pending;
+        }
+        let count = self.payloads.len().min(bufs.len()).min(metas.len());
+        for i in 0..count {
+            let payload = &self.payloads[i];
+            bufs[i][..payload.len()].copy_from_slice(payload);
+            metas[i] = RecvMeta {
+                addr: SocketAddr::from(([127, 0, 0, 1], 4000 + u16::try_from(i).unwrap())),
+                len: payload.len(),
+                stride: payload.len(),
+                ecn: None,
+                dst_ip: None,
+            };
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        SEGMENTS
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.fragment
+    }
+}
+
+/// A 4-entry batch returned by a single inner `poll_recv` delivers all 4 distinct payloads intact
+/// and in order, `Debug` names `Unbatched`, `may_fragment` forwards both booleans, and an empty
+/// caller slice returns `Ok(0)` safely.
+#[test]
+fn multi_entry_batch_delivers_all_four_in_order_and_forwards_metadata() {
+    let expected: Vec<Vec<u8>> = vec![
+        b"first-datagram".to_vec(),
+        b"second-datagram-longer".to_vec(),
+        b"third".to_vec(),
+        b"fourth-entry-payload".to_vec(),
+    ];
+    let wrapped = unbatched(Arc::new(BatchFour {
+        payloads: expected.clone(),
+        served: std::sync::atomic::AtomicBool::new(false),
+        fragment: true,
+    }));
+    assert!(
+        format!("{wrapped:?}").contains("Unbatched"),
+        "Debug must name Unbatched"
+    );
+    assert!(wrapped.may_fragment());
+
+    let no_frag = unbatched(Arc::new(BatchFour {
+        payloads: Vec::new(),
+        served: std::sync::atomic::AtomicBool::new(true),
+        fragment: false,
+    }));
+    assert!(!no_frag.may_fragment());
+
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    // Empty caller slice returns Ready(Ok(0)) without touching inner.
+    let mut empty_bufs: [IoSliceMut<'_>; 0] = [];
+    let mut empty_metas: [RecvMeta; 0] = [];
+    assert!(matches!(
+        wrapped.poll_recv(&mut cx, &mut empty_bufs, &mut empty_metas),
+        Poll::Ready(Ok(0))
+    ));
+
+    // Read all `count` entries back one at a time so on platforms with `BATCH_SIZE >= 4` (Linux)
+    // `self.next * self.entry` exercises indices 1..=3 from a single inner `poll_recv` call.
+    let count = expected.len().min(BATCH_SIZE);
+    let mut got = Vec::new();
+    for _ in 0..count {
+        let mut storage = [0u8; 64];
+        let mut bufs = [IoSliceMut::new(&mut storage)];
+        let mut metas = [RecvMeta::default()];
+        let Poll::Ready(Ok(1)) = wrapped.poll_recv(&mut cx, &mut bufs, &mut metas) else {
+            panic!("expected one datagram per poll");
+        };
+        got.push(storage[..metas[0].len].to_vec());
+    }
+    assert_eq!(got, &expected[..count]);
+}

@@ -435,12 +435,7 @@ pub(super) fn authenticate(req: &Request, context: &Context, stream: &h3api::Str
 
 /// Logs one failed authentication attempt (`3gmzhaq7`), exempting authenticated connections from
 /// the pre-auth log budget.
-fn warn_auth_failed(
-    stream_id: u64,
-    context: &Context,
-    authenticated: bool,
-    denied: &auth::Denied,
-) {
+fn warn_auth_failed(stream_id: u64, context: &Context, authenticated: bool, denied: &auth::Denied) {
     // The attempted user-id is logged, never anything derived from the password. `remote` is here
     // so a fail2ban rule has something to act on; behind a relay it is the relay's address. On a
     // connection that has not authenticated the line draws on the budget of `crate::subscriber`,

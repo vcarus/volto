@@ -112,7 +112,7 @@ use self::pumps::{client_to_target, target_to_client};
 ///
 /// The threshold half of the pair below: a block is kept in use until fewer than this many bytes
 /// are left in it, so every read starts with at least 16 KiB of block. The first
-/// [`h3api::DATA_HEADER_ROOM`] bytes of that are left for [`Writer::send_data_in_place`] to write
+/// [`h3api::DATA_HEADER_ROOM`] bytes of that are left for [`h3api::Writer::send_data_in_place`] to write
 /// the DATA frame header into, so `read_buf` itself is offered at least 16379 bytes. It is also the
 /// size of the *first* allocation a tunnel makes, so a tunnel that never carries a byte costs 16
 /// KiB rather than a whole block.
@@ -349,7 +349,7 @@ pub(super) async fn relay(authority: &str, stream: Stream, tcp: TcpStream, ctx: 
 /// connection's request tasks when the connection ends, and the end of the shutdown grace drops
 /// them. A tunnel that is still open then never reaches the statement after `tokio::join!` in
 /// [`relay`]. Those are the long tunnels, which the record is mainly for. A drop runs on both
-/// endings, as it does for [`UploadHalf`].
+/// endings, as it does for `UploadHalf`.
 ///
 /// The two counters are atomics because each pump holds a shared reference to its own counter while
 /// this value also holds both, and a `Cell` would make the task `!Send`. Each counter has one
@@ -421,7 +421,7 @@ impl Drop for Record<'_> {
 /// disturb anything still in flight.
 ///
 /// Armed by `UploadHalf`'s drop for every ending of the upload pump but the client's FIN (D45), by
-/// [`client_left`] and the half-close bound of `target_to_client`, and by `Reached`'s drop for a
+/// `client_left` and the half-close bound of `target_to_client`, and by `Reached`'s drop for a
 /// 200 that did not land after the target connected, a task ended during that write included,
 /// which happens only with `[limits] answer_before_connect` off. With it on, a 200 that does not
 /// land starts no connect at all. The two clean endings never arm it.

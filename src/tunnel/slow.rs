@@ -68,10 +68,10 @@ impl SlowAddresses {
 
     /// Records that `address` did not answer now.
     pub(crate) fn record(&self, address: SocketAddr) {
-        let now = Instant::now();
         let mut missed = self.lock();
+        let now = Instant::now();
         if !missed.contains_key(&address) && missed.len() >= SLOW_ADDRESS_CAPACITY {
-            missed.retain(|_, at| now.duration_since(*at) < SLOW_ADDRESS_LIFETIME);
+            missed.retain(|_, at| now.saturating_duration_since(*at) < SLOW_ADDRESS_LIFETIME);
             if missed.len() >= SLOW_ADDRESS_CAPACITY {
                 let oldest = missed
                     .iter()

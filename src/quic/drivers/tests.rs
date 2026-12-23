@@ -33,7 +33,7 @@ async fn the_accept_spawns_exactly_the_driver() {
     let connecting = client.connect(addr, "localhost").expect("start connecting");
     let incoming = server.accept().await.expect("an incoming connection");
     let (accepted, driver) = accepting(|| incoming.accept());
-    let driver = driver.expect("the accept spawned exactly one task");
+    let mut driver = driver.expect("the accept spawned exactly one task");
     let (client_side, server_side) =
         tokio::join!(connecting, accepted.expect("the server accepts"));
     let client_side = client_side.expect("the client's handshake");
@@ -41,7 +41,11 @@ async fn the_accept_spawns_exactly_the_driver() {
     assert_eq!(server.open_connections(), 1);
 
     driver.0.abort();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = (&mut driver.0).await;
+    assert!(
+        driver.is_finished(),
+        "an awaited aborted driver is finished"
+    );
     drop(server_side);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -70,6 +74,10 @@ fn marked() -> bool {
 #[tokio::test]
 async fn only_a_single_spawn_inside_the_call_is_kept() {
     let runtime = Runtime::new(quicapi::default_runtime().expect("a Tokio runtime"));
+    assert!(
+        format!("{runtime:?}").contains("Runtime"),
+        "Debug for Runtime must name Runtime"
+    );
     let spawn = || {
         quicapi::Runtime::spawn(&runtime, Box::pin(std::future::pending::<()>()));
     };

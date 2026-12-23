@@ -300,14 +300,11 @@ impl Context {
         &self,
         claims: impl IntoIterator<Item = Option<&'a str>>,
     ) -> AuthCap {
-        self.auth_failures().record_batch(
-            &self.generation.auth,
-            claims,
-            self.max_auth_failures,
-        )
+        self.auth_failures()
+            .record_batch(&self.generation.auth, claims, self.max_auth_failures)
     }
 
-    /// Poisoning would mean a panic between the bucket writes in [`AuthFailures::record`]; every
+    /// Poisoning would mean a panic between the bucket writes in [`AuthFailures::record_batch`];
     /// one of them is a plain counter with nothing to observe half-written, and the alternative is
     /// a panic on a path whose job is to answer 407.
     fn auth_failures(&self) -> MutexGuard<'_, AuthFailures> {

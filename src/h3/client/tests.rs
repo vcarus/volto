@@ -1313,8 +1313,7 @@ async fn dropping_connect_mid_headers_resets_the_stream_and_keeps_connection_ali
     let mut transport = quicapi::TransportConfig::default();
     transport.stream_receive_window(quicapi::VarInt::from_u32(32));
     let (client_quic, server_quic) = crate::quic::tests::loopback_pair(transport).await;
-    let (client, mut server) =
-        tokio::join!(client_on(client_quic.clone()), server_on(server_quic));
+    let (client, mut server) = tokio::join!(client_on(client_quic.clone()), server_on(server_quic));
 
     // A large header ensures the HEADERS frame exceeds the 32-byte stream receive window.
     let mut fields = Fields::new();
@@ -1386,8 +1385,7 @@ async fn dropping_respond_mid_headers_resets_the_stream_and_keeps_connection_ali
                 .expect("server handshake")
         }
     );
-    let (client, mut server) =
-        tokio::join!(client_on(client_quic.clone()), server_on(server_quic));
+    let (client, mut server) = tokio::join!(client_on(client_quic.clone()), server_on(server_quic));
 
     let (_writer, pending) = client
         .connect(AUTHORITY, &Fields::new())

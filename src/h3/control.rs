@@ -25,9 +25,9 @@ use super::router::route_datagram;
 use super::varint;
 
 mod qpack;
-use self::qpack::{QpackProgress, QpackStream, serve_qpack};
 #[cfg(test)]
 use self::qpack::*;
+use self::qpack::{QpackProgress, QpackStream, serve_qpack};
 
 /// Dispatches one unidirectional stream by its type (RFC 9114 §6.2).
 ///

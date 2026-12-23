@@ -80,6 +80,7 @@ fn a_transition_address_is_probed_as_written_and_as_routed() {
         "[2002:c000:22d::1]:22",
         "[2001:0:c000:201:8000:63bf:3fff:fdd2]:22",
         "[::c000:22d]:22",
+        "[::ffff:0:c000:22d]:22",
     ] {
         let target: std::net::SocketAddr = written.parse().expect("a socket address");
         let as_written = std::net::SocketAddr::new(target.ip(), 0);
@@ -448,7 +449,7 @@ async fn the_other_familys_address_the_probe_has_no_answer_for_is_not_dialled() 
         panic!("the target was not admitted: {judged:?}");
     };
     let later = later.map(|other| {
-        crate::tunnel::later_addresses(other, &lab.resolver, |addresses| {
+        crate::tunnel::later_addresses(other, &lab.resolver, None, |addresses| {
             sift_without_an_answer_for_66(addresses).addresses
         })
     });

@@ -366,6 +366,7 @@ pub(super) async fn target_to_client(
                 });
                 if let Err(error) = writer.finish() {
                     debug!(%error, "failed to finish the response stream");
+                    client_left(tcp_read.as_ref(), state);
                     return;
                 }
                 // The tunnel is not over until the client has the end of the answer; see

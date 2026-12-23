@@ -50,12 +50,10 @@ pub(crate) use status::{
     refuse_with, respond,
 };
 pub use udp::budget::CONNECTION_UNANSWERED_MULTIPLIER;
-#[cfg(test)]
-pub(crate) use walk::first_reachable;
 pub use walk::{CONNECT_ATTEMPT_DELAY, MAX_ATTEMPTS_IN_FLIGHT, REMEMBERED_ATTEMPT_DELAY};
-pub(crate) use walk::{
-    Later, first_reachable_then, later_addresses, no_spare_slot, nothing_remembered,
-};
+#[cfg(test)]
+pub(crate) use walk::{Later, first_reachable};
+pub(crate) use walk::{first_reachable_then, later_addresses, no_spare_slot, nothing_remembered};
 
 /// One poll on a no-op waker, for the tests of other modules.
 #[cfg(test)]

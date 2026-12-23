@@ -451,19 +451,34 @@ async fn expiry(at: Option<tokio::time::Instant>) {
 /// first addresses.
 ///
 /// The lookup was started at resolution, or is started when the walk first waits for it if the
-/// connection had no slot to spare then. A lookup that fails gives no address.
+/// connection had no slot to spare then. When `deadline` is `Some`, an unstarted lookup is never
+/// started once `Instant::now() >= deadline` and any wait is bounded by `deadline`. A lookup that
+/// fails or times out gives no address.
 pub(crate) fn later_addresses<'a>(
     other: crate::net::OtherFamily,
     resolver: &'a crate::net::ConnectionResolver,
+    deadline: Option<tokio::time::Instant>,
     usable: impl Fn(&[std::net::SocketAddr]) -> Vec<std::net::SocketAddr> + 'a,
 ) -> Later<impl std::future::Future<Output = Vec<std::net::SocketAddr>> + 'a> {
     Later {
         started: other.is_started(),
         addresses: async move {
-            match other.addresses(resolver).await {
-                Ok(addresses) => usable(&addresses),
-                Err(_) => Vec::new(),
-            }
+            let found = match deadline {
+                Some(deadline) => {
+                    if !other.is_started() && tokio::time::Instant::now() >= deadline {
+                        return Vec::new();
+                    }
+                    match tokio::time::timeout_at(deadline, other.addresses(resolver)).await {
+                        Ok(Ok(addresses)) => addresses,
+                        Ok(Err(_)) | Err(_) => return Vec::new(),
+                    }
+                }
+                None => match other.addresses(resolver).await {
+                    Ok(addresses) => addresses,
+                    Err(_) => return Vec::new(),
+                },
+            };
+            usable(&found)
         },
     }
 }

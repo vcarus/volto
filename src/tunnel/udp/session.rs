@@ -303,37 +303,8 @@ impl<'a> Session<'a> {
                 }
             }
             Event::Stream(chunk) => self.handle_stream_chunk(chunk).await,
-            // Our rule: a client that aborts reading the response has cancelled the request,
-            // whatever it does with its own half. RFC 9114 §4.1.1: "Clients cancel requests if the
-            // response is no longer of interest". The session ends as it does for the client's
-            // reset, and both halves carry the client's code: quinn answers the STOP_SENDING with a
-            // reset of the sending half under that code, and `abort` stops the receiving half with
-            // it.
             Event::Stopped(h3api::StreamError::RemoteTerminate { code, .. }) => {
-                // A client that lets go of both halves at once, as `bauta` does at the end of an
-                // association, finishes its half and stops reading in one packet, and which of the
-                // two the wait reports first is chance. That ending is the FIN's. So what the
-                // request stream already holds is handled first, and the stop is the ending only if
-                // the stream has not ended by then. At most `BURST` chunks, so a client that keeps
-                // the stream ready cannot hold the session here.
-                for _ in 0..BURST {
-                    let ready = tokio::select! {
-                        biased;
-                        chunk = self.reader.recv_data() => Some(chunk),
-                        () = std::future::ready(()) => None,
-                    };
-                    let Some(chunk) = ready else { break };
-                    let step = self.handle_stream_chunk(chunk).await;
-                    if step != Step::Continue {
-                        return step;
-                    }
-                }
-                debug!(
-                    stream_id = self.stream_id,
-                    code = code.value(),
-                    "client stopped reading the connect-udp stream"
-                );
-                self.abort(Ended::ClientAbort, code)
+                self.client_stopped(code).await
             }
             // The connection ended under the stream. The stream read reports the same ending;
             // whichever arm the wait takes, the record is the same.
@@ -535,6 +506,9 @@ impl<'a> Session<'a> {
                 self.touch();
                 Step::Continue
             }
+            Ok(Err(h3api::StreamError::RemoteTerminate { code, .. })) => {
+                self.client_stopped(code).await
+            }
             Ok(Err(error)) => {
                 debug!(
                     stream_id = self.stream_id,
@@ -553,6 +527,35 @@ impl<'a> Session<'a> {
                 self.abort(Ended::ClientAbort, h3api::Code::H3_REQUEST_CANCELLED)
             }
         }
+    }
+
+    /// Handles a client `STOP_SENDING` carrying `code`, whether reported by `Writer::stopped` or
+    /// by a capsule-path `send_data_in_place` failure.
+    ///
+    /// Our rule: a client that aborts reading the response has cancelled the request, whatever it
+    /// does with its own half. RFC 9114 §4.1.1: "Clients cancel requests if the response is no
+    /// longer of interest". Both halves carry the client's code, except when a paired FIN is
+    /// already buffered on the request stream (as `bauta` sends when closing an association): drain
+    /// up to `BURST` ready chunks first so a clean FIN is reported as `Ended::Finished`.
+    async fn client_stopped(&mut self, code: h3api::Code) -> Step {
+        for _ in 0..BURST {
+            let ready = tokio::select! {
+                biased;
+                chunk = self.reader.recv_data() => Some(chunk),
+                () = std::future::ready(()) => None,
+            };
+            let Some(chunk) = ready else { break };
+            let step = self.handle_stream_chunk(chunk).await;
+            if step != Step::Continue {
+                return step;
+            }
+        }
+        debug!(
+            stream_id = self.stream_id,
+            code = code.value(),
+            "client stopped reading the connect-udp stream"
+        );
+        self.abort(Ended::ClientAbort, code)
     }
 
     /// Handles bytes, EOF or an error on the request stream.

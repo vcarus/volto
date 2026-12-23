@@ -245,31 +245,33 @@ impl AuthGate {
                 return std::future::pending().await;
             };
             counted = received;
-            if received > UNAUTHENTICATED_RECEIVE_BUDGET {
-                // One line per connection, which ends here (D97).
-                debug!(
-                    target: "volto::quic::server",
-                    remote = %quic.remote_address(),
-                    received_bytes = received,
-                    budget_bytes = UNAUTHENTICATED_RECEIVE_BUDGET,
-                    "closing a connection that received more than its budget before authenticating"
-                );
-            } else if total > UNAUTHENTICATED_RECEIVE_TOTAL
-                && received > UNAUTHENTICATED_RECEIVE_FLOOR
-            {
-                debug!(
-                    target: "volto::quic::server",
-                    remote = %quic.remote_address(),
-                    received_bytes = received,
-                    floor_bytes = UNAUTHENTICATED_RECEIVE_FLOOR,
-                    unauthenticated_bytes = total,
-                    total_bytes = UNAUTHENTICATED_RECEIVE_TOTAL,
-                    "closing a connection past the floor while the connections that have not \
-                     authenticated received more than their total"
-                );
-            } else {
-                tokio::time::sleep(RECEIVE_CHECK_INTERVAL).await;
-                continue;
+            match budget_trip(received, total) {
+                Some(BudgetTrip::Connection) => {
+                    // One line per connection, which ends here (D97).
+                    debug!(
+                        target: "volto::quic::server",
+                        remote = %quic.remote_address(),
+                        received_bytes = received,
+                        budget_bytes = UNAUTHENTICATED_RECEIVE_BUDGET,
+                        "closing a connection that received more than its budget before authenticating"
+                    );
+                }
+                Some(BudgetTrip::Total) => {
+                    debug!(
+                        target: "volto::quic::server",
+                        remote = %quic.remote_address(),
+                        received_bytes = received,
+                        floor_bytes = UNAUTHENTICATED_RECEIVE_FLOOR,
+                        unauthenticated_bytes = total,
+                        total_bytes = UNAUTHENTICATED_RECEIVE_TOTAL,
+                        "closing a connection past the floor while the connections that have not \
+                         authenticated received more than their total"
+                    );
+                }
+                None => {
+                    tokio::time::sleep(RECEIVE_CHECK_INTERVAL).await;
+                    continue;
+                }
             }
             quic.close(
                 h3api::varint(h3api::Code::H3_NO_ERROR),
@@ -781,6 +783,27 @@ pub const UNACCEPTED_BUFFER_TOTAL: u64 = 2 * 1024 * 1024;
 const _: () = assert!(UNACCEPTED_BUFFER <= UNACCEPTED_BUFFER_TOTAL);
 const _: () = assert!(UNAUTHENTICATED_RECEIVE_FLOOR < UNAUTHENTICATED_RECEIVE_BUDGET);
 const _: () = assert!(UNAUTHENTICATED_RECEIVE_BUDGET < UNAUTHENTICATED_RECEIVE_TOTAL);
+
+/// Which unauthenticated receive budget was exceeded, if either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BudgetTrip {
+    /// This connection alone exceeded [`UNAUTHENTICATED_RECEIVE_BUDGET`].
+    Connection,
+    /// The server-wide total exceeded [`UNAUTHENTICATED_RECEIVE_TOTAL`] while this connection is
+    /// past [`UNAUTHENTICATED_RECEIVE_FLOOR`].
+    Total,
+}
+
+/// Evaluates the per-connection and server-wide unauthenticated receive bounds.
+fn budget_trip(received: u64, total: u64) -> Option<BudgetTrip> {
+    if received > UNAUTHENTICATED_RECEIVE_BUDGET {
+        Some(BudgetTrip::Connection)
+    } else if total > UNAUTHENTICATED_RECEIVE_TOTAL && received > UNAUTHENTICATED_RECEIVE_FLOOR {
+        Some(BudgetTrip::Total)
+    } else {
+        None
+    }
+}
 
 #[cfg(test)]
 mod tests;

@@ -129,10 +129,7 @@ fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr
 
     let carried = match policy::routed_form(address.ip()) {
         IpAddr::V4(v4) => Some(v4),
-        // `compatible_ipv4` returns `::` and `::1` as 0.0.0.0 and 0.0.0.1, which are not what those
-        // two addresses mean, so neither carries an IPv4 form here.
-        IpAddr::V6(v6) if !v6.is_unspecified() && !v6.is_loopback() => policy::compatible_ipv4(v6),
-        IpAddr::V6(_) => None,
+        IpAddr::V6(v6) => policy::non_routed_ipv4(v6),
     };
 
     let mut probes = Vec::with_capacity(2);
