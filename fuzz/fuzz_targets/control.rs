@@ -36,9 +36,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use libfuzzer_sys::fuzz_target;
 use volto::h3::ControlRules;
 use volto::h3::frame::{BufferBudget, Frame, FrameDecoder, Item, StreamKind, put_header};
-
-/// The largest varint, RFC 9000 §16.
-const VARINT_MAX: u64 = (1 << 62) - 1;
+use volto::varint::VARINT_MAX;
 
 /// The SETTINGS frame type, RFC 9114 §7.2.4.
 const SETTINGS: u64 = 0x04;

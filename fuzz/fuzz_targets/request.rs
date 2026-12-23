@@ -1,28 +1,22 @@
-//! Two modes on the request validator, chosen by the first byte.
+//! Four modes on the request and response validators, chosen by the first byte.
 //!
-//! [`build_request`] is where RFC 9114 §4.1.2's "malformed" verdict is reached, and every
-//! pseudo-header syntax rule in `h3::message` is reached through it. It sits one step past
-//! [`qpack::decode`], which the `qpack` target already covers on its own; what is new here is the
-//! pass that turns a decoded section into a [`Request`].
+//! [`build_request`] and [`build_response`] are where RFC 9114 §4.1.2's "malformed" verdict is
+//! reached, and every pseudo-header syntax rule in `h3::message` is reached through them. They sit
+//! one step past [`qpack::decode`], which the `qpack` target already covers on its own; what is new
+//! here is the pass that turns a decoded section into a [`Request`] or `(Status, Fields)`.
 //!
-//! Even inputs: the whole path a peer's bytes take: a field block through [`qpack::decode`], then
-//! [`build_request`]. This is the reachability check: only a section some encoding could have
-//! produced gets validated.
+//! Bit 1 of the first byte picks the validator: 0 for [`build_request`], 1 for [`build_response`].
+//! Bit 0 picks how the section is built:
 //!
-//! Odd inputs: a section cut straight out of the input, so the fuzzer varies *pseudo-header
-//! combinations* rather than QPACK encodings. Names and values are drawn from dictionaries as well
-//! as from raw bytes, because the rules worth reaching are combinations of plausible fields, which
-//! random bytes practically never spell. Examples are a CONNECT carrying `:scheme`, an `:authority`
-//! disagreeing with Host, and `:protocol` on a request that is not CONNECT.
+//! * Even inputs (bit 0 = 0): the whole path a peer's bytes take, a field block through
+//!   [`qpack::decode`], then the validator. Only a section some encoding could have produced gets
+//!   validated.
+//! * Odd inputs (bit 0 = 1): a section cut straight out of the input using dictionaries as well as
+//!   raw bytes, so the fuzzer varies pseudo-header combinations rather than QPACK encodings.
 //!
-//! Both modes check the same invariants on a request that was accepted. They are what the rest of
-//! the crate is entitled to assume of a [`Request`]: `tunnel::tcp` splits `authority` without
-//! re-checking it is not empty, and `tunnel::udp` reads `path` as a URI path.
-//!
-//! Two of the judgements that read an accepted request are then called for their own sake. Neither
-//! may panic on anything `build_request` let through, which is the only promise a caller of either
-//! makes: both answer with a reason string rather than by failing, and both are reached on the
-//! request path before any tunnel exists.
+//! Both modes check the same invariants on an accepted request or response. On requests, two
+//! judgements that read an accepted request (`connection_specific_field` and `udp::validate`) are
+//! also called so neither may panic on anything `build_request` let through.
 
 #![no_main]
 
@@ -30,9 +24,10 @@ use std::borrow::Cow;
 
 use libfuzzer_sys::fuzz_target;
 use volto::h3::MAX_FIELD_SECTION_SIZE;
-use volto::h3::message::{FieldValue, Method, Request, field_name, token};
+use volto::h3::message::{FieldValue, Fields, Method, Request, Status, field_name, token};
 use volto::h3::qpack::{self, Field};
 use volto::h3::request::build_request;
+use volto::h3::response::build_response;
 
 /// Names worth spelling exactly: the five pseudo-headers of RFC 9114 §4.3, the Host field §4.3.1
 /// lets stand in for `:authority`, and the fields the tunnels refuse a request for.
@@ -65,6 +60,41 @@ const VALUES: [&[u8]; 10] = [
     b"",
 ];
 
+/// Names worth spelling in a response: `:status`, request pseudo-headers that must be refused, and
+/// every connection-specific field that RFC 9114 §4.2 forbids in a response.
+const RESPONSE_NAMES: [&[u8]; 13] = [
+    b":status",
+    b":method",
+    b":scheme",
+    b":authority",
+    b":path",
+    b":protocol",
+    b"connection",
+    b"proxy-connection",
+    b"keep-alive",
+    b"te",
+    b"transfer-encoding",
+    b"upgrade",
+    b"proxy-status",
+];
+
+/// Values worth spelling in a response: valid, interim, forbidden (101), out-of-range, and 600..999
+/// statuses alongside regular header values.
+const RESPONSE_VALUES: [&[u8]; 12] = [
+    b"200",
+    b"100",
+    b"101",
+    b"103",
+    b"407",
+    b"500",
+    b"600",
+    b"999",
+    b"099",
+    b"Basic realm=\"volto\"",
+    b"trailers",
+    b"",
+];
+
 /// Most fields one section may carry, so a huge input cannot make one run long.
 const MAX_FIELDS: usize = 64;
 
@@ -72,6 +102,21 @@ fuzz_target!(|data: &[u8]| {
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
+
+    if mode & 2 != 0 {
+        let section = if mode & 1 == 0 {
+            let Ok(section) = qpack::decode(rest, MAX_FIELD_SECTION_SIZE) else {
+                return;
+            };
+            section
+        } else {
+            cut_section(rest, &RESPONSE_NAMES, &RESPONSE_VALUES)
+        };
+        if let Ok((status, fields)) = build_response(section) {
+            check_response(status, &fields);
+        }
+        return;
+    }
 
     if mode & 1 == 0 {
         // The reachable path: only a section QPACK could have produced.
@@ -84,7 +129,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    if let Ok(request) = build_request(cut_section(rest)) {
+    if let Ok(request) = build_request(cut_section(rest, &NAMES, &VALUES)) {
         check(&request);
     }
 });
@@ -93,7 +138,7 @@ fuzz_target!(|data: &[u8]| {
 ///
 /// Each field is a selector byte, then a name and a value that are either an index into the
 /// dictionaries above or a length-prefixed run of raw bytes.
-fn cut_section(mut input: &[u8]) -> Vec<Field> {
+fn cut_section(mut input: &[u8], names: &[&'static [u8]], values: &[&'static [u8]]) -> Vec<Field> {
     let mut section = Vec::new();
 
     while section.len() < MAX_FIELDS {
@@ -102,11 +147,11 @@ fn cut_section(mut input: &[u8]) -> Vec<Field> {
         };
         input = rest;
 
-        let Some((name, rest)) = cut_token(input, selector & 0x0f, &NAMES) else {
+        let Some((name, rest)) = cut_token(input, selector & 0x0f, names) else {
             break;
         };
         input = rest;
-        let Some((value, rest)) = cut_token(input, selector >> 4, &VALUES) else {
+        let Some((value, rest)) = cut_token(input, selector >> 4, values) else {
             break;
         };
         input = rest;
@@ -244,11 +289,7 @@ fn check(request: &Request) {
         //# The pseudo-header field is single valued and
         //# contains a value from the "Hypertext Transfer Protocol (HTTP)
         //# Upgrade Token Registry"
-        //
-        // An upgrade token is a `protocol-name` (RFC 9110 §16.7) and `protocol-name = token`
-        // (§7.8), so an accepted `:protocol` carries no octet outside `tchar`, CR, LF and NUL among
-        // them. That is what makes it safe for the two log lines that record it and for whatever
-        // reads `Request.protocol` next.
+        // An upgrade token is a `token` (RFC 9110 §16.7, §7.8), so no non-tchar octet survives.
         assert!(
             token(protocol.as_bytes()).is_some(),
             "a :protocol is a token: {protocol:?}"
@@ -268,5 +309,56 @@ fn check(request: &Request) {
         );
         // The query was split off, so the path cannot still carry one.
         assert!(!path.contains('?'), "a path holds no query: {path:?}");
+    }
+}
+
+/// What every accepted response promises under RFC 9114 §4.1.2, §4.2, §4.3.2, and §4.5.
+fn check_response(status: Status, fields: &Fields) {
+    let code: u16 = status
+        .as_str()
+        .parse()
+        .expect("a status is three ASCII digits");
+    assert!((100..=999).contains(&code), "status out of range: {code}");
+    assert_ne!(code, 101, "101 Switching Protocols is forbidden in HTTP/3");
+    assert_eq!(
+        Status::parse(status.as_str().as_bytes()),
+        Some(status),
+        "a status must re-parse as itself"
+    );
+
+    for (name, value) in fields.iter() {
+        assert!(
+            !name.starts_with(':'),
+            "a pseudo-header must not reach the regular fields: {name:?}"
+        );
+        assert!(
+            field_name(name.as_bytes()).is_some(),
+            "a field name must be a lowercase token: {name:?}"
+        );
+        assert!(
+            !matches!(
+                name,
+                "connection"
+                    | "proxy-connection"
+                    | "keep-alive"
+                    | "te"
+                    | "transfer-encoding"
+                    | "upgrade"
+            ),
+            "a connection-specific field survived in a response: {name:?}"
+        );
+        assert!(
+            FieldValue::parse(value.as_bytes()).is_some(),
+            "a field value must be one every octet of which is legal: {value:?}"
+        );
+        let bytes = value.as_bytes();
+        assert!(
+            !matches!(bytes.first(), Some(b' ' | b'\t')),
+            "leading whitespace survived: {value:?}"
+        );
+        assert!(
+            !matches!(bytes.last(), Some(b' ' | b'\t')),
+            "trailing whitespace survived: {value:?}"
+        );
     }
 }
