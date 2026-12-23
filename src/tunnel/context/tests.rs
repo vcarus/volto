@@ -66,3 +66,30 @@ fn failures_as_one_user_add_up_in_its_bucket() {
     assert_eq!(failures.configured.len(), 1);
     assert_eq!(failures.configured.get("user1").copied(), Some(3));
 }
+
+/// Once `record_batch` latches `spent`, neither subsequent failures nor an interleaved `clear_for`
+/// can trigger a second `JustSpent` transition.
+#[test]
+fn spent_latch_emits_just_spent_at_most_once_even_across_clear_for() {
+    let auth = one_user();
+    let mut failures = AuthFailures::default();
+
+    assert_eq!(
+        failures.record_batch(&auth, [Some("user1")], 2),
+        AuthCap::Within
+    );
+    assert_eq!(
+        failures.record_batch(&auth, [Some("user1")], 2),
+        AuthCap::JustSpent
+    );
+    // An interleaved success on another stream must not clear the latch or lower the total.
+    failures.clear_for(Some("user1"));
+    assert_eq!(
+        failures.record_batch(&auth, [Some("user1")], 2),
+        AuthCap::AlreadySpent
+    );
+    assert_eq!(
+        failures.record_batch(&auth, [Some("other")], 2),
+        AuthCap::AlreadySpent
+    );
+}

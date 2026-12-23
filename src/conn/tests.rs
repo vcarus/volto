@@ -597,3 +597,145 @@ async fn the_request_task_stays_small() {
         "the future of a request task is {size} bytes, over {HANDLE_REQUEST_FUTURE_BOUND}"
     );
 }
+
+/// `Route::NotConnect` must bound the peer's `:method` token just like `log_request` does.
+#[test]
+fn route_not_connect_bounds_the_method_in_debug_log() {
+    let mut request = Request::new(h3api::Method::Other("M".repeat(4096).into()));
+    let logged = crate::logfmt::captured("debug", || {
+        assert_eq!(route(&mut request, 0).err(), Some(Status::NOT_IMPLEMENTED));
+    });
+    assert!(
+        !logged.contains(&"M".repeat(64)),
+        "an unbounded :method in Route::NotConnect: {logged}"
+    );
+    assert!(
+        logged.contains("<truncated from 4096 bytes>"),
+        "missing truncation marker: {logged}"
+    );
+}
+
+/// A connection with two users and `max_auth_failures = 1`: a request carrying a wrong credential
+/// for another user followed by a valid credential for a different user charges the wrong user and
+/// closes the connection, whereas a wrong credential for the same user followed by a valid one
+/// succeeds without closing.
+#[tokio::test]
+async fn cross_user_failed_header_is_charged_while_same_user_retry_succeeds() {
+    // `alice:wrong` = YWxpY2U6d3Jvbmc=, `alice:good1` = YWxpY2U6Z29vZDE=, `bob:wrong` = Ym9iOndyb25n.
+    let alice_wrong = "Basic YWxpY2U6d3Jvbmc=";
+    let alice_good = "Basic YWxpY2U6Z29vZDE=";
+    let bob_wrong = "Basic Ym9iOndyb25n";
+    let users = "[auth]\n[[auth.users]]\nusername = \"alice\"\npassword = \"good1\"\n\
+                 [[auth.users]]\nusername = \"bob\"\npassword = \"good2\"\n\
+                 [security]\nmax_auth_failures = 1\n";
+
+    // Same-user retry: Proxy-Authorization alice:wrong + Authorization alice:good1 must pass.
+    let (client, mut connection, _default_ctx) = connected().await;
+    let _req = client
+        .h3
+        .connect("example.test:443", &h3api::Fields::new())
+        .await
+        .expect("send stream");
+    let resolver = tokio::time::timeout(PROMPTLY, connection.accept())
+        .await
+        .expect("accept")
+        .expect("stream");
+    let (_req, stream) = resolver.resolve().await.expect("resolve");
+    let ctx_same = Context::new(
+        _default_ctx.quic.clone(),
+        connection.peer_settings(),
+        tunnel::Shares::for_tests(generation_with(users)),
+        Arc::default(),
+        Arc::default(),
+    );
+    let same_user = request_with(&[
+        ("proxy-authorization", alice_wrong),
+        ("authorization", alice_good),
+    ]);
+    assert_eq!(
+        authenticate(&same_user, &ctx_same, &stream),
+        Verdict::Pass,
+        "a same-user retry must succeed without spending the failure budget"
+    );
+    assert!(ctx_same.is_authenticated());
+
+    // Cross-user guess: Proxy-Authorization bob:wrong + Authorization alice:good1 must charge bob
+    // and close at max_auth_failures = 1 without authenticating.
+    let (client2, mut connection2, _default_ctx2) = connected().await;
+    let _req2 = client2
+        .h3
+        .connect("example.test:443", &h3api::Fields::new())
+        .await
+        .expect("send stream");
+    let resolver2 = tokio::time::timeout(PROMPTLY, connection2.accept())
+        .await
+        .expect("accept")
+        .expect("stream");
+    let (_req2, stream2) = resolver2.resolve().await.expect("resolve");
+    let ctx_cross = Context::new(
+        _default_ctx2.quic.clone(),
+        connection2.peer_settings(),
+        tunnel::Shares::for_tests(generation_with(users)),
+        Arc::default(),
+        Arc::default(),
+    );
+    let cross_user = request_with(&[
+        ("proxy-authorization", bob_wrong),
+        ("authorization", alice_good),
+    ]);
+    assert_eq!(
+        authenticate(&cross_user, &ctx_cross, &stream2),
+        Verdict::Closed,
+        "a cross-user failed header must be charged and close at max_auth_failures"
+    );
+    assert!(
+        !ctx_cross.is_authenticated(),
+        "a request that spends the failure budget must not authenticate the connection"
+    );
+}
+
+/// Repeated failures past `max_auth_failures` emit `3gmzhaq7` at most `max_auth_failures` times
+/// and `4fmkbtxl` at most once.
+#[tokio::test]
+async fn failures_past_the_cap_suppress_repeated_warnings() {
+    // `alice:wrong` in standard base64.
+    let bad = "Basic YWxpY2U6d3Jvbmc=";
+    let users = "[auth]\n[[auth.users]]\nusername = \"alice\"\npassword = \"good1\"\n\
+                 [security]\nmax_auth_failures = 2\n";
+    let (client, mut connection, default_ctx) = connected().await;
+    let _req = client
+        .h3
+        .connect("example.test:443", &h3api::Fields::new())
+        .await
+        .expect("send stream");
+    let resolver = tokio::time::timeout(PROMPTLY, connection.accept())
+        .await
+        .expect("accept")
+        .expect("stream");
+    let (_req, stream) = resolver.resolve().await.expect("resolve");
+    let ctx = Context::new(
+        default_ctx.quic.clone(),
+        connection.peer_settings(),
+        tunnel::Shares::for_tests(generation_with(users)),
+        Arc::default(),
+        Arc::default(),
+    );
+    let req = request_with(&[("proxy-authorization", bad)]);
+
+    let logged = crate::logfmt::captured("warn", || {
+        assert_eq!(authenticate(&req, &ctx, &stream), Verdict::Refuse);
+        assert_eq!(authenticate(&req, &ctx, &stream), Verdict::Closed);
+        assert_eq!(authenticate(&req, &ctx, &stream), Verdict::Closed);
+        assert_eq!(authenticate(&req, &ctx, &stream), Verdict::Closed);
+    });
+    assert_eq!(
+        logged.matches("3gmzhaq7").count(),
+        2,
+        "3gmzhaq7 must fire at most max_auth_failures times: {logged}"
+    );
+    assert_eq!(
+        logged.matches("4fmkbtxl").count(),
+        1,
+        "4fmkbtxl must fire at most once: {logged}"
+    );
+}

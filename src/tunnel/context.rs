@@ -290,14 +290,21 @@ impl Context {
         }
     }
 
-    /// Records an authentication failure, reporting whether that was one too many.
+    /// Records one request's failed authentication claims under a single lock, reporting whether
+    /// the connection stayed within `max_auth_failures`, just spent it, or had already spent it.
     ///
     /// Counts across the whole connection, so opening more streams does not reset the budget, and
     /// the answer is about the *total* of every bucket. A request that succeeds *as `username`*
-    /// clears one of them; see [`Self::mark_authenticated`] and [`AuthFailures::record`].
-    pub(crate) fn record_auth_failure(&self, username: Option<&str>) -> bool {
-        self.auth_failures()
-            .record(&self.generation.auth, username, self.max_auth_failures)
+    /// clears one of them; see [`Self::mark_authenticated`] and [`AuthFailures::record_batch`].
+    pub(crate) fn record_auth_failures<'a>(
+        &self,
+        claims: impl IntoIterator<Item = Option<&'a str>>,
+    ) -> AuthCap {
+        self.auth_failures().record_batch(
+            &self.generation.auth,
+            claims,
+            self.max_auth_failures,
+        )
     }
 
     /// Poisoning would mean a panic between the bucket writes in [`AuthFailures::record`]; every
@@ -408,6 +415,18 @@ impl FailedSetups {
     }
 }
 
+/// Where a connection stands against `security.max_auth_failures` after recording a batch of
+/// failed claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthCap {
+    /// Still below the cap (or the cap is disabled at 0).
+    Within,
+    /// This batch crossed the cap for the first time; the caller closes the connection once.
+    JustSpent,
+    /// An earlier batch already crossed the cap; the connection is already closing.
+    AlreadySpent,
+}
+
 /// The authentication failures one connection has run up, in buckets.
 ///
 /// Which bucket a failure lands in is what makes clearing them on success honest. `auth.users` is a
@@ -455,20 +474,39 @@ pub(crate) struct AuthFailures {
     /// It cannot be used to hide a guess: a guess names somebody and is charged to that name's
     /// bucket however many credential-less requests are sent around it.
     anonymous: u32,
+    /// Sticky latch set once `total() >= cap`. Prevents concurrent failures or an interleaved
+    /// `clear_for` from firing a second `JustSpent` transition on the same connection.
+    spent: bool,
 }
 
 impl AuthFailures {
-    /// Records a failure, reporting whether the total has reached `cap`.
+    /// Records every failed claim in `claims` under one lock acquisition, returning whether the
+    /// connection is still within `cap`, just crossed it, or had already crossed it.
     ///
-    /// `username` is the user-id the failing request claimed, or `None` when it carried none this
-    /// server could read. Which of the three kinds of bucket it lands in is decided by asking
-    /// `auth` whether that name is one the operator configured. A `cap` of zero disables the cap.
-    pub(crate) fn record(
+    /// Each claim is the user-id the failing credential named, or `None` when it carried none this
+    /// server could read. A `cap` of zero disables the cap.
+    pub(crate) fn record_batch<'a>(
         &mut self,
         auth: &Authenticator,
-        username: Option<&str>,
+        claims: impl IntoIterator<Item = Option<&'a str>>,
         cap: u32,
-    ) -> bool {
+    ) -> AuthCap {
+        if self.spent {
+            return AuthCap::AlreadySpent;
+        }
+        for username in claims {
+            self.charge_one(auth, username);
+        }
+        if cap > 0 && self.total() >= cap {
+            self.spent = true;
+            AuthCap::JustSpent
+        } else {
+            AuthCap::Within
+        }
+    }
+
+    /// Charges one failed claim to its bucket.
+    fn charge_one(&mut self, auth: &Authenticator, username: Option<&str>) {
         match username {
             // A name that exists: its own bucket, which only a success as that user clears. Looked
             // up before it is inserted, so only the first failure as a name copies it.
@@ -485,16 +523,31 @@ impl AuthFailures {
             // Nobody named at all: the benign case, cleared by any success.
             None => self.anonymous = self.anonymous.saturating_add(1),
         }
+    }
 
-        cap > 0 && self.total() >= cap
+    /// Records a single failure, reporting whether the total has reached `cap`.
+    #[cfg(test)]
+    pub(crate) fn record(
+        &mut self,
+        auth: &Authenticator,
+        username: Option<&str>,
+        cap: u32,
+    ) -> bool {
+        self.record_batch(auth, [username], cap) != AuthCap::Within
     }
 
     /// Clears what a success as `username` answers for: that user's own bucket, and the failures
     /// that named nobody.
     ///
+    /// Once `self.spent` is set, clearing is a no-op so a concurrent authenticated request cannot
+    /// drop `total()` below `cap` and trigger a second closing warning on the same connection.
+    ///
     /// `None` is a success on a server with no users configured, which has no user's bucket to
     /// clear.
     pub(crate) fn clear_for(&mut self, username: Option<&str>) {
+        if self.spent {
+            return;
+        }
         // The request that forgot its header rather than the one that guessed: any success answers
         // for those.
         self.anonymous = 0;

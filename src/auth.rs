@@ -180,15 +180,24 @@ impl Authenticator {
     /// A value that matches ends the loop, so the values after it are neither tried nor charged:
     /// this returns what the request *is*, and a request that authenticates is not a failure.
     pub fn authenticate(&self, fields: &Fields) -> Result<Option<&str>, Denials> {
+        self.authenticate_detailed(fields).map(|(user, _)| user)
+    }
+
+    /// Like [`Self::authenticate`], also returning any earlier credential values that failed
+    /// before a later header matched.
+    pub(crate) fn authenticate_detailed(
+        &self,
+        fields: &Fields,
+    ) -> Result<(Option<&str>, Vec<Denied>), Denials> {
         if self.is_disabled() {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         }
 
         let mut denials = Vec::new();
 
         for value in credentials(fields) {
             match self.check(value) {
-                Ok(username) => return Ok(Some(username)),
+                Ok(username) => return Ok((Some(username), denials)),
                 Err(reason) => denials.push(reason),
             }
         }
@@ -207,6 +216,7 @@ impl Authenticator {
 
         let token = basic_token(value)?;
         let decoded = crate::base64::decode(token.as_bytes())
+            .map(zeroize::Zeroizing::new)
             .ok_or(Denied::Malformed("credentials are not valid base64"))?;
 
         // RFC 7617 §2: `user-id ":" password`, split at the *first* colon since a password may

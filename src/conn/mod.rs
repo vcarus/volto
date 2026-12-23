@@ -58,6 +58,10 @@ impl Counts {
     }
 }
 
+/// Process-wide sampler for congestion-controller panics (`pwvkbp0x`), which can fire before
+/// authentication where `crate::subscriber`'s budget does not rate-limit `ERROR` lines (D97).
+static CONTROLLER_PANICS: crate::logfmt::Sampler = crate::logfmt::Sampler::new();
+
 /// Drives one QUIC connection until the peer stops sending requests.
 ///
 /// Returns `Err` only for connection-level failures; per-request problems are logged and confined
@@ -265,11 +269,14 @@ pub(crate) async fn handle(
                     Ok(crate::congestion::Ended::Failed(failure)) => Some(failure),
                     Err(_) => None,
                 };
-                error!(
-                    log_id = "pwvkbp0x",
-                    remote = %context.remote,
-                    "the congestion controller stopped on a panic; closing the connection"
-                );
+                if let Some(panics) = CONTROLLER_PANICS.record() {
+                    error!(
+                        log_id = "pwvkbp0x",
+                        remote = %context.remote,
+                        panics,
+                        "the congestion controller stopped on a panic; closing the connection"
+                    );
+                }
                 let error = connection.close_internal("an internal error");
                 if let Some(failure) = failure {
                     failure.release_window();

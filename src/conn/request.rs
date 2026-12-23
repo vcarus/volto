@@ -321,7 +321,7 @@ pub(super) fn refused_as_a_message(req: &Request) -> Option<MessageRefusal> {
 
 /// What [`authenticate`] decided about a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
+pub(super) enum Verdict {
     /// The credentials passed; the request goes on to the route and the quota.
     Pass,
     /// The credentials failed and the connection stays: the caller answers 407, after it has
@@ -343,18 +343,47 @@ enum Verdict {
 /// flow-control window would never reach it and would guess for free until it ran out of streams.
 /// The close is decided there too, before the 407 is written, so a peer that will not take the
 /// answer cannot keep the connection for another idle timeout while the write waits on it.
-fn authenticate(req: &Request, context: &Context, stream: &h3api::Stream) -> Verdict {
+pub(super) fn authenticate(req: &Request, context: &Context, stream: &h3api::Stream) -> Verdict {
     let stream_id = stream.id();
 
     // Before routing, not after: an unauthenticated client should not be able to tell from the
     // response which `:protocol` values this proxy implements, and every CONNECT, TCP or UDP, has
     // to pass through here.
-    match context.generation.auth.authenticate(&req.fields) {
+    match context.generation.auth.authenticate_detailed(&req.fields) {
         // `None` is an open proxy (no users configured, as warned about at startup): there is no
         // check to pass, so the first request past this point counts as having passed it. Otherwise
         // every connection to an unauthenticated proxy would live under D76's bound, tunnels and
         // all.
-        Ok(user) => {
+        Ok((user, earlier)) => {
+            if let Some(username) = user {
+                // Charge any earlier failed header that named a different user, so a valid second
+                // header cannot hide a batch password oracle against another configured user.
+                // Malformed/anonymous headers and same-user retries are not charged so a dual-header
+                // client retrying as itself still succeeds.
+                let cross_user: Vec<&auth::Denied> = earlier
+                    .iter()
+                    .filter(|denied| denied.username().is_some_and(|u| u != username))
+                    .collect();
+                if !cross_user.is_empty() {
+                    let authenticated = context.is_authenticated();
+                    match context.record_auth_failures(cross_user.iter().map(|d| d.username())) {
+                        tunnel::AuthCap::Within => {}
+                        tunnel::AuthCap::JustSpent => {
+                            let denied = cross_user[0];
+                            warn_auth_failed(stream_id, context, authenticated, denied);
+                            close_on_auth_limit(context, authenticated, stream);
+                            return Verdict::Closed;
+                        }
+                        tunnel::AuthCap::AlreadySpent => {
+                            stream.close_connection(
+                                h3api::AUTH_FAILURE_LIMIT_CODE,
+                                "too many authentication failures",
+                            );
+                            return Verdict::Closed;
+                        }
+                    }
+                }
+            }
             // Lifts D76's bound for the rest of this connection's life: the peer has proved who it
             // is, and may now hold the connection idle for as long as the transport allows. On the
             // first request to get here it also raises the connection's request-stream allowance
@@ -375,61 +404,79 @@ fn authenticate(req: &Request, context: &Context, stream: &h3api::Stream) -> Ver
             // the highest-priority header and is the one most likely to be the client's real
             // attempt, and D97 prices log volume per line.
             let denied = denials.reported();
-
-            // The attempted user-id is logged, never anything derived from the password. `remote`
-            // is here so a fail2ban rule has something to act on; behind a relay it is the relay's
-            // address. On a connection that has not authenticated the line draws on the budget of
-            // `crate::subscriber`, and so does the one below.
             let authenticated = context.is_authenticated();
-            crate::subscriber::exempt_if_authenticated(authenticated, || {
-                warn!(
-                    log_id = "3gmzhaq7",
-                    stream_id,
-                    remote = %context.remote,
-                    // Recorded as a `str`, so tracing quotes and escapes the peer's bytes
-                    // (`logfmt`'s third rule); `auth` has already cut the length.
-                    username = denied.username().unwrap_or(crate::logfmt::ABSENT),
-                    reason = denied.reason(),
-                    "authentication failed"
-                );
-            });
 
-            // Counted, and the close decided, before the 407 is written; "Counting a failure" above
-            // says why. One charge per refused value, each to the user-id that value claimed
-            // (`auth::MAX_CREDENTIAL_VALUES`). Every value is charged before the answer is decided,
-            // so `|` rather than `||`.
-            let mut spent = false;
-            for claim in denials.claims() {
-                spent |= context.record_auth_failure(claim);
-            }
-
-            if spent {
-                crate::subscriber::exempt_if_authenticated(authenticated, || {
-                    warn!(
-                        log_id = "4fmkbtxl",
-                        remote = %context.remote,
-                        failures = context.max_auth_failures,
-                        "closing the connection after repeated authentication failures"
+            // Counted, and the close decided, before the warning and before the 407 is written;
+            // "Counting a failure" above says why. Recording the batch under one lock latches the
+            // cap so concurrent failing streams past `max_auth_failures` emit neither `3gmzhaq7`
+            // nor a second `4fmkbtxl`.
+            match context.record_auth_failures(denials.claims()) {
+                tunnel::AuthCap::Within => {
+                    warn_auth_failed(stream_id, context, authenticated, denied);
+                    Verdict::Refuse
+                }
+                tunnel::AuthCap::JustSpent => {
+                    warn_auth_failed(stream_id, context, authenticated, denied);
+                    close_on_auth_limit(context, authenticated, stream);
+                    Verdict::Closed
+                }
+                tunnel::AuthCap::AlreadySpent => {
+                    // Close without logging again: an earlier stream already emitted `4fmkbtxl`.
+                    stream.close_connection(
+                        h3api::AUTH_FAILURE_LIMIT_CODE,
+                        "too many authentication failures",
                     );
-                });
-                // Through the stream rather than `context.quic`, so the close is recorded as the
-                // connection's reason. A task that finds a violation afterwards in buffered data
-                // cannot rename it in the closing line.
-                stream.close_connection(
-                    h3api::AUTH_FAILURE_LIMIT_CODE,
-                    "too many authentication failures",
-                );
-                // The caller's `reject` then puts nothing on the wire: the connection closed on the
-                // line above, and a closed connection sends no more stream frames. That matters,
-                // because this request was processed, and RFC 9114 §4.1.1 says "Servers MUST NOT
-                // use the H3_REQUEST_REJECTED error code for requests that were partially or fully
-                // processed." So `close_connection` must stay before this return.
-                return Verdict::Closed;
+                    Verdict::Closed
+                }
             }
-
-            Verdict::Refuse
         }
     }
+}
+
+/// Logs one failed authentication attempt (`3gmzhaq7`), exempting authenticated connections from
+/// the pre-auth log budget.
+fn warn_auth_failed(
+    stream_id: u64,
+    context: &Context,
+    authenticated: bool,
+    denied: &auth::Denied,
+) {
+    // The attempted user-id is logged, never anything derived from the password. `remote` is here
+    // so a fail2ban rule has something to act on; behind a relay it is the relay's address. On a
+    // connection that has not authenticated the line draws on the budget of `crate::subscriber`,
+    // and so does `4fmkbtxl`.
+    crate::subscriber::exempt_if_authenticated(authenticated, || {
+        warn!(
+            log_id = "3gmzhaq7",
+            stream_id,
+            remote = %context.remote,
+            // Recorded as a `str`, so tracing quotes and escapes the peer's bytes (`logfmt`'s
+            // third rule); `auth` has already cut the length.
+            username = denied.username().unwrap_or(crate::logfmt::ABSENT),
+            reason = denied.reason(),
+            "authentication failed"
+        );
+    });
+}
+
+/// Logs `4fmkbtxl` once and closes the connection with `AUTH_FAILURE_LIMIT_CODE`.
+fn close_on_auth_limit(context: &Context, authenticated: bool, stream: &h3api::Stream) {
+    crate::subscriber::exempt_if_authenticated(authenticated, || {
+        warn!(
+            log_id = "4fmkbtxl",
+            remote = %context.remote,
+            failures = context.max_auth_failures,
+            "closing the connection after repeated authentication failures"
+        );
+    });
+    // Through the stream rather than `context.quic`, so the close is recorded as the connection's
+    // reason. A task that finds a violation afterwards in buffered data cannot rename it in the
+    // closing line. `close_connection` stays before returning `Verdict::Closed` so the caller's
+    // `reject` puts nothing on the wire (RFC 9114 §4.1.1).
+    stream.close_connection(
+        h3api::AUTH_FAILURE_LIMIT_CODE,
+        "too many authentication failures",
+    );
 }
 
 /// A connection's forward error correction, when `[server] fec` is on (D150).
@@ -548,7 +595,7 @@ fn take_slot(context: &Context, stream_id: u64) -> Option<tunnel::Slot> {
 }
 
 /// A tunnel this server serves, as a request's method and `:protocol` name it.
-enum Wanted {
+pub(super) enum Wanted {
     /// A TCP tunnel to this `:authority` (RFC 9114 §4.4).
     Tcp(Box<str>),
     /// A CONNECT-UDP tunnel (RFC 9298), whose target is read from the request after the slot.
@@ -572,7 +619,7 @@ enum Tunnel {
 /// with, once the line of that refusal is logged: they name none this server serves, or a TCP
 /// tunnel's `:authority` is longer than any target's. A TCP tunnel takes the request's
 /// `:authority`.
-fn route(req: &mut Request, stream_id: u64) -> Result<Wanted, Status> {
+pub(super) fn route(req: &mut Request, stream_id: u64) -> Result<Wanted, Status> {
     match tunnel::route(req) {
         Route::Tcp => match req.authority.take() {
             // Before the slot, so that an authority no target can have is kept nowhere: its 400
@@ -599,7 +646,7 @@ fn route(req: &mut Request, stream_id: u64) -> Result<Wanted, Status> {
         Route::NotConnect => {
             debug!(
                 stream_id,
-                method = %req.method,
+                method = bounded(req.method.as_str()).as_ref(),
                 "not a CONNECT request; this server only proxies"
             );
             Err(Status::NOT_IMPLEMENTED)
