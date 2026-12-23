@@ -141,6 +141,14 @@ pub fn der(cert: &str) -> Vec<u8> {
         .to_vec()
 }
 
+/// The DER of a PEM private key.
+pub fn pkcs8_der(key: &str) -> Vec<u8> {
+    PrivatePkcs8KeyDer::from_pem_slice(key.as_bytes())
+        .expect("a key")
+        .secret_pkcs8_der()
+        .to_vec()
+}
+
 /// The two server configurations the targets drive. Each holds both chains, so libssl picks one
 /// from the client's `signature_algorithms` (D146).
 pub struct Servers {
@@ -154,14 +162,12 @@ pub struct Servers {
 
 impl Servers {
     pub fn new() -> Self {
-        let key = |key: &str| {
-            PrivatePkcs8KeyDer::from_pem_slice(key.as_bytes())
-                .expect("a key")
-                .secret_pkcs8_der()
-                .to_vec()
-        };
-        let (cert, key, ml_dsa_cert, ml_dsa_key) =
-            (der(CERT), key(KEY), der(ML_DSA_CERT), key(ML_DSA_KEY));
+        let (cert, key, ml_dsa_cert, ml_dsa_key) = (
+            der(CERT),
+            pkcs8_der(KEY),
+            der(ML_DSA_CERT),
+            pkcs8_der(ML_DSA_KEY),
+        );
         let ml_dsa = Some((ml_dsa_cert.as_slice(), ml_dsa_key.as_slice()));
         let ech_key = Arc::new(EchKey::generate("public.example", 1, 0).expect("an ECH key"));
         Self {
@@ -195,9 +201,12 @@ impl Checked {
     /// server's outer ClientHello copy.
     pub fn step(&mut self, bytes: &[u8]) -> (bool, Vec<(u8, Vec<u8>)>) {
         let ok = self.session.read(bytes);
+        assert!(!self.session.panicked(), "a TLS callback panicked");
         self.check_held();
         let out = if ok { self.session.write() } else { Vec::new() };
+        assert!(!self.session.panicked(), "a TLS callback panicked");
         self.check_held();
+        let _ = self.session.transport_parameters();
         let level = self.session.level();
         assert!(
             level >= self.level,

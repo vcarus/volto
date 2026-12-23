@@ -1,9 +1,10 @@
-//! The client's TLS (`tls::awslc`, D139): CRYPTO bytes a server chose, at the Initial and the
-//! Handshake level, into a client session on AWS-LC's libssl, configured as `bauta` configures one.
+//! The client's TLS (`tls::awslc`, D139): CRYPTO bytes a server chose, at the Initial, Handshake,
+//! and 1-RTT levels, into a client session on AWS-LC's libssl, configured as `bauta` configures
+//! one.
 //!
 //! Initial keys derive from values on the wire, so the Initial bytes here are what any sender on
-//! the path can forge. The Handshake bytes are what the server the client reached can send. The
-//! first input byte, modulo 7, picks a mode:
+//! the path can forge. The Handshake and 1-RTT bytes are what the server the client reached can
+//! send. The first input byte, modulo 8, picks a mode:
 //!
 //! * 0 and 1: arbitrary bytes at the Initial level, cut into fuzzer-chosen chunks, into a client
 //!   without and with ECH.
@@ -14,6 +15,8 @@
 //!   pins the ML-DSA leaf and offers the default signature algorithms (5), which the server answers
 //!   with the classical chain (D146), a certificate that is not the pinned one.
 //! * 6: a real ServerHello, then arbitrary bytes at the Handshake level.
+//! * 7: a completed handshake with the server, then arbitrary bytes at the 1-RTT level, where
+//!   post-handshake messages belong.
 //!
 //! The server answers each input's own ClientHello: a client draws fresh key shares for every
 //! session, and a flight completes only the handshake whose ClientHello it answers. The bytes are
@@ -32,7 +35,7 @@
 use std::sync::{Arc, OnceLock};
 
 use libfuzzer_sys::fuzz_target;
-use volto::tls::{ClientSettings, ProbeSession, ServerConfig};
+use volto::tls::{ClientConfig, ClientSettings, ProbeSession, ServerConfig, probe_client_config};
 
 #[path = "tls/common.rs"]
 mod common;
@@ -41,7 +44,7 @@ use common::{CERT, Checked, ML_DSA_CERT, PARAMS, Servers, chunked, der, mutated,
 
 /// A client, the server that answers it, and the DER of the leaf whose fingerprint it pins.
 struct Case {
-    settings: ClientSettings,
+    config: Arc<ClientConfig>,
     server: Arc<ServerConfig>,
     pinned: Vec<u8>,
     /// Whether the server sends this client the pinned leaf.
@@ -65,7 +68,7 @@ fn cases() -> &'static [Case; 4] {
         let servers = Servers::new();
         let (leaf, ml_dsa_leaf) = (der(CERT), der(ML_DSA_CERT));
         let case = |settings, server: &Arc<ServerConfig>, pinned: &Vec<u8>, served_the_pin| Case {
-            settings,
+            config: probe_client_config(settings).expect("a client config"),
             server: server.clone(),
             pinned: pinned.clone(),
             served_the_pin,
@@ -103,8 +106,8 @@ fn cases() -> &'static [Case; 4] {
 /// A fresh client session for `case`, and its ClientHello, taken as quinn takes it right after the
 /// session starts.
 fn client(case: &Case) -> (Checked, Vec<u8>) {
-    let mut session =
-        ProbeSession::client(case.settings.clone(), "localhost", &PARAMS).expect("a client");
+    let mut session = ProbeSession::client_with_config(case.config.clone(), "localhost", &PARAMS)
+        .expect("a client");
     let Ok([(0, hello)]) = <[_; 1]>::try_from(session.write()) else {
         panic!("a client's first flight is one ClientHello at the Initial level");
     };
@@ -157,6 +160,24 @@ fn after_server_hello(case: &Case, rest: &[u8]) {
     check_pin(case, &client, &[server_hello.as_slice(), payload].concat());
 }
 
+/// Mode 7: a completed handshake with the server, then `rest` in chunks at the 1-RTT level.
+fn after_handshake(case: &Case, rest: &[u8]) {
+    let (mut client, hello) = client(case);
+    let [initial, handshake] = flight(case, &hello);
+    assert!(
+        client.step(&initial).0 && client.session.level() == 2,
+        "a real ServerHello moves the client to Handshake"
+    );
+    assert!(
+        client.step(&handshake).0
+            && !client.session.is_handshaking()
+            && client.session.level() == 3,
+        "a real server flight completes the handshake at 1-RTT"
+    );
+    let (sizes, payload) = split(rest);
+    chunked(&mut client, sizes, payload);
+}
+
 /// The pin oracle: a client that completed its handshake read the leaf it pins. `read` is every
 /// handshake byte the client was given, in order.
 fn check_pin(case: &Case, client: &Checked, read: &[u8]) {
@@ -199,7 +220,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let cases = cases();
-    match mode % 7 {
+    match mode % 8 {
         mode @ (0 | 1) => {
             let case = &cases[if mode == 0 { 0 } else { 2 }];
             let (mut client, _) = client(case);
@@ -208,6 +229,7 @@ fuzz_target!(|data: &[u8]| {
             check_pin(case, &client, payload);
         }
         6 => after_server_hello(&cases[0], rest),
+        7 => after_handshake(&cases[0], rest),
         mode => handshake(&cases[usize::from(mode - 2)], rest),
     }
 });

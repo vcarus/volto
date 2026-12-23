@@ -19,11 +19,12 @@
 //! * 8: a real ClientHello from a rustls client that offers ML-DSA alone, with fuzzer-chosen bytes
 //!   flipped, so the mutations reach the path on which libssl picks the ML-DSA chain and signs
 //!   with its key.
+//! * 9: a gated server with `expected_sni = ["localhost"]`, `require_ech = true`, and a two-key
+//!   `EchKeySet`, exercising SNI refusal, `require_ech` refusal, and previous-key ECH rotation.
 //!
 //! Every server holds two chains, a classical one and an ML-DSA one (D146), and libssl picks one
-//! from the client's `signature_algorithms`. A first byte from 0 to 8 is the mode. Any other byte
-//! picks its value modulo 8, as every byte did before mode 8 was added, so the byte 8 is the only
-//! one whose mode changed.
+//! from the client's `signature_algorithms`. First bytes `0..=9` select their mode directly; larger
+//! bytes select `byte % 10`.
 //!
 //! The oracles besides "no panic and no abort": after every read the provider holds at most
 //! `PROBE_HELD_LIMIT` bytes of its own, and a session never moves back a level.
@@ -40,19 +41,25 @@ use rustls::crypto::aws_lc_rs::kx_group;
 use rustls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
 use rustls::quic::{ClientConnection, Version};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use volto::tls::{ProbeSession, ServerConfig};
+use volto::tls::{EchKey, EchKeySet, ProbeSession, ServerConfig, probe_server_config_gated};
 
 #[path = "tls/common.rs"]
 mod common;
 
-use common::{Checked, PARAMS, Servers, chunked, mutated, split};
+use common::{
+    CERT, Checked, KEY, ML_DSA_CERT, ML_DSA_KEY, PARAMS, Servers, chunked, der, mutated, pkcs8_der,
+    split,
+};
 
 struct Fixture {
     plain: Arc<ServerConfig>,
     ech: Arc<ServerConfig>,
+    gated: Arc<ServerConfig>,
     plain_client: Arc<rustls::ClientConfig>,
     plain_hello: Vec<u8>,
     ech_hello: Vec<u8>,
+    gated_prev_hello: Vec<u8>,
+    gated_other_sni_hello: Vec<u8>,
     ml_dsa_hello: Vec<u8>,
     /// A first ClientHello that draws a HelloRetryRequest, and the second ClientHello the same
     /// client sent after it.
@@ -106,9 +113,9 @@ fn retry_groups() -> Vec<&'static dyn SupportedKxGroup> {
     vec![kx_group::X25519, kx_group::X25519MLKEM768]
 }
 
-/// Sends a key share for the first group alone. rustls did that until 0.23.49, which sends one
-/// post-quantum and one classical share by default, and the tests that draw a HelloRetryRequest
-/// rest on it: a first group the server does not take, with no share for the group it does.
+/// Sends a key share for the first group alone. rustls sends both a post-quantum and a classical
+/// share by default, so selecting only the first group (which the server rejects alone) forces a
+/// HelloRetryRequest.
 #[derive(Debug)]
 struct FirstGroupOnly;
 
@@ -177,20 +184,29 @@ fn ml_dsa_client() -> Arc<rustls::ClientConfig> {
     Arc::new(config)
 }
 
-fn client(config: &Arc<rustls::ClientConfig>) -> ClientConnection {
+fn client_for(config: &Arc<rustls::ClientConfig>, name: &'static str) -> ClientConnection {
     ClientConnection::new(
         config.clone(),
         Version::V1,
-        ServerName::try_from("localhost").expect("a name"),
+        ServerName::try_from(name).expect("a name"),
         PARAMS.to_vec(),
     )
     .expect("a client")
 }
 
+fn client(config: &Arc<rustls::ClientConfig>) -> ClientConnection {
+    client_for(config, "localhost")
+}
+
 /// The client's first flight, its ClientHello.
 fn first_flight(config: &Arc<rustls::ClientConfig>) -> Vec<u8> {
+    first_flight_for(config, "localhost")
+}
+
+/// The client's first flight naming `name` as SNI.
+fn first_flight_for(config: &Arc<rustls::ClientConfig>, name: &'static str) -> Vec<u8> {
     let mut buf = Vec::new();
-    client(config).write_hs(&mut buf);
+    client_for(config, name).write_hs(&mut buf);
     buf
 }
 
@@ -208,6 +224,7 @@ fn retry_pair(
         session.read(&first),
         "the server reads the first ClientHello"
     );
+    assert!(!session.panicked(), "a TLS callback panicked");
     for (level, bytes) in session.write() {
         assert_eq!(level, 0, "a HelloRetryRequest is at the Initial level");
         client
@@ -228,21 +245,65 @@ fn fixture() -> &'static Fixture {
             ech,
             ech_list,
         } = Servers::new();
+        let (cert, key, ml_dsa_cert, ml_dsa_key) = (
+            der(CERT),
+            pkcs8_der(KEY),
+            der(ML_DSA_CERT),
+            pkcs8_der(ML_DSA_KEY),
+        );
+        let ml_dsa = Some((ml_dsa_cert.as_slice(), ml_dsa_key.as_slice()));
+        let current_key = Arc::new(EchKey::generate("public.example", 1, 0).expect("an ECH key"));
+        let prev_key = Arc::new(EchKey::generate("public.example", 2, 0).expect("a previous key"));
+        let ech_set = Arc::new(
+            EchKeySet::new(current_key.clone())
+                .with_previous(prev_key.clone())
+                .expect("distinct config_ids"),
+        );
+        let gated = probe_server_config_gated(
+            &cert,
+            &key,
+            ml_dsa,
+            &["localhost".to_owned()],
+            Some(&ech_set),
+            true,
+        )
+        .expect("a gated server");
         let plain_client = client_config(None, None);
         let ech_client = client_config(Some(&ech_list), None);
+        let gated_current_client = client_config(Some(&current_key.config_list()), None);
+        let gated_prev_client = client_config(Some(&prev_key.config_list()), None);
         let ml_dsa_client = ml_dsa_client();
         assert!(
             complete(&plain, &ml_dsa_client).1,
             "a client that offers ML-DSA alone completes a handshake with the server"
         );
+        let plain_hello = first_flight(&plain_client);
+        let gated_prev_hello = first_flight(&gated_prev_client);
+        let gated_other_sni_hello = first_flight_for(&gated_current_client, "other.example");
+        let mut prev_check = Checked::server(&gated);
+        assert!(
+            prev_check.step(&gated_prev_hello).0 && prev_check.session.ech_accepted(),
+            "gated server accepts ECH under its previous key"
+        );
+        assert!(
+            !Checked::server(&gated).step(&plain_hello).0,
+            "gated server refuses a plain ClientHello when require_ech is set"
+        );
+        assert!(
+            !Checked::server(&gated).step(&gated_other_sni_hello).0,
+            "gated server refuses an unlisted SNI"
+        );
         Fixture {
-            plain_hello: first_flight(&plain_client),
+            plain_hello,
             ech_hello: first_flight(&ech_client),
+            gated_prev_hello,
+            gated_other_sni_hello,
             ml_dsa_hello: first_flight(&ml_dsa_client),
             plain_retry: retry_pair(&plain, &client_config(None, Some(retry_groups()))),
             ech_retry: retry_pair(&ech, &client_config(Some(&ech_list), Some(retry_groups()))),
             plain,
             ech,
+            gated,
             plain_client,
         }
     })
@@ -318,7 +379,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let f = fixture();
-    let mode = if mode <= 8 { mode } else { mode % 8 };
+    let mode = if mode <= 9 { mode } else { mode % 10 };
     match mode {
         0 | 1 => {
             let config = if mode == 0 { &f.plain } else { &f.ech };
@@ -347,6 +408,26 @@ fuzz_target!(|data: &[u8]| {
         7 => after_retry(&f.ech, &f.ech_retry, rest),
         8 => {
             Checked::server(&f.plain).step(&mutated(&f.ml_dsa_hello, rest));
+        }
+        9 => {
+            let Some((&sub, rest)) = rest.split_first() else {
+                return;
+            };
+            match sub & 3 {
+                0 => {
+                    let (sizes, payload) = split(rest);
+                    chunked(&mut Checked::server(&f.gated), sizes, payload);
+                }
+                1 => {
+                    Checked::server(&f.gated).step(&mutated(&f.plain_hello, rest));
+                }
+                2 => {
+                    Checked::server(&f.gated).step(&mutated(&f.gated_prev_hello, rest));
+                }
+                _ => {
+                    Checked::server(&f.gated).step(&mutated(&f.gated_other_sni_hello, rest));
+                }
+            }
         }
         // 5.
         _ => {
