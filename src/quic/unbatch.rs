@@ -33,7 +33,7 @@ use crate::quicapi::{AsyncUdpSocket, UdpPoller};
 ///
 /// A socket whose `max_receive_segments` is 1, as on macOS, puts one datagram in each of quinn's
 /// buffers already, so the layer would only add a copy.
-pub(super) fn unbatched(inner: Arc<dyn AsyncUdpSocket>) -> Arc<dyn AsyncUdpSocket> {
+pub(crate) fn unbatched(inner: Arc<dyn AsyncUdpSocket>) -> Arc<dyn AsyncUdpSocket> {
     if inner.max_receive_segments() > 1 {
         Arc::new(Unbatched {
             inner,

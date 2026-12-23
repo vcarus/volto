@@ -430,6 +430,7 @@ impl Socks5Socket {
         quinn_peer: SocketAddr,
         header: Arc<[u8]>,
     ) -> Self {
+        let inner = crate::quic::unbatched(inner);
         debug_assert_eq!(
             inner.max_receive_segments(),
             1,

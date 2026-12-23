@@ -45,6 +45,7 @@ pub use unauthenticated::{
     UNAUTHENTICATED_CLOSING_PERIOD, UNAUTHENTICATED_DATAGRAM_CHARGE, UNAUTHENTICATED_FRAME_CHARGE,
     UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR, UNAUTHENTICATED_RECEIVE_TOTAL,
 };
+pub(crate) use unbatch::unbatched;
 
 // For `nw`, and for the tests of `obfuscation`, which name them through here.
 #[cfg(any(target_os = "macos", test))]
