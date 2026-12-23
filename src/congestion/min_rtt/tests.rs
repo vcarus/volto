@@ -105,7 +105,7 @@ fn a_probe_ends_200_ms_and_one_round_trip_after_in_flight_falls_to_its_window() 
         ack(&mut c, t1, ms(120), 0, false);
         c.on_end_acks(t1 + ms(5_000), 450_001, false, None);
         assert!(
-            c.probe.as_ref().is_some_and(|p| p.clock.is_none()),
+            c.probe.as_ref().is_some_and(|p| p.clock().is_none()),
             "not drained yet"
         );
         c.on_end_acks(t1 + ms(5_001), 450_000, false, None);
@@ -166,14 +166,14 @@ fn a_sample_set_aside_after_a_silence_completes_no_round_trip_of_the_probe() {
     ack(&mut c, last + ms(2), ms(120), 0, false);
     let clock = last + ms(2);
     c.on_end_acks(clock, 0, false, None);
-    assert!(c.probe.as_ref().is_some_and(|p| p.clock.is_some()));
+    assert!(c.probe.as_ref().is_some_and(|p| p.clock().is_some()));
 
     let back = clock + ms(3_000);
     c.record_ack(back, clock, 0, false, SRTT);
     end_acks(&mut c, back, false);
     assert_eq!(c.record.silence_samples, 1);
     assert!(
-        c.probe.as_ref().is_some_and(|p| p.round.is_none()),
+        c.probe.as_ref().is_some_and(|p| !p.round_seen()),
         "set aside: no round trip"
     );
     ack(&mut c, back + ms(2), MIN_RTT, 0, false);
@@ -292,7 +292,7 @@ fn samples_taken_during_a_probe_do_not_lower_the_estimate() {
         c.on_end_acks(t, 10_000_000, false, None);
     }
     assert!(
-        c.probe.as_ref().is_some_and(|p| p.clock.is_none()),
+        c.probe.as_ref().is_some_and(|p| p.clock().is_none()),
         "still probing"
     );
     assert_eq!(c.rate.max(), Some(BANDWIDTH));

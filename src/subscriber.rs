@@ -24,7 +24,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 pub(crate) use budget::exempt_if_authenticated;
-pub use budget::{BEFORE_AUTHENTICATION, BURST, RATE, SUMMARY_PERIOD, WithheldLines};
+pub use budget::{BEFORE_AUTHENTICATION, WithheldLines};
 use budget::{Budget, WithinBudget};
 use third_party::{CountedFields, Sampled, ThirdPartyLines};
 
@@ -347,9 +347,8 @@ enum FilterSource {
     /// `RUST_LOG` is set and parses: it applies, overriding `log.level`. The text is the normalised
     /// value, the one the rule judged.
     RustLog(String),
-    /// `RUST_LOG` is set and does not parse, or is
-    /// [`FilterRefusal::NotALevel`]: `log.level` applies, and this is the
-    /// reason to report once the subscriber exists.
+    /// `RUST_LOG` is set and does not parse, or is [`FilterRefusal::NotALevel`]: `log.level`
+    /// applies, and this is the reason to report once the subscriber exists.
     InvalidRustLog(String),
     /// `RUST_LOG` parses and turns this server's own lines off ([`FilterRefusal::Silences`]):
     /// startup fails with this reason.

@@ -6,10 +6,9 @@
 //! timeout, two packets per expiry. In quinn-proto 0.11.19 `Connection::poll_transmit` checks the
 //! window only before an ack-eliciting packet while `loss_probes` is zero; besides the probes, what
 //! still goes out is what is not checked: ACK-only packets, MTU probes and path challenges, none of
-//! which carries the peer's data. RFC 9002 section 6.2.1 doubles the
-//! timeout at each expiry: "When a PTO timer expires, the PTO backoff MUST be increased, resulting
-//! in the PTO period being set to twice its current value." quinn resets the backoff only when an
-//! ACK arrives (`Connection::on_ack_received`). Its period is `(pto_base + max_ack_delay)` times
+//! which carries the peer's data. RFC 9002 section 6.2.1 doubles the timeout at each expiry: "When
+//! a PTO timer expires, the PTO backoff MUST be increased, resulting in the PTO period being set to
+//! twice its current value." quinn resets the backoff only when an ACK arrives (`Connection::on_ack_received`). Its period is `(pto_base + max_ack_delay)` times
 //! `2^pto_count`, where `pto_base` is the smoothed RTT plus four RTT variations, at least 1 ms.
 //! With a first period of 0.2 s the expiries fall 0.2, 0.6, 1.4, 3.0, 6.2, 12.6, 25.4 and 51 s
 //! after the last ACK. So after an outage the path is back but nothing reaches the peer until the
@@ -108,11 +107,10 @@
 //! quinn's driver through a call that changes nothing in quinn's state. The next reading of the
 //! window takes the ticket. A look that finds a ticket open does nothing more: a wake that led to
 //! no reading is not repeated, because quinn reads the window by itself once it has data to send.
-//! The count, the tickets taken and the time the silence is due are atomics in
-//! [`Watch`], which the controller and the task share. In the client, which runs the task without
-//! tickets, in the tests that build the controller alone, and under a server's
-//! `silence_sends = false`, which also runs the task without tickets, no ticket is ever issued and
-//! the rule never acts.
+//! The count, the tickets taken and the time the silence is due are atomics in [`Watch`], which
+//! the controller and the task share. In the client, which runs the task without tickets, in the
+//! tests that build the controller alone, and under a server's `silence_sends = false`, which also
+//! runs the task without tickets, no ticket is ever issued and the rule never acts.
 //!
 //! The same task watches for a panic in the controller: [`Watch`] also carries the flag that the
 //! boundary of `super::guard` raises, and [`run`] returns when it is raised, so that
@@ -184,11 +182,10 @@
 //! window can then look not full when a silence begins. quinn's own probes are 1200 bytes and are
 //! counted, so each expiry of its timer brings the count nearer, and the rule starts after one of
 //! the early expiries, one limit later. The count can still be high by a lost MTU probe, which
-//! quinn does not report. Then the
-//! controller sees a full window where quinn has room: the task issues one ticket and wakes the
-//! driver once, a reading that would have passed takes the ticket, and `silence_sends` counts a
-//! send that was not past the window. The reading still lets out one datagram past the stored
-//! window at most. The next ACK batch sets the count again.
+//! quinn does not report. Then the controller sees a full window where quinn has room: the task
+//! issues one ticket and wakes the driver once, a reading that would have passed takes the ticket,
+//! and `silence_sends` counts a send that was not past the window. The reading still lets out one
+//! datagram past the stored window at most. The next ACK batch sets the count again.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

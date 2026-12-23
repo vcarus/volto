@@ -321,7 +321,6 @@ impl Gain {
             }
         }
         if self.permille < CWND_GAIN_PERMILLE {
-            // The guard.
             if u128::from(estimate) * 100 < u128::from(self.reference) * GUARD_PERCENT {
                 self.floor = (self.permille + GAIN_STEP_UP_PERMILLE).min(CWND_GAIN_PERMILLE);
                 self.floor_wait = MAX_WAIT;

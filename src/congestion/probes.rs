@@ -233,7 +233,7 @@ mod tests {
             ack(&mut c, t1, ms(70), 0, false);
             c.on_end_acks(t1, 0, false, None);
             assert!(
-                c.probe.as_ref().is_some_and(|p| p.clock.is_some()),
+                c.probe.as_ref().is_some_and(|p| p.clock().is_some()),
                 "drained"
             );
             assert!(!c.probe_due);

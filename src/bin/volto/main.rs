@@ -232,8 +232,9 @@ fn failure_status(cli: &Cli, error: &anyhow::Error, wait: impl FnOnce()) -> u8 {
 /// Reads every file a start reads, the configuration at `path` and the files it names, and judges
 /// them by the same code as the start, binding nothing.
 ///
-/// `--check-config` is not the same judgement: it stops after `Config::load` and never parses a
-/// certificate, a key or an ECH key file, which [`Server::bind`] reads.
+/// `--check-config` is not the same judgement: it stops after `Config::load` (which validates leaf
+/// certificates when PEM parses and ECH key files) and never parses private keys or checks that a
+/// key matches its certificate, which [`Server::bind`] reads.
 fn read_start_files(path: &Path) -> Result<()> {
     let config = Config::load(path)?;
     Server::read_files(&Arc::new(config))
@@ -534,16 +535,32 @@ mod tests {
         assert_eq!(failure_status(&serving, &error, || {}), 1);
     }
 
+    /// Removes a temporary directory when dropped so a panicking test leaves no residue.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("create the directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A file read and refused is [`EX_CONFIG`] when the server was to serve and the second
     /// reading refuses it too, and 1 under a report or a subcommand. A file that could not be read
     /// is 1 either way, with no second reading.
     #[test]
     fn a_refused_file_is_ex_config_only_for_a_server() {
-        let dir = std::env::temp_dir().join(format!("volto-exit-status-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create the directory");
-        let refused_path = dir.join("refused.toml");
+        let dir = TempDir::new("volto-exit-status");
+        let refused_path = dir.0.join("refused.toml");
         std::fs::write(&refused_path, "this is not toml").expect("write the file");
-        let missing_path = dir.join("missing.toml");
+        let missing_path = dir.0.join("missing.toml");
 
         let cli = |path: &Path, report: &[&str]| {
             let mut args = vec!["volto", "--config", path.to_str().expect("a UTF-8 path")];
@@ -562,7 +579,6 @@ mod tests {
         assert_eq!(failure_status(&serving, &missing, no_second_reading), 1);
         let checking = cli(&missing_path, &["--check-config"]);
         assert_eq!(failure_status(&checking, &missing, no_second_reading), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A file refused at the first reading and changed before the second is 1, so that the
@@ -571,9 +587,8 @@ mod tests {
     /// `tests/it_cli/` has a file corrected whole.
     #[test]
     fn a_file_changed_before_the_second_reading_is_status_1() {
-        let dir = std::env::temp_dir().join(format!("volto-second-reading-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create the directory");
-        let path = dir.join("config.toml");
+        let dir = TempDir::new("volto-second-reading");
+        let path = dir.0.join("config.toml");
         std::fs::write(&path, "this is not toml").expect("write the file");
         let refused = Config::load(&path).expect_err("the file does not parse");
         let serving = Cli::try_parse_from(["volto", "--config", path.to_str().expect("UTF-8")])
@@ -583,11 +598,10 @@ mod tests {
             let parses = format!(
                 "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"{0}/nowhere.pem\"\n\
                  key = \"{0}/nowhere.key\"\n",
-                dir.display()
+                dir.0.display()
             );
             std::fs::write(&path, parses).expect("rewrite the file");
         });
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(status, 1);
     }
 

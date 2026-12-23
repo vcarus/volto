@@ -32,13 +32,12 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use defaults::{
-    DEFAULT_ALPN, DEFAULT_DENIED_PORTS, DEFAULT_LOG_LEVEL, DEFAULT_MAX_AUTH_FAILURES,
-    DEFAULT_MAX_STREAMS_BIDI, DEFAULT_MAX_TARGETS_PER_CONN, MAX_EXPECTED_SNI,
-    MAX_IDLE_TIMEOUT_CEILING, MAX_SHUTDOWN_GRACE, MAX_STREAMS_BIDI_CEILING,
-    MAX_TARGETS_PER_CONN_CEILING,
+    DEFAULT_ALPN, DEFAULT_DENIED_PORTS, DEFAULT_MAX_AUTH_FAILURES, DEFAULT_MAX_STREAMS_BIDI,
+    DEFAULT_MAX_TARGETS_PER_CONN, MAX_EXPECTED_SNI, MAX_IDLE_TIMEOUT_CEILING, MAX_SHUTDOWN_GRACE,
+    MAX_STREAMS_BIDI_CEILING, MAX_TARGETS_PER_CONN_CEILING,
 };
 pub(crate) use defaults::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_INITIAL_MTU, DEFAULT_KEEP_ALIVE_INTERVAL,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_INITIAL_MTU, DEFAULT_KEEP_ALIVE_INTERVAL, DEFAULT_LOG_LEVEL,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MTU_UPPER_BOUND,
     DEFAULT_SHUTDOWN_GRACE, DEFAULT_UNANSWERED_PACKET_BUDGET, INITIAL_RTT_RANGE_MS,
     MAX_INITIAL_MTU, MAX_MTU_UPPER_BOUND, MAX_SOCKET_BUFFER, MIN_INITIAL_MTU,
@@ -48,7 +47,10 @@ pub use defaults::{
     DEFAULT_UDP_SESSION_TIMEOUT, EXAMPLE_PLACEHOLDER_PASSWORD,
 };
 pub(crate) use filter::level_filter;
-pub(crate) use filter::{FilterRefusal, filter_refusal, normalise_filter};
+pub(crate) use filter::{
+    FilterRefusal, StaticDirective, filter_refusal, normalise_filter, static_directives,
+    target_level,
+};
 pub(crate) use parse_error::parse_error;
 pub use refused::is_refused;
 pub(crate) use refused::refused;
@@ -100,6 +102,13 @@ pub struct User {
     pub username: String,
     /// The password, compared in constant time and never logged.
     pub password: String,
+}
+
+impl Drop for User {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.password.zeroize();
+    }
 }
 
 /// Redacts the password.
@@ -424,7 +433,7 @@ impl<'de> Deserialize<'de> for ObfuscationKey {
         use zeroize::Zeroize as _;
 
         let mut text = String::deserialize(deserializer)?;
-        let decoded = crate::base64::decode(text.as_bytes());
+        let decoded = crate::base64::decode(text.as_bytes()).map(zeroize::Zeroizing::new);
         text.zeroize();
         // The message has no quote character in it, because `parse_error` redacts every quoted
         // segment of a parser message.
@@ -573,15 +582,14 @@ impl Config {
     /// value that does not validate, gives an error [`is_refused`] answers yes for; a file that could
     /// not be read gives one it answers no for.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| match error.kind() {
-                // `read_to_string` read the bytes and found that they are not UTF-8.
-                std::io::ErrorKind::InvalidData => refused(error),
-                _ => error.into(),
-            })
+        let bytes = std::fs::read(path)
+            .map(zeroize::Zeroizing::new)
+            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|error| refused(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))
             .with_context(|| format!("failed to read config file {}", path.display()))?;
         let mut config: Config =
-            toml::from_str(&text).map_err(|error| refused(parse_error(path, &text, &error)))?;
+            toml::from_str(text).map_err(|error| refused(parse_error(path, text, &error)))?;
         config
             .validate()
             .with_context(|| format!("invalid config file {}", path.display()))?;

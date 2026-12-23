@@ -274,16 +274,35 @@ impl Arrivals {
     }
 }
 
+/// Phase of an active minimum-RTT probe: waiting for in-flight data to drain to the probe window,
+/// or holding the probe window open since `since` and tracking whether one round trip has completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbePhase {
+    Draining,
+    Timing { since: Instant, round: bool },
+}
+
 /// A probe that holds the window low to measure the minimum RTT again.
 #[derive(Debug, Clone)]
 pub(super) struct Probe {
     /// The lowest RTT sample since the probe started.
     pub(super) min: Duration,
-    /// When the probe's clock started: when in-flight data had fallen to the probe window.
-    pub(super) clock: Option<Instant>,
-    /// The sample of the first packet sent at or after `clock` that was acknowledged and is a
-    /// reading: the probe's round trip.
-    pub(super) round: Option<Duration>,
+    /// Current phase of the probe.
+    pub(super) phase: ProbePhase,
+}
+
+#[cfg(test)]
+impl Probe {
+    pub(super) fn clock(&self) -> Option<Instant> {
+        match self.phase {
+            ProbePhase::Draining => None,
+            ProbePhase::Timing { since, .. } => Some(since),
+        }
+    }
+
+    pub(super) fn round_seen(&self) -> bool {
+        matches!(self.phase, ProbePhase::Timing { round: true, .. })
+    }
 }
 
 impl Bbr {
@@ -310,15 +329,15 @@ impl Bbr {
             // probe window or as a probe-timeout packet. A packet sent once in-flight data had
             // fallen through a loss pass or the loss timer, before the next batch starts the clock,
             // compares as sent before it, and the probe ends at most one batch later.
-            if let Some(clock) = probe.clock
-                && probe.round.is_none()
-                && sent >= clock
+            if let ProbePhase::Timing { since, round } = &mut probe.phase
+                && !*round
+                && sent >= *since
             {
-                probe.round = Some(rtt);
+                *round = true;
                 // The reading counts the packets sent from the clock's start for as long as the
                 // probe's time or its round trip, whichever is longer, as a timer of one round trip
                 // would have.
-                self.base.span_ends(clock + PROBE_TIME.max(rtt));
+                self.base.span_ends(*since + PROBE_TIME.max(rtt));
             }
             return;
         }
@@ -336,8 +355,7 @@ impl Bbr {
                     self.before_probe = Some((self.cap, self.window));
                     self.probe = Some(Probe {
                         min: rtt,
-                        clock: None,
-                        round: None,
+                        phase: ProbePhase::Draining,
                     });
                     self.low = LowSamples::default();
                     self.low.add(now, rtt, None);
@@ -369,14 +387,16 @@ impl Bbr {
         let Some(probe) = &mut self.probe else {
             return false;
         };
-        match probe.clock {
-            None if cap.is_none_or(|cap| in_flight <= cap) => {
-                probe.clock = Some(now);
+        match probe.phase {
+            ProbePhase::Draining if cap.is_none_or(|cap| in_flight <= cap) => {
+                probe.phase = ProbePhase::Timing {
+                    since: now,
+                    round: false,
+                };
                 self.base.begin(now);
             }
-            Some(clock)
-                if (now >= clock + PROBE_TIME && probe.round.is_some())
-                    || now >= clock + MIN_RTT_LIFETIME =>
+            ProbePhase::Timing { since, round }
+                if (round && now >= since + PROBE_TIME) || now >= since + MIN_RTT_LIFETIME =>
             {
                 // A probe too short for the confirmations takes its lowest sample.
                 let min = self.low.confirmed().unwrap_or(probe.min);

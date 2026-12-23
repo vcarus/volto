@@ -10,7 +10,7 @@ use super::Config;
 pub(super) const DEFAULT_ALPN: &[&str] = &["h3"];
 
 /// Log level used when `[log].level` is absent.
-pub(super) const DEFAULT_LOG_LEVEL: &str = "info";
+pub(crate) const DEFAULT_LOG_LEVEL: &str = "info";
 
 /// Default grace period for a graceful shutdown, in seconds.
 ///

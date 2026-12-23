@@ -8,10 +8,9 @@
 //! time.
 //!
 //! What the keep-alive covers is decided by where it is polled and by the read of the endpoint
-//! before each one, which [`with_keep_alive`] states.
-//! What it does not cover, on purpose: a full blocking pool (name lookups, D90) and a connection
-//! whose own tasks wait on each other. Both are partial failures, and a restart would cut every
-//! live connection for them.
+//! before each one, which [`with_keep_alive`] states. What it does not cover, on purpose: a full
+//! blocking pool (name lookups, D90) and a connection whose own tasks wait on each other. Both are
+//! partial failures, and a restart would cut every live connection for them.
 //!
 //! No crate is used for it. `std::os::unix::net::UnixDatagram` sends the datagram, and the kernel
 //! attaches the sender's credentials, which systemd reads to accept the message from the main
@@ -25,8 +24,8 @@
 //! nothing is sent.
 //!
 //! The module also holds what the program needs to know about the journal: whether journald reads
-//! this process's output ([`logs_to_journal`]), the priority prefix journald reads at the start of
-//! a line ([`syslog_prefix`]), and the writer that puts it on what goes to stderr without the
+//! this process's output (`logs_to_journal`), the priority prefix journald reads at the start of a
+//! line (`syslog_prefix`), and the writer that puts it on what goes to stderr without the
 //! subscriber ([`write_to_stderr`]), which the panic hook uses too ([`install_panic_hook`]).
 
 use std::ffi::{OsStr, OsString};
@@ -62,7 +61,7 @@ const SHORTEST_HEARTBEAT: Duration = Duration::from_millis(1);
 /// The variable systemd sets when a service's standard streams go to the journal.
 ///
 /// Its value is the `device:inode` of that connection (`systemd.exec(5)`); only its presence is
-/// used here, see [`logs_to_journal`].
+/// used here, see `logs_to_journal`.
 pub const JOURNAL_STREAM: &str = "JOURNAL_STREAM";
 
 /// Whether this process's log output is being read by journald.
@@ -72,7 +71,7 @@ pub const JOURNAL_STREAM: &str = "JOURNAL_STREAM";
 /// anything that sets the variable is a journal, and a wrong answer here costs a cosmetic prefix
 /// rather than a log line. Taking the value as an argument keeps it testable without mutating the
 /// environment of a running test binary.
-pub fn logs_to_journal(journal_stream: Option<&OsStr>) -> bool {
+pub(crate) fn logs_to_journal(journal_stream: Option<&OsStr>) -> bool {
     journal_stream.is_some_and(|value| !value.is_empty())
 }
 
@@ -81,7 +80,7 @@ pub fn logs_to_journal(journal_stream: Option<&OsStr>) -> bool {
 /// Syslog has eight severities and tracing has five, so the mapping is not onto: ERROR/WARN/INFO
 /// land on their namesakes (3/4/6), while DEBUG and TRACE share 7, debug, the least severe thing
 /// syslog can say.
-pub fn syslog_prefix(level: &Level) -> &'static str {
+pub(crate) fn syslog_prefix(level: &Level) -> &'static str {
     match *level {
         Level::ERROR => "<3>",
         Level::WARN => "<4>",

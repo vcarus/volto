@@ -733,8 +733,7 @@ fn a_probe_restarts_the_controllers_loss_window() {
     assert_eq!(c.gain.intervals, 1);
     c.probe = Some(Probe {
         min: MIN_RTT,
-        clock: None,
-        round: None,
+        phase: crate::congestion::min_rtt::ProbePhase::Draining,
     });
     interval(&mut c, t, BANDWIDTH, false);
     assert_eq!((c.gain.intervals, c.gain.settle), (0, SETTLE_INTERVALS));

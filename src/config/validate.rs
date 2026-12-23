@@ -280,10 +280,9 @@ const SOCKET_BUFFER_WHY: &str = "the value is passed to setsockopt as a signed 3
 fn validate_keep_alive(limits: &Limits) -> Result<()> {
     // Strictly below half; see `DEFAULT_KEEP_ALIVE_INTERVAL`.
     //
-    // Written as `interval >= ceil(idle / 2)` rather than the more obvious
-    // `interval * 2 >= idle`: the two reject exactly the same pairs of
-    // integers, and this one cannot overflow. The doubling overflows above
-    // `u64::MAX / 2`, which the file can hold, and the release profile keeps
+    // Written as `interval >= ceil(idle / 2)` rather than the more obvious `interval * 2 >= idle`:
+    // the two reject exactly the same pairs of integers, and this one cannot overflow. The doubling
+    // overflows above `u64::MAX / 2`, which the file can hold, and the release profile keeps
     // overflow checks on (D86).
     if limits.keep_alive_interval > 0
         && limits.keep_alive_interval >= limits.max_idle_timeout.div_ceil(2)
@@ -404,7 +403,7 @@ fn validate_certificate_paths(server: &Server) -> Result<()> {
 /// the normalised value is held to [`filter_refusal`], the rule `RUST_LOG` is held to as well.
 pub(crate) fn validate_log_level(level: &str) -> Result<()> {
     let level = normalise_filter(level);
-    if level.contains([',', '=', '[']) {
+    if level.contains([',', '=', '[', '{']) {
         level_filter(&level)?;
     }
     match filter_refusal("log.level", &level) {

@@ -72,7 +72,7 @@ pub(crate) fn level_filter(level: &str) -> Result<EnvFilter> {
 /// refused when it turns this server's own lines off (`silences_own_lines`). The list's syntax is
 /// not judged here: both callers ask `EnvFilter` first.
 pub(crate) fn filter_refusal(source: &str, filter: &str) -> Option<FilterRefusal> {
-    let bare = !filter.contains([',', '=', '[']);
+    let bare = !filter.contains([',', '=', '[', '{']);
     if bare && filter.is_empty() {
         return Some(FilterRefusal::NotALevel(format!(
             "{source} is empty, which enables no log line; use one of {LOG_LEVELS:?}"
@@ -102,6 +102,73 @@ pub(crate) fn filter_refusal(source: &str, filter: &str) -> Option<FilterRefusal
     None
 }
 
+/// One static directive of a filter without span or field filters: a target, or none for every
+/// target, and the level it allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StaticDirective {
+    pub(crate) target: Option<String>,
+    pub(crate) level: tracing::level_filters::LevelFilter,
+}
+
+/// The static directives of `filter`, in the order written.
+///
+/// Read as `EnvFilter` reads them (tracing-subscriber 0.3.23, `filter/env/directive.rs`): a bare
+/// level applies to every target, `target=level` to targets that start with `target`, a bare word
+/// that is not a level is a target at TRACE, and an empty level is TRACE. A directive with a span
+/// or field filter (`[...]` or `{...}`) is left out. A directive whose level does not parse is left
+/// out too.
+pub(crate) fn static_directives(filter: &str) -> Vec<StaticDirective> {
+    use tracing::level_filters::LevelFilter;
+
+    filter
+        .split(',')
+        .filter(|directive| !directive.is_empty() && !directive.contains(['[', '{']))
+        .filter_map(|directive| match directive.split_once('=') {
+            Some((target, "")) => Some(StaticDirective {
+                target: Some(target.to_owned()),
+                level: LevelFilter::TRACE,
+            }),
+            Some((target, level)) => level.parse().ok().map(|level| StaticDirective {
+                target: Some(target.to_owned()),
+                level,
+            }),
+            None => Some(match directive.parse() {
+                Ok(level) => StaticDirective {
+                    target: None,
+                    level,
+                },
+                Err(_) => StaticDirective {
+                    target: Some(directive.to_owned()),
+                    level: LevelFilter::TRACE,
+                },
+            }),
+        })
+        .collect()
+}
+
+/// The effective level `directives` grant to `target`, or `None` if no directive matches it.
+///
+/// The most specific directive that matches decides, as in `EnvFilter`: one with a longer target
+/// over a shorter one over none, and the later of two with the same target.
+pub(crate) fn target_level(
+    directives: &[StaticDirective],
+    target: &str,
+) -> Option<tracing::level_filters::LevelFilter> {
+    let mut deciding: Option<&StaticDirective> = None;
+    for directive in directives {
+        let matches = directive
+            .target
+            .as_deref()
+            .is_none_or(|prefix| target.starts_with(prefix));
+        let specificity = |d: &StaticDirective| d.target.as_deref().map(str::len);
+        if matches && deciding.is_none_or(|current| specificity(directive) >= specificity(current))
+        {
+            deciding = Some(directive);
+        }
+    }
+    deciding.map(|directive| directive.level)
+}
+
 /// Whether a filter `EnvFilter` accepts disables an ERROR event at [`OWN_TARGET`] or at one of its
 /// modules.
 ///
@@ -110,44 +177,21 @@ pub(crate) fn filter_refusal(source: &str, filter: &str) -> Option<FilterRefusal
 /// directive's target, the most specific match decides (a longer target over a shorter one over
 /// none, and the later of two equal ones), and an event that no directive matches is disabled. So a
 /// list that names only other targets, such as a lone `quinn=off`, silences this server as surely
-/// as `volto=off`. A directive with a span or field filter (`[...]`) is not judged.
+/// as `volto=off`. A directive with a span or field filter (`[...]` or `{...}`) is not judged.
 fn silences_own_lines(filter: &str) -> bool {
-    // The specificity and the verdict of the directive that decides for `OWN_TARGET` itself; `None`
-    // when no directive matches it yet.
-    let mut deciding: Option<(Option<usize>, bool)> = None;
-    for directive in filter.split(',').filter(|d| !d.is_empty()) {
-        if directive.contains('[') {
-            continue;
-        }
-        let (target, off) = match directive.split_once('=') {
-            Some((target, level)) => (Some(target), is_off(level)),
-            None if directive
-                .parse::<tracing::level_filters::LevelFilter>()
-                .is_ok() =>
-            {
-                (None, is_off(directive))
-            }
-            // A bare target, at every level.
-            None => (Some(directive), false),
-        };
-        match target {
-            // More specific than any directive that matches `OWN_TARGET`, so it decides for the
-            // modules it matches.
-            Some(target) if target.starts_with("volto:") => {
-                if off {
-                    return true;
-                }
-            }
-            Some(target) if !OWN_TARGET.starts_with(target) => {}
-            _ => {
-                let specificity = target.map(str::len);
-                if deciding.is_none_or(|(current, _)| specificity >= current) {
-                    deciding = Some((specificity, off));
-                }
-            }
-        }
+    use tracing::level_filters::LevelFilter;
+
+    let directives = static_directives(filter);
+    if target_level(&directives, OWN_TARGET).is_none_or(|level| level == LevelFilter::OFF) {
+        return true;
     }
-    deciding.is_none_or(|(_, off)| off)
+    directives
+        .iter()
+        .filter_map(|directive| directive.target.as_deref())
+        .filter(|target| target.starts_with("volto:"))
+        .any(|target| {
+            target_level(&directives, target).is_none_or(|level| level == LevelFilter::OFF)
+        })
 }
 
 /// Whether a level, as written in a filter, is `off`: the word in any letter case, or a number
@@ -315,6 +359,9 @@ mod tests {
             "volto=3",
             "volto=info,volto=off",
             "volto=off,volto=info",
+            "info,volto::quic=off,volto::quic=info",
+            "info,volto::quic{field}=off",
+            "volto{field}",
             "warn,volto::tunnel=error",
             "[handshake]=info",
             "info,[handshake]=off",
@@ -355,7 +402,7 @@ mod tests {
             match filter_refusal("RUST_LOG", filter) {
                 Some(FilterRefusal::Silences(_)) => assert!(
                     silenced,
-                    "{written:?} is refused as silencing, but the filter lets both lines through"
+                    "{written:?} is refused as silencing, but the filter lets all four targets through"
                 ),
                 None => assert!(
                     !silenced,

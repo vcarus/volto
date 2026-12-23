@@ -49,8 +49,9 @@ pub(super) struct ThirdPartyLines {
     /// One sampler per call site, made at the call site's first line that reaches the formatter.
     /// The call sites are the static ones compiled into the binary, so the map is bounded by them.
     samplers: RwLock<HashMap<Identifier, Sampler>>,
-    /// The static directives of the filter in force, as [`directives`] reads them.
-    directives: RwLock<Vec<StaticDirective>>,
+    /// The static directives of the filter in force, as [`crate::config::static_directives`] reads
+    /// them.
+    directives: RwLock<Vec<crate::config::StaticDirective>>,
 }
 
 /// What [`ThirdPartyLines::judge`] decides for one event.
@@ -70,7 +71,7 @@ impl ThirdPartyLines {
     pub(super) fn new(filter: &str) -> Self {
         Self {
             samplers: RwLock::new(HashMap::new()),
-            directives: RwLock::new(directives(filter)),
+            directives: RwLock::new(crate::config::static_directives(filter)),
         }
     }
 
@@ -81,7 +82,7 @@ impl ThirdPartyLines {
         *self
             .directives
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = directives(filter);
+            .unwrap_or_else(PoisonError::into_inner) = crate::config::static_directives(filter);
     }
 
     /// What happens to an event the filter has let through.
@@ -130,67 +131,9 @@ impl ThirdPartyLines {
     }
 }
 
-/// One directive of a filter without span or field filters: a target, or none for every target,
-/// and the level it allows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StaticDirective {
-    target: Option<String>,
-    level: LevelFilter,
-}
-
-/// The static directives of the filter whose normalised text is `filter`, in the order written.
-///
-/// Read as `EnvFilter` reads them (tracing-subscriber 0.3.23, `filter/env/directive.rs`): a bare
-/// level applies to every target, `target=level` to targets that start with `target`, a bare word
-/// that is not a level is a target at TRACE, and an empty level is TRACE. A directive with a span
-/// or field filter (`[...]` or `{...}`) is left out, so it never exempts a target from sampling.
-/// The text has passed `Config::validate` or the `RUST_LOG` rule, so a level that does not parse
-/// is not expected; such a directive is left out too.
-fn directives(filter: &str) -> Vec<StaticDirective> {
-    filter
-        .split(',')
-        .filter(|directive| !directive.is_empty() && !directive.contains(['[', '{']))
-        .filter_map(|directive| match directive.split_once('=') {
-            Some((target, "")) => Some(StaticDirective {
-                target: Some(target.to_owned()),
-                level: LevelFilter::TRACE,
-            }),
-            Some((target, level)) => level.parse().ok().map(|level| StaticDirective {
-                target: Some(target.to_owned()),
-                level,
-            }),
-            None => Some(match directive.parse() {
-                Ok(level) => StaticDirective {
-                    target: None,
-                    level,
-                },
-                Err(_) => StaticDirective {
-                    target: Some(directive.to_owned()),
-                    level: LevelFilter::TRACE,
-                },
-            }),
-        })
-        .collect()
-}
-
 /// Whether `directives` let a DEBUG line at `target` through.
-///
-/// The most specific directive that matches decides, as in `EnvFilter`: one with a longer target
-/// over a shorter one over none, and the later of two with the same target. No match is no line.
-fn shows_debug(directives: &[StaticDirective], target: &str) -> bool {
-    let mut deciding: Option<&StaticDirective> = None;
-    for directive in directives {
-        let matches = directive
-            .target
-            .as_deref()
-            .is_none_or(|prefix| target.starts_with(prefix));
-        let specificity = |d: &StaticDirective| d.target.as_deref().map(str::len);
-        if matches && deciding.is_none_or(|current| specificity(directive) >= specificity(current))
-        {
-            deciding = Some(directive);
-        }
-    }
-    deciding.is_some_and(|directive| directive.level >= LevelFilter::DEBUG)
+fn shows_debug(directives: &[crate::config::StaticDirective], target: &str) -> bool {
+    crate::config::target_level(directives, target).is_some_and(|level| level >= LevelFilter::DEBUG)
 }
 
 thread_local! {
@@ -231,10 +174,14 @@ where
             Verdict::Whole => self.inner.format_event(ctx, writer, event),
             Verdict::Dropped => Ok(()),
             Verdict::Counted(count) => {
-                let previous = OCCURRENCES.replace(Some(count));
-                let written = self.inner.format_event(ctx, writer, event);
-                OCCURRENCES.set(previous);
-                written
+                struct Restore(Option<u64>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        OCCURRENCES.set(self.0);
+                    }
+                }
+                let _restore = Restore(OCCURRENCES.replace(Some(count)));
+                self.inner.format_event(ctx, writer, event)
             }
         }
     }
@@ -292,7 +239,7 @@ mod tests {
             "info,dependency{field}=debug",
             "volto=info,4",
         ] {
-            let read = directives(filter);
+            let read = crate::config::static_directives(filter);
             let env_filter = tracing_subscriber::EnvFilter::try_new(filter)
                 .unwrap_or_else(|error| panic!("{filter:?} must parse: {error}"));
             let subscriber = tracing_subscriber::registry().with(env_filter);

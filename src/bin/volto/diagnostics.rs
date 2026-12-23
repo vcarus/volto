@@ -4,22 +4,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use volto::config::Config;
-
-/// Runs `write` on a locked stdout and drops the error it returns.
-///
-/// A report's reader can go before the report is written, as `volto --diagnostics | head -n 3`
-/// does. A Rust binary ignores `SIGPIPE`, so the next write fails with a broken pipe, and
-/// `println!` panics on that: status 101 and a panic message where the command promises its own
-/// status. Here the first failed write ends the report, and the command keeps the status it has
-/// without the output, since nobody reads the rest.
-pub(super) fn to_stdout(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) {
-    let _ = write(&mut io::stdout().lock());
-}
-
-/// [`to_stdout`] for stderr, which can be closed the same way.
-pub(super) fn to_stderr(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) {
-    let _ = write(&mut io::stderr().lock());
-}
+pub(super) use volto::logfmt::{to_stderr, to_stdout};
 
 /// Says that the file loaded, and repeats what starting on it would warn about.
 ///
@@ -73,15 +58,14 @@ pub(super) fn report_config_check(path: &Path, config: &Config, rust_log_ignored
 /// The version, the file as this binary parsed it, the descriptor limits, the UDP buffer sysctls
 /// and the kernel, in one paste.
 ///
-/// What it deliberately does not do bounds the trust it needs. Nothing is bound,
-/// connected or resolved, no journal is read, and nothing goes through
-/// `tracing`: the subscriber is not installed at this point in `main` and this
-/// output is not a log line, so D100's accounted set is untouched. Everything
-/// here is either this process's own memory, a `getrlimit` on itself, four files
-/// under `/proc/sys`, the `exe` link, `comm` and `limits` of the processes
-/// listed under `/proc`, or one `uname` system call. The `/proc/<pid>` reads are
-/// Linux only and every one of them is allowed to fail: a refused or missing
-/// file becomes a line saying so, never a non-zero exit.
+/// What it deliberately does not do bounds the trust it needs. Nothing is bound, connected or
+/// resolved, no journal is read, and nothing goes through `tracing`: the subscriber is not
+/// installed at this point in `main` and this output is not a log line, so D100's accounted set is
+/// untouched. Everything here is either this process's own memory, a `getrlimit` on itself, four
+/// files under `/proc/sys`, the `exe` link, `comm` and `limits` of the processes listed under
+/// `/proc`, or one `uname` system call. The `/proc/<pid>` reads are Linux only and every one of
+/// them is allowed to fail: a refused or missing file becomes a line saying so, never a non-zero
+/// exit.
 ///
 /// Passwords are redacted because `Config` is printed through its `Debug`, and
 /// `impl Debug for config::User` renders the password as `<redacted>`.

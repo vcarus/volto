@@ -351,8 +351,7 @@ fn the_record_leaves_out_a_startup_and_a_probe() {
     let before = c.record();
     c.probe = Some(Probe {
         min: MIN_RTT,
-        clock: None,
-        round: None,
+        phase: crate::congestion::min_rtt::ProbePhase::Draining,
     });
     interval(&mut c, t, 2_000_000, false);
     assert_eq!(c.record(), before);

@@ -361,7 +361,7 @@ fn a_probe_reads_the_base_loss_of_the_packets_sent_while_it_held_its_window() {
     ack(&mut c, t1, ms(120), 0, false);
     c.on_end_acks(t1, 0, false, None);
     assert!(
-        c.probe.as_ref().is_some_and(|p| p.clock.is_some()),
+        c.probe.as_ref().is_some_and(|p| p.clock().is_some()),
         "drained"
     );
 
@@ -489,7 +489,7 @@ fn a_probe_ended_by_the_bound_after_an_idle_span_reads_only_its_first_200_ms() {
     let entry = at + ms(2);
     ack(&mut c, entry, ms(120), 0, false);
     c.on_end_acks(entry, 0, false, None);
-    assert!(c.probe.as_ref().is_some_and(|p| p.clock == Some(entry)));
+    assert!(c.probe.as_ref().is_some_and(|p| p.clock() == Some(entry)));
 
     // The sender resumes 10.1 s after the clock's start. The first batch acknowledges 30 kB of it
     // with samples above the limit: they are set aside.

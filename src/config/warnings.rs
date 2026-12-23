@@ -27,8 +27,9 @@ impl Config {
     /// exists and so they can be asserted on in tests. A warning logged during `load()` would be
     /// written to a subscriber that has not been installed yet, which is nowhere.
     ///
-    /// This opens and parses `server.cert` when `security.expected_sni` is not empty, so it is a
-    /// blocking file read and not only a walk over the parsed configuration.
+    /// On Unix this calls `std::fs::metadata` on up to four configured private key paths, and when
+    /// `security.expected_sni` is not empty it also opens and parses `server.cert`, so it performs
+    /// blocking filesystem I/O and not only a walk over the parsed configuration.
     /// `ReloadHandle::reload` calls it before it takes the lock on the live generation for that
     /// reason.
     ///
@@ -136,6 +137,13 @@ impl Config {
 
     /// Settings under which every client, or every client but those sending one name, fails its
     /// handshake with no explanation.
+    ///
+    /// A typo in `expected_sni` makes the server silent, and silence is what the gate is for, so
+    /// this is the one place the mistake can be noticed. The classical leaf certificate is read
+    /// here because this runs before the TLS configuration exists; one that cannot be read is left
+    /// for the bind to refuse, loudly. The ML-DSA chain is not judged: only a client that offers
+    /// ML-DSA alone gets it (D146), and `bauta` checks the leaf's fingerprint and no name, so a
+    /// name that chain does not cover fails no handshake.
     fn handshake_warnings(&self, warnings: &mut Vec<String>) {
         // `h3` is the identifier a client offers for HTTP/3 unless it is configured with another,
         // and this server speaks HTTP/3 under whichever identifier the handshake picks. A list
@@ -154,15 +162,7 @@ impl Config {
             ));
         }
 
-        // A typo in `expected_sni` makes the server silent, and silence is what the gate is for, so
-        // this is the one place the mistake can be noticed. The certificate is read here because
-        // this runs before the TLS configuration exists; one that cannot be read is left for the
-        // bind to refuse, loudly. `first()` rather than an index keeps the reliance on `load_certs`
-        // refusing an empty chain local.
-        //
-        // The ML-DSA chain is not judged. Only a client that offers ML-DSA alone gets it (D146),
-        // and the one client that does, `bauta`, checks the leaf's fingerprint and no name, so a
-        // name that chain does not cover fails no handshake.
+        // Check the classical leaf certificate against `expected_sni`; see the item doc comment.
         let pair = crate::tls::Pair::Classical;
         if !self.security.expected_sni.is_empty()
             && let Ok(certs) = crate::tls::load_certs(pair, &self.server.cert)

@@ -1,5 +1,4 @@
-//! One budget for the process for the lines a connection writes before it has authenticated (D97,
-//! audit 33 F2).
+//! One budget for the process for the lines a connection writes before it has authenticated (D97).
 //!
 //! A connection that never authenticates writes up to eight lines of ours at the default
 //! `max_auth_failures`: the handshake's line, one per refused request, the line that closes it after
@@ -50,10 +49,10 @@ use tracing_subscriber::registry::LookupSpan;
 
 use super::third_party::ours;
 
-/// The `log_id` of each line a connection can write before it has authenticated (audit 33,
-/// table 1), in the order the summary line gives their counts: `connection established`,
-/// `authentication failed`, `closing the connection after repeated authentication failures`,
-/// `connection closed` and `connection closed with error`.
+/// The `log_id` of each line a connection can write before it has authenticated, in the order the
+/// summary line gives their counts: `connection established`, `authentication failed`, `closing the
+/// connection after repeated authentication failures`, `connection closed` and `connection closed
+/// with error`.
 ///
 /// `2rquy1sk` and `2l3q6ors` are left out: they are written for the operator's shutdown, once per
 /// connection.
@@ -61,14 +60,14 @@ pub const BEFORE_AUTHENTICATION: [&str; 5] =
     ["7l4svyo3", "3gmzhaq7", "4fmkbtxl", "8ro19wv6", "9pds6tk6"];
 
 /// The lines a second the budget lets through once its burst is spent.
-pub const RATE: u64 = 50;
+const RATE: u64 = 50;
 
 /// The lines the budget lets through at once when it has been unused for [`BURST`] / [`RATE`]
 /// seconds.
-pub const BURST: u64 = 300;
+const BURST: u64 = 300;
 
 /// The least time between two summary lines.
-pub const SUMMARY_PERIOD: Duration = Duration::from_secs(10);
+const SUMMARY_PERIOD: Duration = Duration::from_secs(10);
 
 /// The time one line costs at [`RATE`].
 const INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / RATE);
@@ -214,8 +213,8 @@ where
         writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        if let Some(line) = named(event)
-            && !AUTHENTICATED.get()
+        if !AUTHENTICATED.get()
+            && let Some(line) = named(event)
             && !self.budget.admit(line, Instant::now())
         {
             return Ok(());
@@ -236,7 +235,7 @@ impl WithheldLines {
         Self(budget)
     }
 
-    /// Writes the summary line every [`SUMMARY_PERIOD`] in which a line was withheld. Never
+    /// Writes the summary line every `SUMMARY_PERIOD` in which a line was withheld. Never
     /// returns.
     ///
     /// Each summary is taken at the instant its tick was due, and with `Delay` two ticks are at

@@ -43,8 +43,8 @@ pub(super) struct Second {
 /// unless [`Scenario::handshake`] models it (the run starts with the RTT estimator holding one
 /// sample of the path's RTT, as after a handshake), the peer's flow control except
 /// [`Scenario::client_window`], the sender's `send_window`, ACK-only packets, persistent congestion
-/// (which [`Bbr`] ignores), ECN, MTU discovery, the peer's ACK delay (reported as zero), and loss
-/// or reordering of ACKs. Timers fire at their exact time. The probe timeout is quinn's in its
+/// (which [`Bbr`] ignores), ECN, MTU discovery, the peer's ACK delay (reported as zero), and
+/// reordering of ACKs. Timers fire at their exact time. The probe timeout is quinn's in its
 /// simplest form: when no loss timer is set, it fires the smoothed RTT plus four RTT variations
 /// plus the peer's 25 ms ACK delay after the last packet sent, doubled per timeout in a row, and
 /// lets two packets out past the window and the pacer.
@@ -286,7 +286,7 @@ impl Sim {
                 size,
             };
             self.sender.next_number += 1;
-            if self.c.probe.as_ref().is_some_and(|p| p.clock.is_some())
+            if self.c.probe.as_ref().is_some_and(|p| p.clock().is_some())
                 && let Some(count) = self.obs.probe_packets.last_mut()
             {
                 *count += 1;
@@ -616,7 +616,7 @@ impl Sim {
         if let Some(o) = self.sc.outage
             && self.path.outage_from.is_none()
             && now >= nanos(o.at)
-            && (!o.in_probe || self.c.probe.as_ref().is_some_and(|p| p.clock.is_some()))
+            && (!o.in_probe || self.c.probe.as_ref().is_some_and(|p| p.clock().is_some()))
         {
             self.path.outage_from = Some(now);
         }

@@ -542,3 +542,30 @@ fn a_reload_keeps_the_counts_and_debug_on_the_crate_writes_every_line() {
         );
     });
 }
+
+/// A panic while formatting a sampled third-party event restores the thread-local `OCCURRENCES`
+/// cell on unwind so subsequent unrelated lines on the same thread get no spurious `occurrences=`.
+#[test]
+fn a_panic_while_formatting_a_sampled_event_does_not_leak_occurrences() {
+    struct PanickingDisplay;
+    impl std::fmt::Display for PanickingDisplay {
+        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            panic!("boom during format");
+        }
+    }
+
+    let lines = lines_at_info(|| {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            warn!(target: "dependency", bad = %PanickingDisplay, "boom");
+        }));
+        tracing::info!(target: "volto::subscriber", "after");
+    });
+    let after = lines
+        .iter()
+        .find(|line| line.contains("after"))
+        .unwrap_or_else(|| panic!("expected 'after' line in {lines:#?}"));
+    assert!(
+        !after.contains("occurrences="),
+        "leaked occurrences onto unrelated line: {after}"
+    );
+}

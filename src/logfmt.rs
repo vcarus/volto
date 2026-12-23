@@ -319,6 +319,24 @@ pub(crate) fn captured(filter: &str, body: impl FnOnce()) -> String {
     String::from_utf8(bytes).expect("the fmt layer writes UTF-8")
 }
 
+/// Runs `write` on a locked stdout and drops the error it returns.
+///
+/// A CLI report's reader can go before the report is written, as `volto --diagnostics | head -n 3`
+/// or `bauta --check-config -c FILE | true` does. A Rust binary ignores `SIGPIPE`, so the next
+/// write fails with a broken pipe, and `println!` panics on that: status 101 and a panic message
+/// where the command promises its own status. Here the first failed write ends the output, and the
+/// command keeps its status without the rest of the text.
+#[doc(hidden)]
+pub fn to_stdout(write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>) {
+    let _ = write(&mut std::io::stdout().lock());
+}
+
+/// [`to_stdout`] for stderr, which can be closed the same way.
+#[doc(hidden)]
+pub fn to_stderr(write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>) {
+    let _ = write(&mut std::io::stderr().lock());
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

@@ -75,7 +75,6 @@ impl DeliveryRate {
         }
         self.bytes = self.bytes.saturating_add(bytes);
         self.app_limited |= app_limited;
-        // The two send times of the type's doc.
         self.sent = self.sent.max(Some(sent));
         self.earliest = Some(self.earliest.map_or(sent, |earliest| earliest.min(sent)));
     }
