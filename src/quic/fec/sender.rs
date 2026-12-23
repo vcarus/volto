@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::ceiling::Bucket;
-use super::flows::{BURST_TIME, Counts, FIRST_AGE};
+use super::flows::{BURST_TIME, FIRST_AGE};
 use super::trailer::{Direction, Fields, Kind, TRAILER_LEN, frame, frame_from};
 use crate::fec::{Encoder, Window, add};
 use crate::quic::obfuscation::Keys;
@@ -14,11 +14,41 @@ use crate::quicapi::AsyncUdpSocket;
 use crate::quicapi::udp::Transmit;
 
 /// The socket a source went out through, and where to; a burst's repairs follow its last source.
-#[derive(Clone)]
-pub(super) struct Route {
-    pub(super) socket: Arc<dyn AsyncUdpSocket>,
+struct Route {
+    socket: Arc<dyn AsyncUdpSocket>,
+    destination: SocketAddr,
+    src_ip: Option<IpAddr>,
+}
+
+/// Borrowed view of [`Route`] passed to [`Sender::sent`] so the socket `Arc` is cloned only when a
+/// new burst opens or the socket changed.
+pub(super) struct RouteRef<'a> {
+    pub(super) socket: &'a Arc<dyn AsyncUdpSocket>,
     pub(super) destination: SocketAddr,
     pub(super) src_ip: Option<IpAddr>,
+}
+
+impl RouteRef<'_> {
+    fn to_owned(&self) -> Route {
+        Route {
+            socket: self.socket.clone(),
+            destination: self.destination,
+            src_ip: self.src_ip,
+        }
+    }
+}
+
+/// The sender's fields of `flows::Counts`.
+#[derive(Default, Clone, Copy)]
+pub(super) struct SenderCounts {
+    pub(super) sources_sent: u64,
+    pub(super) sources_protected: u64,
+    pub(super) sources_over: u64,
+    pub(super) bursts_closed: u64,
+    pub(super) repairs_sent: u64,
+    pub(super) repairs_extra: u64,
+    pub(super) repairs_refused: u64,
+    pub(super) covered: u64,
 }
 
 /// What a sender's timer waits for: an open burst, or the repairs its close left for the flow
@@ -65,15 +95,14 @@ pub(super) struct Sender {
     /// How old a source may be at a close for the repairs to cover it.
     pub(super) age: Duration,
     /// The sequence number of the next source.
-    pub(super) next: u32,
+    next: u32,
     encoder: Encoder,
-    pub(super) pending: Option<Pending>,
+    pending: Option<Pending>,
     pub(super) ceiling: Bucket,
     /// The repairs of a close, or of the flow going quiet, with their trailers, kept so that a
     /// close allocates nothing once it has grown to the largest.
     scratch: Vec<u8>,
-    /// The sender's fields of [`Counts`]; the others stay 0.
-    pub(super) counts: Counts,
+    counts: SenderCounts,
 }
 
 impl Sender {
@@ -83,15 +112,14 @@ impl Sender {
         (self.encoder.symbol_room(), self.scratch.capacity())
     }
 
+    /// Snapshot of this sender's counts.
+    pub(super) fn counts(&self) -> SenderCounts {
+        self.counts
+    }
+
     /// The sender of flow `number`, which frames under the fields key of `keys` and the keys of
     /// `sending`, and plans `repairs` per full burst until the peer asks otherwise.
-    pub(super) fn new(
-        number: u16,
-        keys: Arc<Keys>,
-        sending: Direction,
-        now: Instant,
-        repairs: u8,
-    ) -> Self {
+    pub(super) fn new(number: u16, keys: Arc<Keys>, sending: Direction, repairs: u8) -> Self {
         Self {
             number,
             keys,
@@ -101,9 +129,9 @@ impl Sender {
             next: 0,
             encoder: Encoder::default(),
             pending: None,
-            ceiling: Bucket::new(now),
+            ceiling: Bucket::new(),
             scratch: Vec::new(),
-            counts: Counts::default(),
+            counts: SenderCounts::default(),
         }
     }
 
@@ -111,6 +139,18 @@ impl Sender {
     #[cfg(test)]
     pub(super) fn sending(&self) -> &Direction {
         &self.sending
+    }
+
+    /// Sets the next sequence number, for wraparound tests.
+    #[cfg(test)]
+    pub(super) fn set_next(&mut self, next: u32) {
+        self.next = next;
+    }
+
+    /// Whether a burst or quiet repair is pending, for tests.
+    #[cfg(test)]
+    pub(super) fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// Frames in place the source that `buf` holds from `start` on, under the sequence number `n`
@@ -135,7 +175,7 @@ impl Sender {
     pub(super) fn sent<'a>(
         &mut self,
         datagrams: impl Iterator<Item = &'a [u8]>,
-        route: &Route,
+        route: RouteRef<'_>,
         now: Instant,
     ) -> bool {
         let mut opened = false;
@@ -147,7 +187,11 @@ impl Sender {
             ..
         }) = &mut self.pending
         {
-            *last = route.clone();
+            if !Arc::ptr_eq(&last.socket, route.socket) {
+                last.socket = route.socket.clone();
+            }
+            last.destination = route.destination;
+            last.src_ip = route.src_ip;
         }
         for datagram in datagrams {
             self.pending
@@ -157,7 +201,7 @@ impl Sender {
                 self.encoder.open(self.repairs);
                 self.pending = Some(Pending {
                     due: now + BURST_TIME,
-                    route: route.clone(),
+                    route: route.to_owned(),
                     paid: 0,
                     stage: Stage::Open,
                 });
@@ -176,7 +220,7 @@ impl Sender {
             self.next = add(self.next, 1);
             self.counts.sources_sent += 1;
         }
-        opened
+        opened && self.pending.is_some()
     }
 
     /// When the timer has work: the open burst's close, or the repairs the last close left for the

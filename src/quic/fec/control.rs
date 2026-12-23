@@ -322,10 +322,15 @@ impl<'a> Control<'a> {
     /// The loop of the module documentation, for `end`'s side of `flow`. Returns why it ended.
     async fn run(&mut self, end: End, flow: &Flow) -> &'static str {
         let mut asked = None;
-        if let End::Client(_) = end
-            && let Err(ended) = self.report(end, flow, flow.first_ask(), &mut asked).await
-        {
-            return ended;
+        // `Some` once the client holds the flow: on the client right after the first REPORT goes
+        // out, and on the server from the client's first REPORT on.
+        let mut peer = None;
+        if let End::Client(_) = end {
+            if let Err(ended) = self.report(end, flow, flow.first_ask(), &mut asked).await {
+                return ended;
+            }
+            self.drain_messages(end, flow, &mut peer);
+            self.follow(flow, &mut peer);
         }
         let closed = self.quic.closed();
         tokio::pin!(closed);
@@ -335,14 +340,11 @@ impl<'a> Control<'a> {
         // Whether the rule has answered, and the time and the newest source of the last tick:
         // `None` before the first tick, so the loop starts fast.
         let (mut answered, mut last) = (false, None);
-        let mut peer = None;
-        // Whether the client holds the flow: on the server, from the client's first REPORT on.
-        let mut held = matches!(end, End::Client(_));
         loop {
             tokio::select! {
                 _ = tick.tick() => {
                     flow.set_age(self.quic.rtt());
-                    if held {
+                    if peer.is_some() {
                         self.follow(flow, &mut peer);
                     }
                     let reading = flow.reading();
@@ -371,13 +373,7 @@ impl<'a> Control<'a> {
                     if let Err(ended) = read {
                         return ended;
                     }
-                    while let Some(message) = self.next_message() {
-                        held |= matches!(message, Message::Report { .. });
-                        apply(end, flow, message);
-                    }
-                    if held {
-                        self.follow(flow, &mut peer);
-                    }
+                    self.drain_messages(end, flow, &mut peer);
                 }
                 _ = &mut stopped => {
                     self.end(Code::H3_REQUEST_CANCELLED);
@@ -385,6 +381,19 @@ impl<'a> Control<'a> {
                 }
                 _ = &mut closed => return "connection_closed",
             }
+        }
+    }
+
+    /// Applies every complete message currently buffered in `self.decoder`, and updates `peer` once
+    /// the flow is held.
+    fn drain_messages(&mut self, end: End, flow: &Flow, peer: &mut Option<std::net::SocketAddr>) {
+        let mut reported = false;
+        while let Some(message) = self.next_message() {
+            reported |= matches!(message, Message::Report { .. });
+            apply(end, flow, message);
+        }
+        if reported || peer.is_some() {
+            self.follow(flow, peer);
         }
     }
 

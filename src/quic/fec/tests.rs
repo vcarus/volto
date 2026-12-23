@@ -1181,7 +1181,7 @@ async fn a_flow_over_the_ceiling_in_batches_stays_unprotected_until_the_bucket_r
 #[test]
 fn a_smaller_depth_cuts_the_level() {
     let start = Instant::now();
-    let mut bucket = ceiling::Bucket::new(start);
+    let mut bucket = ceiling::Bucket::new();
     bucket.set(1000, ceiling::RATE, start);
     assert!(bucket.drain(1001, start));
 }
@@ -1189,7 +1189,7 @@ fn a_smaller_depth_cuts_the_level() {
 #[test]
 fn the_bucket_is_over_from_a_short_source_until_it_holds_resume() {
     let start = Instant::now();
-    let mut bucket = ceiling::Bucket::new(start);
+    let mut bucket = ceiling::Bucket::new();
     let (depth, resume) = (percent(ceiling::DEPTH, 100), percent(RESUME, 100));
     assert!(
         !bucket.drain(depth, start),
@@ -1252,6 +1252,31 @@ async fn a_ceiling_of_no_depth_protects_no_burst() {
         (100, 0, 100)
     );
     assert_eq!((counts.bursts_closed, counts.repairs_sent), (0, 0));
+}
+
+/// Raising the ceiling above the default depth on a fresh flow starts the bucket full at the
+/// configured depth; a later `set_ceiling` after draining does not refill it.
+#[tokio::test(start_paused = true)]
+async fn set_ceiling_above_default_starts_full_and_later_set_does_not_refill() {
+    let (server, _client, on_server, _on_client) = pair(1, 32);
+    on_server.set_ceiling(16_000_000, 1_000_000);
+    let mut rng = Rng::new(20);
+    for id in 0..6000 {
+        server.source(&mut rng, id, 1400);
+    }
+    let counts = on_server.tally().counts();
+    assert_eq!(counts.sources_over, 0, "8.4 MB must fit in 16 MB burst");
+
+    // Draining past the remaining ~7.6 MB puts the flow over the ceiling; calling set_ceiling
+    // again while active must not refill the bucket.
+    for id in 6000..12_000 {
+        server.source(&mut rng, id, 1400);
+    }
+    let over_before = on_server.tally().counts().sources_over;
+    assert!(over_before > 0);
+    on_server.set_ceiling(16_000_000, 1_000_000);
+    server.source(&mut rng, 12_000, 1400);
+    assert_eq!(on_server.tally().counts().sources_over, over_before + 1);
 }
 
 /// Sends a burst of sources of `lens` bytes every `every` for 3 seconds at R = 32, under a ceiling
@@ -1405,7 +1430,7 @@ async fn with_no_repair_asked_no_burst_opens() {
     let mut rng = Rng::new(18);
     for id in 0..1000 {
         server.source(&mut rng, id, 1000);
-        assert!(on_server.shared().sender().pending.is_none());
+        assert!(!on_server.shared().sender().has_pending());
         pass(Duration::from_millis(1)).await;
     }
     assert_eq!(on_server.shared().wakes.load(Ordering::Relaxed), 0);
@@ -1767,7 +1792,7 @@ async fn a_source_far_ahead_from_the_flows_own_peer_settles_what_it_passes_as_lo
     let mut rng = Rng::new(32);
     let (near, far) = (datagram(&mut rng, 0, 100), datagram(&mut rng, 1, 100));
     server.one(CLIENT, &near);
-    on_server.shared().sender().next = (1 << 24) - 1;
+    on_server.shared().sender().set_next((1 << 24) - 1);
     server.one(CLIENT, &far);
     for transmit in server.wire.take() {
         client.wire.arrive(SERVER, transmit.contents, 1500);

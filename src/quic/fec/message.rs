@@ -51,23 +51,32 @@ impl Message {
     /// The message as a capsule behind [`DATA_HEADER_ROOM`] bytes of room, as
     /// `Writer::send_data_in_place` takes it.
     pub(crate) fn encode(self) -> BytesMut {
-        let (capsule_type, fields) = match self {
-            Self::Flow { number, salt } => (FLOW, vec![number, salt]),
+        let mut buf = [0u64; 3];
+        let (capsule_type, count) = match self {
+            Self::Flow { number, salt } => {
+                buf[0] = number;
+                buf[1] = salt;
+                (FLOW, 2)
+            }
             Self::Report { repairs, ceiling } => {
-                let mut fields = vec![u64::from(repairs)];
-                fields.extend(
-                    ceiling
-                        .into_iter()
-                        .flat_map(|c| [c.depth, c.rate].map(u64::from)),
-                );
-                (REPORT, fields)
+                buf[0] = u64::from(repairs);
+                let count = match ceiling {
+                    Some(c) => {
+                        buf[1] = u64::from(c.depth);
+                        buf[2] = u64::from(c.rate);
+                        3
+                    }
+                    None => 1,
+                };
+                (REPORT, count)
             }
         };
+        let fields = &buf[..count];
         let length: usize = fields.iter().map(|&field| varint_len(field)).sum();
         let mut block = BytesMut::zeroed(DATA_HEADER_ROOM);
         put_varint(&mut block, capsule_type);
         put_varint(&mut block, len_u64(length));
-        for field in fields {
+        for &field in fields {
             put_varint(&mut block, field);
         }
         block

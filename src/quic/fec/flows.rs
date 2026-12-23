@@ -153,7 +153,7 @@ impl Flows {
         let shared = Arc::new(Shared {
             number,
             receiving: Direction::new(keys, salt, peer),
-            sender: Mutex::new(Sender::new(number, keys.clone(), sending, now(), repairs)),
+            sender: Mutex::new(Sender::new(number, keys.clone(), sending, repairs)),
             receiver: Mutex::new(Receiver::new()),
             opened: Notify::new(),
             #[cfg(test)]
@@ -368,7 +368,6 @@ pub(crate) struct Reading {
 #[derive(Clone)]
 pub(crate) struct Tally(Arc<Shared>);
 
-/// Shows the counts.
 impl std::fmt::Debug for Tally {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.counts().fmt(f)
@@ -378,25 +377,32 @@ impl std::fmt::Debug for Tally {
 impl Tally {
     /// Reads the sender's counts, then the receiver's, each under its own lock alone.
     pub(crate) fn counts(&self) -> Counts {
-        let sender = self.0.sender().counts;
+        let sender = self.0.sender().counts();
         let receiver = self.0.receiver();
         let (sources_arrived, sources_lost) = receiver.fates.settled();
         Counts {
+            sources_sent: sender.sources_sent,
+            sources_protected: sender.sources_protected,
+            sources_over: sender.sources_over,
+            bursts_closed: sender.bursts_closed,
+            repairs_sent: sender.repairs_sent,
+            repairs_extra: sender.repairs_extra,
+            repairs_refused: sender.repairs_refused,
+            covered: sender.covered,
             sources_arrived,
             sources_lost,
             recovered: receiver.counts.recovered,
             repairs_received: receiver.counts.repairs_received,
             asked: receiver.counts.asked,
             asked_most: receiver.counts.asked_most,
-            ..sender
         }
     }
 }
 
 /// What a flow did so far: this end as the sender, then the peer's sources as this end received
-/// them, then what this end asked of the peer. Sources sent with R = 0 are `sources_sent -
-/// sources_protected - sources_over`, the mean burst is `sources_protected / bursts_closed`, and
-/// the mean window is `covered / repairs_sent`.
+/// them, then what this end asked of the peer. Sources sent with R = 0 while under the ceiling are
+/// `sources_sent - sources_protected - sources_over`, the mean burst is `sources_protected /
+/// bursts_closed`, and the mean window is `covered / repairs_sent`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
     // This end as the sender.
@@ -520,12 +526,20 @@ async fn close_on_time(shared: Arc<Shared>) {
     }
 }
 
+/// The receiver's fields of [`Counts`] and what this end asked of the peer.
+#[derive(Default)]
+struct ReceiverCounts {
+    recovered: u64,
+    repairs_received: u64,
+    asked: u8,
+    asked_most: u8,
+}
+
 /// The flow as this end receives it.
 pub(super) struct Receiver {
     decoder: Decoder,
     fates: Fates,
-    /// The receiver's fields of [`Counts`] and what this end asked of the peer; the others stay 0.
-    counts: Counts,
+    counts: ReceiverCounts,
 }
 
 impl Receiver {
@@ -539,7 +553,7 @@ impl Receiver {
         Self {
             decoder: Decoder::default(),
             fates: Fates::new(),
-            counts: Counts::default(),
+            counts: ReceiverCounts::default(),
         }
     }
 

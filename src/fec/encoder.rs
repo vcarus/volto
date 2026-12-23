@@ -3,8 +3,8 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use super::code::{coefficients, key, pad, write_symbol};
-use super::gf::add_mul;
+use super::code::{coefficients, key, write_symbol};
+use super::gf::{add_mul, mul_into};
 use super::rule::need;
 use super::{MAX_BURST, MAX_DATAGRAM, MAX_WINDOW, add, sub};
 
@@ -190,10 +190,19 @@ impl Encoder {
         let mut drawn = [0; MAX_WINDOW];
         for (index, repair) in indexes.clone().zip(&mut self.repairs[indexes.clone()]) {
             coefficients(key(self.newest, place(index)), &mut drawn[..size]);
-            repair.clear();
-            pad(repair, len);
-            for (symbol, &c) in sources.clone().zip(&drawn) {
-                add_mul(&mut repair[..symbol.len()], c, symbol);
+            if repair.len() < len {
+                repair.reserve_exact(len - repair.len());
+                repair.resize(len, 0);
+            } else {
+                repair.truncate(len);
+            }
+            let mut iter = sources.clone().zip(&drawn);
+            if let Some((first_sym, &first_c)) = iter.next() {
+                mul_into(&mut repair[..first_sym.len()], first_c, first_sym);
+                repair[first_sym.len()..len].fill(0);
+                for (symbol, &c) in iter {
+                    add_mul(&mut repair[..symbol.len()], c, symbol);
+                }
             }
         }
         let size = u8::try_from(size).expect("at most MAX_WINDOW");

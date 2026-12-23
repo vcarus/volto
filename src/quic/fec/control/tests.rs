@@ -735,3 +735,45 @@ async fn the_server_frames_nothing_before_the_clients_first_report() {
     .await
     .expect("a framed datagram after the REPORT");
 }
+
+/// A REPORT coalesced behind FLOW in the same DATA chunk is applied immediately when `Control::run`
+/// starts, without waiting for another read on the stream.
+#[tokio::test]
+async fn report_coalesced_behind_flow_is_applied_immediately() {
+    let (connection, _quic, mut server) = pair(true).await;
+    let flows = Flows::for_tests();
+    let task = protecting(&connection, &flows);
+    let (mut writer, _reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
+        .await
+        .expect("the request in time");
+
+    let mut both = Message::Flow { number: 5, salt: 6 }.encode();
+    let report = Message::Report {
+        repairs: 16,
+        ceiling: None,
+    }
+    .encode();
+    both.extend_from_slice(&report[crate::h3api::DATA_HEADER_ROOM..]);
+    writer
+        .send_data_in_place(both)
+        .await
+        .expect("coalesced FLOW and REPORT");
+
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if flows
+                .by_number(5)
+                .is_some_and(|shared| shared.sender().repairs == 16)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coalesced REPORT applied without a second chunk");
+
+    drop(writer);
+    drop(connection);
+    let _ = task.await;
+}

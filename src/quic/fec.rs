@@ -194,10 +194,10 @@
 //! if the allocator moves the block: about 800 KiB at most. `tests/it_weights.rs` weighs a flow
 //! filled in both orders, at a peak of 763,472 bytes with the encoder filled first and 811,472 with
 //! the decoder first. Those figures are requested bytes, from one run on macOS with the system
-//! allocator; the test asserts the 800 KiB stated here. Nothing is allocated for a number that is not registered. The queue holds at
-//! most [`queue::RECOVERED`] recovered datagrams. The layer's own receive buffers are allocated by
-//! the first receive while a flow is registered, and kept: [`BATCH_SIZE`] buffers of [`SLOT`]
-//! bytes, about 48 KiB.
+//! allocator; the test asserts the 800 KiB stated here. Nothing is allocated for a number that is
+//! not registered. The queue holds at most [`queue::RECOVERED`] recovered datagrams. The layer's
+//! own receive buffers are allocated by the first receive while a flow is registered, and kept:
+//! [`BATCH_SIZE`] buffers of [`SLOT`] bytes, about 48 KiB.
 
 mod ceiling;
 mod control;
@@ -220,6 +220,7 @@ pub(crate) use ceiling::{DEPTH, MOST_DEPTH, MOST_RATE, RATE};
 pub(crate) use control::{PROTOCOL, protect, serve};
 #[cfg(doc)]
 use flows::Flow;
+use flows::Shared;
 pub(crate) use flows::{Counts, Flows, Tally};
 pub(crate) use message::Ceiling;
 #[doc(hidden)]
@@ -227,7 +228,7 @@ pub use message::fec_messages;
 use queue::Queue;
 #[doc(hidden)]
 pub use seam::{FecFlow, FecReceiving, FecRoom};
-use sender::Route;
+use sender::RouteRef;
 pub(crate) use trailer::TRAILER_LEN;
 use trailer::{Kind, NONCE_LEN, read, verify};
 
@@ -340,15 +341,15 @@ impl Protected {
         if let Err(error) = self.inner.try_send(&framed) {
             return Some(Err(error));
         }
-        let route = Route {
-            socket: self.inner.clone(),
+        let route = RouteRef {
+            socket: &self.inner,
             destination: transmit.destination,
             src_ip: transmit.src_ip,
         };
         let sources = buf
             .chunks(segment + TRAILER_LEN)
             .map(|framed| &framed[..framed.len() - TRAILER_LEN]);
-        if sender.sent(sources, &route, now()) {
+        if sender.sent(sources, route, now()) {
             flow.opened();
         }
         Some(Ok(()))
@@ -397,13 +398,14 @@ impl Protected {
         let owned = &mut owned[..slots];
         let count = std::task::ready!(self.inner.poll_recv(cx, owned, metas))?;
         let mut clock = None;
+        let mut cached = None;
         for ((meta, own), buf) in metas
             .iter_mut()
             .zip(owned.iter())
             .zip(bufs.iter_mut())
             .take(count)
         {
-            let framed = receive(&self.flows, queue, meta, own, &mut clock);
+            let framed = receive_cached(&self.flows, queue, meta, own, &mut clock, &mut cached);
             hand_up(meta, own, buf, framed);
         }
         Poll::Ready(Ok(queue.deliver(bufs, metas, count)))
@@ -425,14 +427,42 @@ fn receive(
     datagram: &[u8],
     clock: &mut Option<Instant>,
 ) -> bool {
+    receive_cached(flows, queue, meta, datagram, clock, &mut None)
+}
+
+/// [`receive`] with a batch-local `cached` flow to avoid repeated registry lookups within one
+/// `poll_recv` call.
+fn receive_cached(
+    flows: &Flows,
+    queue: &mut Queue,
+    meta: &mut RecvMeta,
+    datagram: &[u8],
+    clock: &mut Option<Instant>,
+    cached: &mut Option<(u16, Arc<Shared>)>,
+) -> bool {
     meta.len = meta.len.min(datagram.len());
     let datagram = &datagram[..meta.len];
-    let Some((flow, fields)) = read(flows.keys(), datagram).and_then(|fields| {
-        let flow = flows.by_number(fields.flow)?;
-        verify(flow.receiving(), datagram, fields).then_some((flow, fields))
-    }) else {
+    let Some(fields) = read(flows.keys(), datagram) else {
         return false;
     };
+    let hit = cached.as_ref().is_some_and(|(number, flow)| {
+        *number == fields.flow && verify(flow.receiving(), datagram, fields)
+    });
+    if !hit {
+        let Some(flow) = flows.by_number(fields.flow) else {
+            return false;
+        };
+        // Skip re-verifying the same flow instance that just failed verification above.
+        if cached
+            .as_ref()
+            .is_some_and(|(_, old)| Arc::ptr_eq(old, &flow))
+            || !verify(flow.receiving(), datagram, fields)
+        {
+            return false;
+        }
+        *cached = Some((fields.flow, flow));
+    }
+    let flow = &cached.as_ref().expect("cached verified above").1;
     let body = &datagram[..datagram.len() - TRAILER_LEN];
     let mut receiver = flow.receiver();
     let from = RecvMeta { ecn: None, ..*meta };

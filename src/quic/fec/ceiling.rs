@@ -40,50 +40,62 @@ pub(crate) const MOST_RATE: u32 = 4_000_000;
 pub(super) struct Bucket {
     depth: f64,
     rate: f64,
+    /// `None` until the first drain, while the bucket is full at `depth`.
+    active: Option<Active>,
+}
+
+#[derive(Debug)]
+struct Active {
     bytes: f64,
     at: Instant,
     over: bool,
 }
 
 impl Bucket {
-    /// A full bucket of [`DEPTH`] filled at [`RATE`], at `now`.
-    pub(super) fn new(now: Instant) -> Self {
+    /// A full bucket of [`DEPTH`] filled at [`RATE`], not yet drained.
+    pub(super) fn new() -> Self {
         Self {
             depth: f64::from(DEPTH),
             rate: f64::from(RATE),
-            bytes: f64::from(DEPTH),
-            at: now,
-            over: false,
+            active: None,
         }
     }
 
-    /// Makes the bucket `depth` bytes deep, filled at `rate` bytes a second from `now`; what it
-    /// holds is cut to the new depth. A depth of 0 protects no burst.
+    /// Makes the bucket `depth` bytes deep, filled at `rate` bytes a second from `now`. While no
+    /// drain has occurred, the bucket starts full at `depth`; once active, what it holds is cut to
+    /// the new depth without refilling. A depth of 0 protects no burst.
     pub(super) fn set(&mut self, depth: u32, rate: u32, now: Instant) {
-        self.fill(now);
+        if let Some(active) = &mut self.active {
+            fill(active, self.depth, self.rate, now);
+            active.bytes = active.bytes.min(f64::from(depth));
+        }
         self.depth = f64::from(depth);
         self.rate = f64::from(rate);
-        self.bytes = self.bytes.min(self.depth);
     }
 
     /// Drains `len` bytes sent at `now`, and returns whether the flow is over the ceiling with
     /// them.
     pub(super) fn drain(&mut self, len: usize, now: Instant) -> bool {
-        self.fill(now);
+        let active = self.active.get_or_insert(Active {
+            bytes: self.depth,
+            at: now,
+            over: false,
+        });
+        fill(active, self.depth, self.rate, now);
         let len = f64::from(u32::try_from(len).unwrap_or(u32::MAX));
-        if self.bytes >= self.depth / 2.0 {
-            self.over = false;
+        if active.bytes >= self.depth / 2.0 {
+            active.over = false;
         }
-        if self.bytes < len {
-            self.over = true;
+        if active.bytes < len {
+            active.over = true;
         }
-        self.bytes = (self.bytes - len).max(0.0);
-        self.over
+        active.bytes = (active.bytes - len).max(0.0);
+        active.over
     }
+}
 
-    fn fill(&mut self, now: Instant) {
-        let filled = now.saturating_duration_since(self.at).as_secs_f64() * self.rate;
-        self.bytes = (self.bytes + filled).min(self.depth);
-        self.at = self.at.max(now);
-    }
+fn fill(active: &mut Active, depth: f64, rate: f64, now: Instant) {
+    let filled = now.saturating_duration_since(active.at).as_secs_f64() * rate;
+    active.bytes = (active.bytes + filled).min(depth);
+    active.at = active.at.max(now);
 }

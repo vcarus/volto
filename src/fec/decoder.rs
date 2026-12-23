@@ -3,7 +3,9 @@
 //! equations determine it.
 
 use super::code::{coefficients, key, pad, write_symbol};
-use super::gf::{add_mul, inverse, mul};
+#[cfg(test)]
+use super::gf::mul;
+use super::gf::{add_mul, inverse, scale_in_place};
 use super::{
     MAX_BURST, MAX_DATAGRAM, MAX_SYMBOL, MAX_WINDOW, SEQ_MASK, add, distance, is_after, sub,
 };
@@ -44,7 +46,11 @@ impl Equation {
 
     /// Whether this equation names one slot alone, and so determines its source.
     fn solved(&self) -> bool {
-        self.coefficients.iter().filter(|&&c| c != 0).count() == 1
+        self.coefficients
+            .iter()
+            .filter(|&&c| c != 0)
+            .nth(1)
+            .is_none()
     }
 }
 
@@ -169,7 +175,8 @@ impl Decoder {
         let equation = &mut self.equations[e];
         equation.coefficients = [0; RING];
         equation.symbol.clear();
-        equation.add_symbol(1, symbol);
+        equation.symbol.reserve_exact(symbol.len());
+        equation.symbol.extend_from_slice(symbol);
         for (seq, &c) in window.zip(drawn.iter()) {
             match get(&self.slots, seq) {
                 Some(source) => equation.add_symbol(c, source),
@@ -214,7 +221,13 @@ impl Decoder {
     /// about the other sources, and the one equation that still names it goes.
     fn expire(&mut self, slot: usize) {
         if let Some(e) = (0..self.held).find(|&e| self.equations[e].coefficients[slot] != 0) {
-            self.pivot(e, slot);
+            if self.equations[e].pivot != slot
+                && self.equations[(e + 1)..self.held]
+                    .iter()
+                    .any(|other| other.coefficients[slot] != 0)
+            {
+                self.pivot(e, slot);
+            }
             self.remove(e);
         }
     }
@@ -224,8 +237,9 @@ impl Decoder {
     fn pivot(&mut self, e: usize, pivot: usize) {
         let equation = &mut self.equations[e];
         let scale = inverse(equation.coefficients[pivot]);
-        for x in equation.coefficients.iter_mut().chain(&mut equation.symbol) {
-            *x = mul(scale, *x);
+        if scale != 1 {
+            scale_in_place(&mut equation.coefficients, scale);
+            scale_in_place(&mut equation.symbol, scale);
         }
         equation.pivot = pivot;
         for other in (0..self.held).filter(|&other| other != e) {
@@ -279,6 +293,14 @@ impl Decoder {
             return;
         };
         let passed = usize::try_from(distance(newest, seq)).map_or(RING, |n| n.min(RING));
+        if passed == RING {
+            self.held = 0;
+            for slot in &mut self.slots {
+                slot.symbol.clear();
+            }
+            self.newest = Some(seq);
+            return;
+        }
         for n in 1..=passed {
             // The slot of `newest + n` held `newest + n - RING`, which leaves.
             let slot = slot(add(newest, u32::try_from(n).expect("at most RING")));

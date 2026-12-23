@@ -14,6 +14,7 @@ static PRODUCTS: [[u8; 256]; 256] = products();
 static INVERSES: [u8; 256] = inverses();
 
 /// The product of `a` and `b`.
+#[cfg(test)]
 pub(super) fn mul(a: u8, b: u8) -> u8 {
     PRODUCTS[usize::from(a)][usize::from(b)]
 }
@@ -26,9 +27,50 @@ pub(super) fn inverse(a: u8) -> u8 {
 /// `dst[i] ^= c * src[i]` for every i: the one operation coding spends its time in.
 pub(super) fn add_mul(dst: &mut [u8], c: u8, src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
+    if c == 0 {
+        return;
+    }
+    if c == 1 {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d ^= *s;
+        }
+        return;
+    }
     let row = &PRODUCTS[usize::from(c)];
     for (d, s) in dst.iter_mut().zip(src) {
         *d ^= row[usize::from(*s)];
+    }
+}
+
+/// `dst[i] = c * dst[i]` for every i.
+pub(super) fn scale_in_place(dst: &mut [u8], c: u8) {
+    if c == 1 {
+        return;
+    }
+    if c == 0 {
+        dst.fill(0);
+        return;
+    }
+    let row = &PRODUCTS[usize::from(c)];
+    for d in dst {
+        *d = row[usize::from(*d)];
+    }
+}
+
+/// `dst[i] = c * src[i]` for every i.
+pub(super) fn mul_into(dst: &mut [u8], c: u8, src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    if c == 0 {
+        dst.fill(0);
+        return;
+    }
+    if c == 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let row = &PRODUCTS[usize::from(c)];
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = row[usize::from(*s)];
     }
 }
 
@@ -121,13 +163,30 @@ mod tests {
     #[test]
     fn add_mul_adds_the_scaled_source() {
         let src = [1, 2, 0x80, 0xff];
-        let mut dst = [7, 0, 0, 3];
-        add_mul(&mut dst, 0x53, &src);
-        let expected: Vec<u8> = [7u8, 0, 0, 3]
-            .iter()
-            .zip(src)
-            .map(|(d, s)| d ^ slow_mul(0x53, s))
-            .collect();
-        assert_eq!(dst.to_vec(), expected);
+        for c in [0u8, 1, 0x53] {
+            let mut dst = [7, 0, 0, 3];
+            add_mul(&mut dst, c, &src);
+            let expected: Vec<u8> = [7u8, 0, 0, 3]
+                .iter()
+                .zip(src)
+                .map(|(d, s)| d ^ slow_mul(c, s))
+                .collect();
+            assert_eq!(dst.to_vec(), expected, "c = {c}");
+        }
+    }
+
+    #[test]
+    fn scale_in_place_and_mul_into_match_reference() {
+        let src = [0, 1, 2, 0x53, 0x80, 0xff];
+        for c in [0u8, 1, 0x53, 0xff] {
+            let expected: Vec<u8> = src.iter().map(|&s| slow_mul(c, s)).collect();
+            let mut scaled = src;
+            scale_in_place(&mut scaled, c);
+            assert_eq!(scaled.to_vec(), expected, "scale_in_place c = {c}");
+
+            let mut out = [0xaa; 6];
+            mul_into(&mut out, c, &src);
+            assert_eq!(out.to_vec(), expected, "mul_into c = {c}");
+        }
     }
 }

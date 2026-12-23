@@ -161,8 +161,7 @@ pub(super) fn frame(
     frame_from(keys, direction, out, start, fields);
 }
 
-/// Frames in place the body that `out` holds from `start` on, as [`frame`] frames a body it
-/// copies.
+/// Frames in place the body that `out` holds from `start` on, as [`frame`] frames a body it copies.
 pub(super) fn frame_from(
     keys: &Keys,
     direction: &Direction,
