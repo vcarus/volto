@@ -2,13 +2,12 @@
  * Public Network.framework and libdispatch API only, except sendmsg_x at the end of the file,
  * which Apple does not document and which is looked up when first used.
  *
- * Lifetime: the shim is the context of its queue, and the queue's finalizer
- * frees it. Every block that can still run on the queue holds the queue: the
- * connection holds it from nw_connection_set_queue until the connection is
- * freed, and each dispatch_async_f holds it until its function has run. The
- * shim's own hold ends in nwshim_close, and its hold on the connection ends
- * at the cancelled state. So the finalizer runs only when no block of this
- * flow can run any more, however many receives the framework never returns. */
+ * Lifetime: the shim is the context of its queue, and the queue's finalizer frees it. Every block
+ * that can still run on the queue holds the queue: the connection holds it from
+ * nw_connection_set_queue until the connection is freed, and each dispatch_async_f holds it until
+ * its function has run. The shim's own hold ends in nwshim_close, and its hold on the connection
+ * ends at the cancelled state. So the finalizer runs only when no block of this flow can run any
+ * more, however many receives the framework never returns. */
 #include "shim.h"
 
 #include <Block.h>
@@ -27,9 +26,9 @@
 #include <sys/sockio.h>
 #include <unistd.h>
 
-/* conn, q, cb, want_posted and recv_block are set in nwshim_open and never
- * change, so any thread may read them. closing is written by nwshim_close on
- * any thread. Every other field is read and written on q only. */
+/* conn, q, cb, want_posted and recv_block are set in nwshim_open and never change, so any thread
+ * may read them. closing is written by nwshim_close on any thread. Every other field is read and
+ * written on q only. */
 struct nwshim {
     nw_connection_t conn;
     dispatch_queue_t q;
@@ -39,11 +38,10 @@ struct nwshim {
     unsigned posted;          /* receives outstanding */
     int recv_end_pending;
     int failed;               /* the connection reached its failed state */
-    /* Set by nwshim_close. No callback starts once q sees it; one already past
-     * its check may still call cb, which is sound because ctx lives until
-     * release, and release runs after every block. Relaxed is enough: closing
-     * guards no other memory, and a late read only lets one more callback into
-     * a ctx that is still alive. */
+    /* Set by nwshim_close. No callback starts once q sees it; one already past its check may still
+     * call cb, which is sound because ctx lives until release, and release runs after every block.
+     * Relaxed is enough: closing guards no other memory, and a late read only lets one more
+     * callback into a ctx that is still alive. */
     atomic_int closing;
     dispatch_data_t held;     /* the newest datagram of the running drain */
     size_t drained;           /* datagrams the running drain has sent */
@@ -53,7 +51,6 @@ static int err_domain(nw_error_t e) { return e ? (int)nw_error_get_error_domain(
 static int err_code(nw_error_t e) { return e ? nw_error_get_error_code(e) : 0; }
 static int closing(nwshim *s) { return atomic_load_explicit(&s->closing, memory_order_relaxed); }
 
-/* Reports one event, and drains soon if the caller asks for it. */
 static void report(nwshim *s, int event, nw_error_t error, const struct nwshim_path *path) {
     if (s->cb.event(s->cb.ctx, event, err_domain(error), err_code(error), path)) nwshim_drain_soon(s);
 }
@@ -71,8 +68,8 @@ static void recv_end_tramp(void *p) {
     if (!closing(s)) s->cb.recv_end(s->cb.ctx);
 }
 
-/* Posts receives up to want_posted, unless the connection failed or is
- * closing: a receive posted then completes at once with an error. */
+/* Posts receives up to want_posted, unless the connection failed or is closing: a receive posted
+ * then completes at once with an error. */
 static void post_receives(nwshim *s) {
     if (closing(s) || s->failed || s->posted >= s->want_posted) return;
     nw_connection_batch(s->conn, ^{
@@ -83,10 +80,9 @@ static void post_receives(nwshim *s) {
     });
 }
 
-/* A receive that ends in an error is not posted again until a datagram
- * arrives, so receives that fail in a row stop after want_posted of them. On
- * a failed connection every receive fails at once, and reposting it made a
- * loop that only the close ended. */
+/* A receive that ends in an error is not posted again until a datagram arrives, so receives that
+ * fail in a row stop after want_posted of them. On a failed connection every receive fails at once,
+ * and reposting it made a loop that only the close ended. */
 static void on_receive(nwshim *s, dispatch_data_t content, nw_error_t error) {
     s->posted--;
     if (closing(s) || s->failed) return;
@@ -158,11 +154,10 @@ static void on_flag(nwshim *s, int event) {
     if (!closing(s) && !s->failed) report(s, event, NULL, NULL);
 }
 
-/* Requires the type of the interface numbered `index` for the flow. The
- * framework has no public call that makes an nw_interface_t from an index
- * without a path update, so the flow requires the type instead. Returns 0 with
- * errno set when there is no such interface (ENXIO) or its type is none the
- * framework can require (ENOTSUP). */
+/* Requires the type of the interface numbered `index` for the flow. The framework has no public
+ * call that makes an nw_interface_t from an index without a path update, so the flow requires the
+ * type instead. Returns 0 with errno set when there is no such interface (ENXIO) or its type is
+ * none the framework can require (ENOTSUP). */
 static int require_interface_type(nw_parameters_t params, unsigned index) {
     struct ifreq ifr;
     memset(&ifr, 0, sizeof ifr);
@@ -217,13 +212,15 @@ nwshim *nwshim_open(const char *remote_ip, uint16_t remote_port, unsigned interf
                                                              NW_PARAMETERS_DEFAULT_CONFIGURATION);
     nw_parameters_set_prefer_no_proxy(params, true);
     if (interface && !require_interface_type(params, interface)) {
+        int error = errno;
         nw_release(params);
         nw_release(remote);
+        errno = error;
         return NULL;
     }
-    /* With no network the framework puts a flow that requires no interface on
-     * the loopback interface, reports it ready and viable, and never moves it
-     * off when the network returns. Without loopback such a flow waits. */
+    /* With no network the framework puts a flow that requires no interface on the loopback
+     * interface, reports it ready and viable, and never moves it off when the network returns.
+     * Without loopback such a flow waits. */
     if (!interface && !is_loopback(remote_ip))
         nw_parameters_prohibit_interface_type(params, nw_interface_type_loopback);
     nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(params);
@@ -276,9 +273,9 @@ static void on_sent(nwshim *s, size_t count, nw_error_t error) {
 
 void nwshim_send(nwshim *s, const uint8_t *buf, size_t len) {
     dispatch_data_t d = dispatch_data_create(buf, len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    /* Every datagram but the last of a drain goes without a completion. The
-     * flow sends only once it is ready and has one remote address, so the
-     * replay across connection attempts that this marker allows cannot occur. */
+    /* Every datagram but the last of a drain goes without a completion. The flow sends only once it
+     * is ready and has one remote address, so the replay across connection attempts that this
+     * marker allows cannot occur. */
     if (s->held) {
         nw_connection_send(s->conn, s->held, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true,
                            NW_CONNECTION_SEND_IDEMPOTENT_CONTENT);
@@ -288,8 +285,7 @@ void nwshim_send(nwshim *s, const uint8_t *buf, size_t len) {
     s->drained++;
 }
 
-/* Sends the last datagram of a drain with the one completion, which reports
- * the whole drain. */
+/* Sends the last datagram of a drain with the one completion, which reports the whole drain. */
 static void send_last(nwshim *s) {
     if (!s->held) return;
     size_t count = s->drained;
@@ -364,6 +360,7 @@ ssize_t nwshim_sendmsg_x(int fd, const struct iovec *iov, unsigned count) {
         errno = ENOSYS;
         return -1;
     }
+    if (count == 0) return 0;
     if (count > SENDMSG_X_MAX) count = SENDMSG_X_MAX;
     struct msghdr_x m[SENDMSG_X_MAX];
     memset(m, 0, count * sizeof m[0]);

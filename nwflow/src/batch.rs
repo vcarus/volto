@@ -18,6 +18,9 @@ pub fn usable() -> bool {
     unsafe { ffi::nwshim_sendmsg_x_usable() != 0 }
 }
 
+/// Upper bound of one `nwshim_sendmsg_x` call (`SENDMSG_X_MAX` in `shim.c`).
+const MAX_BATCH: usize = 64;
+
 /// Writes `datagrams` on `socket`, a connected UDP socket, with one `sendmsg_x`. Each datagram is
 /// its two parts in a row.
 ///
@@ -32,7 +35,7 @@ pub fn usable() -> bool {
 /// refused an earlier datagram. `ENOSYS` when [`usable`] says no. An `ENOSYS`, `ENOTSUP`,
 /// `EOPNOTSUPP` or `EINVAL` from the kernel makes [`usable`] say no from then on.
 pub fn send(socket: BorrowedFd<'_>, datagrams: &[[IoSlice<'_>; 2]]) -> io::Result<usize> {
-    let count = c_uint::try_from(datagrams.len()).unwrap_or(c_uint::MAX);
+    let count = c_uint::try_from(datagrams.len().min(MAX_BATCH)).unwrap_or(c_uint::MAX);
     // SAFETY: `IoSlice` is ABI compatible with `struct iovec` on Unix, as its documentation
     // guarantees, so `datagrams` is `2 * count` iovecs in a row, of which the shim reads at most
     // 128. They and `socket` are valid for the call. Neither the shim nor the kernel keeps them.
@@ -96,6 +99,14 @@ mod tests {
         let parts = parts(8);
         assert_eq!(send(sender.as_fd(), &slices(&parts)).unwrap(), 8);
         assert_arrive(&receiver, &parts);
+    }
+
+    #[test]
+    fn an_empty_batch_sends_zero_and_keeps_sendmsg_x_usable() {
+        assert!(usable());
+        let (sender, _receiver) = pair();
+        assert_eq!(send(sender.as_fd(), &[]).unwrap(), 0);
+        assert!(usable());
     }
 
     #[test]

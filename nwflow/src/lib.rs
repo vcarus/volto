@@ -59,6 +59,7 @@ mod ffi {
         pub release: unsafe extern "C" fn(*mut c_void),
     }
 
+    // SAFETY: declarations match nwflow/shim.h.
     unsafe extern "C" {
         pub fn nwshim_open(
             remote_ip: *const c_char,
@@ -240,15 +241,16 @@ impl Sender<'_> {
     }
 }
 
-/// The handler behind a callback's `ctx`.
+/// Calls `f` with the handler behind a callback's `ctx`.
 ///
 /// # Safety
 ///
 /// `ctx` is the pointer [`Flow::open`] passed to the shim, and the shim has not yet called
 /// `release`.
-unsafe fn handler<'a, H: Handler>(ctx: *mut c_void) -> &'a H {
-    // SAFETY: by the contract, `ctx` came from `Arc::into_raw` and the `Arc` is alive.
-    unsafe { &*ctx.cast_const().cast::<H>() }
+unsafe fn with_handler<H: Handler, R>(ctx: *mut c_void, f: impl FnOnce(&H) -> R) -> R {
+    // SAFETY: by the contract, `ctx` came from `Arc::into_raw` and the `Arc` is alive for the
+    // duration of this call.
+    f(unsafe { &*ctx.cast_const().cast::<H>() })
 }
 
 /// # Safety
@@ -266,7 +268,7 @@ unsafe extern "C" fn recv<H: Handler>(ctx: *mut c_void, data: *const u8, len: us
         unsafe { std::slice::from_raw_parts(data, len) }
     };
     // SAFETY: the shim passes its `ctx` before `release`.
-    unsafe { handler::<H>(ctx) }.received(datagram);
+    unsafe { with_handler::<H, _>(ctx, |h| h.received(datagram)) };
 }
 
 /// # Safety
@@ -274,7 +276,7 @@ unsafe extern "C" fn recv<H: Handler>(ctx: *mut c_void, data: *const u8, len: us
 /// `ctx` is the pointer [`Flow::open`] passed to the shim, and `release` has not run.
 unsafe extern "C" fn recv_end<H: Handler>(ctx: *mut c_void) {
     // SAFETY: the shim passes its `ctx` before `release`.
-    unsafe { handler::<H>(ctx) }.received_all();
+    unsafe { with_handler::<H, _>(ctx, Handler::received_all) };
 }
 
 /// # Safety
@@ -302,7 +304,7 @@ unsafe extern "C" fn event<H: Handler>(
         _ => return 0,
     };
     // SAFETY: the shim passes its `ctx` before `release`.
-    c_int::from(unsafe { handler::<H>(ctx) }.event(event))
+    c_int::from(unsafe { with_handler::<H, _>(ctx, |h| h.event(event)) })
 }
 
 /// # Safety
@@ -316,7 +318,7 @@ unsafe extern "C" fn drain<H: Handler>(ctx: *mut c_void, s: *mut ffi::Shim) {
         _drain: PhantomData,
     };
     // SAFETY: the shim passes its `ctx` before `release`.
-    unsafe { handler::<H>(ctx) }.drain(&mut out);
+    unsafe { with_handler::<H, _>(ctx, |h| h.drain(&mut out)) };
 }
 
 /// # Safety
@@ -329,7 +331,9 @@ unsafe extern "C" fn sent<H: Handler>(
     code: c_int,
 ) -> c_int {
     // SAFETY: the shim passes its `ctx` before `release`.
-    c_int::from(unsafe { handler::<H>(ctx) }.sent(count, Error::from_raw(domain, code)))
+    c_int::from(unsafe {
+        with_handler::<H, _>(ctx, |h| h.sent(count, Error::from_raw(domain, code)))
+    })
 }
 
 /// # Safety
@@ -396,5 +400,16 @@ mod tests {
         // SAFETY: as above.
         unsafe { release::<Received>(ctx) };
         assert_eq!(*handler.0.lock().unwrap(), [Vec::<u8>::new()]);
+    }
+
+    #[test]
+    fn opening_on_a_nonexistent_interface_reports_enxio() {
+        const ENXIO: i32 = 6;
+        let remote = SocketAddr::from(([127, 0, 0, 1], 443));
+        let handler = Arc::new(Received::default());
+        let Err(error) = Flow::open(remote, NonZeroU32::new(u32::MAX), 1, handler) else {
+            panic!("expected ENXIO for nonexistent interface index");
+        };
+        assert_eq!(error.raw_os_error(), Some(ENXIO), "{error}");
     }
 }
