@@ -218,7 +218,7 @@ func (j *judge) proxyUDP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(err.(*masque.ProxyRequestParseError).HTTPStatus)
 		return
 	}
-	_ = j.proxy.Proxy(statusFlusher{w}, parsed)
+	_ = j.proxy.Proxy(r.Context(), statusFlusher{w}, parsed)
 }
 
 // statusFlusher passes masque-go's proxy the judge's response writer, and
