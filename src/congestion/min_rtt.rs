@@ -275,7 +275,7 @@ impl Arrivals {
 }
 
 /// Phase of an active minimum-RTT probe: waiting for in-flight data to drain to the probe window,
-/// or holding the probe window open since `since` and tracking whether one round trip has completed.
+/// or holding the probe window open since `since` while tracking whether a round trip completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProbePhase {
     Draining,

@@ -621,7 +621,7 @@ fn route_not_connect_bounds_the_method_in_debug_log() {
 /// succeeds without closing.
 #[tokio::test]
 async fn cross_user_failed_header_is_charged_while_same_user_retry_succeeds() {
-    // `alice:wrong` = YWxpY2U6d3Jvbmc=, `alice:good1` = YWxpY2U6Z29vZDE=, `bob:wrong` = Ym9iOndyb25n.
+    // Base64 credentials: alice:wrong, alice:good1, and bob:wrong.
     let alice_wrong = "Basic YWxpY2U6d3Jvbmc=";
     let alice_good = "Basic YWxpY2U6Z29vZDE=";
     let bob_wrong = "Basic Ym9iOndyb25n";

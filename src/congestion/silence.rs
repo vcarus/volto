@@ -8,7 +8,8 @@
 //! still goes out is what is not checked: ACK-only packets, MTU probes and path challenges, none of
 //! which carries the peer's data. RFC 9002 section 6.2.1 doubles the timeout at each expiry: "When
 //! a PTO timer expires, the PTO backoff MUST be increased, resulting in the PTO period being set to
-//! twice its current value." quinn resets the backoff only when an ACK arrives (`Connection::on_ack_received`). Its period is `(pto_base + max_ack_delay)` times
+//! twice its current value." quinn resets the backoff only when an ACK arrives
+//! (`Connection::on_ack_received`). Its period is `(pto_base + max_ack_delay)` times
 //! `2^pto_count`, where `pto_base` is the smoothed RTT plus four RTT variations, at least 1 ms.
 //! With a first period of 0.2 s the expiries fall 0.2, 0.6, 1.4, 3.0, 6.2, 12.6, 25.4 and 51 s
 //! after the last ACK. So after an outage the path is back but nothing reaches the peer until the

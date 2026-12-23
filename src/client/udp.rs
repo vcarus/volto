@@ -373,8 +373,9 @@ impl Association {
                             self.table.ended(&ended_target, id, outcome, Instant::now());
                         }
                         Some(Err(_)) => {
+                            tokio::task::yield_now().await;
                             self.reap_finished();
-                            if self.table.is_open(target) && self.flows.is_empty() {
+                            if self.table.is_open(target) {
                                 self.table.remove_closed(target);
                             }
                         }
@@ -458,7 +459,7 @@ impl Association {
             taken,
             self.replies.clone(),
         );
-        self.flows.spawn(async move { (target, id, flow.await) });
+        self.flows.spawn(run_flow_guarded(target, id, flow));
         self.record.flows += 1;
         true
     }
@@ -558,6 +559,28 @@ impl Association {
             Err(_) => self.record.dropped.unsent += 1,
         }
     }
+}
+
+/// Polls `flow`, catching any panic so `Association::flows` always receives `(target, id, Outcome)`
+/// and cleans up the flow's table entry and permit even when sibling flows remain active.
+async fn run_flow_guarded<F>(
+    target: Arc<Address>,
+    id: u64,
+    flow: F,
+) -> (Arc<Address>, u64, flow::Outcome)
+where
+    F: std::future::Future<Output = flow::Outcome>,
+{
+    let mut flow = std::pin::pin!(flow);
+    let outcome = std::future::poll_fn(|cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| flow.as_mut().poll(cx))) {
+            Ok(std::task::Poll::Ready(outcome)) => std::task::Poll::Ready(outcome),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(_) => std::task::Poll::Ready(flow::Outcome::Failed),
+        }
+    })
+    .await;
+    (target, id, outcome)
 }
 
 #[cfg(test)]
@@ -704,6 +727,93 @@ mod tests {
         assert_eq!(
             association_single.record.writes,
             u64::try_from(BURST).unwrap()
+        );
+    }
+
+    /// A flow task that panics while a sibling flow remains open returns `(target, id, Failed)`
+    /// rather than a `JoinError`, releasing its permit and holding off retries without stalling
+    /// `Association::take` on the sibling flow.
+    #[tokio::test]
+    async fn a_panicking_flow_releases_its_permit_without_stalling_a_sibling_flow() {
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind a client");
+        let client_addr = client.local_addr().expect("an address");
+        let (mut association, _returned) = association(client_addr).await;
+        let now = Instant::now();
+
+        let sibling_target = Arc::new(Address {
+            host: Host::Ip(Ipv4Addr::new(127, 0, 0, 2).into()),
+            port: 53,
+        });
+        let sibling_permit = association
+            .link
+            .udp_flows()
+            .free(&association.owner, now)
+            .expect("sibling permit");
+        let (sibling_tx, mut sibling_rx) = mpsc::channel(QUEUE);
+        let sibling_id =
+            association
+                .table
+                .open(sibling_target.clone(), sibling_tx, sibling_permit, now);
+        association.flows.spawn(run_flow_guarded(
+            sibling_target.clone(),
+            sibling_id,
+            async move {
+                while sibling_rx.recv().await.is_some() {}
+                flow::Outcome::Ended
+            },
+        ));
+
+        let broken_target = Arc::new(Address {
+            host: Host::Ip(Ipv4Addr::new(127, 0, 0, 3).into()),
+            port: 53,
+        });
+        let broken_permit = association
+            .link
+            .udp_flows()
+            .free(&association.owner, now)
+            .expect("broken permit");
+        let (broken_tx, broken_rx) = mpsc::channel(QUEUE);
+        let broken_id =
+            association
+                .table
+                .open(broken_target.clone(), broken_tx, broken_permit, now);
+        association.flows.spawn(run_flow_guarded(
+            broken_target.clone(),
+            broken_id,
+            async move {
+                drop(broken_rx);
+                panic!("simulated flow panic");
+            },
+        ));
+
+        // Let the panicking task drop `broken_rx` without reaping `association.flows` yet.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let mut frame = Vec::new();
+        socks5::put_udp_header(&mut frame, &broken_target);
+        frame.extend_from_slice(b"probe");
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            association.take(&frame, client_addr),
+        )
+        .await
+        .expect("take must not stall waiting on the live sibling flow");
+        assert_eq!(association.record.dropped.refused, 1);
+        assert!(
+            !association.table.is_open(socks5::AddressRef {
+                host: socks5::HostRef::Ip(Ipv4Addr::new(127, 0, 0, 3).into()),
+                port: 53,
+            }),
+            "panicked flow entry must transition out of Open and release its permit"
+        );
+        assert!(
+            association.table.is_open(socks5::AddressRef {
+                host: socks5::HostRef::Ip(Ipv4Addr::new(127, 0, 0, 2).into()),
+                port: 53,
+            }),
+            "sibling flow must remain open"
         );
     }
 }

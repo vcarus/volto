@@ -1214,7 +1214,7 @@ const ACCOUNTED: &[Accounted] = &[
         message: "a task serving the HTTP/3 connection stopped on a panic; closing the connection",
         fields: &["log_id", "remote", "task", "panics"],
         bound: Bound::Sampled,
-        reason: "Sampled across connections by `TASK_PANICS` on powers of two, and \
+        reason: "Sampled across connections by `H3_PANICS` on powers of two, and \
                  written only by the call that stored the connection's close record.",
     },
 ];

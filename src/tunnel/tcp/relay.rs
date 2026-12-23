@@ -112,10 +112,10 @@ use self::pumps::{client_to_target, target_to_client};
 ///
 /// The threshold half of the pair below: a block is kept in use until fewer than this many bytes
 /// are left in it, so every read starts with at least 16 KiB of block. The first
-/// [`h3api::DATA_HEADER_ROOM`] bytes of that are left for [`h3api::Writer::send_data_in_place`] to write
-/// the DATA frame header into, so `read_buf` itself is offered at least 16379 bytes. It is also the
-/// size of the *first* allocation a tunnel makes, so a tunnel that never carries a byte costs 16
-/// KiB rather than a whole block.
+/// [`h3api::DATA_HEADER_ROOM`] bytes of that are left for [`h3api::Writer::send_data_in_place`] to
+/// write the DATA frame header into, so `read_buf` itself is offered at least 16379 bytes. It is
+/// also the size of the *first* allocation a tunnel makes, so a tunnel that never carries a byte
+/// costs 16 KiB rather than a whole block.
 ///
 /// The room is counted inside the window rather than added to it so that both allocation sizes stay
 /// exact powers of two. A first allocation of 16 KiB plus 5 bytes would fall into the next size

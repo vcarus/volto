@@ -356,8 +356,8 @@ pub(super) fn authenticate(req: &Request, context: &Context, stream: &h3api::Str
             if let Some(username) = user {
                 // Charge any earlier failed header that named a different user, so a valid second
                 // header cannot hide a batch password oracle against another configured user.
-                // Malformed/anonymous headers and same-user retries are not charged so a dual-header
-                // client retrying as itself still succeeds.
+                // Malformed or anonymous headers and same-user retries are not charged so a
+                // dual-header client retrying as itself still succeeds.
                 let cross_user: Vec<&auth::Denied> = earlier
                     .iter()
                     .filter(|denied| denied.username().is_some_and(|u| u != username))

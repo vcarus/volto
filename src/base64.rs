@@ -16,10 +16,10 @@ use zeroize::Zeroizing;
 /// early returns as well. It is allocated once at its final size, so no reallocation leaves an
 /// uncleared copy behind.
 ///
-/// That clears this one copy and no other. The configured password is a plain `String` in
-/// `config::User`, which every `Config` holds; [`crate::auth::Authenticator`] keeps a clone of it;
-/// and the base64 text this decodes lives in the request's `Fields` until `conn::handle_request`
-/// drops the request before opening the tunnel. None of those is cleared when dropped.
+/// That clears this decoded copy; `config::User` also clears its configured password on drop
+/// (covering both `Config` and [`crate::auth::Authenticator`]). The base64 text in the request's
+/// `Fields` is not zeroized, and lives until `conn::handle_request` drops the request before
+/// opening the tunnel.
 pub(crate) fn decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if input.is_empty() || !input.len().is_multiple_of(4) {
         return None;

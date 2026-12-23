@@ -81,8 +81,8 @@ async fn a_storm_of_reset_requests_leaves_the_budget_where_it_was() {
         let response =
             match tokio::time::timeout(Duration::from_secs(1), batch.answers.recv()).await {
                 Err(_elapsed) => {
-                    // Checked while `batch` still holds the sending halves: a dropped one would end its
-                    // stream mid-frame, which is a verdict of its own.
+                    // Checked while `batch` still holds the sending halves: a dropped one would end
+                    // its stream mid-frame, which is a verdict of its own.
                     stays_open(
                         &connection,
                         Duration::from_millis(200),
