@@ -21,22 +21,45 @@ const FLOW: u64 = 0x1c15_24d8;
 /// The capsule type of [`Message::Report`].
 const REPORT: u64 = 0x2add_336b;
 
+/// The capsule type of [`Message::Framing`].
+const FRAMING: u64 = 0x34e1_9a02;
+
 /// The capsule types of the messages, which the stream's decoder keeps.
-pub(crate) const TYPES: &[u64] = &[FLOW, REPORT];
+pub(crate) const TYPES: &[u64] = &[FLOW, REPORT, FRAMING];
+
+/// Wire framing transition carried by [`Message::Framing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Framing {
+    /// Sender stopped attaching 14-byte trailers (`R = 0`).
+    Paused = 0,
+    /// Sender detected QUIC packet loss and asks receiver to re-enable trailer stripping.
+    Wake = 1,
+    /// Receiver re-enabled trailer stripping and reset its sliding window; sender may frame again.
+    Ready = 2,
+}
 
 /// One control message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Message {
     /// From the server, once and first: the number of the flow it registered for the connection,
-    /// and the salt its keys are expanded with.
-    Flow { number: u64, salt: u64 },
+    /// the salt its keys are expanded with, and whether the server supports dormant unframed
+    /// operation at `R = 0`.
+    Flow {
+        number: u64,
+        salt: u64,
+        dormant: bool,
+    },
     /// From either end: the repairs per full burst this end asks of the other, 0 to 32 with a
-    /// larger count read as 32. A client's carries the ceiling it asks for what it receives, which
-    /// a server's leaves out.
+    /// larger count read as 32. A client's carries the ceiling it asks for what it receives and
+    /// whether it supports dormant unframed operation, both of which a server's leaves out.
     Report {
         repairs: u8,
         ceiling: Option<Ceiling>,
+        dormant: bool,
     },
+    /// From either end when both negotiated dormant operation: coordinates pausing and resuming
+    /// the 14-byte wire trailer without corrupting in-flight datagrams.
+    Framing(Framing),
 }
 
 /// The ceiling a client asks for on what it receives: a burst of `depth` bytes and a rate of
@@ -51,24 +74,50 @@ impl Message {
     /// The message as a capsule behind [`DATA_HEADER_ROOM`] bytes of room, as
     /// `Writer::send_data_in_place` takes it.
     pub(crate) fn encode(self) -> BytesMut {
-        let mut buf = [0u64; 3];
+        let mut buf = [0u64; 4];
         let (capsule_type, count) = match self {
-            Self::Flow { number, salt } => {
+            Self::Flow {
+                number,
+                salt,
+                dormant,
+            } => {
                 buf[0] = number;
                 buf[1] = salt;
-                (FLOW, 2)
+                if dormant {
+                    buf[2] = 1;
+                    (FLOW, 3)
+                } else {
+                    (FLOW, 2)
+                }
             }
-            Self::Report { repairs, ceiling } => {
+            Self::Report {
+                repairs,
+                ceiling,
+                dormant,
+            } => {
                 buf[0] = u64::from(repairs);
                 let count = match ceiling {
                     Some(c) => {
                         buf[1] = u64::from(c.depth);
                         buf[2] = u64::from(c.rate);
-                        3
+                        if dormant {
+                            buf[3] = 1;
+                            4
+                        } else {
+                            3
+                        }
                     }
                     None => 1,
                 };
                 (REPORT, count)
+            }
+            Self::Framing(framing) => {
+                buf[0] = match framing {
+                    Framing::Paused => 0,
+                    Framing::Wake => 1,
+                    Framing::Ready => 2,
+                };
+                (FRAMING, 1)
             }
         };
         let fields = &buf[..count];
@@ -83,15 +132,20 @@ impl Message {
     }
 
     /// The message a capsule of `capsule_type` with `value` carries, or `None` for a value too
-    /// short for its fields: a FLOW needs its number and its salt. A REPORT that ends after its
-    /// count, or after the depth, has no ceiling.
+    /// short for its fields or carrying an unknown framing code: a FLOW needs its number and its
+    /// salt, and a REPORT that ends after its count or after the depth has no ceiling.
     pub(crate) fn decode(capsule_type: u64, mut value: Bytes) -> Option<Self> {
         let first = take_varint(&mut value)?;
         match capsule_type {
-            FLOW => Some(Self::Flow {
-                number: first,
-                salt: take_varint(&mut value)?,
-            }),
+            FLOW => {
+                let salt = take_varint(&mut value)?;
+                let dormant = take_varint(&mut value).is_some_and(|flags| flags & 1 != 0);
+                Some(Self::Flow {
+                    number: first,
+                    salt,
+                    dormant,
+                })
+            }
             REPORT => {
                 let repairs = u8::try_from(first.min(u64::from(crate::fec::MOST))).ok()?;
                 let saturated = |field: u64| u32::try_from(field).unwrap_or(u32::MAX);
@@ -102,7 +156,22 @@ impl Message {
                             depth: saturated(depth),
                             rate: saturated(rate),
                         });
-                Some(Self::Report { repairs, ceiling })
+                let dormant = ceiling.is_some()
+                    && take_varint(&mut value).is_some_and(|flags| flags & 1 != 0);
+                Some(Self::Report {
+                    repairs,
+                    ceiling,
+                    dormant,
+                })
+            }
+            FRAMING => {
+                let framing = match first {
+                    0 => Framing::Paused,
+                    1 => Framing::Wake,
+                    2 => Framing::Ready,
+                    _ => return None,
+                };
+                Some(Self::Framing(framing))
             }
             _ => None,
         }
@@ -154,6 +223,16 @@ mod tests {
         (capsule_type, value.freeze())
     }
 
+    /// Wire-encoded capsule of `capsule_type` whose value is `fields`.
+    fn raw_capsule(capsule_type: u64, fields: &[u64]) -> Bytes {
+        let (_, value) = capsule(capsule_type, fields);
+        let mut wire = BytesMut::new();
+        put_varint(&mut wire, capsule_type);
+        put_varint(&mut wire, len_u64(value.len()));
+        wire.extend_from_slice(&value);
+        wire.freeze()
+    }
+
     #[test]
     fn each_message_round_trips() {
         let ceiling = Ceiling {
@@ -164,42 +243,111 @@ mod tests {
             Message::Flow {
                 number: 4095,
                 salt: (1 << 62) - 1,
+                dormant: false,
+            },
+            Message::Flow {
+                number: 4095,
+                salt: (1 << 62) - 1,
+                dormant: true,
             },
             Message::Report {
                 repairs: 0,
                 ceiling: Some(ceiling),
+                dormant: false,
+            },
+            Message::Report {
+                repairs: 8,
+                ceiling: Some(ceiling),
+                dormant: true,
             },
             Message::Report {
                 repairs: 32,
                 ceiling: None,
+                dormant: false,
             },
+            Message::Framing(Framing::Paused),
+            Message::Framing(Framing::Wake),
+            Message::Framing(Framing::Ready),
         ];
         assert_eq!(read(&messages), messages.map(Some));
     }
 
-    /// Fields past the ones a receiver knows are read past, so a later version may add some.
+    /// Legacy 2-varint `FLOW` and 3-varint `REPORT` decode with `dormant: false`, and unknown flag
+    /// bits or fields past the known ones are ignored.
     #[test]
     fn fields_past_the_known_ones_are_ignored() {
-        let (kind, value) = capsule(FLOW, &[7, 1, 2]);
+        let (kind, value) = capsule(FLOW, &[7, 1]);
         assert_eq!(
             Message::decode(kind, value),
-            Some(Message::Flow { number: 7, salt: 1 })
+            Some(Message::Flow {
+                number: 7,
+                salt: 1,
+                dormant: false,
+            })
         );
-        let (kind, value) = capsule(REPORT, &[8, 100, 10, 99]);
+        let (kind, value) = capsule(FLOW, &[7, 1, 2, 99]);
+        assert_eq!(
+            Message::decode(kind, value),
+            Some(Message::Flow {
+                number: 7,
+                salt: 1,
+                dormant: false,
+            })
+        );
+        let (kind, value) = capsule(FLOW, &[7, 1, 3, 99]);
+        assert_eq!(
+            Message::decode(kind, value),
+            Some(Message::Flow {
+                number: 7,
+                salt: 1,
+                dormant: true,
+            })
+        );
+        let (kind, value) = capsule(REPORT, &[8, 100, 10]);
         assert_eq!(
             Message::decode(kind, value),
             Some(Message::Report {
                 repairs: 8,
                 ceiling: Some(Ceiling {
                     depth: 100,
-                    rate: 10
+                    rate: 10,
                 }),
+                dormant: false,
             })
+        );
+        let (kind, value) = capsule(REPORT, &[8, 100, 10, 2, 99]);
+        assert_eq!(
+            Message::decode(kind, value),
+            Some(Message::Report {
+                repairs: 8,
+                ceiling: Some(Ceiling {
+                    depth: 100,
+                    rate: 10,
+                }),
+                dormant: false,
+            })
+        );
+        let (kind, value) = capsule(REPORT, &[8, 100, 10, 99, 5]);
+        assert_eq!(
+            Message::decode(kind, value),
+            Some(Message::Report {
+                repairs: 8,
+                ceiling: Some(Ceiling {
+                    depth: 100,
+                    rate: 10,
+                }),
+                dormant: true,
+            })
+        );
+        let (kind, value) = capsule(FRAMING, &[1, 99]);
+        assert_eq!(
+            Message::decode(kind, value),
+            Some(Message::Framing(Framing::Wake))
         );
     }
 
-    /// A value too short for the fields its type must have is ignored whole, a count above 32
-    /// reads as 32, and a ceiling past `u32::MAX` as `u32::MAX`.
+    /// A value too short for the fields its type must have or an unknown framing code is ignored
+    /// whole, a count above 32 reads as 32, and a ceiling past `u32::MAX` as `u32::MAX`.
     #[test]
     fn a_short_value_is_ignored_and_a_large_count_is_32() {
         for capsule_type in TYPES {
@@ -216,12 +364,19 @@ mod tests {
             None,
             "a FLOW without its salt"
         );
+        let (kind, value) = capsule(FRAMING, &[3]);
+        assert_eq!(
+            Message::decode(kind, value),
+            None,
+            "an unknown FRAMING code"
+        );
         let (kind, value) = capsule(REPORT, &[1000, 100]);
         assert_eq!(
             Message::decode(kind, value),
             Some(Message::Report {
                 repairs: 32,
                 ceiling: None,
+                dormant: false,
             })
         );
         let (kind, value) = capsule(REPORT, &[1, 1 << 40, 7]);
@@ -231,8 +386,9 @@ mod tests {
                 repairs: 1,
                 ceiling: Some(Ceiling {
                     depth: u32::MAX,
-                    rate: 7
+                    rate: 7,
                 }),
+                dormant: false,
             })
         );
     }
@@ -243,5 +399,37 @@ mod tests {
         for capsule_type in TYPES {
             assert_ne!((capsule_type - 0x17) % 0x29, 0, "{capsule_type:#x}");
         }
+    }
+
+    /// `fec_messages` is idempotent across all variants, legacy encodings, trailing varints, and
+    /// unknown framing codes, matching the oracle of `fuzz/fuzz_targets/capsule.rs`.
+    #[test]
+    fn fec_messages_keeps_framing_and_dormant_flags() {
+        let inputs = vec![
+            raw_capsule(FLOW, &[5, 6]),
+            raw_capsule(FLOW, &[5, 6, 1]),
+            raw_capsule(FLOW, &[5, 6, 2, 77]),
+            raw_capsule(FLOW, &[5, 6, 3, 77]),
+            raw_capsule(REPORT, &[0]),
+            raw_capsule(REPORT, &[4, 100]),
+            raw_capsule(REPORT, &[4, 100, 200]),
+            raw_capsule(REPORT, &[4, 100, 200, 1]),
+            raw_capsule(REPORT, &[4, 100, 200, 2, 88]),
+            raw_capsule(REPORT, &[4, 100, 200, 3, 88]),
+            raw_capsule(FRAMING, &[0]),
+            raw_capsule(FRAMING, &[1, 55]),
+            raw_capsule(FRAMING, &[2]),
+            raw_capsule(FRAMING, &[3]),
+        ];
+        let decoded = fec_messages(inputs);
+        assert_eq!(decoded.len(), 13, "unknown FRAMING code 3 is dropped");
+        assert_eq!(decoded[10], raw_capsule(FRAMING, &[0]));
+        assert_eq!(decoded[11], raw_capsule(FRAMING, &[1]));
+        assert_eq!(decoded[12], raw_capsule(FRAMING, &[2]));
+        assert_eq!(
+            fec_messages(decoded.iter().cloned()),
+            decoded,
+            "fec_messages must be round-trip idempotent"
+        );
     }
 }

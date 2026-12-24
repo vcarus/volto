@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,10 @@ struct Table {
     largest: AtomicUsize,
     /// The registered flows, read without the lock so that a layer with none does nothing.
     count: AtomicUsize,
+    /// Registered flows whose outgoing direction currently frames trailers.
+    active_senders: AtomicUsize,
+    /// Registered flows whose incoming direction currently expects trailers.
+    active_receivers: AtomicUsize,
     registry: Mutex<Registry>,
     /// Given only to the flows [`Flows::join`] makes: a server has no identity for a client's line.
     memory: Arc<Memory>,
@@ -74,6 +78,8 @@ impl Flows {
             keys,
             largest: AtomicUsize::new(largest),
             count: AtomicUsize::new(0),
+            active_senders: AtomicUsize::new(0),
+            active_receivers: AtomicUsize::new(0),
             registry: Mutex::default(),
             memory: Arc::default(),
         }))
@@ -161,6 +167,8 @@ impl Flows {
             receiving: Direction::new(keys, salt, peer),
             sender: Mutex::new(Sender::new(number, keys.clone(), sending, repairs)),
             receiver: Mutex::new(Receiver::new()),
+            sending_framed: AtomicBool::new(true),
+            receiving_framed: AtomicBool::new(true),
             opened: Notify::new(),
             #[cfg(test)]
             wakes: AtomicUsize::new(0),
@@ -169,6 +177,8 @@ impl Flows {
         });
         registry.by_number.insert(number, shared.clone());
         self.0.count.fetch_add(1, Ordering::Release);
+        self.0.active_senders.fetch_add(1, Ordering::Release);
+        self.0.active_receivers.fetch_add(1, Ordering::Release);
         let timer = tokio::spawn(close_on_time(shared.clone())).abort_handle();
         Flow {
             flows: self.clone(),
@@ -187,6 +197,16 @@ impl Flows {
     /// Whether any flow is registered.
     pub(super) fn any(&self) -> bool {
         self.0.count.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether any registered flow currently frames outgoing datagrams.
+    pub(super) fn any_sending(&self) -> bool {
+        self.0.active_senders.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether any registered flow currently expects framed incoming datagrams.
+    pub(super) fn any_receiving(&self) -> bool {
+        self.0.active_receivers.load(Ordering::Acquire) > 0
     }
 
     /// The flow that frames every masked datagram sent to `peer`, of whichever connection: the one
@@ -324,6 +344,48 @@ impl Flow {
         counts.asked_most = counts.asked_most.max(repairs);
     }
 
+    /// Turns outgoing wire framing on or off for this flow while holding the sender lock so
+    /// concurrent sends observe the transition atomically and no pending burst or quiet repairs
+    /// can emit after pausing.
+    pub(crate) fn set_sending_framed(&self, active: bool) {
+        let mut sender = self.shared.sender();
+        sender.set_framing(active);
+        if self.shared.sending_framed.swap(active, Ordering::AcqRel) != active {
+            if active {
+                self.flows.0.active_senders.fetch_add(1, Ordering::Release);
+            } else {
+                self.flows.0.active_senders.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+
+    /// Turns incoming trailer inspection on or off for this flow, updating the table's active
+    /// receiver count so `Protected::poll_recv` skips trailer checks once all flows are dormant.
+    pub(crate) fn set_receiving_framed(&self, active: bool) {
+        if self.shared.receiving_framed.swap(active, Ordering::AcqRel) != active {
+            if active {
+                self.flows
+                    .0
+                    .active_receivers
+                    .fetch_add(1, Ordering::Release);
+            } else {
+                self.flows
+                    .0
+                    .active_receivers
+                    .fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+
+    /// Re-enables incoming trailer inspection and clears the sliding fate window and decoder state
+    /// while preserving cumulative settled counts.
+    pub(crate) fn resume_receiving(&self) {
+        self.set_receiving_framed(true);
+        let mut receiver = self.shared.receiver();
+        receiver.fates.reset_window();
+        receiver.decoder.reset();
+    }
+
     /// What the flow did so far, read when the caller asks and still readable after the flow ends.
     pub(crate) fn tally(&self) -> Tally {
         Tally(self.shared.clone())
@@ -344,6 +406,15 @@ impl Drop for Flow {
         {
             entry.remove();
             self.flows.0.count.fetch_sub(1, Ordering::Release);
+            if self.shared.sending_framed.swap(false, Ordering::AcqRel) {
+                self.flows.0.active_senders.fetch_sub(1, Ordering::Release);
+            }
+            if self.shared.receiving_framed.swap(false, Ordering::AcqRel) {
+                self.flows
+                    .0
+                    .active_receivers
+                    .fetch_sub(1, Ordering::Release);
+            }
         }
         if let Some(peer) = *self.peer() {
             release(&mut registry, peer, &self.shared);
@@ -462,6 +533,10 @@ pub(super) struct Shared {
     receiving: Direction,
     sender: Mutex<Sender>,
     receiver: Mutex<Receiver>,
+    /// Whether this flow currently counts toward `Table::active_senders`.
+    sending_framed: AtomicBool,
+    /// Whether this flow currently counts toward `Table::active_receivers`.
+    receiving_framed: AtomicBool,
     /// Woken when a burst opens, so that the timer closes it on time.
     opened: Notify,
     /// How often the timer was woken, for the tests.
@@ -477,6 +552,18 @@ impl Shared {
     #[cfg(test)]
     pub(super) fn number(&self) -> u16 {
         self.number
+    }
+
+    /// Whether outgoing wire framing is currently active, for tests.
+    #[cfg(test)]
+    pub(super) fn is_sending_framed(&self) -> bool {
+        self.sending_framed.load(Ordering::Acquire)
+    }
+
+    /// Whether incoming trailer inspection is currently active, for tests.
+    #[cfg(test)]
+    pub(super) fn is_receiving_framed(&self) -> bool {
+        self.receiving_framed.load(Ordering::Acquire)
     }
 
     pub(super) fn receiving(&self) -> &Direction {

@@ -1026,3 +1026,101 @@ fn decode_cost() {
         begin.elapsed().as_secs_f64() * 1e6 / f64::from(u32::try_from(repairs).expect("fits"));
     println!("{micros:.1} us per repair, {recovered} recovered");
 }
+
+/// `Fates::reset_window` clears the sliding window and reorder state while preserving cumulative
+/// settled counts and queue capacities.
+#[test]
+fn fates_reset_window_preserves_settled_and_capacities() {
+    use super::rule::{Fates, repairs};
+
+    let now = Instant::now();
+    let mut fates = Fates::new();
+    for seq in 0..700 {
+        if seq % 10 != 0 {
+            fates.arrived(seq, now);
+        }
+    }
+    assert!(repairs(fates.recent(now)).is_some());
+    let settled_before = fates.settled();
+    let room_before = fates.room();
+    assert!(settled_before.0 > 0 && settled_before.1 > 0);
+
+    fates.reset_window();
+    assert_eq!(fates.settled(), settled_before);
+    assert_eq!(fates.room(), room_before);
+    assert_eq!(fates.highest(), None);
+    assert_eq!(repairs(fates.recent(now)), None);
+
+    // Fresh fates from a higher sequence number settle cleanly and accumulate into `settled`.
+    for seq in 5000..5700 {
+        fates.arrived(seq, now);
+    }
+    assert_eq!(repairs(fates.recent(now)), Some(0));
+    let settled_after = fates.settled();
+    assert_eq!(settled_after.0, settled_before.0 + (700 - 64));
+    assert_eq!(settled_after.1, settled_before.1);
+}
+
+/// `Decoder::reset` clears the ring, held equations, and recovered list while preserving buffer
+/// capacities so post-wakeup bursts decode cleanly from an arbitrary sequence number.
+#[test]
+fn decoder_reset_clears_state_and_preserves_capacity() {
+    let mut rng = Rng::new(99);
+    let datagrams: Vec<Vec<u8>> = (0..64).map(|_| rng.bytes(400)).collect();
+    let mut sender = Sender::new(&datagrams, 0, Duration::ZERO);
+    sender.burst(32, 8, || Duration::ZERO);
+    let mut decoder = Decoder::default();
+    for sent in &sender.sent {
+        match sent {
+            &Sent::Source(n) if n % 4 != 0 => {
+                let _ = decoder.source(sender.seq(n), &datagrams[n]).count();
+            }
+            Sent::Repair {
+                first,
+                size,
+                index,
+                symbol,
+            } => {
+                let _ = decoder
+                    .repair(sender.seq(*first), *size, *index, symbol)
+                    .count();
+            }
+            Sent::Source(_) => {}
+        }
+    }
+    let room_before = decoder.symbol_room();
+    assert!(room_before.0 > 0 && room_before.1 > 0);
+
+    decoder.reset();
+    assert_eq!(decoder.symbol_room(), room_before);
+
+    // A fresh burst starting at a higher sequence number recovers a lost source after reset.
+    let mut post_sender = Sender::new(&datagrams[32..], 10_000, Duration::ZERO);
+    post_sender.burst(4, 32, || Duration::ZERO);
+    let mut recovered = Vec::new();
+    for sent in &post_sender.sent {
+        match sent {
+            &Sent::Source(n) if n != 2 => {
+                recovered.extend(
+                    decoder
+                        .source(post_sender.seq(n), &datagrams[32 + n])
+                        .map(|(seq, bytes)| (seq, bytes.to_vec())),
+                );
+            }
+            Sent::Repair {
+                first,
+                size,
+                index,
+                symbol,
+            } => {
+                recovered.extend(
+                    decoder
+                        .repair(post_sender.seq(*first), *size, *index, symbol)
+                        .map(|(seq, bytes)| (seq, bytes.to_vec())),
+                );
+            }
+            Sent::Source(_) => {}
+        }
+    }
+    assert_eq!(recovered, vec![(10_002, datagrams[34].clone())]);
+}

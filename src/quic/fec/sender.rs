@@ -92,6 +92,8 @@ pub(super) struct Sender {
     sending: Direction,
     /// The repairs a full burst plans, 0..=32; with 0 no burst opens.
     pub(super) repairs: u8,
+    /// Whether outgoing datagrams carry a 14-byte trailer; false while dormant at `R = 0`.
+    pub(super) framing: bool,
     /// How old a source may be at a close for the repairs to cover it.
     pub(super) age: Duration,
     /// The sequence number of the next source.
@@ -125,6 +127,7 @@ impl Sender {
             keys,
             sending,
             repairs,
+            framing: true,
             age: FIRST_AGE,
             next: 0,
             encoder: Encoder::default(),
@@ -133,6 +136,25 @@ impl Sender {
             scratch: Vec::new(),
             counts: SenderCounts::default(),
         }
+    }
+
+    /// Turns outgoing wire framing on or off. Turning it off drops any open burst or pending quiet
+    /// repairs so nothing framed is emitted after returning. Resuming from paused advances `next`
+    /// by one so a post-wakeup repair window never reaches back into pre-dormancy sources the
+    /// receiver cleared.
+    pub(super) fn set_framing(&mut self, active: bool) {
+        if !active {
+            if let Some(Pending {
+                stage: Stage::Open, ..
+            }) = self.pending.take()
+            {
+                let _ = self.encoder.close(super::now(), self.age);
+            }
+            self.pending = None;
+        } else if !self.framing {
+            self.next = add(self.next, 1);
+        }
+        self.framing = active;
     }
 
     /// The keys of what this end sends on the flow, for the layer's tests.

@@ -311,6 +311,9 @@ impl Protected {
         mask: impl Fn(&mut [u8]),
         buf: &mut Vec<u8>,
     ) -> Option<io::Result<()>> {
+        if !self.flows.any_sending() {
+            return None;
+        }
         let segment = transmit
             .segment_size
             .unwrap_or(transmit.contents.len())
@@ -328,6 +331,9 @@ impl Protected {
             .by_peer(transmit.destination)
             .filter(|_| frames())?;
         let mut sender = flow.sender();
+        if !sender.framing {
+            return None;
+        }
         buf.clear();
         for (n, datagram) in (0..).zip(transmit.contents.chunks(segment)) {
             let start = buf.len();
@@ -386,7 +392,7 @@ impl Protected {
                 return Poll::Ready(Ok(delivered));
             }
         }
-        if !self.flows.any() {
+        if !self.flows.any_receiving() {
             drop(receiving);
             return self.inner.poll_recv(cx, bufs, metas);
         }

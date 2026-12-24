@@ -2748,3 +2748,114 @@ async fn receive_copy_cost() {
         with_a_flow - alone
     );
 }
+
+/// Pausing outgoing and incoming framing updates `Flows::any_sending` and `Flows::any_receiving`,
+/// clears open bursts and quiet repairs without panicking on resume, prevents post-wakeup windows
+/// from reaching back across dormancy, bypasses trailer inspection and scratch allocation on
+/// receive, and drops dormant flows cleanly without underflowing active counters.
+#[tokio::test(start_paused = true)]
+async fn dormant_framing_bypasses_send_and_receive_paths_and_resumes_cleanly() {
+    const CALLER: usize = 1422;
+    let server_flows = Flows::new(keys(), CALLER + TRAILER_LEN);
+    let client_flows = Flows::new(keys(), CALLER + TRAILER_LEN);
+    assert!(!server_flows.any_sending() && !server_flows.any_receiving());
+
+    let (server, client, on_server, on_client) = pair_over(
+        End::with(SERVER, 32, server_flows.clone()),
+        End::with(CLIENT, 32, client_flows.clone()),
+        32,
+    );
+    assert!(server_flows.any_sending() && server_flows.any_receiving());
+    assert!(client_flows.any_sending() && client_flows.any_receiving());
+
+    // Open a burst of 3 sources on the server, then pause before it closes: no repairs fire on
+    // BURST_TIME and outgoing datagrams go out unframed.
+    let mut rng = Rng::new(77);
+    for id in 0..3 {
+        server.source(&mut rng, id, 400);
+    }
+    assert!(on_server.shared().sender().has_pending());
+    let _ = server.wire.take();
+    on_server.set_sending_framed(false);
+    assert!(!server_flows.any_sending());
+    assert!(!on_server.shared().sender().has_pending());
+    pass(flows::BURST_TIME * 2).await;
+    assert!(server.wire.take().is_empty(), "open burst was cleared");
+
+    let unframed = datagram(&mut rng, 10, 400);
+    server.one(CLIENT, &unframed);
+    let sent = server.wire.take();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].contents, unframed, "sent without 14-byte trailer");
+
+    // Disable incoming framing on the client: poll_recv skips trailer inspection and does not
+    // allocate scratch buffers even though CALLER < receive_slot.
+    on_client.set_receiving_framed(false);
+    assert!(!client_flows.any_receiving());
+    client.wire.arrive(SERVER, unframed.clone(), unframed.len());
+    assert_eq!(
+        client.receive_into(2, CALLER),
+        vec![(SERVER, unframed.clone())]
+    );
+    assert_eq!(
+        client.layer.receive_buffer_capacity(),
+        0,
+        "dormant receiver must bypass scratch buffer allocation"
+    );
+
+    // Resume receiving on client and sending on server: the first post-wakeup burst opens without
+    // panicking and covers only its own sources (never reaching back over pre-dormancy sources).
+    on_client.resume_receiving();
+    assert!(client_flows.any_receiving());
+    on_server.set_sending_framed(true);
+    assert!(server_flows.any_sending());
+
+    let post_a = datagram(&mut rng, 20, 400);
+    let post_b = datagram(&mut rng, 21, 400);
+    server.one(CLIENT, &post_a);
+    server.one(CLIENT, &post_b);
+    pass(flows::BURST_TIME).await;
+    let post_wire = server.wire.take();
+    let (seqs, repairs) = opened(&on_server, &post_wire);
+    assert_eq!(seqs.len(), 2);
+    assert_eq!(
+        seqs[0], 4,
+        "resuming skips one sequence number to break encoder run"
+    );
+    assert!(!repairs.is_empty());
+    assert!(
+        repairs
+            .iter()
+            .all(|&(first, size, _)| first == seqs[0] && size == 2),
+        "post-wakeup repairs must not reach back into pre-dormancy sources: {repairs:?}"
+    );
+
+    // Drop `post_a` and verify the client recovers it from the post-wakeup repairs alone.
+    for datagram in post_wire.iter().flat_map(Sent::datagrams).skip(1) {
+        client
+            .wire
+            .arrive(SERVER, datagram.to_vec(), datagram.len());
+    }
+    let mut received: Vec<Vec<u8>> = client
+        .receive_into(4, CALLER)
+        .into_iter()
+        .map(|(_, d)| d)
+        .collect();
+    received.sort();
+    let mut expected = vec![post_a, post_b];
+    expected.sort();
+    assert_eq!(received, expected);
+
+    // Dropping a flow that is dormant in both directions leaves active counters at zero without
+    // underflow.
+    on_server.set_sending_framed(false);
+    on_server.set_receiving_framed(false);
+    drop(on_server);
+    drop(on_client);
+    assert!(!server_flows.any());
+    assert!(!server_flows.any_sending());
+    assert!(!server_flows.any_receiving());
+    assert!(!client_flows.any());
+    assert!(!client_flows.any_sending());
+    assert!(!client_flows.any_receiving());
+}

@@ -121,6 +121,17 @@ impl Decoder {
         )
     }
 
+    /// Clears the ring, held equations, and recovered list while preserving every buffer's
+    /// capacity, used when wire framing resumes after dormancy.
+    pub(crate) fn reset(&mut self) {
+        self.newest = None;
+        self.held = 0;
+        self.recovered.clear();
+        for slot in &mut self.slots {
+            slot.symbol.clear();
+        }
+    }
+
     /// Takes source `seq`, which the caller hands up itself, and returns the datagrams it let the
     /// decoder recover, each with its sequence number, oldest first.
     pub fn source(&mut self, seq: u32, datagram: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {

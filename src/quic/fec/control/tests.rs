@@ -101,7 +101,14 @@ async fn first_report(
         .await
         .expect("the request in time");
     writer
-        .send_data_in_place(Message::Flow { number: 5, salt: 6 }.encode())
+        .send_data_in_place(
+            Message::Flow {
+                number: 5,
+                salt: 6,
+                dormant: true,
+            }
+            .encode(),
+        )
         .await
         .expect("the FLOW");
     let mut decoder = CapsuleDecoder::keeping(TYPES);
@@ -124,7 +131,8 @@ async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
         first,
         Message::Report {
             repairs: 0,
-            ceiling: Some(CEILING)
+            ceiling: Some(CEILING),
+            dormant: true,
         }
     );
     assert!(flows.join(5, 0).is_none(), "the client holds flow 5");
@@ -161,7 +169,8 @@ async fn the_first_report_asks_for_what_the_tables_last_flow_asked() {
         first,
         Message::Report {
             repairs: 7,
-            ceiling: Some(CEILING)
+            ceiling: Some(CEILING),
+            dormant: true,
         }
     );
 }
@@ -219,7 +228,7 @@ async fn paused_client_loop_in(
         async move {
             let _held = (connection, server, server_halves);
             let mut stream = Control::new(&mut writer, &mut reader, &quic);
-            stream.run(End::Client(CEILING), &flow).await
+            stream.run(End::Client(CEILING), &flow, true).await
         }
     });
     (flow, task, remote)
@@ -473,7 +482,11 @@ async fn a_number_that_cannot_be_joined_ends_only_the_extension() {
     let _taken = flows.join(9, 0).expect("a free number");
     let task = protecting(&connection, &flows);
     for _ in 0..TRIES {
-        let held = Message::Flow { number: 9, salt: 0 };
+        let held = Message::Flow {
+            number: 9,
+            salt: 0,
+            dormant: true,
+        };
         tokio::time::timeout(TIMEOUT, name(&mut server, &[held]))
             .await
             .expect("each request in time");
@@ -493,8 +506,13 @@ async fn only_a_held_number_is_asked_for_again() {
     let report = Message::Report {
         repairs: 0,
         ceiling: None,
+        dormant: false,
     };
-    let beyond = |number| Message::Flow { number, salt: 0 };
+    let beyond = |number| Message::Flow {
+        number,
+        salt: 0,
+        dormant: true,
+    };
     let firsts = [
         Some(report),
         Some(beyond(u64::from(FLOWS))),
@@ -703,10 +721,21 @@ async fn the_server_frames_nothing_before_the_clients_first_report() {
     let first = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
         .await
         .expect("the FLOW in time");
-    assert_eq!(first, Message::Flow { number, salt });
+    assert_eq!(
+        first,
+        Message::Flow {
+            number,
+            salt,
+            dormant: true,
+        }
+    );
 
     // A FLOW from the client is passed over, and its packets are acknowledged.
-    let flow_again = Message::Flow { number: 0, salt: 0 };
+    let flow_again = Message::Flow {
+        number: 0,
+        salt: 0,
+        dormant: false,
+    };
     for _ in 0..60 {
         writer
             .send_data_in_place(flow_again.encode())
@@ -721,6 +750,7 @@ async fn the_server_frames_nothing_before_the_clients_first_report() {
             Message::Report {
                 repairs: 0,
                 ceiling: None,
+                dormant: false,
             }
             .encode(),
         )
@@ -747,10 +777,16 @@ async fn report_coalesced_behind_flow_is_applied_immediately() {
         .await
         .expect("the request in time");
 
-    let mut both = Message::Flow { number: 5, salt: 6 }.encode();
+    let mut both = Message::Flow {
+        number: 5,
+        salt: 6,
+        dormant: true,
+    }
+    .encode();
     let report = Message::Report {
         repairs: 16,
         ceiling: None,
+        dormant: false,
     }
     .encode();
     both.extend_from_slice(&report[crate::h3api::DATA_HEADER_ROOM..]);
@@ -776,4 +812,270 @@ async fn report_coalesced_behind_flow_is_applied_immediately() {
     drop(writer);
     drop(connection);
     let _ = task.await;
+}
+
+/// A legacy peer that omits the dormant flag (2-varint `FLOW` from an older server, or 3-varint
+/// `REPORT` from an older client) keeps both `sending_framed` and `receiving_framed` true even
+/// after settled `Report { repairs: 0 }`, and never emits a `FRAMING` capsule.
+#[tokio::test]
+async fn legacy_peer_without_dormant_flag_stays_framed_at_zero_repairs() {
+    // Legacy server (2-varint FLOW, dormant = false) against new client.
+    let client_flows = Flows::for_tests();
+    let (connection, _quic, mut server) = pair(true).await;
+    let task = protecting(&connection, &client_flows);
+    let (mut writer, mut reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
+        .await
+        .expect("request in time");
+    writer
+        .send_data_in_place(
+            Message::Flow {
+                number: 5,
+                salt: 6,
+                dormant: false,
+            }
+            .encode(),
+        )
+        .await
+        .expect("legacy FLOW");
+    let mut decoder = CapsuleDecoder::keeping(TYPES);
+    let first = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
+        .await
+        .expect("first REPORT");
+    assert_eq!(
+        first,
+        Message::Report {
+            repairs: 0,
+            ceiling: Some(CEILING),
+            dormant: true,
+        }
+    );
+    writer
+        .send_data_in_place(
+            Message::Report {
+                repairs: 0,
+                ceiling: None,
+                dormant: false,
+            }
+            .encode(),
+        )
+        .await
+        .expect("server REPORT 0");
+    let no_framing =
+        tokio::time::timeout(Duration::from_millis(300), next(&mut reader, &mut decoder)).await;
+    assert!(
+        no_framing.is_err(),
+        "client must not send FRAMING to legacy server"
+    );
+    let shared = client_flows.by_number(5).expect("flow 5");
+    assert!(shared.is_sending_framed());
+    assert!(shared.is_receiving_framed());
+    drop(writer);
+    drop(connection);
+    let _ = task.await;
+
+    // Legacy client (3-varint REPORT, dormant = false) against new server.
+    let server_flows = Flows::for_tests();
+    let (client, server_quic) = crate::quic::tests::default_loopback_pair().await;
+    let (connection, _quic, mut server) = halves(client, server_quic.clone(), true).await;
+    let ((mut writer, mut reader), (server_writer, server_reader)) =
+        tokio::time::timeout(TIMEOUT, async {
+            tokio::join!(requested(&connection), answered(&mut server))
+        })
+        .await
+        .expect("request in time");
+    let flow = server_flows.assign().expect("free number");
+    let number = flow.number();
+    let server_task = tokio::spawn(async move {
+        serve(flow, server_writer, server_reader, &server_quic).await;
+    });
+    let mut decoder = CapsuleDecoder::keeping(TYPES);
+    let announced = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
+        .await
+        .expect("FLOW");
+    assert!(matches!(announced, Message::Flow { dormant: true, .. }));
+    let legacy_report = Message::Report {
+        repairs: 0,
+        ceiling: Some(CEILING),
+        dormant: false,
+    };
+    // Initial setup REPORT plus a second settled REPORT(0), both without the dormant bit.
+    for _ in 0..2 {
+        writer
+            .send_data_in_place(legacy_report.encode())
+            .await
+            .expect("legacy REPORT");
+    }
+    let no_framing =
+        tokio::time::timeout(Duration::from_millis(300), next(&mut reader, &mut decoder)).await;
+    assert!(
+        no_framing.is_err(),
+        "server must not send FRAMING to legacy client"
+    );
+    let shared = server_flows.by_number(number).expect("server flow");
+    assert!(shared.is_sending_framed());
+    assert!(shared.is_receiving_framed());
+    drop(writer);
+    drop(connection);
+    let _ = server_task.await;
+}
+
+/// Symmetric dormant control handshake: `Report(0)` pauses outgoing framing and sends `Paused`;
+/// incoming `Paused` waits two `PERIOD` ticks before disabling `receiving_framed`; `Wake` cancels
+/// drain, re-enables receiving, resets the sliding fate window while preserving settled counts,
+/// and replies with `Ready` + `Report(4)`; a non-zero `Report` while dormant sends `Wake` and
+/// waits for `Ready` before re-enabling outgoing framing.
+#[tokio::test]
+async fn dormant_pause_drain_and_wake_ready_handshake() {
+    let flows = Flows::for_tests();
+    let (connection, quic, mut server) = pair(true).await;
+    let ((mut client_writer, mut client_reader), (mut server_writer, mut server_reader)) =
+        tokio::time::timeout(TIMEOUT, async {
+            tokio::join!(requested(&connection), answered(&mut server))
+        })
+        .await
+        .expect("request in time");
+    let flow = Arc::new(flows.join(5, 6).expect("free number"));
+    // Seed clean settled fates so the rule answers Some(0) and we verify both settled_zero_reported
+    // and Wake preserving cumulative settled counts while resetting the sliding window.
+    arrive(&flow, 0..700, 10_000);
+    let settled_before = flow.tally().counts().sources_arrived;
+    assert!(settled_before > 500);
+
+    tokio::time::pause();
+    let task = tokio::spawn({
+        let flow = flow.clone();
+        async move {
+            let mut stream = Control::new(&mut client_writer, &mut client_reader, &quic);
+            stream.run(End::Client(CEILING), &flow, true).await
+        }
+    });
+    let mut decoder = CapsuleDecoder::keeping(TYPES);
+    let first = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
+        .await
+        .expect("initial REPORT");
+    assert_eq!(
+        first,
+        Message::Report {
+            repairs: 0,
+            ceiling: Some(CEILING),
+            dormant: true,
+        }
+    );
+
+    // First tick settles at R = 0 and sends a second REPORT(0) even though first_ask() was 0.
+    let settled_zero = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
+        .await
+        .expect("settled zero REPORT");
+    assert_eq!(
+        settled_zero,
+        Message::Report {
+            repairs: 0,
+            ceiling: Some(CEILING),
+            dormant: true,
+        }
+    );
+
+    // Server reports R = 0 -> client pauses outgoing framing and sends Paused.
+    server_writer
+        .send_data_in_place(
+            Message::Report {
+                repairs: 0,
+                ceiling: None,
+                dormant: false,
+            }
+            .encode(),
+        )
+        .await
+        .expect("REPORT 0");
+    let paused = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
+        .await
+        .expect("Paused");
+    assert_eq!(paused, Message::Framing(Framing::Paused));
+    assert!(!flow.shared().is_sending_framed());
+    assert!(!flows.any_sending());
+
+    // Tick is already at PERIOD (1 s) because the rule answered Some(0). Send Paused from server.
+    server_writer
+        .send_data_in_place(Message::Framing(Framing::Paused).encode())
+        .await
+        .expect("server Paused");
+    // Wait past one PERIOD tick: still draining.
+    tokio::time::sleep(PERIOD + Duration::from_millis(100)).await;
+    assert!(
+        flow.shared().is_receiving_framed(),
+        "still draining after 1 tick"
+    );
+    // Wait past the second PERIOD tick: drain completes and receiving turns off.
+    tokio::time::sleep(PERIOD).await;
+    assert!(!flow.shared().is_receiving_framed());
+    assert!(!flows.any_receiving());
+
+    // Server sends Wake -> client re-enables receiving, resets window, preserves cumulative
+    // settled counts, replies with Ready, and immediately asks for R = 4.
+    server_writer
+        .send_data_in_place(Message::Framing(Framing::Wake).encode())
+        .await
+        .expect("server Wake");
+    let ready = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
+        .await
+        .expect("client Ready");
+    assert_eq!(ready, Message::Framing(Framing::Ready));
+    let wake_report = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
+        .await
+        .expect("client post-wake REPORT 4");
+    assert_eq!(
+        wake_report,
+        Message::Report {
+            repairs: 4,
+            ceiling: Some(CEILING),
+            dormant: true,
+        }
+    );
+    assert!(flow.shared().is_receiving_framed());
+    assert!(flows.any_receiving());
+    assert_eq!(flow.reading().repairs, None, "sliding fate window reset");
+    assert_eq!(
+        flow.tally().counts().sources_arrived,
+        settled_before,
+        "cumulative settled count preserved"
+    );
+
+    // Server sends non-zero REPORT while client is Dormant -> client sends Wake and stays
+    // unframed until Ready arrives.
+    server_writer
+        .send_data_in_place(
+            Message::Report {
+                repairs: 8,
+                ceiling: None,
+                dormant: false,
+            }
+            .encode(),
+        )
+        .await
+        .expect("server REPORT 8");
+    let wake = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
+        .await
+        .expect("client Wake");
+    assert_eq!(wake, Message::Framing(Framing::Wake));
+    assert!(
+        !flow.shared().is_sending_framed(),
+        "must not frame before Ready arrives"
+    );
+
+    server_writer
+        .send_data_in_place(Message::Framing(Framing::Ready).encode())
+        .await
+        .expect("server Ready");
+    tokio::time::timeout(TIMEOUT, async {
+        while !flow.shared().is_sending_framed() {
+            tokio::time::sleep(STEP).await;
+        }
+    })
+    .await
+    .expect("client resumes framing after Ready");
+    assert!(flows.any_sending());
+
+    task.abort();
+    drop(connection);
+    drop(server);
 }

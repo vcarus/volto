@@ -43,7 +43,7 @@ use tracing::{debug, info};
 
 use super::ceiling::{MOST_DEPTH, MOST_RATE};
 use super::flows::{Flow, Flows};
-use super::message::{Ceiling, Message, TYPES};
+use super::message::{Ceiling, Framing, Message, TYPES};
 use super::trailer::FLOWS;
 use crate::capsule::CapsuleDecoder;
 use crate::h3api::{ClientConnection, Code, Fields, Reader, StreamError, Writer};
@@ -100,6 +100,39 @@ impl End {
     }
 }
 
+/// Outgoing wire framing state of one flow when dormant mode is negotiated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendMode {
+    /// Outgoing datagrams carry 14-byte trailers.
+    Active,
+    /// Outgoing datagrams are unframed (`R = 0`); QUIC path stats detect new packet loss.
+    Dormant { base_sent: u64, base_lost: u64 },
+    /// Loss was detected while dormant and [`Framing::Wake`] was sent; waiting for
+    /// [`Framing::Ready`] before resuming outgoing trailers.
+    Waking,
+}
+
+/// Per-loop control state held across ticks and received messages.
+struct LoopState {
+    asked: Option<u8>,
+    /// `Some` once the client holds the flow: on the client right after the first REPORT goes out,
+    /// and on the server from the client's first REPORT on.
+    peer: Option<std::net::SocketAddr>,
+    dormant_enabled: bool,
+    send_mode: SendMode,
+    /// Remaining 1 s `PERIOD` ticks before disabling incoming trailer checks after `Paused`.
+    pause_drain_ticks: Option<u8>,
+    /// Whether the rule has answered since start or last wakeup.
+    answered: bool,
+    /// Time and newest received source of the last tick; `None` before first tick or after wakeup.
+    last: Option<(Instant, Option<u32>)>,
+    /// On the client, whether a settled `R = 0` from the rule was sent since start or last wakeup,
+    /// distinct from the initial t = 0 setup REPORT that may also ask for 0.
+    settled_zero_reported: bool,
+    /// On the server, whether the client's initial t = 0 setup REPORT has been processed.
+    seen_initial_report: bool,
+}
+
 /// The server's half, after its 200: names `flow` and its salt in the first capsule, then runs the
 /// loop on the stream's two halves until it ends.
 pub(crate) async fn serve(
@@ -112,9 +145,10 @@ pub(crate) async fn serve(
     let first = Message::Flow {
         number: u64::from(flow.number()),
         salt: flow.salt(),
+        dormant: true,
     };
     let ended = match stream.send(first).await {
-        Ok(()) => stream.run(End::Server, &flow).await,
+        Ok(()) => stream.run(End::Server, &flow, false).await,
         Err(ended) => ended,
     };
     debug!(remote = %quic.remote_address(), flow = flow.number(), ended, "fec flow ended");
@@ -163,8 +197,8 @@ pub(crate) async fn protect(
             return;
         };
         let mut stream = Control::new(&mut writer, &mut reader, &quic);
-        let flow = match stream.flow(&flows).await {
-            Ok(flow) => flow,
+        let (flow, server_dormant) = match stream.flow(&flows).await {
+            Ok(joined) => joined,
             Err(Unjoined::Held) if tried < TRIES => {
                 stream.close().await;
                 continue;
@@ -180,7 +214,9 @@ pub(crate) async fn protect(
             }
         };
         flow.set_ceiling(ceiling.depth, ceiling.rate);
-        let ended = stream.run(End::Client(ceiling), &flow).await;
+        let ended = stream
+            .run(End::Client(ceiling), &flow, server_dormant)
+            .await;
         let counts = flow.tally().counts();
         info!(
             log_id = "fq3c8x1e",
@@ -284,10 +320,10 @@ impl<'a> Control<'a> {
     }
 
     /// The client's wait for the server's first message, which names the flow: the flow joined
-    /// under that number and salt. The error says why there is none: the number is one the table
-    /// holds, or the stream ended first, the message is not a FLOW within [`PATIENCE`], or the
-    /// number is 2048 or more.
-    async fn flow(&mut self, flows: &Flows) -> Result<Flow, Unjoined> {
+    /// under that number and salt, and whether the server advertised dormant framing support. The
+    /// error says why there is none: the number is one the table holds, or the stream ended first,
+    /// the message is not a FLOW within [`PATIENCE`], or the number is 2048 or more.
+    async fn flow(&mut self, flows: &Flows) -> Result<(Flow, bool), Unjoined> {
         let first = tokio::time::timeout(PATIENCE, async {
             loop {
                 if let Some(message) = self.next_message() {
@@ -298,11 +334,20 @@ impl<'a> Control<'a> {
         })
         .await;
         match first {
-            Ok(Ok(Message::Flow { number, salt })) => match u16::try_from(number) {
-                Ok(number) if number < FLOWS => flows.join(number, salt).ok_or(Unjoined::Held),
+            Ok(Ok(Message::Flow {
+                number,
+                salt,
+                dormant,
+            })) => match u16::try_from(number) {
+                Ok(number) if number < FLOWS => flows
+                    .join(number, salt)
+                    .map(|flow| (flow, dormant))
+                    .ok_or(Unjoined::Held),
                 _ => Err(Unjoined::Other(NOT_JOINED)),
             },
-            Ok(Ok(Message::Report { .. })) | Err(_) => Err(Unjoined::Other("no_flow")),
+            Ok(Ok(Message::Report { .. } | Message::Framing(_))) | Err(_) => {
+                Err(Unjoined::Other("no_flow"))
+            }
             Ok(Err(ended)) => Err(Unjoined::Other(ended)),
         }
     }
@@ -320,60 +365,122 @@ impl<'a> Control<'a> {
     }
 
     /// The loop of the module documentation, for `end`'s side of `flow`. Returns why it ended.
-    async fn run(&mut self, end: End, flow: &Flow) -> &'static str {
-        let mut asked = None;
-        // `Some` once the client holds the flow: on the client right after the first REPORT goes
-        // out, and on the server from the client's first REPORT on.
-        let mut peer = None;
+    async fn run(&mut self, end: End, flow: &Flow, dormant_enabled: bool) -> &'static str {
+        let mut state = LoopState {
+            asked: None,
+            peer: None,
+            dormant_enabled,
+            send_mode: SendMode::Active,
+            pause_drain_ticks: None,
+            answered: false,
+            last: None,
+            settled_zero_reported: false,
+            seen_initial_report: false,
+        };
+        let mut tick = ticks(Instant::now(), PERIOD);
         if let End::Client(_) = end {
-            if let Err(ended) = self.report(end, flow, flow.first_ask(), &mut asked).await {
+            if let Err(ended) = self
+                .report(end, flow, flow.first_ask(), &mut state.asked)
+                .await
+            {
                 return ended;
             }
-            self.drain_messages(end, flow, &mut peer);
-            self.follow(flow, &mut peer);
+            if let Err(ended) = self.drain_messages(end, flow, &mut state, &mut tick).await {
+                return ended;
+            }
+            self.follow(flow, &mut state.peer);
         }
         let closed = self.quic.closed();
         tokio::pin!(closed);
         let stopped = self.writer.stopped();
         tokio::pin!(stopped);
-        let mut tick = ticks(Instant::now(), PERIOD);
-        // Whether the rule has answered, and the time and the newest source of the last tick:
-        // `None` before the first tick, so the loop starts fast.
-        let (mut answered, mut last) = (false, None);
         loop {
             tokio::select! {
                 _ = tick.tick() => {
                     flow.set_age(self.quic.rtt());
-                    if peer.is_some() {
-                        self.follow(flow, &mut peer);
+                    if state.peer.is_some() {
+                        self.follow(flow, &mut state.peer);
+                    }
+                    if tick.period() == PERIOD
+                        && let Some(left) = &mut state.pause_drain_ticks
+                    {
+                        *left -= 1;
+                        if *left == 0 {
+                            state.pause_drain_ticks = None;
+                            flow.set_receiving_framed(false);
+                        }
+                    }
+                    if let SendMode::Dormant {
+                        base_sent,
+                        base_lost,
+                    } = &mut state.send_mode
+                    {
+                        let path = self.quic.stats().path;
+                        match (
+                            path.sent_packets.checked_sub(*base_sent),
+                            path.lost_packets.checked_sub(*base_lost),
+                        ) {
+                            (Some(d_sent), Some(d_lost)) => {
+                                if d_lost >= 2 && d_lost.saturating_mul(100) >= d_sent {
+                                    state.send_mode = SendMode::Waking;
+                                    if let Err(ended) =
+                                        self.send(Message::Framing(Framing::Wake)).await
+                                    {
+                                        return ended;
+                                    }
+                                } else if d_sent >= 200 {
+                                    *base_sent = path.sent_packets;
+                                    *base_lost = path.lost_packets;
+                                }
+                            }
+                            _ => {
+                                *base_sent = path.sent_packets;
+                                *base_lost = path.lost_packets;
+                            }
+                        }
                     }
                     let reading = flow.reading();
-                    answered |= reading.repairs.is_some();
+                    state.answered |= reading.repairs.is_some();
                     let now = Instant::now();
-                    let fast = last.is_none_or(|(at, newest)| {
+                    let fast = state.last.is_none_or(|(at, newest)| {
                         settling(newest, reading.newest, now - at)
                     });
-                    let period = if !answered && fast {
+                    let period = if !state.answered && fast {
                         SETTLING_PERIOD
                     } else {
                         PERIOD
                     };
-                    last = Some((now, reading.newest));
+                    state.last = Some((now, reading.newest));
                     if period != tick.period() {
                         tick = ticks(now + period, period);
                     }
-                    let changed = reading.repairs.filter(|&repairs| asked != Some(repairs));
-                    if let Some(repairs) = changed
-                        && let Err(ended) = self.report(end, flow, repairs, &mut asked).await
-                    {
-                        return ended;
+                    let send_report = reading.repairs.filter(|&repairs| {
+                        state.asked != Some(repairs)
+                            || (state.dormant_enabled
+                                && matches!(end, End::Client(_))
+                                && repairs == 0
+                                && !state.settled_zero_reported)
+                    });
+                    if let Some(repairs) = send_report {
+                        if let Err(ended) =
+                            self.report(end, flow, repairs, &mut state.asked).await
+                        {
+                            return ended;
+                        }
+                        if matches!(end, End::Client(_)) {
+                            state.settled_zero_reported = repairs == 0;
+                        }
                     }
                 }
                 read = self.read() => {
                     if let Err(ended) = read {
                         return ended;
                     }
-                    self.drain_messages(end, flow, &mut peer);
+                    if let Err(ended) =
+                        self.drain_messages(end, flow, &mut state, &mut tick).await
+                    {
+                        return ended;
+                    }
                 }
                 _ = &mut stopped => {
                     self.end(Code::H3_REQUEST_CANCELLED);
@@ -384,17 +491,80 @@ impl<'a> Control<'a> {
         }
     }
 
-    /// Applies every complete message currently buffered in `self.decoder`, and updates `peer` once
-    /// the flow is held.
-    fn drain_messages(&mut self, end: End, flow: &Flow, peer: &mut Option<std::net::SocketAddr>) {
+    /// Applies every complete message currently buffered in `self.decoder`, handles dormant mode
+    /// transitions, and updates `state.peer` once the flow is held.
+    async fn drain_messages(
+        &mut self,
+        end: End,
+        flow: &Flow,
+        state: &mut LoopState,
+        tick: &mut Interval,
+    ) -> Result<(), &'static str> {
         let mut reported = false;
         while let Some(message) = self.next_message() {
-            reported |= matches!(message, Message::Report { .. });
-            apply(end, flow, message);
+            match message {
+                Message::Flow { .. } => {}
+                Message::Report {
+                    repairs,
+                    ceiling,
+                    dormant,
+                } => {
+                    reported = true;
+                    apply(end, flow, repairs, ceiling);
+                    let initial_server_setup =
+                        matches!(end, End::Server) && !state.seen_initial_report;
+                    if initial_server_setup {
+                        state.seen_initial_report = true;
+                        if dormant {
+                            state.dormant_enabled = true;
+                        }
+                    } else if state.dormant_enabled {
+                        if repairs == 0 {
+                            if matches!(state.send_mode, SendMode::Active | SendMode::Waking) {
+                                flow.set_sending_framed(false);
+                                let path = self.quic.stats().path;
+                                state.send_mode = SendMode::Dormant {
+                                    base_sent: path.sent_packets,
+                                    base_lost: path.lost_packets,
+                                };
+                                self.send(Message::Framing(Framing::Paused)).await?;
+                            }
+                        } else if matches!(state.send_mode, SendMode::Dormant { .. }) {
+                            state.send_mode = SendMode::Waking;
+                            self.send(Message::Framing(Framing::Wake)).await?;
+                        }
+                    }
+                }
+                Message::Framing(framing) if state.dormant_enabled => match framing {
+                    Framing::Paused => {
+                        state.pause_drain_ticks = Some(2);
+                    }
+                    Framing::Wake => {
+                        state.pause_drain_ticks = None;
+                        flow.resume_receiving();
+                        state.answered = false;
+                        state.last = None;
+                        state.settled_zero_reported = false;
+                        *tick = ticks(Instant::now() + SETTLING_PERIOD, SETTLING_PERIOD);
+                        self.send(Message::Framing(Framing::Ready)).await?;
+                        if state.asked.unwrap_or(0) == 0 {
+                            self.report(end, flow, 4, &mut state.asked).await?;
+                        }
+                    }
+                    Framing::Ready => {
+                        if matches!(state.send_mode, SendMode::Waking) {
+                            flow.set_sending_framed(true);
+                            state.send_mode = SendMode::Active;
+                        }
+                    }
+                },
+                Message::Framing(_) => {}
+            }
         }
-        if reported || peer.is_some() {
-            self.follow(flow, peer);
+        if reported || state.peer.is_some() {
+            self.follow(flow, &mut state.peer);
         }
+        Ok(())
     }
 
     /// Asks the peer for `repairs` per full burst in a REPORT from `end`'s side of `flow`, and
@@ -407,7 +577,13 @@ impl<'a> Control<'a> {
         asked: &mut Option<u8>,
     ) -> Result<(), &'static str> {
         let ceiling = end.ceiling();
-        self.send(Message::Report { repairs, ceiling }).await?;
+        let dormant = ceiling.is_some();
+        self.send(Message::Report {
+            repairs,
+            ceiling,
+            dormant,
+        })
+        .await?;
         flow.asked(repairs);
         *asked = Some(repairs);
         Ok(())
@@ -473,13 +649,9 @@ fn ticks(start: Instant, period: Duration) -> Interval {
     ticks
 }
 
-/// Applies a message that arrived at `end`'s side of `flow`. A FLOW after the first is passed over,
-/// and so is a ceiling the server sends. A REPORT from a client without its ceiling leaves the last
-/// one in force.
-fn apply(end: End, flow: &Flow, message: Message) {
-    let Message::Report { repairs, ceiling } = message else {
-        return;
-    };
+/// Applies a REPORT that arrived at `end`'s side of `flow`. A ceiling the server sends is passed
+/// over, and a REPORT from a client without its ceiling leaves the last one in force.
+fn apply(end: End, flow: &Flow, repairs: u8, ceiling: Option<Ceiling>) {
     if let (End::Server, Some(ceiling)) = (end, ceiling) {
         flow.set_ceiling(ceiling.depth.min(MOST_DEPTH), ceiling.rate.min(MOST_RATE));
     }

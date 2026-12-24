@@ -199,6 +199,14 @@ impl Fates {
         self.settled
     }
 
+    /// Clears the sliding fate window and reorder state while preserving cumulative `settled`
+    /// counts and queue capacities, used when wire framing resumes after dormancy.
+    pub(crate) fn reset_window(&mut self) {
+        self.pending = None;
+        self.fates.clear();
+        self.batches.clear();
+    }
+
     /// The highest sequence number that arrived, `None` before the first.
     pub(crate) fn highest(&self) -> Option<u32> {
         self.pending.as_ref().map(|pending| pending.highest)

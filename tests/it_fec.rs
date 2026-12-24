@@ -672,3 +672,87 @@ async fn a_client_without_fec_is_served_unprotected_by_a_server_with_it() {
     assert!(!line.contains("fec_"), "{line}");
     assert_eq!(field_text(&line, "reason"), "\"peer_close\"");
 }
+
+/// On a clean line past 512 fates, both ends pause 14-byte wire framing (`R = 0` dormant mode).
+/// When relay loss starts while dormant, QUIC packet loss triggers `Wake -> Ready`, resumes wire
+/// trailers and repairs in both directions, and turning loss off again returns both ends to
+/// dormant mode with zero corruption.
+#[tokio::test]
+async fn clean_line_enters_dormant_mode_wakes_on_loss_and_returns_to_dormancy() {
+    let log = log();
+    let server = open_server(true).await;
+    let (relay, record, losing) = recording_relay(server.addr, 20).await;
+    losing.store(false, Ordering::Relaxed);
+    let mark = log.mark();
+    let bauta = masked_bauta(relay.addr, &server, true, "unused").await;
+    let tcp = spawn_echo_target().await;
+
+    // Phase 1: clean transfer starts framed, settles at R = 0, and pauses trailers both ways.
+    echo_through(&bauta, tcp, 1_500_000).await;
+    assert!(
+        !trailers(&record, Leg::FromClient).is_empty()
+            && !trailers(&record, Leg::FromServer).is_empty(),
+        "initial clean transfer must carry trailers while settling"
+    );
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let mark_dormant = record.lock().expect("the record").len();
+    echo_through(&bauta, tcp, 400_000).await;
+    assert!(
+        record.lock().expect("the record").len() > mark_dormant + 200,
+        "dormant transfer must still send datagrams"
+    );
+    assert!(
+        trailers_after(&record, Leg::FromClient, mark_dormant).is_empty(),
+        "client must stop framing once dormant"
+    );
+    assert!(
+        trailers_after(&record, Leg::FromServer, mark_dormant).is_empty(),
+        "server must stop framing once dormant"
+    );
+
+    // Phase 2: turning loss on while dormant wakes both ends via Wake -> Ready and sends repairs.
+    losing.store(true, Ordering::Relaxed);
+    let mark_wake = record.lock().expect("the record").len();
+    echo_through(&bauta, tcp, 1_500_000).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    echo_through(&bauta, tcp, 1_500_000).await;
+    assert!(
+        !trailers_after(&record, Leg::FromClient, mark_wake).is_empty(),
+        "client must resume framing after loss wakes it"
+    );
+    assert!(
+        !trailers_after(&record, Leg::FromServer, mark_wake).is_empty(),
+        "server must resume framing after loss wakes it"
+    );
+
+    // Phase 3: turning loss off flushes the fate window and returns both ends to dormant mode.
+    losing.store(false, Ordering::Relaxed);
+    echo_through(&bauta, tcp, 3_500_000).await;
+    tokio::time::timeout(TIMEOUT * 3, async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let from = record.lock().expect("the record").len();
+            echo_through(&bauta, tcp, 250_000).await;
+            if trailers_after(&record, Leg::FromClient, from).is_empty()
+                && trailers_after(&record, Leg::FromServer, from).is_empty()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("both directions return to dormant mode after loss stops");
+
+    stop(bauta).await;
+    let client = log
+        .wait_for_line(mark, &["fec flow ended", &format!("remote={}", relay.addr)])
+        .await;
+    let server_line = log
+        .wait_for_own_line(mark, relay.addr, &["connection closed"])
+        .await;
+    let both = format!("client: {client}\nserver: {server_line}");
+    for line in [&client, &server_line] {
+        assert!(numeric_field(line, "fec_repairs_sent") > 0, "{both}");
+        assert!(numeric_field(line, "fec_recovered") > 0, "{both}");
+    }
+}
