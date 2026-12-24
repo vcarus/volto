@@ -1,17 +1,85 @@
-//! A new self-signed ML-DSA-87 certificate and its private key, the pair `server.ml_dsa_cert` and
+//! A new self-signed ML-DSA certificate and its private key, the pair `server.ml_dsa_cert` and
 //! `server.ml_dsa_key` name, made with AWS-LC so that a host whose OpenSSL is older than 3.5 can
 //! make it.
 
 use std::ffi::{CStr, CString, c_int};
+use std::fmt;
 use std::ptr;
+use std::str::FromStr;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use aws_lc_rs::digest;
 use aws_lc_sys as sys;
 use zeroize::Zeroizing;
 
 use super::ech::{pem_block, pem_block_len};
 use super::ffi::{self, Extension, KeyCtx, OpensslBytes, PrivateKey, X509};
+
+/// One of the three FIPS 204 ML-DSA parameter sets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MlDsaAlgorithm {
+    /// ML-DSA-44 (FIPS 204 category 2).
+    #[serde(rename = "ml-dsa-44")]
+    MlDsa44,
+    /// ML-DSA-65 (FIPS 204 category 3).
+    #[serde(rename = "ml-dsa-65")]
+    MlDsa65,
+    /// ML-DSA-87 (FIPS 204 category 5), the default of `volto ml-dsa-keygen`.
+    #[default]
+    #[serde(rename = "ml-dsa-87")]
+    MlDsa87,
+}
+
+const _: () = assert!(sys::SSL_SIGN_MLDSA44 == 0x0904);
+const _: () = assert!(sys::SSL_SIGN_MLDSA65 == 0x0905);
+const _: () = assert!(sys::SSL_SIGN_MLDSA87 == 0x0906);
+
+impl MlDsaAlgorithm {
+    /// The AWS-LC NID for this parameter set, passed to `EVP_PKEY_CTX_pqdsa_set_params`.
+    pub(super) const fn nid(self) -> c_int {
+        match self {
+            Self::MlDsa44 => sys::NID_MLDSA44,
+            Self::MlDsa65 => sys::NID_MLDSA65,
+            Self::MlDsa87 => sys::NID_MLDSA87,
+        }
+    }
+
+    /// The TLS 1.3 signature scheme code point (`SSL_SIGN_MLDSA*`) for this parameter set.
+    pub(super) const fn ssl_sign_id(self) -> u16 {
+        match self {
+            Self::MlDsa44 => 0x0904,
+            Self::MlDsa65 => 0x0905,
+            Self::MlDsa87 => 0x0906,
+        }
+    }
+}
+
+impl fmt::Display for MlDsaAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MlDsa44 => f.write_str("ML-DSA-44"),
+            Self::MlDsa65 => f.write_str("ML-DSA-65"),
+            Self::MlDsa87 => f.write_str("ML-DSA-87"),
+        }
+    }
+}
+
+impl FromStr for MlDsaAlgorithm {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if s.eq_ignore_ascii_case("ml-dsa-44") {
+            Ok(Self::MlDsa44)
+        } else if s.eq_ignore_ascii_case("ml-dsa-65") {
+            Ok(Self::MlDsa65)
+        } else if s.eq_ignore_ascii_case("ml-dsa-87") {
+            Ok(Self::MlDsa87)
+        } else {
+            bail!("unknown ML-DSA algorithm {s:?}: expected ml-dsa-44, ml-dsa-65 or ml-dsa-87")
+        }
+    }
+}
 
 /// The length of the serial number in octets, the most RFC 5280 §4.1.2.2 allows.
 const SERIAL_LEN: usize = 20;
@@ -28,8 +96,10 @@ const EXTENSIONS: [(c_int, &CStr); 3] = [
     (sys::NID_ext_key_usage, c"serverAuth"),
 ];
 
-/// A self-signed ML-DSA-87 certificate for one DNS name and its private key.
+/// A self-signed ML-DSA certificate for one DNS name and its private key.
 pub struct MlDsaIdentity {
+    /// The ML-DSA parameter set of the key and signature.
+    algorithm: MlDsaAlgorithm,
     /// The certificate, as DER.
     cert: Vec<u8>,
     /// The private key as PKCS#8 DER, which `EVP_marshal_private_key` writes in the seed form.
@@ -40,11 +110,20 @@ pub struct MlDsaIdentity {
 }
 
 impl MlDsaIdentity {
-    /// Makes a new key and a certificate for `name`, valid from now for `days` days.
+    /// Makes a new ML-DSA-87 key and a certificate for `name`, valid from now for `days` days.
     ///
     /// The certificate is X.509 v3 with a random positive serial number, `CN=<name>` as subject
     /// and issuer, `name` as its one DNS subjectAltName, and the extensions in `EXTENSIONS`.
     pub fn generate(name: &str, days: u16) -> Result<Self> {
+        Self::generate_with(MlDsaAlgorithm::MlDsa87, name, days)
+    }
+
+    /// Makes a new key of `algorithm` and a certificate for `name`, valid from now for `days`
+    /// days.
+    ///
+    /// The certificate is X.509 v3 with a random positive serial number, `CN=<name>` as subject
+    /// and issuer, `name` as its one DNS subjectAltName, and the extensions in `EXTENSIONS`.
+    pub fn generate_with(algorithm: MlDsaAlgorithm, name: &str, days: u16) -> Result<Self> {
         // The name goes into a string `X509V3_EXT_nconf_nid` parses, where a comma or a colon
         // would change what it means. Reject trailing root dots and underscores too, because
         // `webpki` refuses both in an RFC 5280 SAN `dNSName` (`names_not_covered`).
@@ -57,13 +136,19 @@ impl MlDsaIdentity {
             "{name:?} is longer than the {MAX_COMMON_NAME} characters a common name holds"
         );
         ffi::clear_errors();
-        let key = ml_dsa_87_key()?;
+        let key = ml_dsa_key(algorithm)?;
         let cert = self_signed(name, days, &key)?;
         Ok(Self {
+            algorithm,
             cert: to_der(&cert)?,
             key: private_key_der(&key)?,
             not_after: not_after(&cert)?,
         })
+    }
+
+    /// The ML-DSA parameter set of the key and certificate.
+    pub fn algorithm(&self) -> MlDsaAlgorithm {
+        self.algorithm
     }
 
     /// The certificate as one PEM `CERTIFICATE` block.
@@ -103,8 +188,8 @@ impl MlDsaIdentity {
     }
 }
 
-/// A new ML-DSA-87 key.
-fn ml_dsa_87_key() -> Result<PrivateKey> {
+/// A new ML-DSA key of `algorithm`.
+fn ml_dsa_key(algorithm: MlDsaAlgorithm) -> Result<PrivateKey> {
     // SAFETY: EVP_PKEY_CTX_new_id takes a key type and no engine, and returns a new owned context
     // or null.
     let ctx = unsafe {
@@ -117,10 +202,10 @@ fn ml_dsa_87_key() -> Result<PrivateKey> {
     let rc = unsafe { sys::EVP_PKEY_keygen_init(ctx.as_ptr()) };
     ffi::check(rc, "EVP_PKEY_keygen_init")?;
     // SAFETY: `ctx` was set up for key generation just above, which is what this call configures.
-    let rc = unsafe { sys::EVP_PKEY_CTX_pqdsa_set_params(ctx.as_ptr(), sys::NID_MLDSA87) };
+    let rc = unsafe { sys::EVP_PKEY_CTX_pqdsa_set_params(ctx.as_ptr(), algorithm.nid()) };
     ffi::check(rc, "EVP_PKEY_CTX_pqdsa_set_params")?;
     let mut key = ptr::null_mut();
-    // SAFETY: `ctx` is set up for ML-DSA-87. With `key` null, EVP_PKEY_keygen stores a new owned
+    // SAFETY: `ctx` is set up for `algorithm`. With `key` null, EVP_PKEY_keygen stores a new owned
     // key in it, which `PrivateKey::from_ptr` then owns.
     let rc = unsafe { sys::EVP_PKEY_keygen(ctx.as_ptr(), &mut key) };
     ffi::check(rc, "EVP_PKEY_keygen")?;

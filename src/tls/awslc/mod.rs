@@ -67,7 +67,7 @@ pub use client::{ClientConfig, ClientSettings, client_config};
 pub use ech::{EchKey, EchKeySet};
 pub(crate) use keys::ClientInitialKeys;
 use keys::Version;
-pub use ml_dsa::MlDsaIdentity;
+pub use ml_dsa::{MlDsaAlgorithm, MlDsaIdentity};
 pub use probe::{
     PROBE_HELD_LIMIT, ProbeSession, probe_client_config, probe_server_config,
     probe_server_config_gated,

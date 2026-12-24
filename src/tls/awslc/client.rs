@@ -9,7 +9,7 @@
 //!
 //! With an ML-DSA pin the client lengthens its ClientHello with a reserved transport parameter, so
 //! that the server may send its ML-DSA chain without waiting a round trip
-//! ([`ML_DSA_FIRST_DATAGRAMS`]). With the classical pin the transport parameters are quinn's, as
+//! ([`ml_dsa_first_datagrams`]). With the classical pin the transport parameters are quinn's, as
 //! written.
 
 #[cfg(test)]
@@ -28,6 +28,7 @@ use tracing::warn;
 use super::boundary::{Callback, PANIC_REASON, guarded};
 use super::ffi::{self, SslCtx};
 use super::keys::Version;
+use super::ml_dsa::MlDsaAlgorithm;
 use super::{Level, Origin, Session, Shared, lock, shared, start, tls13_ctx};
 use crate::hello;
 use crate::quicapi::crypto::{self, TransportParameters};
@@ -42,14 +43,19 @@ const _: () = assert!(sys::SSL_AD_BAD_CERTIFICATE == 42);
 /// The length of a SHA-256 fingerprint.
 const FINGERPRINT_LEN: usize = 32;
 
-/// The signature algorithms a client with [`Pin::MlDsa`] offers, strongest first: ML-DSA-87,
-/// ML-DSA-65 and ML-DSA-44 (`SSL_SIGN_MLDSA*`).
-const ML_DSA: [u16; 3] = [0x0906, 0x0905, 0x0904];
-const _: () = assert!(sys::SSL_SIGN_MLDSA87 == 0x0906);
-const _: () = assert!(sys::SSL_SIGN_MLDSA65 == 0x0905);
-const _: () = assert!(sys::SSL_SIGN_MLDSA44 == 0x0904);
+/// The signature algorithms a client with [`Pin::MlDsa`] offers when no single parameter set is
+/// chosen, strongest first: ML-DSA-87, ML-DSA-65 and ML-DSA-44 (`SSL_SIGN_MLDSA*`).
+const ML_DSA: [u16; 3] = [
+    MlDsaAlgorithm::MlDsa87.ssl_sign_id(),
+    MlDsaAlgorithm::MlDsa65.ssl_sign_id(),
+    MlDsaAlgorithm::MlDsa44.ssl_sign_id(),
+];
 
-/// The fewest Initial datagrams a client with [`Pin::MlDsa`] sends its ClientHello in.
+/// The size of a datagram that carries an Initial packet of this client.
+const INITIAL_DATAGRAM: usize = 1200;
+
+/// The fewest Initial datagrams a client with [`Pin::MlDsa`] sends its ClientHello in for
+/// `algorithm`.
 ///
 /// Before a server has validated the client's address it sends at most three times the bytes it
 /// has received (RFC 9000 §8.1). quinn-proto counts every datagram routed to the connection,
@@ -60,35 +66,45 @@ const _: () = assert!(sys::SSL_SIGN_MLDSA44 == 0x0904);
 /// first Handshake packet, one round trip later.
 ///
 /// The rule: enough datagrams for the whole first flight of a server whose ML-DSA chain is one
-/// self-signed ML-DSA-87 leaf for one name. That flight is a ServerHello of 1178 bytes with its
+/// self-signed leaf for any valid DNS name up to 64 characters (`MAX_COMMON_NAME`). With no
+/// algorithm set, or with ML-DSA-87, that flight is a ServerHello of 1178 bytes with its
 /// X25519MLKEM768 share, then EncryptedExtensions, a Certificate with a leaf of about 7.4 kB, a
 /// CertificateVerify with a signature of 4627 bytes, and Finished: 13.3 kB of TLS, which reach the
 /// client as 14166 bytes of datagrams (`it_client_tls`), 12 datagrams. Four client datagrams allow
 /// 14400 bytes, so that leaf may grow by about 230 bytes before the flight needs a thirteenth
-/// datagram, and three would allow 10800. The flights for leaves of ML-DSA-65 and ML-DSA-44 are
-/// 10739 and 8227 bytes. A chain with an intermediate does not fit, nor does a leaf with many more
-/// names. The handshake then completes one round trip later, as it does without this.
+/// datagram. For ML-DSA-65 the flight is 10739 bytes for `localhost`, which leaves only 61 bytes
+/// under 10800 and can cross 10800 with a 64-character DNS name, so ML-DSA-65 also uses four
+/// client datagrams (4 + 9 = 13 datagrams). For ML-DSA-44 the flight is 8227 bytes for `localhost`
+/// and stays below 8350 bytes even with a 64-character DNS name, so three client datagrams (10800
+/// bytes of budget) leave over 2400 bytes of margin and cut the handshake from 16 datagrams to 10
+/// (3 + 7). A chain with an intermediate does not fit, nor does a leaf with many more names. The
+/// handshake then completes one round trip later, as it does without this.
 ///
-/// The cost: a ClientHello with a post-quantum key share takes two datagrams, and this takes four,
-/// so two more datagrams of 1200 bytes leave at the start of every new connection, and the server
-/// sends its flight only once all four have arrived. A lost one costs a probe timeout, as a lost
-/// datagram of the first two does. A client that returns from the same address with a token from
-/// the server's NEW_TOKEN frames is validated at once and gains nothing from them. The TLS layer
-/// does not see the token, so it pads every ClientHello.
-const ML_DSA_FIRST_DATAGRAMS: usize = 4;
+/// The cost: a ClientHello with a post-quantum key share takes two datagrams, and this takes three
+/// or four, so one or two more datagrams of 1200 bytes leave at the start of every new connection,
+/// and the server sends its flight only once all of them have arrived. A lost one costs a probe
+/// timeout, as a lost datagram of the first two does. A client that returns from the same address
+/// with a token from the server's NEW_TOKEN frames is validated at once and gains nothing from
+/// them. The TLS layer does not see the token, so it pads every ClientHello.
+const fn ml_dsa_first_datagrams(algorithm: Option<MlDsaAlgorithm>) -> usize {
+    match algorithm {
+        Some(MlDsaAlgorithm::MlDsa44) => 3,
+        None | Some(MlDsaAlgorithm::MlDsa65 | MlDsaAlgorithm::MlDsa87) => 4,
+    }
+}
 
-/// The size of a datagram that carries an Initial packet of this client.
-const INITIAL_DATAGRAM: usize = 1200;
-
-/// The shortest ClientHello a client with [`Pin::MlDsa`] sends: one byte more than
-/// `ML_DSA_FIRST_DATAGRAMS - 1` datagrams can carry, since a datagram of [`INITIAL_DATAGRAM`] bytes
-/// holds fewer CRYPTO bytes than that after its packet header, its AEAD tag and the frame header.
+/// The shortest ClientHello a client with [`Pin::MlDsa`] sends for `algorithm`: one byte more than
+/// `ml_dsa_first_datagrams(algorithm) - 1` datagrams can carry, since a datagram of
+/// [`INITIAL_DATAGRAM`] bytes holds fewer CRYPTO bytes than that after its packet header, its AEAD
+/// tag and the frame header.
 ///
 /// The upper side has room. With quinn's 20-byte first Destination Connection ID, its 8-byte Source
 /// Connection ID and a validation token, a 1200-byte Initial datagram still carries over 1070
-/// CRYPTO bytes, so four of them hold over 4280. That covers the server name's extension, at most
-/// 262 bytes, which [`pad_parameters`] does not count.
-const ML_DSA_HELLO_LEN: usize = (ML_DSA_FIRST_DATAGRAMS - 1) * INITIAL_DATAGRAM + 1;
+/// CRYPTO bytes, so three hold over 3210 and four hold over 4280. That covers the server name's
+/// extension, at most 262 bytes, which [`pad_parameters`] does not count.
+const fn ml_dsa_hello_len(algorithm: Option<MlDsaAlgorithm>) -> usize {
+    (ml_dsa_first_datagrams(algorithm) - 1) * INITIAL_DATAGRAM + 1
+}
 
 /// The identifier of the transport parameter that lengthens the ClientHello, in its two-byte
 /// variable-length encoding: 3127, which is 31 * 100 + 27. RFC 9000 §18.1 reserves identifiers of
@@ -102,11 +118,14 @@ const PADDING_PARAMETER: [u8; 2] = (0x4000 | (31 * 100 + 27_u16)).to_be_bytes();
 const PADDING_HEADER_LEN: usize = 4;
 
 // The padding parameter's length fits the two-byte variable-length encoding it is written in.
-const _: () = assert!(ML_DSA_HELLO_LEN < 1 << 14);
+const _: () = assert!(ml_dsa_hello_len(None) < 1 << 14);
+const _: () = assert!(ml_dsa_hello_len(Some(MlDsaAlgorithm::MlDsa44)) < 1 << 14);
+const _: () = assert!(ml_dsa_hello_len(Some(MlDsaAlgorithm::MlDsa65)) < 1 << 14);
+const _: () = assert!(ml_dsa_hello_len(Some(MlDsaAlgorithm::MlDsa87)) < 1 << 14);
 
 /// `encoded` with [`PADDING_PARAMETER`] after it, long enough that a ClientHello of `hello_base`
-/// bytes plus the parameters is at least [`ML_DSA_HELLO_LEN`] bytes long, or `encoded` alone when
-/// it already is.
+/// bytes plus the parameters is at least `min_hello_len` bytes long, or `encoded` alone when it
+/// already is.
 ///
 /// `hello_base` is the length of the ClientHello the configuration check wrote, less its
 /// transport parameters ([`ClientConfig::new`]). libssl writes the parameters as one extension
@@ -114,12 +133,12 @@ const _: () = assert!(ML_DSA_HELLO_LEN < 1 << 14);
 /// clear, and the encrypted inner ClientHello does not grow, because libssl writes the inner one's
 /// copy as a reference to the outer extension. The server name is not counted, so the ClientHello
 /// is longer than the minimum by the name's extension when it has one.
-fn pad_parameters(encoded: &[u8], hello_base: usize) -> Vec<u8> {
+fn pad_parameters(encoded: &[u8], hello_base: usize, min_hello_len: usize) -> Vec<u8> {
     let mut padded = encoded.to_vec();
-    let short = ML_DSA_HELLO_LEN.saturating_sub(hello_base.saturating_add(encoded.len()));
+    let short = min_hello_len.saturating_sub(hello_base.saturating_add(encoded.len()));
     if short > 0 {
         let value = short.saturating_sub(PADDING_HEADER_LEN);
-        // `value` is below 2^14 (the assertion above), so the two bytes hold it.
+        // `value` is below 2^14 (the assertions above), so the two bytes hold it.
         let [high, low] = u16::try_from(value).unwrap_or_default().to_be_bytes();
         padded.extend_from_slice(&PADDING_PARAMETER);
         padded.extend_from_slice(&[0x40 | high, low]);
@@ -137,9 +156,13 @@ fn pad_parameters(encoded: &[u8], hello_base: usize) -> Vec<u8> {
 pub(crate) enum Pin {
     /// A leaf of any key type, asked for with libssl's default signature algorithms.
     Any([u8; FINGERPRINT_LEN]),
-    /// A leaf with an ML-DSA key, asked for by offering [`ML_DSA`] and nothing else (D146). A
-    /// server with no ML-DSA chain fails the handshake; the client does not try again without it.
-    MlDsa([u8; FINGERPRINT_LEN]),
+    /// A leaf with an ML-DSA key, asked for by offering [`ML_DSA`] when `algorithm` is `None`, or
+    /// that single ML-DSA algorithm when set, and nothing else (D146). A server with no matching
+    /// ML-DSA chain fails the handshake; the client does not try again without it.
+    MlDsa {
+        fingerprint: [u8; FINGERPRINT_LEN],
+        algorithm: Option<MlDsaAlgorithm>,
+    },
 }
 
 /// Everything a client configuration is built from, already decoded.
@@ -162,10 +185,27 @@ impl ClientSettings {
     }
 
     /// Settings for a server whose ML-DSA leaf certificate has `fingerprint`, with no ECH. The
-    /// client offers ML-DSA alone, which is what makes the server send that chain (D146).
+    /// client offers all three ML-DSA algorithms and nothing else, which is what makes the server
+    /// send that chain (D146).
     pub fn ml_dsa(fingerprint: [u8; FINGERPRINT_LEN]) -> Self {
         Self {
-            pin: Pin::MlDsa(fingerprint),
+            pin: Pin::MlDsa {
+                fingerprint,
+                algorithm: None,
+            },
+            ech_config_list: None,
+        }
+    }
+
+    /// Settings for a server whose ML-DSA leaf certificate has `fingerprint` and uses `algorithm`,
+    /// with no ECH. The client offers only `algorithm`, and sizes its ClientHello padding for that
+    /// parameter set.
+    pub fn ml_dsa_with(algorithm: MlDsaAlgorithm, fingerprint: [u8; FINGERPRINT_LEN]) -> Self {
+        Self {
+            pin: Pin::MlDsa {
+                fingerprint,
+                algorithm: Some(algorithm),
+            },
             ech_config_list: None,
         }
     }
@@ -188,15 +228,24 @@ pub fn client_config(settings: ClientSettings) -> Result<quicapi::ClientConfig> 
     Ok(quicapi::ClientConfig::new(ClientConfig::new(settings)?))
 }
 
+/// How [`pad_parameters`] lengthens a [`Pin::MlDsa`] ClientHello.
+#[derive(Debug, Clone, Copy)]
+struct HelloPadding {
+    /// The length of a ClientHello on this configuration without its transport parameters and
+    /// server name.
+    base: usize,
+    /// The shortest ClientHello to send.
+    min_len: usize,
+}
+
 /// The client side of the provider: one `SSL_CTX`, shared by every session.
 pub struct ClientConfig {
     pub(super) ctx: SslCtx,
     fingerprint: [u8; FINGERPRINT_LEN],
     ech_config_list: Option<Vec<u8>>,
-    /// With [`Pin::MlDsa`], the length of a ClientHello on this configuration without its
-    /// transport parameters and server name, which [`pad_parameters`] pads from. `None` otherwise,
-    /// and the transport parameters go out as quinn wrote them.
-    hello_base: Option<usize>,
+    /// With [`Pin::MlDsa`], the base length and minimum ClientHello length [`pad_parameters`] pads
+    /// to. `None` otherwise, and the transport parameters go out as quinn wrote them.
+    hello_padding: Option<HelloPadding>,
 }
 
 /// The ALPN list the client offers, in its wire form: `h3` after its length byte. The client speaks
@@ -223,24 +272,26 @@ impl ClientConfig {
             // signatures from the peer's long-term key". A client sends the same list as its
             // signature_algorithms (`ext_sigalgs_add_clienthello`), and libssl refuses a
             // CertificateVerify signed with any other algorithm.
-            if let Pin::MlDsa(_) = settings.pin {
+            if let Pin::MlDsa { algorithm, .. } = settings.pin {
+                let single = algorithm.map(|alg| [alg.ssl_sign_id()]);
+                let prefs = single.as_ref().map_or(&ML_DSA[..], |pair| &pair[..]);
                 ffi::check(
                     sys::SSL_CTX_set_verify_algorithm_prefs(
                         ctx.as_ptr(),
-                        ML_DSA.as_ptr(),
-                        ML_DSA.len(),
+                        prefs.as_ptr(),
+                        prefs.len(),
                     ),
                     "SSL_CTX_set_verify_algorithm_prefs",
                 )?;
             }
         }
 
-        let (Pin::Any(fingerprint) | Pin::MlDsa(fingerprint)) = settings.pin;
+        let (Pin::Any(fingerprint) | Pin::MlDsa { fingerprint, .. }) = settings.pin;
         let mut config = Arc::new(Self {
             ctx,
             fingerprint,
             ech_config_list: settings.ech_config_list,
-            hello_base: None,
+            hello_padding: None,
         });
         // One session, started and dropped, runs every per-session call on this configuration, so a
         // list libssl refuses fails here.
@@ -258,12 +309,15 @@ impl ClientConfig {
                  ECH"
             );
         }
-        if let Pin::MlDsa(_) = settings.pin {
+        if let Pin::MlDsa { algorithm, .. } = settings.pin {
             // The session is dropped, and nothing else holds the configuration yet.
             let Some(unique) = Arc::get_mut(&mut config) else {
                 bail!("the client configuration is shared before it is built");
             };
-            unique.hello_base = Some(first.len().saturating_sub(CHECK_PARAMS.len()));
+            unique.hello_padding = Some(HelloPadding {
+                base: first.len().saturating_sub(CHECK_PARAMS.len()),
+                min_len: ml_dsa_hello_len(algorithm),
+            });
         }
         Ok(config)
     }
@@ -335,8 +389,8 @@ impl Session {
             ..Shared::default()
         };
         let padded = config
-            .hello_base
-            .map(|hello_base| pad_parameters(encoded, hello_base));
+            .hello_padding
+            .map(|padding| pad_parameters(encoded, padding.base, padding.min_len));
         let encoded = padded.as_deref().unwrap_or(encoded);
         let mut session = start(Origin::Client(config.clone()), shared, version, encoded)?;
         let ssl = session.ssl.as_ptr();

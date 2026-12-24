@@ -9,6 +9,7 @@
 //! socks5_proxy = "127.0.0.1:1089" # optional; send QUIC via SOCKS5 UDP ASSOCIATE
 //! sni = "proxy.example.com"
 //! certificate_sha256 = "AB:CD:..."   # or ml_dsa_certificate_sha256, not both
+//! ml_dsa_algorithm = "ml-dsa-44"     # optional with ml_dsa_certificate_sha256
 //! ech_config = "AEX+DQBB..."   # optional
 //! datapath = "socket"          # optional; default "network-framework" on macOS
 //! obfuscation_key = "AAEC..."  # optional; the server's key
@@ -97,6 +98,10 @@ struct Server {
     /// ML-DSA alone (D146).
     #[serde(default)]
     ml_dsa_certificate_sha256: Option<String>,
+    /// The ML-DSA parameter set the server's ML-DSA certificate uses (`"ml-dsa-44"`, `"ml-dsa-65"`
+    /// or `"ml-dsa-87"`), or none to offer all three. Needs `ml_dsa_certificate_sha256`.
+    #[serde(default)]
+    ml_dsa_algorithm: Option<crate::tls::MlDsaAlgorithm>,
     /// The base64 ECHConfigList that `volto ech-config` prints, or none.
     #[serde(default)]
     ech_config: Option<String>,
@@ -336,13 +341,21 @@ impl Config {
                 )
             })
         };
+        ensure!(
+            server.ml_dsa_algorithm.is_none() || server.ml_dsa_certificate_sha256.is_some(),
+            "server.ml_dsa_algorithm needs server.ml_dsa_certificate_sha256"
+        );
         let mut settings = match (
             &server.certificate_sha256,
             &server.ml_dsa_certificate_sha256,
         ) {
             (Some(text), None) => ClientSettings::new(fingerprint("certificate_sha256", text)?),
             (None, Some(text)) => {
-                ClientSettings::ml_dsa(fingerprint("ml_dsa_certificate_sha256", text)?)
+                let fp = fingerprint("ml_dsa_certificate_sha256", text)?;
+                match server.ml_dsa_algorithm {
+                    Some(algorithm) => ClientSettings::ml_dsa_with(algorithm, fp),
+                    None => ClientSettings::ml_dsa(fp),
+                }
             }
             (Some(_), Some(_)) => bail!(
                 "server.certificate_sha256 and server.ml_dsa_certificate_sha256 are both set: give \

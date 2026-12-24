@@ -1357,11 +1357,17 @@ fn bauta_config_keys_match_bauta_md() {
     let fp = "00".repeat(32);
     let obf = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     let make_toml = |cert_key: &str| {
+        let alg_line = if cert_key == "ml_dsa_certificate_sha256" {
+            "ml_dsa_algorithm = \"ml-dsa-44\"\n"
+        } else {
+            ""
+        };
         format!(
             "[server]\n\
              address = \"192.0.2.1:443\"\n\
              sni = \"proxy.example.com\"\n\
              {cert_key} = \"{fp}\"\n\
+             {alg_line}\
              ech_config = \"{ech}\"\n\
              datapath = \"socket\"\n\
              obfuscation_key = \"{obf}\"\n\

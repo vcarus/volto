@@ -302,6 +302,31 @@ fn exactly_one_fingerprint_key_is_set() {
     );
 }
 
+/// `server.ml_dsa_algorithm` accepts the three ML-DSA levels with `ml_dsa_certificate_sha256`,
+/// refuses unknown values, and refuses pairing with `certificate_sha256`.
+#[test]
+fn ml_dsa_algorithm_parses_three_levels_and_needs_ml_dsa_fingerprint() {
+    let with_ml_dsa = |extra: &str| {
+        file(extra, "").replace(
+            &format!("certificate_sha256 = \"{FINGERPRINT}\""),
+            &format!("ml_dsa_certificate_sha256 = \"{FINGERPRINT}\""),
+        )
+    };
+    for alg in ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] {
+        parse(&with_ml_dsa(&format!("ml_dsa_algorithm = \"{alg}\"")))
+            .unwrap_or_else(|err| panic!("{alg} must parse: {err:#}"));
+    }
+
+    let unknown = refusal(&with_ml_dsa("ml_dsa_algorithm = \"ml-dsa-99\""));
+    assert!(unknown.contains("unknown variant"), "{unknown}");
+
+    let classical = refusal(&file("ml_dsa_algorithm = \"ml-dsa-44\"", ""));
+    assert!(
+        classical.contains("server.ml_dsa_algorithm needs server.ml_dsa_certificate_sha256"),
+        "{classical}"
+    );
+}
+
 #[test]
 fn a_malformed_ech_config_is_refused() {
     let error = refusal(&file("ech_config = \"not base64!\"", ""));

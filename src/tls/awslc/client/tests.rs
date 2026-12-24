@@ -19,8 +19,8 @@ use super::super::tests::{
     EXT_EARLY_DATA, EXT_PRE_SHARED_KEY, Issued, NEW_SESSION_TICKET, hex, holding, issued,
 };
 use super::super::{
-    EchKey, EchKeySet, HandshakeData, MlDsaIdentity, OP_NO_TICKET, ProbeSession, ServerConfig,
-    Version, probe_server_config,
+    EchKey, EchKeySet, HandshakeData, MlDsaAlgorithm, MlDsaIdentity, OP_NO_TICKET, ProbeSession,
+    ServerConfig, Version, probe_server_config,
 };
 use super::{ALPN, ClientConfig, ClientSettings, Origin, Session, Shared, client_config, start};
 use crate::quicapi;
@@ -583,43 +583,86 @@ fn a_classical_client_sends_the_transport_parameters_as_written() {
     }
 }
 
+/// A client with an ML-DSA pin restricted to one algorithm completes against a server holding that
+/// level and fails negotiation against a server holding another ML-DSA level.
+#[tokio::test]
+async fn an_ml_dsa_client_pinned_to_one_algorithm_matches_only_that_level() {
+    let classical = issued(&rcgen::PKCS_ECDSA_P384_SHA384);
+    for (alg, rcgen_alg, expected_sig) in [
+        (MlDsaAlgorithm::MlDsa44, &rcgen::PKCS_ML_DSA_44, "mldsa44"),
+        (MlDsaAlgorithm::MlDsa65, &rcgen::PKCS_ML_DSA_65, "mldsa65"),
+    ] {
+        let ml_dsa = issued(rcgen_alg);
+        let server = quicapi::ServerConfig::with_crypto(holding(&classical, Some(&ml_dsa)));
+        let cfg = client_config(ClientSettings::ml_dsa_with(alg, fingerprint(&ml_dsa.0[0])))
+            .expect("a client configuration");
+        let ends = handshake(server, cfg, false).await;
+        let connection = ends.client.as_ref().expect("matching level completes");
+        assert_eq!(data_of(connection).signature, Some(expected_sig));
+    }
+
+    let ml_dsa_87 = issued(&rcgen::PKCS_ML_DSA_87);
+    let server = quicapi::ServerConfig::with_crypto(holding(&classical, Some(&ml_dsa_87)));
+    let mismatch = client_config(ClientSettings::ml_dsa_with(
+        MlDsaAlgorithm::MlDsa44,
+        fingerprint(&ml_dsa_87.0[0]),
+    ))
+    .expect("a client configuration");
+    let ends = handshake(server, mismatch, false).await;
+    let text = refusal(&ends);
+    assert!(text.contains("error 40"), "handshake_failure: {text}");
+    assert!(text.contains("NO_COMMON_SIGNATURE_ALGORITHMS"), "{text}");
+}
+
 /// A client with the ML-DSA pin sends quinn's transport parameters followed by the reserved padding
-/// parameter, so that its ClientHello is at least `ML_DSA_HELLO_LEN` bytes, and longer than that by
-/// no more than the server name's extension. quinn-proto reads the parameters as a server does and
-/// ignores the padding. This holds with ECH and without, and for no name, a short name and a long
-/// one.
+/// parameter, so that its ClientHello is at least `ml_dsa_hello_len(algorithm)` bytes, and longer
+/// than that by no more than the server name's extension. quinn-proto reads the parameters as a
+/// server does and ignores the padding. This holds with ECH and without, for each algorithm option,
+/// and for no name, a short name and a long one.
 #[test]
 fn an_ml_dsa_client_pads_its_hello_with_a_reserved_transport_parameter() {
     let long = format!("{}.{}.example", "a".repeat(60), "b".repeat(60));
-    for ech in [None, Some(ech_key(4).config_list())] {
-        for name in ["127.0.0.1", "localhost", long.as_str()] {
-            let settings = ClientSettings {
-                ech_config_list: ech.clone(),
-                ..ClientSettings::ml_dsa([7; 32])
-            };
-            let (hello, parameters) = first_hello(settings, name);
-            let sni = if name.parse::<std::net::IpAddr>().is_ok() {
-                0
-            } else {
-                9 + name.len()
-            };
-            assert!(
-                (super::ML_DSA_HELLO_LEN..=super::ML_DSA_HELLO_LEN + sni).contains(&hello.len()),
-                "ech {}, {name}: {} bytes",
-                ech.is_some(),
-                hello.len()
-            );
-            let (quinn, padding) = parameters.split_at(PARAMS.len());
-            assert_eq!(quinn, PARAMS);
-            let (id, rest) = padding.split_at(2);
-            assert_eq!(id, super::PADDING_PARAMETER);
-            let length = usize::from(u16::from_be_bytes([rest[0], rest[1]]) & 0x3fff);
-            assert_eq!(length, rest.len() - 2);
-            let read = quicapi::crypto::TransportParameters::read(
-                quicapi::crypto::Side::Server,
-                &mut std::io::Cursor::new(&parameters),
-            );
-            assert!(read.is_ok(), "{read:?}");
+    for algorithm in [
+        None,
+        Some(MlDsaAlgorithm::MlDsa44),
+        Some(MlDsaAlgorithm::MlDsa65),
+        Some(MlDsaAlgorithm::MlDsa87),
+    ] {
+        let min_len = super::ml_dsa_hello_len(algorithm);
+        for ech in [None, Some(ech_key(4).config_list())] {
+            for name in ["127.0.0.1", "localhost", long.as_str()] {
+                let base = match algorithm {
+                    Some(alg) => ClientSettings::ml_dsa_with(alg, [7; 32]),
+                    None => ClientSettings::ml_dsa([7; 32]),
+                };
+                let settings = ClientSettings {
+                    ech_config_list: ech.clone(),
+                    ..base
+                };
+                let (hello, parameters) = first_hello(settings, name);
+                let sni = if name.parse::<std::net::IpAddr>().is_ok() {
+                    0
+                } else {
+                    9 + name.len()
+                };
+                assert!(
+                    (min_len..=min_len + sni).contains(&hello.len()),
+                    "alg {algorithm:?}, ech {}, {name}: {} bytes (min {min_len})",
+                    ech.is_some(),
+                    hello.len()
+                );
+                let (quinn, padding) = parameters.split_at(PARAMS.len());
+                assert_eq!(quinn, PARAMS);
+                let (id, rest) = padding.split_at(2);
+                assert_eq!(id, super::PADDING_PARAMETER);
+                let length = usize::from(u16::from_be_bytes([rest[0], rest[1]]) & 0x3fff);
+                assert_eq!(length, rest.len() - 2);
+                let read = quicapi::crypto::TransportParameters::read(
+                    quicapi::crypto::Side::Server,
+                    &mut std::io::Cursor::new(&parameters),
+                );
+                assert!(read.is_ok(), "{read:?}");
+            }
         }
     }
 }

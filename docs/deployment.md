@@ -309,12 +309,14 @@ What pinning changes, and why each point matters:
 
 ### A second chain for ML-DSA
 
-The server can hold a second chain, whose leaf has an ML-DSA key, beside the one in `server.cert`. A third-party client is served as before: it offers a signature algorithm the key in `server.key` signs with, so it gets the chain in `server.cert`, byte for byte the same. Only a client that offers ML-DSA and nothing else gets the second chain. `volto ml-dsa-keygen` generates a self-signed ML-DSA-87 pair on the host. It uses the AWS-LC that is built into the binary, so the version of the host's OpenSSL does not matter:
+The server can hold a second chain, whose leaf has an ML-DSA key, beside the one in `server.cert`. A third-party client is served as before: it offers a signature algorithm the key in `server.key` signs with, so it gets the chain in `server.cert`, byte for byte the same. Only a client that offers ML-DSA and nothing else gets the second chain. `volto ml-dsa-keygen` generates a self-signed ML-DSA pair on the host, defaulting to ML-DSA-87. It uses the AWS-LC that is built into the binary, so the version of the host's OpenSSL does not matter:
 
 ```sh
 sudo volto ml-dsa-keygen --name volto.internal \
   --cert /etc/volto/ml-dsa-cert.pem --key /etc/volto/ml-dsa-key.pem
 ```
+
+Pass `--algorithm` to choose another FIPS 204 parameter set: `ml-dsa-87` (the default), `ml-dsa-65` or `ml-dsa-44`. The server loads all three with `server.ml_dsa_cert` and `server.ml_dsa_key` without any extra server setting. On a lossy path, `ml-dsa-44` cuts the server's handshake flight from twelve datagrams to seven, and when `bauta` sets `server.ml_dsa_algorithm = "ml-dsa-44"` it also cuts its ClientHello from four datagrams to three.
 
 The certificate has the profile of the `openssl req` command under [Self-signed with fingerprint pinning](#self-signed-with-fingerprint-pinning): the name in `--name` as its CN and its one DNS subjectAltName, `CA:FALSE`, `digitalSignature` and `serverAuth`. It is valid for 3650 days, or for the number of days `--days` gives. The key file is PEM PKCS#8. Run as root in `/etc/volto`, the command creates the key file `root:volto` 0640 and the certificate 0644, so no `chown` or `chmod` is needed. It never replaces an existing file, and when either file exists it writes nothing.
 

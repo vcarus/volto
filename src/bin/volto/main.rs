@@ -106,8 +106,8 @@ enum Command {
         #[arg(value_name = "FILE")]
         file: PathBuf,
     },
-    /// Generate a self-signed ML-DSA-87 certificate and its private key, and print the
-    /// certificate's SHA-256 fingerprint.
+    /// Generate a self-signed ML-DSA certificate and its private key, and print the certificate's
+    /// SHA-256 fingerprint.
     ///
     /// Point `server.ml_dsa_cert` and `server.ml_dsa_key` at the two files. The fingerprint printed
     /// on stdout is the value `bauta`'s `server.ml_dsa_certificate_sha256` takes, and the expiry
@@ -132,6 +132,9 @@ enum Command {
             value_parser = clap::value_parser!(u16).range(1..)
         )]
         days: u16,
+        /// The ML-DSA parameter set of the key (`ml-dsa-44`, `ml-dsa-65` or `ml-dsa-87`).
+        #[arg(long, value_name = "ALGORITHM", default_value = "ml-dsa-87")]
+        algorithm: volto::tls::MlDsaAlgorithm,
     },
 }
 
@@ -382,16 +385,18 @@ fn run_command(command: &Command) -> Result<()> {
             cert,
             key,
             days,
+            algorithm,
         } => {
             ensure!(cert != key, "--cert and --key name the same file");
-            let identity = volto::tls::MlDsaIdentity::generate(name, *days)?;
+            let identity = volto::tls::MlDsaIdentity::generate_with(*algorithm, name, *days)?;
             volto::tls::write_new_ml_dsa_files(cert, key, &identity)?;
             to_stderr(|err| {
                 writeln!(
                     err,
-                    "wrote {} and {}: ML-DSA-87, DNS name {name}, valid until {}",
+                    "wrote {} and {}: {}, DNS name {name}, valid until {}",
                     cert.display(),
                     key.display(),
+                    identity.algorithm(),
                     identity.not_after()
                 )
             });

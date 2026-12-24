@@ -8,7 +8,7 @@ mod common;
 
 use common::{H3Client, TestServer, echoes, open_tcp_tunnel, spawn_echo_target};
 use volto::quicapi;
-use volto::tls::{ClientSettings, client_config};
+use volto::tls::{ClientSettings, MlDsaAlgorithm, MlDsaIdentity, client_config};
 
 /// One TCP CONNECT tunnel through a client on the new provider moves bytes both ways.
 #[tokio::test]
@@ -141,4 +141,114 @@ async fn an_ml_dsa_client_gets_the_whole_server_flight_before_the_server_validat
         );
         relay.task.abort();
     }
+}
+
+/// A client pinned to `MlDsaAlgorithm::MlDsa44` sends exactly three Initial datagrams (down from
+/// four) and still completes the handshake before address validation against a server holding an
+/// ML-DSA-44 leaf with a 64-character DNS name, while refusing a server holding an ML-DSA-87 leaf.
+#[tokio::test]
+async fn an_ml_dsa_44_client_sends_three_initial_datagrams_and_refuses_ml_dsa_87() {
+    use common::{Leg, Relayed, TempDir, udp_relay};
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject as _;
+    use std::sync::{Arc, Mutex};
+
+    let long_name = format!("{}.example", "a".repeat(56));
+    assert_eq!(long_name.len(), 64);
+
+    let dir44 = TempDir::new("ml-dsa-44-flight");
+    let id44 = MlDsaIdentity::generate_with(MlDsaAlgorithm::MlDsa44, &long_name, 30)
+        .expect("an ML-DSA-44 identity");
+    let (cert44, key44) = (dir44.path().join("cert.pem"), dir44.path().join("key.pem"));
+    volto::tls::write_new_ml_dsa_files(&cert44, &key44, &id44).expect("write pair");
+    let der44 = CertificateDer::from_pem_file(&cert44).expect("parse cert");
+    let fp44: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der44)
+        .as_ref()
+        .try_into()
+        .expect("32 bytes");
+
+    let server44 = TestServer::start_with(&format!(
+        "ml_dsa_cert = \"{}\"\nml_dsa_key = \"{}\"\n",
+        cert44.display(),
+        key44.display()
+    ))
+    .await;
+
+    let counts = Arc::new(Mutex::new((0usize, 0usize)));
+    let relay = udp_relay(server44.addr, {
+        let counts = counts.clone();
+        move |leg, datagram| {
+            let mut counts = counts.lock().expect("the counts");
+            match leg {
+                Leg::FromClient if !only_initial_packets(datagram) => return Relayed::Drop,
+                Leg::FromClient => counts.0 += 1,
+                Leg::FromServer => counts.1 += datagram.len(),
+            }
+            Relayed::Forward
+        }
+    })
+    .await;
+
+    let endpoint =
+        quicapi::Endpoint::client("127.0.0.1:0".parse().expect("an address")).expect("an endpoint");
+    let connecting = endpoint
+        .connect_with(
+            client_config(ClientSettings::ml_dsa_with(MlDsaAlgorithm::MlDsa44, fp44))
+                .expect("a client configuration"),
+            relay.addr,
+            &long_name,
+        )
+        .expect("start connecting");
+    let connection = tokio::time::timeout(common::TIMEOUT, connecting).await;
+    let (client_datagrams, server_bytes) = *counts.lock().expect("the counts");
+    assert!(
+        matches!(connection, Ok(Ok(_))),
+        "ML-DSA-44 with 64-char name did not complete with {client_datagrams} Initial datagrams \
+         and {server_bytes} bytes from the server: {connection:?}"
+    );
+    assert_eq!(
+        client_datagrams, 3,
+        "ML-DSA-44 must pad to exactly 3 Initial datagrams (server sent {server_bytes} bytes)"
+    );
+    relay.task.abort();
+
+    // Against an ML-DSA-87 server, an ML-DSA-44 pinned client refuses the handshake in negotiation.
+    let dir87 = TempDir::new("ml-dsa-87-mismatch");
+    let id87 = MlDsaIdentity::generate_with(MlDsaAlgorithm::MlDsa87, &long_name, 30)
+        .expect("an ML-DSA-87 identity");
+    let (cert87, key87) = (dir87.path().join("cert.pem"), dir87.path().join("key.pem"));
+    volto::tls::write_new_ml_dsa_files(&cert87, &key87, &id87).expect("write pair");
+    let der87 = CertificateDer::from_pem_file(&cert87).expect("parse cert");
+    let fp87: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der87)
+        .as_ref()
+        .try_into()
+        .expect("32 bytes");
+
+    let server87 = TestServer::start_with(&format!(
+        "ml_dsa_cert = \"{}\"\nml_dsa_key = \"{}\"\n",
+        cert87.display(),
+        key87.display()
+    ))
+    .await;
+
+    let endpoint =
+        quicapi::Endpoint::client("127.0.0.1:0".parse().expect("an address")).expect("an endpoint");
+    let connecting = endpoint
+        .connect_with(
+            client_config(ClientSettings::ml_dsa_with(MlDsaAlgorithm::MlDsa44, fp87))
+                .expect("a client configuration"),
+            server87.addr,
+            &long_name,
+        )
+        .expect("start connecting");
+    let result = tokio::time::timeout(common::TIMEOUT, connecting)
+        .await
+        .expect("handshake ended in time");
+    let err = result
+        .expect_err("ML-DSA-44 client must refuse an ML-DSA-87 server")
+        .to_string();
+    assert!(
+        err.contains("NO_COMMON_SIGNATURE_ALGORITHMS") || err.contains("error 40"),
+        "expected handshake_failure / NO_COMMON_SIGNATURE_ALGORITHMS, got: {err}"
+    );
 }

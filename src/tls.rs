@@ -35,7 +35,7 @@ pub use awslc::{
     probe_server_config, probe_server_config_gated,
 };
 pub(crate) use awslc::{ClientInitialKeys, HandshakeData, client_initial_keys, ended_on_panic};
-pub use awslc::{ClientSettings, EchKey, EchKeySet, MlDsaIdentity, client_config};
+pub use awslc::{ClientSettings, EchKey, EchKeySet, MlDsaAlgorithm, MlDsaIdentity, client_config};
 
 /// What an operator is told when `server.cert` and `server.key` do not pair up.
 ///
