@@ -84,7 +84,7 @@ mod resolver_budget {
         let victim = budget.per_connection();
         let first = ready(victim.acquire()).expect("the reserved slot starts free");
 
-        let mut second = Box::pin(victim.acquire());
+        let mut second = std::pin::pin!(victim.acquire());
         assert!(
             crate::tunnel::poll_once(second.as_mut()).is_none(),
             "a second lookup had a slot with the allowance gone and the reserved slot held"

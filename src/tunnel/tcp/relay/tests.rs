@@ -42,7 +42,7 @@ async fn a_write_is_not_bounded_while_both_directions_run() {
     let budget = Duration::from_secs(180);
     let (_state, mut rx) = channel();
 
-    let mut bound = Box::pin(stalled(&mut rx, State::TargetEof, budget));
+    let mut bound = std::pin::pin!(stalled(&mut rx, State::TargetEof, budget));
     assert!(poll_once(bound.as_mut()).is_none());
 
     tokio::time::advance(Duration::from_secs(3 * 60 * 60)).await;
@@ -61,7 +61,7 @@ async fn the_budget_starts_when_the_other_direction_ends() {
     let budget = Duration::from_secs(180);
     let (state, mut rx) = channel();
 
-    let mut bound = Box::pin(stalled(&mut rx, State::TargetEof, budget));
+    let mut bound = std::pin::pin!(stalled(&mut rx, State::TargetEof, budget));
     assert!(poll_once(bound.as_mut()).is_none());
 
     // An hour of a healthy tunnel, then the target's EOF.
@@ -103,7 +103,7 @@ async fn each_write_gets_the_whole_budget() {
     state.send_replace(State::TargetEof);
 
     for write in 0..2 {
-        let mut bound = Box::pin(stalled(&mut rx, State::TargetEof, budget));
+        let mut bound = std::pin::pin!(stalled(&mut rx, State::TargetEof, budget));
         assert!(poll_once(bound.as_mut()).is_none());
         tokio::time::advance(budget * 9 / 10).await;
         assert!(
@@ -114,7 +114,7 @@ async fn each_write_gets_the_whole_budget() {
         // one.
     }
 
-    let mut bound = Box::pin(stalled(&mut rx, State::TargetEof, budget));
+    let mut bound = std::pin::pin!(stalled(&mut rx, State::TargetEof, budget));
     assert!(poll_once(bound.as_mut()).is_none());
     tokio::time::advance(budget).await;
     assert!(
@@ -134,7 +134,7 @@ async fn a_clock_that_jumps_hours_cuts_a_stalled_write() {
     let (state, mut rx) = channel();
     state.send_replace(State::TargetEof);
 
-    let mut bound = Box::pin(stalled(&mut rx, State::TargetEof, budget));
+    let mut bound = std::pin::pin!(stalled(&mut rx, State::TargetEof, budget));
     assert!(poll_once(bound.as_mut()).is_none());
 
     tokio::time::advance(Duration::from_secs(3 * 60 * 60)).await;
@@ -160,7 +160,7 @@ async fn an_abnormally_ended_pump_arms_no_bound() {
         let (state, mut rx) = channel();
         state.send_replace(State::TornDown(reason));
 
-        let mut bound = Box::pin(stalled(&mut rx, State::TargetEof, budget));
+        let mut bound = std::pin::pin!(stalled(&mut rx, State::TargetEof, budget));
         assert!(poll_once(bound.as_mut()).is_none());
 
         tokio::time::advance(Duration::from_secs(3 * 60 * 60)).await;
