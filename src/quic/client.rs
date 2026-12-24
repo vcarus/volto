@@ -372,9 +372,9 @@ pub(crate) struct ProxyRebinder {
 }
 
 impl ProxyRebinder {
-    /// Opens an unconnected UDP socket that can send and receive datagrams to and from `relay`,
-    /// wrapped so it delivers one datagram per receive buffer. When `relay` is on loopback the
-    /// socket binds to loopback as well, so nothing off the host can address it.
+    /// Opens an unconnected UDP socket registered on the endpoint's runtime that can send and
+    /// receive datagrams to and from `relay`. When `relay` is on loopback the socket binds to
+    /// loopback as well, so nothing off the host can address it.
     pub(crate) fn open_udp(&self, relay: SocketAddr) -> Result<Arc<dyn quicapi::AsyncUdpSocket>> {
         use socket2::{Domain, Socket, Type};
 
@@ -414,7 +414,7 @@ impl ProxyRebinder {
             .runtime
             .wrap_udp_socket(socket)
             .context("failed to register the SOCKS5 relay UDP socket on the runtime")?;
-        Ok(unbatch::unbatched(wrapped))
+        Ok(wrapped)
     }
 
     /// Wraps `socket` in the endpoint's mask, FEC and receive-accounting layers and rebinds the

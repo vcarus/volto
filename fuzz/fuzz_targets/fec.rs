@@ -16,10 +16,11 @@
 //!
 //! Oracles beyond "no panic": a recovered datagram is 1 to 1500 bytes long, and no sequence number
 //! is recovered twice or after its source arrived. For the socket layer, every batch must match
-//! `Protected::poll_recv`: inner-socket `SLOT` clipping, `hand_up` clipping on unframed datagrams
-//! and dropping on oversized framed sources, left-to-right `Queue::deliver` backfill into empty
-//! batch slots (repairs and dropped framed sources), and dropping any recovered datagram longer
-//! than the caller buffer.
+//! `Protected::poll_recv` on both paths: in-place receive when `buf_len == SLOT`, and inner-socket
+//! `SLOT` clipping plus `hand_up` clipping on unframed datagrams and dropping on oversized framed
+//! sources when `buf_len < SLOT`, with left-to-right `Queue::deliver` backfill into empty batch
+//! slots (repairs and dropped framed sources) and dropping any recovered datagram longer than the
+//! caller buffer.
 
 #![no_main]
 
@@ -38,9 +39,10 @@ const BASE: u32 = SPACE - (1 << 15);
 /// The longest datagram the decoder takes, its `MAX_DATAGRAM`.
 const MAX_DATAGRAM: usize = FecReceiving::MAX_DATAGRAM;
 
-/// Caller buffer sizes exercised across `hand_up` and `Queue::deliver`, including quinn's typical
-/// 1472- and 1422-byte buffers and a small buffer that forces clipping and drops.
-const BUF_LENS: [usize; 5] = [MAX_DATAGRAM, 1472, 1422, 1200, 64];
+/// Caller buffer sizes exercised across both receive paths and `Queue::deliver`: `SLOT` exercises
+/// the in-place fast path, while the smaller sizes (including quinn's typical 1472- and 1422-byte
+/// buffers and a small 64-byte buffer) exercise the scratch path, clipping, and drops.
+const BUF_LENS: [usize; 6] = [FecReceiving::SLOT, MAX_DATAGRAM, 1472, 1422, 1200, 64];
 
 struct Batch {
     wires: Vec<Vec<u8>>,

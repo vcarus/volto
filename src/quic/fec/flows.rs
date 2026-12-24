@@ -103,6 +103,12 @@ impl Flows {
         largest.saturating_sub(TRAILER_LEN).min(MAX_DATAGRAM)
     }
 
+    /// The largest framed datagram the layer expects to receive: the end's largest wire datagram,
+    /// capped at [`super::SLOT`].
+    pub(super) fn receive_slot(&self) -> usize {
+        self.0.largest.load(Ordering::Relaxed).min(super::SLOT)
+    }
+
     /// The server's registration: a flow under a free number and a salt drawn for it, or `None`
     /// when all 2048 numbers are taken. Needs a tokio runtime, which runs the flow's timer.
     ///

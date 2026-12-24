@@ -776,4 +776,101 @@ mod tests {
         assert_eq!(metas[0].stride, 1436);
         assert_eq!(caller_buf, inbound);
     }
+
+    /// Mock UDP socket reporting `max_receive_segments() == 64` that returns one GRO-coalesced
+    /// buffer containing two datagrams separated by `stride`.
+    #[derive(Debug)]
+    struct GroSocket {
+        local: SocketAddr,
+        from: SocketAddr,
+        joined: Mutex<Option<(Vec<u8>, usize)>>,
+        polls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AsyncUdpSocket for GroSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            unimplemented!("polled by hand")
+        }
+
+        fn try_send(&self, _: &Transmit) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            _: &mut Context,
+            bufs: &mut [IoSliceMut<'_>],
+            metas: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            let Some((bytes, stride)) = self.joined.lock().expect("lock").take() else {
+                return Poll::Pending;
+            };
+            let len = bytes.len().min(bufs[0].len());
+            bufs[0][..len].copy_from_slice(&bytes[..len]);
+            metas[0] = RecvMeta {
+                addr: self.from,
+                len,
+                stride,
+                ..RecvMeta::default()
+            };
+            Poll::Ready(Ok(1))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.local)
+        }
+
+        fn max_receive_segments(&self) -> usize {
+            64
+        }
+    }
+
+    /// `Socks5Socket::new` wraps a raw GRO socket (`max_receive_segments() == 64`) in `unbatch`
+    /// once and delivers both SOCKS5-unwrapped datagrams one per caller buffer.
+    #[test]
+    fn socks5_socket_unbatches_gro_socket_once() {
+        let relay: SocketAddr = "127.0.0.1:41000".parse().expect("relay");
+        let peer: SocketAddr = "127.0.0.1:1089".parse().expect("peer");
+        let target = Address {
+            host: Host::Ip(Ipv4Addr::LOCALHOST.into()),
+            port: 443,
+        };
+        let mut hdr = Vec::new();
+        put_udp_header(&mut hdr, &target);
+        let (p1, p2) = (vec![0x11u8; 40], vec![0x22u8; 25]);
+        let stride = hdr.len() + p1.len();
+        let joined = [hdr.as_slice(), &p1, hdr.as_slice(), &p2].concat();
+        let raw = Arc::new(GroSocket {
+            local: "127.0.0.1:41001".parse().expect("local"),
+            from: relay,
+            joined: Mutex::new(Some((joined, stride))),
+            polls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let sock = Socks5Socket::new(raw.clone(), relay, peer, hdr.into());
+        assert_eq!(
+            (
+                sock.inner.max_receive_segments(),
+                sock.max_receive_segments()
+            ),
+            (1, 1)
+        );
+
+        let mut received = Vec::new();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        while received.len() < 2 {
+            let (mut b1, mut b2) = ([0u8; 128], [0u8; 128]);
+            let mut bufs = [IoSliceMut::new(&mut b1), IoSliceMut::new(&mut b2)];
+            let mut metas = [RecvMeta::default(); 2];
+            let Poll::Ready(Ok(n)) = sock.poll_recv(&mut cx, &mut bufs, &mut metas) else {
+                panic!("expected ready batch");
+            };
+            for (buf, meta) in bufs.iter().zip(metas).take(n) {
+                assert_eq!((meta.addr, meta.stride), (peer, meta.len));
+                received.push(buf[..meta.len].to_vec());
+            }
+        }
+        assert_eq!(raw.polls.load(Ordering::Relaxed), 1);
+        assert_eq!(received, vec![p1, p2]);
+    }
 }

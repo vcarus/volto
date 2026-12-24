@@ -2054,6 +2054,114 @@ async fn receive_judges_only_the_bytes_its_meta_names() {
     );
 }
 
+/// When every caller buffer fits the end's largest wire datagram (`largest <= 1472` with quinn's
+/// 1472-byte server buffers), `Protected::poll_recv` reads straight into the caller's buffers
+/// without allocating `Receiving.buffers`, decodes framed sources, repairs and queued recoveries
+/// in place, and hands an unframed oversized datagram up truncated to the caller's buffer.
+#[tokio::test]
+async fn in_place_receive_allocates_no_scratch_buffers_when_caller_buffers_fit() {
+    const CALLER: usize = 1472;
+    for largest in [1436, 1472] {
+        for joined in [1, GRO_SEGMENTS] {
+            let server_wire = Wire::new(SERVER, 32);
+            server_wire
+                .receive_segments
+                .store(joined, Ordering::Relaxed);
+            let server_flows = Flows::new(keys(), largest);
+            let client_flows = Flows::new(keys(), largest);
+            let (server, client, _on_server, on_client) = pair_over(
+                End::over(server_wire, server_flows),
+                End::with(CLIENT, 32, client_flows),
+                32,
+            );
+            on_client.set_ceiling(1 << 24, 1 << 24);
+            let mut rng = Rng::new(71);
+            let body_len = largest - TRAILER_LEN;
+            let sent: Vec<Vec<u8>> = (0..32).map(|id| datagram(&mut rng, id, body_len)).collect();
+            client.send(SERVER, &sent).expect("the send");
+            let mut wire: Vec<Vec<u8>> = Vec::new();
+            for transmit in client.wire.take() {
+                wire.extend(transmit.datagrams().map(<[u8]>::to_vec));
+            }
+            assert_eq!(wire.len(), 64, "32 sources and 32 repairs");
+            // Drop two sources so repairs recover them and queue recoveries past the batch.
+            wire.remove(10);
+            wire.remove(3);
+            for batch in wire.chunks(joined) {
+                server.wire.arrive(CLIENT, batch.concat(), largest);
+            }
+            let oversized = rng.bytes(1600);
+            server
+                .wire
+                .arrive(OTHER, oversized.clone(), oversized.len());
+
+            let received = server.receive_into(4, CALLER);
+            assert_eq!(
+                server.layer.receive_buffer_capacity(),
+                0,
+                "largest={largest} joined={joined}: in-place path must not allocate scratch buffers"
+            );
+
+            let (mut from_client, mut from_other) = (Vec::new(), Vec::new());
+            for (addr, datagram) in received {
+                if addr == CLIENT {
+                    from_client.push(datagram);
+                } else {
+                    assert_eq!(addr, OTHER);
+                    from_other.push(datagram);
+                }
+            }
+            from_client.sort();
+            let mut expected = sent.clone();
+            expected.sort();
+            assert_eq!(
+                from_client, expected,
+                "largest={largest} joined={joined}: every source arrives or is recovered"
+            );
+            assert_eq!(from_other, vec![oversized[..CALLER].to_vec()]);
+
+            // Match the no-flow socket behavior on the same oversized datagram.
+            let plain_wire = Wire::new(SERVER, 1);
+            plain_wire.receive_segments.store(joined, Ordering::Relaxed);
+            let plain = End::over(plain_wire, Flows::new(keys(), largest));
+            plain.wire.arrive(OTHER, oversized.clone(), oversized.len());
+            assert_eq!(
+                plain.receive_into(4, CALLER),
+                vec![(OTHER, oversized[..CALLER].to_vec())]
+            );
+        }
+    }
+}
+
+/// On `bauta`'s shape (`largest = 1436` and 1422-byte caller buffers sized without the trailer), a
+/// 1436-byte framed source (1422-byte body plus 14-byte trailer) still arrives whole as 1422 bytes
+/// through `Receiving.buffers`.
+#[tokio::test]
+async fn scratch_receive_delivers_full_framed_source_when_caller_buffers_exclude_trailer() {
+    const CALLER: usize = 1422;
+    const WIRE_MAX: usize = CALLER + TRAILER_LEN;
+    let server_flows = Flows::new(keys(), WIRE_MAX);
+    let client_flows = Flows::new(keys(), WIRE_MAX);
+    let (server, client, _on_server, _on_client) = pair_over(
+        End::with(SERVER, 1, server_flows),
+        End::with(CLIENT, 1, client_flows),
+        0,
+    );
+    let mut rng = Rng::new(72);
+    let body = datagram(&mut rng, 1, CALLER);
+    server.one(CLIENT, &body);
+    let framed = server.wire.take().remove(0).contents;
+    assert_eq!(framed.len(), WIRE_MAX);
+    client.wire.arrive(SERVER, framed, WIRE_MAX);
+
+    let received = client.receive_into(2, CALLER);
+    assert_eq!(received, vec![(SERVER, body)]);
+    assert!(
+        client.layer.receive_buffer_capacity() >= SLOT * BATCH_SIZE,
+        "smaller caller buffers must use the scratch receive buffers"
+    );
+}
+
 #[test]
 fn the_queue_drops_the_oldest_recovered_datagram_at_its_bound() {
     let mut queue = Queue::default();

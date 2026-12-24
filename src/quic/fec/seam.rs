@@ -141,10 +141,12 @@ impl FecReceiving {
         self.receive_batch(&[datagram], MAX_DATAGRAM)
     }
 
-    /// Receives a batch of `datagrams` as `Protected::poll_recv` does, reading each into a
-    /// [`SLOT`]-byte inner buffer, applying `receive_cached` and `hand_up` into caller buffers of
-    /// `buf_len` bytes, backfilling empty batch slots with [`Queue::deliver`], and draining any
-    /// remaining queued recoveries into follow-up `buf_len`-byte slots.
+    /// Receives a batch of `datagrams` as `Protected::poll_recv` does: when `buf_len` fits
+    /// `Flows::receive_slot`, copies each datagram directly into its `buf_len`-byte caller buffer
+    /// and runs `receive_cached` in place; otherwise clips to a [`SLOT`]-byte inner buffer and
+    /// applies `receive_cached` and `hand_up` into caller buffers of `buf_len` bytes. In both
+    /// branches, backfills empty batch slots with [`Queue::deliver`] and drains remaining queued
+    /// recoveries into follow-up `buf_len`-byte slots.
     pub fn receive_batch(&mut self, datagrams: &[&[u8]], buf_len: usize) -> Vec<Vec<u8>> {
         let count = datagrams.len();
         let slots = count.max(1);
@@ -163,23 +165,48 @@ impl FecReceiving {
         let mut metas = vec![RecvMeta::default(); slots];
         let mut clock = None;
         let mut cached = None;
-        for ((meta, datagram), buf) in metas.iter_mut().zip(datagrams.iter()).zip(bufs.iter_mut()) {
-            let own = &datagram[..datagram.len().min(SLOT)];
-            *meta = RecvMeta {
-                addr: PEER,
-                len: own.len(),
-                stride: own.len(),
-                ..RecvMeta::default()
-            };
-            let framed = receive_cached(
-                &self.flows,
-                &mut self.queue,
-                meta,
-                own,
-                &mut clock,
-                &mut cached,
-            );
-            hand_up(meta, own, buf, framed);
+        if buf_len >= self.flows.receive_slot() {
+            for ((meta, datagram), buf) in
+                metas.iter_mut().zip(datagrams.iter()).zip(bufs.iter_mut())
+            {
+                let len = datagram.len().min(buf.len());
+                buf[..len].copy_from_slice(&datagram[..len]);
+                *meta = RecvMeta {
+                    addr: PEER,
+                    len,
+                    stride: len,
+                    ..RecvMeta::default()
+                };
+                receive_cached(
+                    &self.flows,
+                    &mut self.queue,
+                    meta,
+                    buf,
+                    &mut clock,
+                    &mut cached,
+                );
+            }
+        } else {
+            for ((meta, datagram), buf) in
+                metas.iter_mut().zip(datagrams.iter()).zip(bufs.iter_mut())
+            {
+                let own = &datagram[..datagram.len().min(SLOT)];
+                *meta = RecvMeta {
+                    addr: PEER,
+                    len: own.len(),
+                    stride: own.len(),
+                    ..RecvMeta::default()
+                };
+                let framed = receive_cached(
+                    &self.flows,
+                    &mut self.queue,
+                    meta,
+                    own,
+                    &mut clock,
+                    &mut cached,
+                );
+                hand_up(meta, own, buf, framed);
+            }
         }
         let filled = self.queue.deliver(&mut bufs, &mut metas, count);
         let mut up = Vec::new();

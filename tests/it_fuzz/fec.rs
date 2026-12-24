@@ -43,9 +43,11 @@ fn fec_receiving_batch_backfills_empty_repair_slot_left_to_right() {
 }
 
 /// Oversized datagram parity with `Protected::poll_recv` and `hand_up`:
-/// - An unframed datagram longer than `buf_len` is clipped to `buf_len` (and to `SLOT` first).
-/// - A framed source longer than `buf_len` (but within `SLOT`) is dropped by `hand_up`, freeing
-///   its batch slot for a recovered datagram to backfill.
+/// - An unframed datagram longer than `buf_len` is clipped to `buf_len`.
+/// - When `buf_len >= SLOT` (in-place path), an unframed datagram fits up to `buf_len` without
+///   an extra `SLOT` clip, matching no-flow socket behavior.
+/// - A framed source longer than `buf_len` (but within `SLOT`) is dropped by `hand_up` on the
+///   scratch path, freeing its batch slot for a recovered datagram to backfill.
 /// - A framed source whose wire length exceeds `SLOT` (1514 bytes) is clipped by the inner socket
 ///   buffer before `receive_cached`, fails trailer verification, and is handed up clipped as
 ///   unframed.
@@ -59,10 +61,14 @@ fn fec_receiving_oversized_drop_and_clip_parity() {
     let up = layer.receive_batch(&[&raw], 64);
     assert_eq!(up, vec![raw[..64].to_vec()]);
 
-    // Unframed datagram longer than `SLOT` (1514) clipped to `SLOT` even if `buf_len > SLOT`.
+    // On the in-place path (`buf_len >= SLOT`), an unframed datagram longer than `SLOT` is
+    // clipped only to `buf_len`, matching `Protected::poll_recv` reading directly into caller
+    // buffers.
     let huge_raw = vec![0xcdu8; FecReceiving::SLOT + 50];
-    let up = layer.receive_batch(&[&huge_raw], FecReceiving::SLOT + 50);
+    let up = layer.receive_batch(&[&huge_raw], FecReceiving::SLOT);
     assert_eq!(up, vec![huge_raw[..FecReceiving::SLOT].to_vec()]);
+    let up = layer.receive_batch(&[&huge_raw], FecReceiving::SLOT + 50);
+    assert_eq!(up, vec![huge_raw]);
 
     // Framed source longer than `buf_len` (80 > 64) is dropped, freeing slot 0 for the recovery
     // produced by slot 1's repair (48 <= 64).
@@ -90,6 +96,39 @@ fn fec_receiving_oversized_drop_and_clip_parity() {
         up.is_empty(),
         "oversized recovered datagram must be dropped"
     );
+}
+
+/// Both receive branches in `FecReceiving::receive_batch` match `Protected::poll_recv`: the
+/// in-place path at `buf_len == SLOT` decodes framed sources, repairs, and queued recoveries and
+/// clips an unframed oversized datagram to `SLOT`, while the scratch path at `buf_len == 1422`
+/// delivers a 1436-byte framed source (1422-byte body plus 14-byte trailer) whole.
+#[test]
+fn fec_receiving_in_place_and_scratch_branches() {
+    let mut layer = FecReceiving::new();
+
+    // In-place branch (`buf_len == SLOT`): source, repair backfill, and oversized unframed clip.
+    let src1 = vec![0x12u8; FecReceiving::MAX_DATAGRAM];
+    let wire1 = layer.source(400, &src1);
+    assert_eq!(wire1.len(), FecReceiving::SLOT);
+    let (rep_sym, recovered) = single_source_repair(401, 64);
+    let wire_rep = layer.repair(401, 1, 0, &rep_sym);
+    let raw_oversized = vec![0xeeu8; 1600];
+    let up = layer.receive_batch(&[&wire1, &wire_rep, &raw_oversized], FecReceiving::SLOT);
+    assert_eq!(
+        up,
+        vec![
+            src1,
+            recovered,
+            raw_oversized[..FecReceiving::SLOT].to_vec()
+        ]
+    );
+
+    // Scratch branch (`buf_len == 1422 < SLOT`): 1436-byte framed source arrives whole as 1422 B.
+    let bauta_body = vec![0x34u8; 1422];
+    let wire_bauta = layer.source(402, &bauta_body);
+    assert_eq!(wire_bauta.len(), 1422 + FecReceiving::TRAILER_LEN);
+    let up = layer.receive_batch(&[&wire_bauta], 1422);
+    assert_eq!(up, vec![bauta_body]);
 }
 
 /// Flipping a bit in the 6-byte trailer check causes `verify` to reject both framed sources and

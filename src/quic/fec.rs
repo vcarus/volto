@@ -161,17 +161,20 @@
 //! `crate::fec::Decoder` gives the figures. A repair takes an entry, and counts as one item of
 //! quinn's receive work limit, as every entry does.
 //!
-//! While a flow is registered the inner socket reads into the layer's own buffers, since a framed
-//! datagram is longer by the trailer than what the layer above takes, and `bauta`'s endpoint sizes
-//! its buffers for the packets it asked the server for (`super::client::client_endpoint`). Each of
-//! them holds one framed datagram of the largest size the layer frames, [`SLOT`] bytes. A datagram
-//! longer than that is cut to it first: by `super::unbatch` on Linux, and by the kernel on macOS.
-//! What the layer keeps is copied up into the caller's buffer. A framed source whose body does not
-//! fit there goes up as an entry of no bytes, since its peer was told to send no packet longer than
-//! that buffer. Any other datagram that does not fit is cut to it, as the socket under the layer
-//! cuts it while no flow is registered: `super::unbatch` on Linux, the kernel on macOS. So what a
-//! peer that asked for no extension meets does not depend on another peer's flow. With no flow
-//! registered the inner socket reads into the caller's buffers, and nothing is copied.
+//! While a flow is registered, when every caller buffer holds at least [`Flows::receive_slot`]
+//! bytes, the inner socket reads straight into the caller's buffers with no buffer allocation and
+//! no copy. That is always true on the server, whose 1472-byte endpoint buffers hold
+//! `mtu_upper_bound` (1436 by default and at most 1472). On `bauta`, whose endpoint sizes its
+//! buffers for the packets it asked the server for without the trailer
+//! (`super::client::client_endpoint`, 1422 bytes or 1342 behind `socks5_proxy`), the inner socket
+//! reads into the layer's own buffers of [`SLOT`] bytes each and copies what it keeps up into the
+//! caller's buffer. A datagram longer than [`SLOT`] is cut to it first by `super::unbatch` on
+//! Linux and by the kernel on macOS; a framed source whose body does not fit the caller's buffer
+//! goes up as an entry of no bytes, since its peer was told to send no packet longer than that
+//! buffer; any other datagram that does not fit is cut to the caller's buffer, as the socket under
+//! the layer cuts it while no flow is registered. So what a peer that asked for no extension meets
+//! does not depend on another peer's flow. With no flow registered the inner socket reads into the
+//! caller's buffers, and nothing is copied.
 //!
 //! Every buffer holds one datagram and is one entry. A source of a registered flow goes up without
 //! its trailer, and a repair goes up as an entry of no bytes. Every recovered datagram waits in a
@@ -196,8 +199,9 @@
 //! the decoder first. Those figures are requested bytes, from one run on macOS with the system
 //! allocator; the test asserts the 800 KiB stated here. Nothing is allocated for a number that is
 //! not registered. The queue holds at most [`queue::RECOVERED`] recovered datagrams. The layer's
-//! own receive buffers are allocated by the first receive while a flow is registered, and kept:
-//! [`BATCH_SIZE`] buffers of [`SLOT`] bytes, about 48 KiB.
+//! own receive buffers are allocated only by the first receive while a flow is registered whose
+//! caller buffers are shorter than [`Flows::receive_slot`], and kept: [`BATCH_SIZE`] buffers of
+//! [`SLOT`] bytes, about 48 KiB on Linux. On the server they are never allocated.
 
 mod ceiling;
 mod control;
@@ -269,8 +273,8 @@ const SLOT: usize = MAX_DATAGRAM + TRAILER_LEN;
 /// What the receive path keeps between calls.
 #[derive(Default)]
 struct Receiving {
-    /// The buffers the inner socket reads into while a flow is registered, grown once to
-    /// [`BATCH_SIZE`] of [`SLOT`] bytes.
+    /// The buffers the inner socket reads into while a flow is registered and the caller's buffers
+    /// are shorter than [`Flows::receive_slot`], grown once to [`BATCH_SIZE`] of [`SLOT`] bytes.
     buffers: Vec<u8>,
     queue: Queue,
 }
@@ -386,9 +390,32 @@ impl Protected {
             drop(receiving);
             return self.inner.poll_recv(cx, bufs, metas);
         }
-        // A framed datagram is longer than what the layer above takes by the trailer, so the
-        // caller's buffers may have no room for it: the inner socket reads into the layer's own.
-        let slots = bufs.len().min(BATCH_SIZE);
+        let slots = bufs.len().min(metas.len()).min(BATCH_SIZE);
+        if slots == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let needed = self.flows.receive_slot();
+        let mut clock = None;
+        let mut cached = None;
+        if bufs[..slots].iter().all(|buf| buf.len() >= needed) {
+            let count = std::task::ready!(self.inner.poll_recv(
+                cx,
+                &mut bufs[..slots],
+                &mut metas[..slots],
+            ))?
+            .min(slots);
+            for (meta, buf) in metas.iter_mut().zip(bufs.iter_mut()).take(count) {
+                receive_cached(&self.flows, queue, meta, buf, &mut clock, &mut cached);
+            }
+            return Poll::Ready(Ok(queue.deliver(
+                &mut bufs[..slots],
+                &mut metas[..slots],
+                count,
+            )));
+        }
+        // A framed datagram is longer than what the layer above takes by the trailer, so caller
+        // buffers shorter than `needed` cannot hold it: the inner socket reads into the layer's
+        // own `SLOT`-byte buffers and copies up.
         if buffers.len() < SLOT * slots {
             buffers.resize(SLOT * BATCH_SIZE, 0);
         }
@@ -396,9 +423,8 @@ impl Protected {
         let mut owned: [IoSliceMut<'_>; BATCH_SIZE] =
             std::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap_or_default()));
         let owned = &mut owned[..slots];
-        let count = std::task::ready!(self.inner.poll_recv(cx, owned, metas))?;
-        let mut clock = None;
-        let mut cached = None;
+        let count =
+            std::task::ready!(self.inner.poll_recv(cx, owned, &mut metas[..slots]))?.min(slots);
         for ((meta, own), buf) in metas
             .iter_mut()
             .zip(owned.iter())
@@ -408,7 +434,22 @@ impl Protected {
             let framed = receive_cached(&self.flows, queue, meta, own, &mut clock, &mut cached);
             hand_up(meta, own, buf, framed);
         }
-        Poll::Ready(Ok(queue.deliver(bufs, metas, count)))
+        Poll::Ready(Ok(queue.deliver(
+            &mut bufs[..slots],
+            &mut metas[..slots],
+            count,
+        )))
+    }
+
+    /// Capacity of the layer's scratch receive buffers, for tests asserting the in-place path
+    /// allocates none.
+    #[cfg(test)]
+    fn receive_buffer_capacity(&self) -> usize {
+        self.receiving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .buffers
+            .capacity()
     }
 }
 
