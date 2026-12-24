@@ -26,7 +26,7 @@ use super::control::{route_datagrams, serve_peer, stop_requested};
 use super::error::{Code, ConnectionError, StreamError, Violation};
 use super::frame::{self, BufferBudget};
 use super::router::{DatagramDrops, DatagramReceiver, Router};
-use super::settings::Settings;
+use super::settings::{Extensions, Settings};
 use super::varint;
 
 /// Control stream (RFC 9114 §6.2.1).
@@ -56,6 +56,7 @@ pub(super) enum Role {
 const PEER_DATAGRAMS: u8 = 1 << 0;
 const PEER_CONNECT_PROTOCOL: u8 = 1 << 1;
 const PEER_FEC: u8 = 1 << 2;
+const PEER_SESSION: u8 = 1 << 3;
 
 /// What the peer's SETTINGS say about HTTP Datagrams and extended CONNECT, and whether the frame
 /// has been read.
@@ -66,7 +67,7 @@ const PEER_FEC: u8 = 1 << 2;
 #[derive(Clone, Debug)]
 pub struct PeerSettings {
     /// Bitmask of the peer's advertised SETTINGS (`PEER_DATAGRAMS`, `PEER_CONNECT_PROTOCOL`,
-    /// `PEER_FEC`), shared with [`Shared::peer_flags`].
+    /// `PEER_FEC`, `PEER_SESSION`), shared with [`Shared::peer_flags`].
     flags: Arc<AtomicU8>,
     /// True once the peer's SETTINGS frame has been read, whatever it said.
     read: watch::Receiver<bool>,
@@ -113,6 +114,18 @@ impl PeerSettings {
         self.flags.load(Ordering::Acquire) & PEER_FEC != 0
     }
 
+    /// Whether the peer advertised our own `SETTING_VOLTO_SESSION = 1` (`super::settings`): it
+    /// negotiates connection-level session authentication and RFC 9114 §4.4 response order (D139).
+    /// Until the peer's SETTINGS have been read it is `false`.
+    pub(crate) fn session_auth(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & PEER_SESSION != 0
+    }
+
+    /// Whether the peer's SETTINGS frame has already been read, without waiting.
+    pub(crate) fn is_read(&self) -> bool {
+        *self.read.borrow()
+    }
+
     /// Waits until the peer's SETTINGS frame has been read, or until the connection's bound on that
     /// wait has passed, whichever comes first.
     ///
@@ -143,8 +156,21 @@ impl PeerSettings {
     /// read, with `datagrams` as what they said.
     #[cfg(test)]
     pub(crate) fn for_tests(datagrams: bool) -> Self {
+        Self::for_tests_with(datagrams, false)
+    }
+
+    /// [`Self::for_tests`] with an explicit `session_auth` bit for tests of connection-level
+    /// session authentication and RFC 9114 §4.4 response order.
+    #[cfg(test)]
+    pub(crate) fn for_tests_with(datagrams: bool, session: bool) -> Self {
         let (_, read) = watch::channel(true);
-        let flags = if datagrams { PEER_DATAGRAMS } else { 0 };
+        let mut flags = 0;
+        if datagrams {
+            flags |= PEER_DATAGRAMS;
+        }
+        if session {
+            flags |= PEER_SESSION;
+        }
         Self {
             flags: Arc::new(AtomicU8::new(flags)),
             read,
@@ -156,7 +182,7 @@ impl PeerSettings {
     /// control stream's reader.
     #[cfg(test)]
     pub(super) fn has_been_read(&self) -> bool {
-        *self.read.borrow()
+        self.is_read()
     }
 }
 
@@ -165,12 +191,15 @@ impl PeerSettings {
 pub(crate) struct Shared {
     /// Which end of the connection this endpoint is. The default is the server.
     pub(super) role: Role,
-    /// Whether this endpoint sends `SETTING_VOLTO_FEC = 1` (`super::settings`).
-    fec: bool,
+    /// Private extensions this endpoint sends in its SETTINGS frame (`super::settings`).
+    pub(super) extensions: Extensions,
     /// Bitmask of the peer's advertised SETTINGS (`PEER_DATAGRAMS`, `PEER_CONNECT_PROTOCOL`,
-    /// `PEER_FEC`). Its own `Arc` because every [`PeerSettings`] holds it; written once on
-    /// SETTINGS arrival so readers never observe a half-published frame.
-    peer_flags: Arc<AtomicU8>,
+    /// `PEER_FEC`, `PEER_SESSION`). Its own `Arc` because every [`PeerSettings`] holds it; written
+    /// once on SETTINGS arrival so readers never observe a half-published frame.
+    pub(super) peer_flags: Arc<AtomicU8>,
+    /// Client-side latch set once a 2xx response arrives while both ends advertised
+    /// `SETTING_VOLTO_SESSION = 1`, proving the server has authenticated this connection (D139).
+    pub(super) session_authenticated: AtomicBool,
     /// The identifier of the last GOAWAY the peer sent, if it sent one.
     ///
     /// The one record of it: the control stream's rule that the identifier never grows reads it
@@ -247,8 +276,8 @@ impl Shared {
         *self.peer_goaway.borrow()
     }
 
-    /// Records the peer's SETTINGS: whether they enabled HTTP Datagrams, extended CONNECT and
-    /// forward error correction, and then that the frame has been read.
+    /// Records the peer's SETTINGS: whether they enabled HTTP Datagrams, extended CONNECT, forward
+    /// error correction and session authentication, and then that the frame has been read.
     pub(super) fn settings_arrived(&self, settings: &Settings) {
         let mut flags = 0;
         if settings.datagrams {
@@ -260,9 +289,25 @@ impl Shared {
         if settings.fec {
             flags |= PEER_FEC;
         }
+        if settings.session {
+            flags |= PEER_SESSION;
+        }
         self.peer_flags.store(flags, Ordering::Release);
         // After the flags, so a request this wakes reads them as the frame set them.
         self.settings_read.send_replace(true);
+    }
+
+    /// Marks the client connection as session-authenticated if both ends advertised
+    /// `SETTING_VOLTO_SESSION = 1`.
+    pub(super) fn note_session_authenticated(&self) {
+        if self.extensions.session && self.peer_flags.load(Ordering::Acquire) & PEER_SESSION != 0 {
+            self.session_authenticated.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether connection-level session authentication is active on this client connection.
+    pub(super) fn is_session_authenticated(&self) -> bool {
+        self.session_authenticated.load(Ordering::Acquire)
     }
 
     /// Records that the peer opened a stream of `kind`, and says whether it had opened one before.
@@ -486,7 +531,7 @@ impl Handle {
     async fn open_critical_streams(&self) -> Result<[quicapi::SendStream; 3], ConnectionError> {
         // The control stream goes out first, so that a peer reading streams in the order they
         // arrive sees SETTINGS before anything else.
-        let settings = super::settings::settings_payload(self.shared.role, self.shared.fec);
+        let settings = super::settings::settings_payload(self.shared.role, self.shared.extensions);
         let mut preface = BytesMut::with_capacity(settings.len() + 2 * VARINT_MAX_LEN);
         put_varint(&mut preface, STREAM_CONTROL);
         frame::put_header(&mut preface, frame::SETTINGS, len_u64(settings.len()));
@@ -507,8 +552,8 @@ impl Handle {
     }
 
     /// The part of the HTTP/3 handshake that both halves share: a handle with `role` in its state,
-    /// and this endpoint's three critical streams opened with the SETTINGS of that role, which offer
-    /// forward error correction when `fec` is true.
+    /// and this endpoint's three critical streams opened with the SETTINGS of that role and
+    /// `extensions`.
     ///
     /// `within` bounds the opening, for the reason [`Connection::handshake`] gives under "The
     /// deadline", and is the handle's idle bound afterwards. `send_window` and `dropped_datagrams`
@@ -519,7 +564,7 @@ impl Handle {
         send_window: u64,
         dropped_datagrams: Arc<DatagramDrops>,
         role: Role,
-        fec: bool,
+        extensions: Extensions,
     ) -> Result<(Self, [quicapi::SendStream; 3]), ConnectionError> {
         let handle = Self {
             quic,
@@ -527,7 +572,7 @@ impl Handle {
             send_window,
             shared: Arc::new(Shared {
                 role,
-                fec,
+                extensions,
                 router: Arc::new(Router::new(dropped_datagrams)),
                 ..Shared::default()
             }),
@@ -596,18 +641,25 @@ impl Established {
     /// both.
     ///
     /// `settings_wait_until` is when a wait for the peer's SETTINGS ends, which each half chooses
-    /// for itself. `fec` is whether this end's SETTINGS offer forward error correction.
+    /// for itself. `extensions` selects the private volto settings advertised in SETTINGS.
     pub(super) async fn start(
         quic: quicapi::Connection,
         within: Duration,
         send_window: u64,
         dropped_datagrams: Arc<DatagramDrops>,
         role: Role,
-        fec: bool,
+        extensions: Extensions,
         settings_wait_until: tokio::time::Instant,
     ) -> Result<Self, ConnectionError> {
-        let (handle, [control, encoder, decoder]) =
-            Handle::start(quic, within, send_window, dropped_datagrams, role, fec).await?;
+        let (handle, [control, encoder, decoder]) = Handle::start(
+            quic,
+            within,
+            send_window,
+            dropped_datagrams,
+            role,
+            extensions,
+        )
+        .await?;
 
         let stopped = stop_requested(control.stopped(), encoder.stopped(), decoder.stopped());
         let peer = match role {

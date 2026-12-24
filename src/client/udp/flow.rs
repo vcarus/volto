@@ -232,7 +232,12 @@ async fn request(
     replies: &mpsc::Sender<Reply>,
 ) -> RequestEnd {
     let request = connection
-        .extended_connect("connect-udp", link.proxy(), path, link.udp_fields())
+        .extended_connect(
+            "connect-udp",
+            link.proxy(),
+            path,
+            link.udp_fields_for(connection),
+        )
         .await;
     let ExtendedConnect {
         writer,

@@ -739,3 +739,281 @@ async fn failures_past_the_cap_suppress_repeated_warnings() {
         "4fmkbtxl must fire at most once: {logged}"
     );
 }
+
+/// With `[server] session_auth = true` and a peer advertising `SETTING_VOLTO_SESSION = 1`:
+/// 1. an unauthenticated first stream without credentials gets 407;
+/// 2. an authenticated stream passes and turns on `ClientConnection::session_authenticated`;
+/// 3. a later credential-less stream succeeds without re-sending credentials;
+/// 4. a later stream carrying wrong credentials still draws 407 and counts against
+///    `max_auth_failures`, closing the connection once spent.
+#[tokio::test]
+async fn session_auth_allows_credentialless_streams_after_auth_and_still_charges_wrong_creds() {
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("echo listener");
+    let target = echo.local_addr().expect("target addr").to_string();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+
+    let (quic, server) = crate::quic::tests::default_loopback_pair().await;
+    let (_trigger, shutdown) = crate::shutdown::channel();
+    let cfg = "session_auth = true\n\
+               [auth]\n\
+               [[auth.users]]\n\
+               username = \"alice\"\n\
+               password = \"good1\"\n\
+               [security]\n\
+               allow_private_networks = true\n\
+               max_auth_failures = 2\n";
+    let _handled = tokio::spawn(handle(
+        server,
+        tunnel::Shares::for_tests(generation_with(cfg)),
+        shutdown,
+        Counts::default(),
+        None,
+    ));
+
+    let client = h3api::ClientConnection::handshake_with(
+        quic.clone(),
+        PROMPTLY,
+        crate::quic::SEND_WINDOW,
+        Arc::default(),
+        h3api::Extensions {
+            fec: false,
+            session: true,
+        },
+    )
+    .await
+    .expect("client handshake");
+    client.peer_settings().read().await;
+
+    // Stream 1: no credentials before authentication -> 407.
+    let (_w1, p1) = client
+        .connect(&target, &h3api::Fields::new())
+        .await
+        .expect("stream 1");
+    assert_eq!(
+        p1.response().await.expect("407").status,
+        Status::PROXY_AUTHENTICATION_REQUIRED
+    );
+    assert!(!client.session_authenticated());
+
+    // Stream 2: valid credentials -> 200, and client latches `session_authenticated`.
+    let mut good = h3api::Fields::new();
+    good.append(
+        "proxy-authorization",
+        FieldValue::from_static("Basic YWxpY2U6Z29vZDE="),
+    );
+    let (_w2, p2) = client.connect(&target, &good).await.expect("stream 2");
+    assert_eq!(p2.response().await.expect("200").status, Status::OK);
+    assert!(client.session_authenticated());
+
+    // Stream 3: no credentials after authentication -> 200.
+    let (_w3, p3) = client
+        .connect(&target, &h3api::Fields::new())
+        .await
+        .expect("stream 3");
+    assert_eq!(p3.response().await.expect("200").status, Status::OK);
+
+    // Stream 4 and 5: explicit wrong credentials -> 407, then connection close at cap = 2.
+    let mut wrong = h3api::Fields::new();
+    wrong.append(
+        "proxy-authorization",
+        FieldValue::from_static("Basic YWxpY2U6d3Jvbmc="),
+    );
+    let (_w4, p4) = client.connect(&target, &wrong).await.expect("stream 4");
+    assert_eq!(
+        p4.response().await.expect("407").status,
+        Status::PROXY_AUTHENTICATION_REQUIRED
+    );
+    let (_w5, p5) = client.connect(&target, &wrong).await.expect("stream 5");
+    assert!(
+        p5.response().await.is_err(),
+        "second wrong credential must spend max_auth_failures = 2"
+    );
+    tokio::time::timeout(PROMPTLY, quic.closed())
+        .await
+        .expect("connection closes at failure cap");
+}
+
+/// With `[server] session_auth = false` (default), a client advertising `SETTING_VOLTO_SESSION = 1`
+/// still gets 407 on a credential-less stream after authenticating and never latches
+/// `session_authenticated`.
+#[tokio::test]
+async fn session_auth_off_by_default_refuses_credentialless_second_stream() {
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("echo listener");
+    let target = echo.local_addr().expect("target addr").to_string();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+
+    let (quic, server) = crate::quic::tests::default_loopback_pair().await;
+    let (_trigger, shutdown) = crate::shutdown::channel();
+    let cfg = "[auth]\n\
+               [[auth.users]]\n\
+               username = \"alice\"\n\
+               password = \"good1\"\n\
+               [security]\n\
+               allow_private_networks = true\n";
+    let _handled = tokio::spawn(handle(
+        server,
+        tunnel::Shares::for_tests(generation_with(cfg)),
+        shutdown,
+        Counts::default(),
+        None,
+    ));
+
+    let client = h3api::ClientConnection::handshake_with(
+        quic,
+        PROMPTLY,
+        crate::quic::SEND_WINDOW,
+        Arc::default(),
+        h3api::Extensions {
+            fec: false,
+            session: true,
+        },
+    )
+    .await
+    .expect("client handshake");
+    client.peer_settings().read().await;
+
+    let mut good = h3api::Fields::new();
+    good.append(
+        "proxy-authorization",
+        FieldValue::from_static("Basic YWxpY2U6Z29vZDE="),
+    );
+    let (_w1, p1) = client.connect(&target, &good).await.expect("stream 1");
+    assert_eq!(p1.response().await.expect("200").status, Status::OK);
+    assert!(!client.session_authenticated());
+
+    let (_w2, p2) = client
+        .connect(&target, &h3api::Fields::new())
+        .await
+        .expect("stream 2");
+    assert_eq!(
+        p2.response().await.expect("407").status,
+        Status::PROXY_AUTHENTICATION_REQUIRED
+    );
+}
+
+/// On the rare path where peer SETTINGS have not arrived yet when a second (credential-less)
+/// stream arrives after the first stream authenticated (`Next::DeferredSession`), the server waits
+/// for peer SETTINGS and admits the stream iff `SETTING_VOLTO_SESSION = 1` arrives.
+#[tokio::test]
+async fn deferred_session_waits_for_peer_settings_before_deciding() {
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("echo listener");
+    let target = echo.local_addr().expect("target addr").to_string();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+
+    // Build a raw QPACK-encoded CONNECT HEADERS frame without reaching outside `h3api` (D78).
+    let connect_frame = |creds: Option<&[u8]>| {
+        let mut block = vec![0x00, 0x00, 0xcf, 0x50];
+        block.push(u8::try_from(target.len()).expect("short authority"));
+        block.extend_from_slice(target.as_bytes());
+        if let Some(creds) = creds {
+            // Literal name "proxy-authorization" (19 bytes -> 3-bit prefix 7 + 12).
+            block.extend_from_slice(&[0x27, 0x0c]);
+            block.extend_from_slice(b"proxy-authorization");
+            block.push(u8::try_from(creds.len()).expect("short credential"));
+            block.extend_from_slice(creds);
+        }
+        let mut frame = bytes::BytesMut::new();
+        crate::varint::put_varint(&mut frame, 0x01);
+        crate::varint::put_varint(&mut frame, crate::varint::len_u64(block.len()));
+        frame.extend_from_slice(&block);
+        frame.to_vec()
+    };
+
+    for send_session_setting in [true, false] {
+        let (client, server) = crate::quic::tests::default_loopback_pair().await;
+        let (_trigger, shutdown) = crate::shutdown::channel();
+        let cfg = "session_auth = true\n\
+                   [auth]\n\
+                   [[auth.users]]\n\
+                   username = \"alice\"\n\
+                   password = \"good1\"\n\
+                   [security]\n\
+                   allow_private_networks = true\n";
+        let _handled = tokio::spawn(handle(
+            server,
+            tunnel::Shares::for_tests(generation_with(cfg)),
+            shutdown,
+            Counts::default(),
+            None,
+        ));
+
+        // Open the client's control stream type byte, holding back SETTINGS until after stream 2.
+        let mut control = client.open_uni().await.expect("open control stream");
+        control.write_all(&[0x00]).await.expect("stream type");
+
+        // Stream 1: authenticated CONNECT. Wait briefly so the server's `mark_authenticated` runs
+        // before stream 2 arrives (while SETTINGS is still unread).
+        let (mut s1, _r1) = client.open_bi().await.expect("stream 1");
+        s1.write_all(&connect_frame(Some(b"Basic YWxpY2U6Z29vZDE=")))
+            .await
+            .expect("write stream 1");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Stream 2: credential-less CONNECT while SETTINGS has not arrived yet.
+        let (mut s2, mut r2) = client.open_bi().await.expect("stream 2");
+        s2.write_all(&connect_frame(None))
+            .await
+            .expect("write stream 2");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Now deliver the client's SETTINGS frame (with or without SETTING_VOLTO_SESSION = 1).
+        let settings_frame: &[u8] = if send_session_setting {
+            &[0x04, 0x05, 0xa7, 0xc4, 0x91, 0xe3, 0x01]
+        } else {
+            &[0x04, 0x00]
+        };
+        control
+            .write_all(settings_frame)
+            .await
+            .expect("write SETTINGS");
+
+        // Read the response HEADERS frame on stream 2.
+        let mut frame_hdr = [0u8; 2];
+        tokio::time::timeout(PROMPTLY, r2.read_exact(&mut frame_hdr))
+            .await
+            .expect("stream 2 response header")
+            .expect("read header");
+        assert_eq!(frame_hdr[0], 0x01, "HEADERS frame");
+        let mut block = vec![0u8; usize::from(frame_hdr[1])];
+        r2.read_exact(&mut block).await.expect("read HEADERS block");
+        if send_session_setting {
+            assert_eq!(
+                block,
+                [0x00, 0x00, 0xd9],
+                "stream 2 must answer 200 once SETTING_VOLTO_SESSION = 1 arrives"
+            );
+        } else {
+            assert!(
+                block.windows(3).any(|w| w == b"407"),
+                "stream 2 must answer 407 when SETTINGS omits SETTING_VOLTO_SESSION: {block:02x?}"
+            );
+        }
+    }
+}

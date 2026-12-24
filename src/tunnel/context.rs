@@ -2,7 +2,7 @@
 //! connection's failed setups, and its authentication failure buckets.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crate::auth::Authenticator;
@@ -147,6 +147,13 @@ pub(crate) struct Context {
     ///
     /// Snapshotted with the rest of the connection's `[limits]`, as `ip_family_preference` is.
     pub(crate) answer_before_connect: bool,
+    /// Whether `[server] session_auth` is enabled for this connection (D139).
+    ///
+    /// Snapshotted per connection from the configuration generation it was accepted under.
+    pub(crate) session_auth: bool,
+    /// The first authenticated username remembered on this connection, for debug logs on
+    /// subsequent credential-less requests when [`Self::session_active`] holds.
+    session_user: OnceLock<Option<Box<str>>>,
     /// Packets this connection's UDP sessions may send towards targets that have never answered,
     /// per session and in total (RFC 9298 §7, D84).
     pub(crate) unanswered: budget::Unanswered,
@@ -281,6 +288,8 @@ impl Context {
             slow_addresses,
             ip_family_preference: config.limits.ip_family_preference,
             answer_before_connect: config.limits.answer_before_connect,
+            session_auth: config.server.session_auth,
+            session_user: OnceLock::new(),
             unanswered: budget::Unanswered::new(config.security.unanswered_packet_budget),
             policy_refusals: crate::logfmt::Sampler::new(),
             limit_refusals: crate::logfmt::Sampler::new(),
@@ -360,6 +369,22 @@ impl Context {
     /// Whether any request on this connection has passed the credentials check (D76).
     pub(crate) fn is_authenticated(&self) -> bool {
         self.authenticated.is_open()
+    }
+
+    /// Remembers the username that authenticated this connection's session, keeping the first.
+    pub(crate) fn remember_session_user(&self, username: Option<&str>) {
+        let _ = self.session_user.get_or_init(|| username.map(Box::from));
+    }
+
+    /// The username remembered when this connection authenticated, if any.
+    pub(crate) fn session_user(&self) -> Option<&str> {
+        self.session_user.get().and_then(Option::as_deref)
+    }
+
+    /// Whether both ends enabled connection-level session auth and RFC 9114 §4.4 response order
+    /// (`[server] session_auth = true` and peer `SETTING_VOLTO_SESSION = 1`, D139).
+    pub(crate) fn session_active(&self) -> bool {
+        self.session_auth && self.peer_settings.session_auth()
     }
 }
 

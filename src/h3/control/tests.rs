@@ -14,6 +14,7 @@ fn settings(datagrams: bool) -> Item {
         datagrams,
         connect_protocol: 0,
         fec: false,
+        session: false,
     }))
 }
 
@@ -644,7 +645,7 @@ async fn both_tasks_end_when_the_peer_closes_the_connection() {
             10_000_000,
             Arc::new(DatagramDrops::default()),
             role,
-            false,
+            crate::h3::settings::Extensions::default(),
             tokio::time::Instant::now(),
         )
         .await
@@ -731,7 +732,7 @@ async fn a_unidirectional_stream_is_served_while_datagrams_keep_arriving() {
         10_000_000,
         routed.clone(),
         Role::Server,
-        false,
+        crate::h3::settings::Extensions::default(),
         tokio::time::Instant::now(),
     )
     .await

@@ -9,6 +9,7 @@
 mod common;
 
 mod recover;
+mod session_auth;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;

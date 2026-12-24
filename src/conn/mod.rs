@@ -187,12 +187,15 @@ pub(crate) async fn handle(
     let idle = shares.generation.config.limits.max_idle_timeout();
     // The send window `quic/transport.rs` gives every connection, which the HTTP/3 layer raises
     // while an answer is written and then restores (D136).
-    let mut connection = h3api::Connection::handshake(
+    let mut connection = h3api::Connection::handshake_with(
         quic,
         idle,
         crate::quic::SEND_WINDOW,
         dropped_datagrams,
-        fec.is_some(),
+        h3api::Extensions {
+            fec: fec.is_some(),
+            session: shares.generation.config.server.session_auth,
+        },
     )
     .await?;
 

@@ -64,6 +64,7 @@ pub use super::router::{
     DatagramDrops, DatagramReceiver, DropCounts, EARLY_DATAGRAM_HOLD, EARLY_DATAGRAMS,
     INBOUND_QUEUE_DEPTH,
 };
+use super::settings::Extensions;
 use super::stream::Resolver;
 use super::varint;
 
@@ -174,6 +175,27 @@ impl Connection {
         dropped_datagrams: Arc<DatagramDrops>,
         fec: bool,
     ) -> Result<Self, ConnectionError> {
+        Self::handshake_with(
+            quic,
+            within,
+            send_window,
+            dropped_datagrams,
+            Extensions {
+                fec,
+                session: false,
+            },
+        )
+        .await
+    }
+
+    /// [`Self::handshake`] with explicit private [`Extensions`] in this server's SETTINGS frame.
+    pub async fn handshake_with(
+        quic: quicapi::Connection,
+        within: Duration,
+        send_window: u64,
+        dropped_datagrams: Arc<DatagramDrops>,
+        extensions: Extensions,
+    ) -> Result<Self, ConnectionError> {
         // The peer's SETTINGS are due from here on: its handshake was over before this endpoint's
         // was.
         let settings_wait_until = tokio::time::Instant::now() + PEER_SETTINGS_WAIT;
@@ -184,7 +206,7 @@ impl Connection {
             send_window,
             dropped_datagrams,
             Role::Server,
-            fec,
+            extensions,
             settings_wait_until,
         )
         .await?;

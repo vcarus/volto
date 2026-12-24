@@ -27,6 +27,23 @@ pub const SETTING_H3_DATAGRAM: u64 = 0x33;
 /// form 0x1f * N + 0x21, so a peer that greases does not send it by chance. A peer that does not
 /// know it ignores it, under RFC 9114 §7.2.4's rule quoted in `parse_settings`.
 pub const SETTING_VOLTO_FEC: u64 = 0x208b_74dd;
+/// Our own setting, registered nowhere: with the value 1 it says that this end negotiates
+/// connection-level session authentication and RFC 9114 §4.4 response order between `bauta` and the
+/// server (D139). The server sends it only with `[server] session_auth = true`, and `bauta` always
+/// sends it. It is not of the reserved form 0x1f * N + 0x21, so a peer that greases does not send
+/// it by chance. A peer that does not know it ignores it, under RFC 9114 §7.2.4's rule quoted in
+/// `parse_settings`.
+pub const SETTING_VOLTO_SESSION: u64 = 0x27c4_91e3;
+
+/// Private volto extensions offered in this endpoint's HTTP/3 SETTINGS frame (D139).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Extensions {
+    /// Offer forward error correction ([`SETTING_VOLTO_FEC`] `= 1`, D150).
+    pub fec: bool,
+    /// Offer connection-level session authentication and RFC 9114 §4.4 response order
+    /// ([`SETTING_VOLTO_SESSION`] `= 1`, D139).
+    pub session: bool,
+}
 
 /// Setting identifiers refused as reserved: 0x02 to 0x05, the identifiers HTTP/2 defined that have
 /// no HTTP/3 counterpart, which the MUST quoted where they are refused covers.
@@ -72,6 +89,9 @@ pub struct Settings {
     /// [`SETTING_VOLTO_FEC`] `= 1`. Any other value reads as absent: the setting is ours, and a
     /// value we never defined asks for nothing.
     pub(crate) fec: bool,
+    /// [`SETTING_VOLTO_SESSION`] `= 1`. Any other value reads as absent: the setting is ours, and a
+    /// value we never defined asks for nothing.
+    pub(crate) session: bool,
 }
 
 /// Parses a SETTINGS payload (RFC 9114 §7.2.4) that an endpoint of `role` received.
@@ -139,6 +159,7 @@ pub(super) fn parse_settings(role: Role, mut payload: &[u8]) -> Result<Settings,
             }
 
             SETTING_VOLTO_FEC => settings.fec = value == 1,
+            SETTING_VOLTO_SESSION => settings.session = value == 1,
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
             //# An implementation MUST ignore any parameter with an identifier it
@@ -230,11 +251,12 @@ fn settings_error(detail: impl Into<std::borrow::Cow<'static, str>>) -> Violatio
 //= https://www.rfc-editor.org/rfc/rfc8441#section-3
 //# Receipt of this parameter by a server does not have any impact.
 ///
-/// With `fec`, [`SETTING_VOLTO_FEC`] `= 1` follows the rest, so the payload without it is the same
+/// With `extensions.fec`, [`SETTING_VOLTO_FEC`] `= 1` follows the rest; with `extensions.session`,
+/// [`SETTING_VOLTO_SESSION`] `= 1` follows after that, so the payload without them is the same
 /// bytes in the same order.
 ///
 /// Not public: [`super::handle`] is the one caller.
-pub(super) fn settings_payload(role: Role, fec: bool) -> BytesMut {
+pub(super) fn settings_payload(role: Role, extensions: Extensions) -> BytesMut {
     /// One reserved identifier of the form 0x1f * N + 0x21, which RFC 9114 §7.2.4.1 says endpoints
     /// SHOULD send so that peers keep exercising the rule that unknown identifiers are ignored.
     ///
@@ -256,8 +278,12 @@ pub(super) fn settings_payload(role: Role, fec: bool) -> BytesMut {
         put_varint(&mut payload, identifier);
         put_varint(&mut payload, value);
     }
-    if fec {
+    if extensions.fec {
         put_varint(&mut payload, SETTING_VOLTO_FEC);
+        put_varint(&mut payload, 1);
+    }
+    if extensions.session {
+        put_varint(&mut payload, SETTING_VOLTO_SESSION);
         put_varint(&mut payload, 1);
     }
     payload
@@ -278,7 +304,7 @@ mod tests {
 
     #[test]
     fn the_advertised_settings_are_the_ones_surge_checks_for() {
-        let payload = settings_payload(Role::Server, false);
+        let payload = settings_payload(Role::Server, Extensions::default());
         let mut rest = &payload[..];
         let mut found = std::collections::HashMap::new();
 
@@ -303,15 +329,20 @@ mod tests {
     #[test]
     fn our_own_settings_parse() {
         for fec in [false, true] {
-            let parsed =
-                parse_settings(Role::Server, &settings_payload(Role::Server, fec)).expect("parses");
-            assert!(parsed.datagrams);
-            assert_eq!(parsed.fec, fec);
+            for session in [false, true] {
+                let extensions = Extensions { fec, session };
+                let parsed =
+                    parse_settings(Role::Server, &settings_payload(Role::Server, extensions))
+                        .expect("parses");
+                assert!(parsed.datagrams);
+                assert_eq!(parsed.fec, fec);
+                assert_eq!(parsed.session, session);
+            }
         }
     }
 
-    /// Each role's payload, byte for byte. With `fec` the private setting is appended, and the
-    /// bytes before it are those without it.
+    /// Each role's payload, byte for byte. Private settings are appended in order (`fec`, then
+    /// `session`), and the bytes before them are those without either.
     #[test]
     fn each_payload_is_these_bytes() {
         const SERVER: &[u8] = &[
@@ -322,18 +353,51 @@ mod tests {
             0x01, 0x00, 0x07, 0x00, 0x06, 0x80, 0x01, 0x00, 0x00, 0x33, 0x01, 0x41, 0x19, 0x00,
         ];
         const FEC: &[u8] = &[0xa0, 0x8b, 0x74, 0xdd, 0x01];
+        const SESSION: &[u8] = &[0xa7, 0xc4, 0x91, 0xe3, 0x01];
         for (role, bytes) in [(Role::Server, SERVER), (Role::Client, CLIENT)] {
-            assert_eq!(&settings_payload(role, false)[..], bytes, "{role:?}");
             assert_eq!(
-                &settings_payload(role, true)[..],
+                &settings_payload(role, Extensions::default())[..],
+                bytes,
+                "{role:?}"
+            );
+            assert_eq!(
+                &settings_payload(
+                    role,
+                    Extensions {
+                        fec: true,
+                        session: false,
+                    }
+                )[..],
                 [bytes, FEC].concat(),
+                "{role:?}"
+            );
+            assert_eq!(
+                &settings_payload(
+                    role,
+                    Extensions {
+                        fec: false,
+                        session: true,
+                    }
+                )[..],
+                [bytes, SESSION].concat(),
+                "{role:?}"
+            );
+            assert_eq!(
+                &settings_payload(
+                    role,
+                    Extensions {
+                        fec: true,
+                        session: true,
+                    }
+                )[..],
+                [bytes, FEC, SESSION].concat(),
                 "{role:?}"
             );
         }
     }
 
-    /// The private setting is read as 1 or as absent; a value other than 1 asks for nothing, and a
-    /// repeat is refused as any repeated identifier is.
+    /// The private settings are read as 1 or as absent; a value other than 1 asks for nothing, and
+    /// a repeat is refused as any repeated identifier is.
     #[test]
     fn the_fec_setting_is_one_or_absent() {
         for (value, fec) in [(0, false), (1, true), (2, false)] {
@@ -352,10 +416,31 @@ mod tests {
         assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
     }
 
-    /// The identifier is not of the reserved form RFC 9114 §7.2.4.1 gives grease.
+    /// `SETTING_VOLTO_SESSION` is read as 1 or as absent, and a repeat is refused with
+    /// `H3_SETTINGS_ERROR`.
+    #[test]
+    fn the_session_setting_is_one_or_absent() {
+        for (value, session) in [(0, false), (1, true), (2, false)] {
+            for role in [Role::Server, Role::Client] {
+                let parsed = parse_settings(role, &settings(&[(SETTING_VOLTO_SESSION, value)]))
+                    .expect("parses");
+                assert_eq!(parsed.session, session, "{role:?} {value}");
+            }
+        }
+        assert!(!parse_settings(Role::Server, &[]).expect("parses").session);
+        let error = parse_settings(
+            Role::Server,
+            &settings(&[(SETTING_VOLTO_SESSION, 1), (SETTING_VOLTO_SESSION, 1)]),
+        )
+        .expect_err("refused");
+        assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
+    }
+
+    /// The private identifiers are not of the reserved form RFC 9114 §7.2.4.1 gives grease.
     #[test]
     fn the_fec_setting_is_not_grease() {
         assert_ne!((SETTING_VOLTO_FEC - 0x21) % 0x1f, 0);
+        assert_ne!((SETTING_VOLTO_SESSION - 0x21) % 0x1f, 0);
     }
 
     #[test]

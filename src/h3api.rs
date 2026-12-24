@@ -53,6 +53,7 @@ pub use crate::h3::error::{Code, ConnectionError, StreamError, Violation};
 pub use crate::h3::frame::{DATA_HEADER_ROOM, READ_AHEAD_CHUNKS};
 pub(crate) use crate::h3::message::CONNECTION_SPECIFIC_FIELDS;
 pub use crate::h3::message::{FieldValue, Fields, Method, Request, Status};
+pub use crate::h3::settings::Extensions;
 pub use crate::h3::stream::{Reader, Resolver, RespondError, Stream, Writer};
 pub use crate::h3::{MAX_FIELD_SECTION_SIZE, varint};
 

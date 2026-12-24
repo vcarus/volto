@@ -102,11 +102,17 @@ pub(super) struct Link {
     /// The server's authority as a UDP proxy, which every CONNECT-UDP request names: the SNI and
     /// the server's port.
     proxy: String,
-    /// The fields of every CONNECT and of the request that asks for forward error correction: the
-    /// credentials.
+    /// The fields of a CONNECT request before session authentication is active, and of the request
+    /// that asks for forward error correction: the credentials.
     credentials: Fields,
-    /// The fields of every CONNECT-UDP request, after the pseudo-header fields.
+    /// Empty fields for CONNECT requests once connection-level session authentication is active.
+    empty_fields: Fields,
+    /// The fields of a CONNECT-UDP request before session authentication is active, after the
+    /// pseudo-header fields.
     udp_fields: Fields,
+    /// The fields of a CONNECT-UDP request once connection-level session authentication is active,
+    /// after the pseudo-header fields (`capsule-protocol` alone).
+    udp_session_fields: Fields,
     /// With `server.fec`, the ceiling the client asks for.
     fec: Option<Ceiling>,
     /// Held across an attempt, so that requests arriving during it wait for its result instead of
@@ -370,12 +376,16 @@ impl Link {
             )),
             Address::Ip(_) | Address::Name { .. } => None,
         };
+        let empty_fields = Fields::new();
+        let udp_session_fields = udp::request_fields(&empty_fields);
         Self {
             endpoint,
             proxy_carrier,
             proxy: format!("{sni}:{}", server.port()),
             udp_fields: udp::request_fields(&credentials),
+            udp_session_fields,
             credentials,
+            empty_fields,
             fec,
             server,
             sni,
@@ -390,9 +400,14 @@ impl Link {
         &self.udp_flows
     }
 
-    /// The fields of every CONNECT: the credentials.
-    pub(super) fn credentials(&self) -> &Fields {
-        &self.credentials
+    /// The fields of a CONNECT request on `connection`: empty once connection-level session
+    /// authentication is active on `connection`, and the credentials until then.
+    pub(super) fn connect_fields(&self, connection: &ClientConnection) -> &Fields {
+        if connection.session_authenticated() {
+            &self.empty_fields
+        } else {
+            &self.credentials
+        }
     }
 
     /// The server's authority as a UDP proxy.
@@ -400,9 +415,15 @@ impl Link {
         &self.proxy
     }
 
-    /// The fields of every CONNECT-UDP request, after the pseudo-header fields.
-    pub(super) fn udp_fields(&self) -> &Fields {
-        &self.udp_fields
+    /// The fields of a CONNECT-UDP request on `connection`, after the pseudo-header fields:
+    /// `capsule-protocol` alone once connection-level session authentication is active on
+    /// `connection`, and credentials plus `capsule-protocol` until then.
+    pub(super) fn udp_fields_for(&self, connection: &ClientConnection) -> &Fields {
+        if connection.session_authenticated() {
+            &self.udp_session_fields
+        } else {
+            &self.udp_fields
+        }
     }
 
     /// A connection that takes new requests, opened now if there is none.
@@ -767,12 +788,15 @@ impl Link {
         let handshake = quic
             .handshake_data()
             .and_then(|data| data.downcast::<HandshakeData>().ok());
-        let connection = ClientConnection::handshake(
+        let connection = ClientConnection::handshake_with(
             quic.clone(),
             crate::quic::CLIENT_IDLE_TIMEOUT,
             crate::quic::SEND_WINDOW,
             Arc::default(),
-            self.endpoint.fec().is_some(),
+            h3api::Extensions {
+                fec: self.endpoint.fec().is_some(),
+                session: true,
+            },
         )
         .await
         .map_err(AsClient)?;

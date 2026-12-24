@@ -313,13 +313,18 @@ async fn send_connect(
     link: &Link,
     authority: &str,
 ) -> Result<(Writer, PendingResponse), StreamError> {
-    match connection.connect(authority, link.credentials()).await {
+    match connection
+        .connect(authority, link.connect_fields(connection))
+        .await
+    {
         Err(error) if refused_after_goaway(&error) => {
             let Some(next) = link.connection().await else {
                 return Err(error);
             };
             *connection = next;
-            connection.connect(authority, link.credentials()).await
+            connection
+                .connect(authority, link.connect_fields(connection))
+                .await
         }
         sent => sent,
     }

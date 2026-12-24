@@ -83,6 +83,16 @@ key = "/etc/volto/privkey.pem"
 # Default: false
 #fec = false
 
+# Lets a bauta that negotiates the setting omit credentials on later CONNECT and
+# CONNECT-UDP streams once one request on the QUIC connection has passed the
+# credentials check, and answers its TCP CONNECT tunnels in RFC 9114 §4.4 order
+# (200 after the target connects, and 502, 503, 504 or 500 with Proxy-Status on
+# failure, overriding [limits] answer_before_connect). A client that does not
+# send the setting is served as before. Reloadable for newly accepted
+# connections.
+# Default: false
+#session_auth = false
+
 [auth]
 # Credentials accepted on every CONNECT request, as HTTP Basic.
 #

@@ -42,6 +42,7 @@ users = [{ username = "user1", password = "…" }]
 | `ech_previous_key` | path | none | The previous ECH key file during a key rotation, in the format `ech_key` takes. A handshake under this key is still accepted, and its ECHConfigList is not sent to anyone. Needs `ech_key` and a config_id other than that key's, and is refused otherwise, at startup, by `--check-config` and on reload. Reloadable. See [Rotating the key](#rotating-the-key) |
 | `obfuscation_key` | string | none | A key shared with `bauta`: base64 of exactly 32 bytes. With it, every datagram between `bauta` and the server is masked so that a pattern matcher on the path cannot recognise it as QUIC. Other clients on the same port are served as before. A value that is not base64 of 32 bytes is refused at startup, by `--check-config` and on reload, and the error does not quote it. Read at startup only: a reload that finds it changed, set or removed keeps the key the server started with and logs that a restart is needed. The clocks of both hosts must agree within two minutes. See [Obfuscation](#obfuscation) |
 | `fec` | bool | `false` | Lets a `bauta` that asks for it protect its connection with forward error correction. A `bauta` with `fec` receives packets 14 bytes smaller than other clients: it asks for them in the handshake, so that the trailer brings no datagram over 1436 bytes, the default `mtu_upper_bound`. Needs `obfuscation_key`, and is refused at startup without it. Read at startup only: a reload that finds it changed keeps what the server started with and logs that a restart is needed. See [Forward error correction](#forward-error-correction) |
+| `session_auth` | bool | `false` | Lets a `bauta` that negotiates the setting omit `Proxy-Authorization` and `Authorization` on later `CONNECT` and `CONNECT-UDP` streams once one request on the QUIC connection has passed the credentials check, and answers its TCP `CONNECT` tunnels in RFC 9114 §4.4 order (sending `200` after the target TCP connection succeeds and returning `502`, `503`, `504` or `500` with `Proxy-Status` on connect failures, overriding `[limits].answer_before_connect = true`). Reloadable, taking effect on newly accepted connections, and changes nothing for any client that does not send the setting |
 
 ### Encrypted Client Hello
 
@@ -437,6 +438,7 @@ which is what `script/deploy.sh` does on your behalf, but only for a release tha
 | `[server].ml_dsa_cert`, `[server].ml_dsa_key` | v2.3.0 |
 | `[server].fec` | v2.5.0 |
 | `[limits].silence_sends` | v2.8.0 |
+| `[server].session_auth` | v2.9.0 |
 
 Everything else has been there since v0.1.0. `mtu_upper_bound` is the one that matters in practice, because the shipped example sets it and every install made by `install-selfsigned.sh` is derived from that example, so a host first installed at v0.4.5 or later carries it whether or not anyone chose it.
 

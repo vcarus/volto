@@ -21,6 +21,7 @@ use super::qpack;
 use super::request::uri_authority;
 use super::response::build_response;
 use super::router::DatagramReceiver;
+use super::settings::Extensions;
 use super::stream::{Reader, ResetOnDrop, Writer, headers_frame};
 #[cfg(test)]
 use super::varint;
@@ -45,6 +46,27 @@ impl ClientConnection {
         dropped_datagrams: Arc<super::router::DatagramDrops>,
         fec: bool,
     ) -> Result<Self, ConnectionError> {
+        Self::handshake_with(
+            quic,
+            within,
+            send_window,
+            dropped_datagrams,
+            Extensions {
+                fec,
+                session: false,
+            },
+        )
+        .await
+    }
+
+    /// [`Self::handshake`] with explicit private [`Extensions`] in this client's SETTINGS frame.
+    pub async fn handshake_with(
+        quic: quicapi::Connection,
+        within: Duration,
+        send_window: u64,
+        dropped_datagrams: Arc<super::router::DatagramDrops>,
+        extensions: Extensions,
+    ) -> Result<Self, ConnectionError> {
         let settings_wait_until = tokio::time::Instant::now() + within;
 
         let core = Established::start(
@@ -53,12 +75,18 @@ impl ClientConnection {
             send_window,
             dropped_datagrams,
             Role::Client,
-            fec,
+            extensions,
             settings_wait_until,
         )
         .await?;
 
         Ok(Self { core })
+    }
+
+    /// Whether both ends advertised `SETTING_VOLTO_SESSION = 1` and at least one 2xx response has
+    /// arrived on this connection, proving the server authenticated it (D139).
+    pub(crate) fn session_authenticated(&self) -> bool {
+        self.core.handle.shared.is_session_authenticated()
     }
 
     /// A live view of the server's SETTINGS.
@@ -453,6 +481,10 @@ impl PendingResponse {
 
         // Any other final status leaves `frames` for the drop to stop, so its body is not read.
         let tunnel = if status.is_successful() {
+            // The server never sends a 2xx without passing credentials and `mark_authenticated`, so
+            // any 2xx while both ends advertised `SETTING_VOLTO_SESSION = 1` proves the connection
+            // is authenticated on the server (covering FEC flows, TCP CONNECT and CONNECT-UDP).
+            self.handle.shared.note_session_authenticated();
             self.frames
                 .take()
                 .map(|frames| Reader::for_tunnel(self.handle.clone(), frames))

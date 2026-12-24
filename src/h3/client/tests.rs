@@ -1435,3 +1435,87 @@ async fn dropping_respond_mid_headers_resets_the_stream_and_keeps_connection_ali
         client_quic.close_reason()
     );
 }
+
+/// `ClientConnection::session_authenticated` becomes true after a 2xx response if and only if both
+/// ends advertised `SETTING_VOLTO_SESSION = 1`. A non-2xx response (such as 407) leaves it false.
+#[tokio::test]
+async fn session_authenticated_requires_both_ends_and_a_2xx_response() {
+    use crate::h3::settings::Extensions;
+
+    for (client_session, server_session) in [(true, true), (true, false), (false, true)] {
+        let (client_quic, server_quic) = crate::quic::tests::default_loopback_pair().await;
+        let (client, server) = tokio::join!(
+            ClientConnection::handshake_with(
+                client_quic,
+                IDLE,
+                WINDOW,
+                Arc::default(),
+                Extensions {
+                    fec: false,
+                    session: client_session,
+                },
+            ),
+            Connection::handshake_with(
+                server_quic,
+                IDLE,
+                WINDOW,
+                Arc::default(),
+                Extensions {
+                    fec: false,
+                    session: server_session,
+                },
+            ),
+        );
+        let client = client.expect("client handshake");
+        let mut server = server.expect("server handshake");
+        client.peer_settings().read().await;
+        assert!(
+            !client.session_authenticated(),
+            "false before any 2xx ({client_session}, {server_session})"
+        );
+
+        // A 407 must not flip `session_authenticated`.
+        let (_w407, pending_407) = client
+            .connect(AUTHORITY, &Fields::new())
+            .await
+            .expect("send 407 request");
+        let resolver = tokio::time::timeout(TIMEOUT, server.accept())
+            .await
+            .expect("accept")
+            .expect("stream");
+        let (_, mut stream) = resolver.resolve().await.expect("resolve");
+        stream
+            .respond_within(Status::PROXY_AUTHENTICATION_REQUIRED, Fields::new())
+            .await
+            .expect("respond 407");
+        stream.finish().expect("finish 407");
+        let resp = pending_407.response().await.expect("read 407");
+        assert_eq!(resp.status, Status::PROXY_AUTHENTICATION_REQUIRED);
+        assert!(
+            !client.session_authenticated(),
+            "407 must not set session_authenticated"
+        );
+
+        // A 200 flips `session_authenticated` iff both ends advertised the setting.
+        let (_w200, pending_200) = client
+            .connect(AUTHORITY, &Fields::new())
+            .await
+            .expect("send 200 request");
+        let resolver = tokio::time::timeout(TIMEOUT, server.accept())
+            .await
+            .expect("accept")
+            .expect("stream");
+        let (_, mut stream) = resolver.resolve().await.expect("resolve");
+        stream
+            .respond_within(Status::OK, Fields::new())
+            .await
+            .expect("respond 200");
+        let resp = pending_200.response().await.expect("read 200");
+        assert_eq!(resp.status, Status::OK);
+        assert_eq!(
+            client.session_authenticated(),
+            client_session && server_session,
+            "({client_session}, {server_session})"
+        );
+    }
+}

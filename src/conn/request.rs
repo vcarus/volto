@@ -75,6 +75,9 @@ pub(super) fn handle_request(
                 drop(fec);
                 Some(Box::pin(serve(context, pending, slot, target, stream)))
             }
+            Next::DeferredSession(req, stream) => Some(Box::pin(deferred_session(
+                context, fec, pending, req, stream,
+            ))),
         };
         async move {
             if let Some(next) = next {
@@ -87,7 +90,8 @@ pub(super) fn handle_request(
 /// A boxed stage of a request task: its tunnel or flow, or its refusal's write.
 type Stage = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// What becomes of a request once its headers have been read. None of them holds the request.
+/// What becomes of a request once its headers have been read. Only `DeferredSession` keeps the
+/// request, and only on an already-authenticated connection while waiting for peer SETTINGS.
 enum Next {
     /// Nothing more: the stream has already been dealt with, or must not be answered.
     Done,
@@ -98,6 +102,10 @@ enum Next {
     Flow(h3api::Stream),
     /// The request has a tunnel slot, and its tunnel runs.
     Tunnel(tunnel::Slot, Tunnel, h3api::Stream),
+    /// A credential-less request on an already-authenticated `session_auth` connection whose peer
+    /// SETTINGS had not yet been read; [`deferred_session`] awaits SETTINGS and then drops `req`
+    /// before any write.
+    DeferredSession(Request, h3api::Stream),
 }
 
 /// Reads the outcome of a request's headers: the checks on the message, the credentials, and for
@@ -132,6 +140,41 @@ fn judge(
         refusal.log(stream_id);
         drop(req);
         return Next::Refuse(None, stream, Status::BAD_REQUEST, h3api::Fields::new());
+    }
+
+    // Connection-level session auth (D139): once a connection has authenticated and `[server]
+    // session_auth` is on, a stream with no credential header skips Base64 decoding and user
+    // scanning if the peer advertised `SETTING_VOLTO_SESSION = 1`. Any stream that does carry a
+    // credential header still runs `authenticate` in full so wrong guesses are verified and
+    // charged.
+    if auth::credential_values(&req.fields) == 0
+        && !context.generation.auth.is_disabled()
+        && context.session_auth
+        && context.is_authenticated()
+    {
+        if context.peer_settings.is_read() {
+            if context.peer_settings.session_auth() {
+                log_authenticated(stream_id, context.session_user());
+                return admit(req, stream, context);
+            }
+            return match deny(&auth::Denied::Missing.into(), context, &stream) {
+                Verdict::Refuse => {
+                    drop(req);
+                    Next::Refuse(
+                        None,
+                        stream,
+                        Status::PROXY_AUTHENTICATION_REQUIRED,
+                        auth::challenge_fields(),
+                    )
+                }
+                Verdict::Closed => {
+                    reject(stream);
+                    Next::Done
+                }
+                Verdict::Pass => unreachable!("a missing-credentials denial never passes"),
+            };
+        }
+        return Next::DeferredSession(req, stream);
     }
 
     match authenticate(&req, context, &stream) {
@@ -267,6 +310,55 @@ async fn serve(
     }
 }
 
+/// Completes session-auth judgement after awaiting peer SETTINGS on an already-authenticated
+/// connection whose SETTINGS had not arrived when `judge` ran. Drops `req` before any answer
+/// write (D153).
+async fn deferred_session(
+    context: Arc<Context>,
+    fec: Option<Arc<Fec>>,
+    pending: Pending,
+    req: Request,
+    stream: h3api::Stream,
+) {
+    context.peer_settings.read().await;
+    let next = if context.peer_settings.session_auth() {
+        log_authenticated(stream.id(), context.session_user());
+        admit(req, stream, &context)
+    } else {
+        match deny(&auth::Denied::Missing.into(), &context, &stream) {
+            Verdict::Refuse => {
+                drop(req);
+                Next::Refuse(
+                    None,
+                    stream,
+                    Status::PROXY_AUTHENTICATION_REQUIRED,
+                    auth::challenge_fields(),
+                )
+            }
+            Verdict::Closed => {
+                reject(stream);
+                Next::Done
+            }
+            Verdict::Pass => unreachable!("a missing-credentials denial never passes"),
+        }
+    };
+    match next {
+        Next::Done => {}
+        Next::Refuse(slot, stream, status, fields) => {
+            refuse(pending, slot, stream, status, fields).await;
+        }
+        Next::Flow(stream) => {
+            flow(context, fec, pending, stream).await;
+        }
+        Next::Tunnel(slot, target, stream) => {
+            serve(context, pending, slot, target, stream).await;
+        }
+        Next::DeferredSession(..) => {
+            unreachable!("admit never returns DeferredSession")
+        }
+    }
+}
+
 /// Why a request is refused with 400 for what its message carries, before anything has looked at
 /// who sent it.
 #[derive(Debug, PartialEq, Eq)]
@@ -392,41 +484,51 @@ pub(super) fn authenticate(req: &Request, context: &Context, stream: &h3api::Str
             if !context.mark_authenticated(user) {
                 return Verdict::Closed;
             }
-            if let Some(username) = user {
-                debug!(stream_id, username, "request authenticated");
-            }
+            context.remember_session_user(user);
+            log_authenticated(stream_id, user);
             Verdict::Pass
         }
-        Err(denials) => {
-            // One line per refused request, not one per refused value: the first refusal comes from
-            // the highest-priority header and is the one most likely to be the client's real
-            // attempt, and D97 prices log volume per line.
-            let denied = denials.reported();
-            let authenticated = context.is_authenticated();
+        Err(denials) => deny(&denials, context, stream),
+    }
+}
 
-            // Counted, and the close decided, before the warning and before the 407 is written;
-            // "Counting a failure" above says why. Recording the batch under one lock latches the
-            // cap so concurrent failing streams past `max_auth_failures` emit neither `3gmzhaq7`
-            // nor a second `4fmkbtxl`.
-            match context.record_auth_failures(denials.claims()) {
-                tunnel::AuthCap::Within => {
-                    warn_auth_failed(stream_id, context, authenticated, denied);
-                    Verdict::Refuse
-                }
-                tunnel::AuthCap::JustSpent => {
-                    warn_auth_failed(stream_id, context, authenticated, denied);
-                    close_on_auth_limit(context, authenticated, stream);
-                    Verdict::Closed
-                }
-                tunnel::AuthCap::AlreadySpent => {
-                    // Close without logging again: an earlier stream already emitted `4fmkbtxl`.
-                    stream.close_connection(
-                        h3api::AUTH_FAILURE_LIMIT_CODE,
-                        "too many authentication failures",
-                    );
-                    Verdict::Closed
-                }
-            }
+/// Logs an authenticated request at DEBUG when a configured user matched.
+fn log_authenticated(stream_id: u64, username: Option<&str>) {
+    if let Some(username) = username {
+        debug!(stream_id, username, "request authenticated");
+    }
+}
+
+/// Charges and logs one refused authentication attempt, returning whether to answer 407 or close.
+fn deny(denials: &auth::Denials, context: &Context, stream: &h3api::Stream) -> Verdict {
+    let stream_id = stream.id();
+    // One line per refused request, not one per refused value: the first refusal comes from the
+    // highest-priority header and is the one most likely to be the client's real attempt, and D97
+    // prices log volume per line.
+    let denied = denials.reported();
+    let authenticated = context.is_authenticated();
+
+    // Counted, and the close decided, before the warning and before the 407 is written;
+    // "Counting a failure" above says why. Recording the batch under one lock latches the cap so
+    // concurrent failing streams past `max_auth_failures` emit neither `3gmzhaq7` nor a second
+    // `4fmkbtxl`.
+    match context.record_auth_failures(denials.claims()) {
+        tunnel::AuthCap::Within => {
+            warn_auth_failed(stream_id, context, authenticated, denied);
+            Verdict::Refuse
+        }
+        tunnel::AuthCap::JustSpent => {
+            warn_auth_failed(stream_id, context, authenticated, denied);
+            close_on_auth_limit(context, authenticated, stream);
+            Verdict::Closed
+        }
+        tunnel::AuthCap::AlreadySpent => {
+            // Close without logging again: an earlier stream already emitted `4fmkbtxl`.
+            stream.close_connection(
+                h3api::AUTH_FAILURE_LIMIT_CODE,
+                "too many authentication failures",
+            );
+            Verdict::Closed
         }
     }
 }

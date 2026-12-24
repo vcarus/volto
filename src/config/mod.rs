@@ -398,6 +398,12 @@ pub struct Server {
     /// which the keys of the layer's trailer are derived. Read at startup only, as that key is.
     #[serde(default)]
     pub(crate) fec: bool,
+    /// Whether a `bauta` that negotiates `SETTING_VOLTO_SESSION = 1` may omit credentials after one
+    /// request on the connection has passed the credentials check, and receive RFC 9114 §4.4's
+    /// response order on TCP CONNECT tunnels (D139). Off by default, reloadable for newly accepted
+    /// connections, and changes nothing for any client that does not send the setting.
+    #[serde(default)]
+    pub(crate) session_auth: bool,
 }
 
 /// `[server] obfuscation_key`: 32 bytes, written in the file as base64, which the server and

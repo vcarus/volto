@@ -62,6 +62,7 @@ fn defaults_are_applied() {
     assert!(cfg.limits.keep_alive_interval * 2 < cfg.limits.max_idle_timeout);
     assert_eq!(cfg.server.shutdown_grace, 5);
     assert_eq!(cfg.server.alpn_wire(), vec![b"h3".to_vec()]);
+    assert!(!cfg.server.session_auth, "session_auth must default off");
 
     // Security defaults: private space closed and port 25 closed. Port 53 stays open for DNS
     // through the tunnel, which Surge's UDP relay test is too, and port 123 stays open for a
@@ -248,6 +249,17 @@ fn fec_needs_an_obfuscation_key() {
     assert!(cfg.server.fec);
     assert_valid_apart_from_certs(&cfg, "fec with a key");
     assert_valid_apart_from_certs(&parse("fec = false"), "fec off without a key");
+}
+
+/// `session_auth` is off by default, selectable on or off, and requires no `obfuscation_key`.
+#[test]
+fn session_auth_defaults_off_and_is_selectable() {
+    assert!(!parse("").server.session_auth);
+    for (value, expected) in [("false", false), ("true", true)] {
+        let cfg = parse(&format!("session_auth = {value}"));
+        assert_eq!(cfg.server.session_auth, expected, "{value}");
+        assert_valid_apart_from_certs(&cfg, value);
+    }
 }
 
 /// A value that is not base64 of exactly 32 bytes is refused with an error that names the key and
@@ -608,8 +620,8 @@ fn the_example_documents_every_key_and_pins_every_default() {
     assert_eq!(keylog, log.keylog);
 
     // `listen`, `cert` and `key` are the operator's own and have no default to be compared against;
-    // `alpn`, `shutdown_grace` and `fec` do, and `ml_dsa_cert`, `ml_dsa_key`, `ech_key`,
-    // `ech_previous_key` and `obfuscation_key` default to none.
+    // `alpn`, `shutdown_grace`, `fec` and `session_auth` do, and `ml_dsa_cert`, `ml_dsa_key`,
+    // `ech_key`, `ech_previous_key` and `obfuscation_key` default to none.
     let Server {
         listen: _,
         cert: _,
@@ -622,11 +634,16 @@ fn the_example_documents_every_key_and_pins_every_default() {
         ech_previous_key,
         obfuscation_key,
         fec,
+        session_auth,
     } = cfg.server.clone();
 
     assert_eq!(alpn, default_alpn());
     assert_eq!(shutdown_grace, DEFAULT_SHUTDOWN_GRACE);
     assert!(!fec, "the example writes fec off, as the default is");
+    assert!(
+        !session_auth,
+        "the example writes session_auth off, as the default is"
+    );
     // No default to compare a path against: the example names a path and the default is none. What
     // is pinned is that the key exists at all.
     assert!(
