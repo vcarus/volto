@@ -358,12 +358,36 @@ pub async fn spawn_end_reporting_target() -> (SocketAddr, tokio::sync::mpsc::Rec
     (addr, rx)
 }
 
+/// Picks a loopback port below both Linux's (`32768..60999`) and macOS's (`49152..65535`)
+/// ephemeral ranges, advancing per call so parallel tests in one binary neither collide on the
+/// same authority string nor lose the port to another test's `bind("127.0.0.1:0")`.
+fn next_non_ephemeral_port() -> u16 {
+    const BASE: u16 = 20_000;
+    const SPAN: u16 = 12_000;
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+    let step = NEXT.fetch_add(1, Ordering::Relaxed);
+    let offset = (std::process::id() as u16)
+        .wrapping_mul(37)
+        .wrapping_add(step)
+        % SPAN;
+    BASE + offset
+}
+
 /// A UDP address with nothing bound to it.
 ///
 /// Sending here draws an ICMP port-unreachable, which a connected socket reports as `ECONNREFUSED`
 /// (the OS-level "socket is unusable" that RFC 9298 §3.1 requires the request stream to be closed
 /// for.
 pub async fn closed_udp_address() -> SocketAddr {
+    for _ in 0..1_000 {
+        let port = next_non_ephemeral_port();
+        if let Ok(socket) = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], port))).await {
+            let addr = socket.local_addr().expect("address");
+            drop(socket);
+            return addr;
+        }
+    }
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
     let addr = socket.local_addr().expect("address");
     drop(socket);
@@ -371,7 +395,19 @@ pub async fn closed_udp_address() -> SocketAddr {
 }
 
 /// An address with nothing listening on it.
+///
+/// Draws from ports below both Linux's and macOS's ephemeral ranges and probes each with a
+/// transient bind so no live service is listening there and no parallel test's
+/// `bind("127.0.0.1:0")` can claim the port right after we release it.
 pub async fn closed_address() -> SocketAddr {
+    for _ in 0..1_000 {
+        let port = next_non_ephemeral_port();
+        if let Ok(listener) = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await {
+            let addr = listener.local_addr().expect("address");
+            drop(listener);
+            return addr;
+        }
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("address");
     drop(listener);
