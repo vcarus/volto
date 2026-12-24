@@ -178,6 +178,21 @@ impl PeerSettings {
         }
     }
 
+    /// A view for tests of a connection whose peer SETTINGS frame has not arrived yet and whose
+    /// [`Self::read`] wait stays pending for `wait` while the returned sender is held.
+    #[cfg(test)]
+    pub(crate) fn unread_for_tests(wait: Duration) -> (Self, watch::Sender<bool>) {
+        let (tx, read) = watch::channel(false);
+        (
+            Self {
+                flags: Arc::new(AtomicU8::new(0)),
+                read,
+                wait_until: tokio::time::Instant::now() + wait,
+            },
+            tx,
+        )
+    }
+
     /// Whether the peer's SETTINGS frame has been read, without waiting, for the tests of the
     /// control stream's reader.
     #[cfg(test)]

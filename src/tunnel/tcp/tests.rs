@@ -822,4 +822,56 @@ async fn session_active_overrides_answer_before_connect_while_non_session_keeps_
         assert!(tcp.is_none());
         ends_with(Code::H3_CONNECT_ERROR, &send, &mut recv).await;
     }
+
+    // Peer whose SETTINGS frame has not arrived yet: must still receive early 200 immediately
+    // without stalling on `PeerSettings::read` (D139 extension isolation).
+    {
+        let (client, server) = crate::quic::tests::default_loopback_pair().await;
+        let (mut send, mut recv) = client.open_bi().await.expect("open stream");
+        send.write_all(&[0x00, 0x00])
+            .await
+            .expect("empty DATA frame");
+        let (server_send, server_recv) = server.accept_bi().await.expect("accept stream");
+        let mut stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
+        let shares = crate::tunnel::Shares::for_tests(std::sync::Arc::new(
+            crate::tunnel::Generation::new(std::sync::Arc::new(crate::tunnel::lab::test_config(
+                "session_auth = true\n[security]\nallow_private_networks = true\n\
+                 [limits]\nanswer_before_connect = true\n",
+            ))),
+        ));
+        let (unread, _hold_open) =
+            crate::h3api::PeerSettings::unread_for_tests(Duration::from_secs(5));
+        let ctx = crate::tunnel::Context::new(
+            server,
+            unread,
+            shares,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            std::sync::Arc::new(crate::tunnel::FailedSetups::default()),
+        );
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let calls = std::cell::Cell::new(0);
+
+        let (tcp, ()) = tokio::join!(
+            super::establish(
+                "127.0.0.1:9",
+                &mut stream,
+                &ctx,
+                gated_dial(&gate, &calls, Then::Refuses)
+            ),
+            async {
+                tokio::time::timeout(
+                    Duration::from_millis(200),
+                    reads_the_200(
+                        &mut recv,
+                        "early 200 must not wait for unread peer SETTINGS",
+                    ),
+                )
+                .await
+                .expect("early 200 must arrive before unread SETTINGS wait expires");
+                gate.add_permits(1);
+            },
+        );
+        assert!(tcp.is_none());
+        ends_with(Code::H3_CONNECT_ERROR, &send, &mut recv).await;
+    }
 }

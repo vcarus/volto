@@ -42,9 +42,10 @@ pub(crate) async fn run(authority: &str, mut stream: Stream, ctx: &Context) {
 /// bytes only after the 200 then sends them while the target connects, which saves each new tunnel
 /// the shorter of the connect and the client's round trip. That order is ours. RFC 9114 §4.4 puts
 /// the answer after the connect: "Once this connection is successfully established, the proxy sends
-/// a HEADERS frame containing a 2xx series status code to the client". With the key off, or on a
-/// connection that negotiated `[server] session_auth` (where `bauta` sends its first bytes without
-/// waiting for the 200, D139), this function keeps that order.
+/// a HEADERS frame containing a 2xx series status code to the client". With the key off, or once
+/// peer SETTINGS have negotiated `[server] session_auth` (where `bauta` sends its first bytes
+/// without waiting for the 200, D139, D167), this function keeps that order without waiting on
+/// unread SETTINGS.
 ///
 /// Every refusal [`tunnel::admit_target`] makes comes before the 200 in both orders, so a denied
 /// port, a prohibited address and a name that does not resolve are answered with their status and
@@ -115,15 +116,13 @@ where
         })
     });
 
-    if ctx.answer_before_connect && ctx.session_auth {
-        ctx.peer_settings.read().await;
-    }
-    // D135: the 200 before the connect. A connection that negotiated `session_auth` keeps RFC 9114
-    // §4.4's order even when `answer_before_connect` is on, because `bauta` sends its first bytes
-    // without waiting for the 200. Nothing reads the request stream from here until `relay` splits
-    // it, so bytes the client sends behind the 200 while the target connects stay in the QUIC
-    // stream's receive window, under its flow control, where bytes sent behind the request HEADERS
-    // can already wait. Nothing is buffered here for them.
+    // D135: the 200 before the connect. Once peer SETTINGS have negotiated `session_auth` (already
+    // read on every credential-less stream and after startup SETTINGS, D167), keep RFC 9114 §4.4's
+    // order even when `answer_before_connect` is on, without waiting on unread SETTINGS so a peer
+    // that asked for no extension is never delayed (D139). Nothing reads the request stream from
+    // here until `relay` splits it, so bytes the client sends behind the 200 while the target
+    // connects stay in the QUIC stream's receive window, under its flow control, where bytes sent
+    // behind the request HEADERS can already wait. Nothing is buffered here for them.
     let early = ctx.answer_before_connect && !ctx.session_active();
     if early && !answer_ok(stream).await {
         // No address has been dialled, so the fields are the ones that exist here. `setup_ms` ends
