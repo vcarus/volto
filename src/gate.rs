@@ -269,6 +269,67 @@ const MIN_CLIENT_CONNECTION_ID: usize = 8;
 /// one version's ceiling.
 const IMPOSSIBLE_CID_LENGTH: u8 = 0xff;
 
+/// A UDP socket under [`Gate`] that can report which received buffers were already admitted by an
+/// underlying layer.
+pub(crate) trait ServerSocket: AsyncUdpSocket {
+    /// Receives as [`AsyncUdpSocket::poll_recv`] does, setting bit `i` (`i < u64::BITS`) of
+    /// `*admitted` for each buffer `i` (`i < count`) that contained at least one datagram and in
+    /// which every datagram was unmasked and admitted by the obfuscation layer as a fresh `bauta`
+    /// first Initial.
+    fn poll_recv_admitted(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+        admitted: &mut u64,
+    ) -> Poll<io::Result<usize>> {
+        *admitted = 0;
+        self.poll_recv(cx, bufs, metas)
+    }
+}
+
+/// Adapts an [`AsyncUdpSocket`] without an admission channel into a [`ServerSocket`] whose
+/// `admitted` bitmask is always zero.
+#[derive(Debug)]
+struct PlainSocket(Arc<dyn AsyncUdpSocket>);
+
+impl AsyncUdpSocket for PlainSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.0.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        self.0.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.0.poll_recv(cx, bufs, metas)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.0.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.0.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.0.may_fragment()
+    }
+}
+
+impl ServerSocket for PlainSocket {}
+
 /// A UDP socket that hands quinn only the datagrams the gate admits.
 ///
 /// Everything except [`AsyncUdpSocket::poll_recv`] is passed straight through, including the
@@ -283,7 +344,7 @@ const IMPOSSIBLE_CID_LENGTH: u8 = 0xff;
 /// is caught: see [`Gate::try_send`] and [`Gate::poll_recv`].
 #[derive(Debug)]
 pub(crate) struct Gate {
-    inner: Arc<dyn AsyncUdpSocket>,
+    inner: Arc<dyn ServerSocket>,
     expected: Expected,
     /// Set by a panic in the receive path, or by the send panic past [`SEND_PANIC_LIMIT`], after
     /// which every receive fails.
@@ -322,6 +383,12 @@ impl Side {
 impl Gate {
     /// Wraps `inner`, judging against `expected`.
     pub(crate) fn new(inner: Arc<dyn AsyncUdpSocket>, expected: Expected) -> Self {
+        Self::with_server_socket(Arc::new(PlainSocket(inner)), expected)
+    }
+
+    /// Wraps `inner`, judging against `expected` while passing buffers admitted by `inner`
+    /// straight to quinn whenever the gate is not closed.
+    pub(crate) fn with_server_socket(inner: Arc<dyn ServerSocket>, expected: Expected) -> Self {
         Self {
             inner,
             expected,
@@ -533,7 +600,8 @@ fn screen_one(
 
 impl AsyncUdpSocket for Gate {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.inner.clone().create_io_poller()
+        let inner: Arc<dyn AsyncUdpSocket> = self.inner.clone();
+        inner.create_io_poller()
     }
 
     /// Sends through the layers under the gate, and drops the datagram on a panic in them.
@@ -669,7 +737,12 @@ impl Gate {
             }
         }
 
-        let count = std::task::ready!(self.inner.poll_recv(cx, bufs, metas))?;
+        let mut admitted = 0_u64;
+        let count =
+            std::task::ready!(
+                self.inner
+                    .poll_recv_admitted(cx, bufs, metas, &mut admitted)
+            )?;
 
         // A gate that is off takes no lock.
         if !self.expected.any() {
@@ -678,10 +751,21 @@ impl Gate {
 
         // Short-header packets (over 99.99% of an active proxy's traffic) always pass without
         // consulting policy, so lock `self.expected` lazily only when a long-header datagram
-        // appears in the batch.
+        // appears in the batch. A buffer whose datagrams were admitted by the obfuscation layer as
+        // fresh `bauta` first Initials bypasses `screen_holding` and goes straight to quinn so
+        // partial multi-packet flights can be acknowledged immediately; the TLS ClientHello
+        // callback still enforces `require_ech`, unaccepted-ECH refusal, and `expected_sni` before
+        // sending any handshake message.
         let mut memory = None;
         let mut now = None;
-        for (meta, buf) in metas.iter().zip(bufs.iter_mut()).take(count) {
+        for (idx, (meta, buf)) in metas.iter().zip(bufs.iter_mut()).take(count).enumerate() {
+            if u32::try_from(idx)
+                .ok()
+                .and_then(|bit| 1_u64.checked_shl(bit))
+                .is_some_and(|mask| admitted & mask != 0)
+            {
+                continue;
+            }
             each_datagram(meta, buf, |datagram| {
                 if datagram.first().is_none_or(|&b| b & LONG_HEADER_FORM == 0) {
                     return;

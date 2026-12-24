@@ -115,7 +115,7 @@ use zeroize::Zeroizing;
 
 use super::fec::{Flows, Protected};
 use crate::config::{OBFUSCATION_KEY_LEN, ObfuscationKey};
-use crate::gate::{DCID_LENGTH_OFFSET, each_datagram, starts_with_an_initial};
+use crate::gate::{DCID_LENGTH_OFFSET, ServerSocket, each_datagram, starts_with_an_initial};
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{
     AsyncUdpSocket, ConnectionIdGenerator, EndpointConfig, HashedConnectionIdGenerator, UdpPoller,
@@ -295,13 +295,25 @@ impl Layer {
     /// Unmasks every datagram of one received buffer that the layer identifies as masked, in place.
     /// `now` is the server's clock in Unix seconds, read from [`unix_seconds`] the first time a
     /// masked first Initial needs it when it is `None`.
-    fn receive(&self, meta: &RecvMeta, buf: &mut [u8], now: &mut Option<u32>) {
+    ///
+    /// Returns `true` on [`Side::Server`] when the buffer contained at least one non-empty datagram
+    /// and every datagram in the buffer was unmasked and admitted as a fresh `bauta` first Initial.
+    fn receive(&self, meta: &RecvMeta, buf: &mut [u8], now: &mut Option<u32>) -> bool {
+        let mut any = false;
+        let mut all_admitted = true;
         each_datagram(meta, buf, |datagram| match &self.side {
-            Side::Client => self.keys.unmask(datagram),
+            Side::Client => {
+                self.keys.unmask(datagram);
+                all_admitted = false;
+            }
             Side::Server { own, tails } => {
-                self.unmask_if_identified(own, tails, meta, datagram, now)
+                any = true;
+                if !self.unmask_if_identified(own, tails, meta, datagram, now) {
+                    all_admitted = false;
+                }
             }
         });
+        any && all_admitted
     }
 
     /// The server's receive rule for one datagram; the module documentation gives it. The datagram
@@ -311,6 +323,9 @@ impl Layer {
     /// A first Initial the server refuses goes up as it arrived, like any bytes the layer cannot
     /// identify. Its fate is then that of noise: the gate and quinn treat it as they treat any
     /// datagram that is not QUIC of this server, and it never draws the handshake.
+    ///
+    /// Returns `true` only when the datagram was masked on the wire, unmasked to a version 1 first
+    /// Initial, and passed [`Self::admit`].
     fn unmask_if_identified(
         &self,
         own: &HashedConnectionIdGenerator,
@@ -318,12 +333,12 @@ impl Layer {
         meta: &RecvMeta,
         datagram: &mut [u8],
         now: &mut Option<u32>,
-    ) {
+    ) -> bool {
         if plain(own, datagram) {
-            return;
+            return false;
         }
         let Some((body, iv)) = split(datagram) else {
-            return;
+            return false;
         };
         let (head, rest) = body.split_at_mut(body.len().min(HEAD_LEN));
         // The copy holds the datagram's first bytes as the sender wrote them: the head of the body
@@ -335,18 +350,18 @@ impl Layer {
         tail.copy_from_slice(&iv[..tail.len()]);
         self.keys.xor(opened, iv);
         if !plain(own, copy) {
-            return;
+            return false;
         }
-        if first_initial(own, copy)
-            && let Err(refused) = self.admit(tails, copy, iv, now)
-        {
+        let admitted = first_initial(own, copy);
+        if admitted && let Err(refused) = self.admit(tails, copy, iv, now) {
             log_refused(meta.addr, refused);
-            return;
+            return false;
         }
         head.copy_from_slice(&copy[..head.len()]);
         if is_long(head) {
             self.keys.xor(rest, past_head(iv));
         }
+        admitted
     }
 
     /// Whether the server admits the datagram that ends in `tail` and starts with `head`, the
@@ -557,16 +572,8 @@ impl AsyncUdpSocket for Obfuscated {
         bufs: &mut [IoSliceMut<'_>],
         metas: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let received = match &self.fec {
-            Some(fec) => fec.poll_recv(cx, bufs, metas),
-            None => self.inner.poll_recv(cx, bufs, metas),
-        };
-        let count = std::task::ready!(received)?;
-        let mut now = None;
-        for (meta, buf) in metas.iter().zip(bufs.iter_mut()).take(count) {
-            self.layer.receive(meta, buf, &mut now);
-        }
-        Poll::Ready(Ok(count))
+        let mut ignored = 0;
+        self.poll_recv_admitted(cx, bufs, metas, &mut ignored)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -583,6 +590,34 @@ impl AsyncUdpSocket for Obfuscated {
 
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
+    }
+}
+
+impl ServerSocket for Obfuscated {
+    fn poll_recv_admitted(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+        admitted: &mut u64,
+    ) -> Poll<io::Result<usize>> {
+        *admitted = 0;
+        let received = match &self.fec {
+            Some(fec) => fec.poll_recv(cx, bufs, metas),
+            None => self.inner.poll_recv(cx, bufs, metas),
+        };
+        let count = std::task::ready!(received)?;
+        let mut now = None;
+        for (idx, (meta, buf)) in metas.iter().zip(bufs.iter_mut()).take(count).enumerate() {
+            if self.layer.receive(meta, buf, &mut now)
+                && let Some(mask) = u32::try_from(idx)
+                    .ok()
+                    .and_then(|bit| 1_u64.checked_shl(bit))
+            {
+                *admitted |= mask;
+            }
+        }
+        Poll::Ready(Ok(count))
     }
 }
 

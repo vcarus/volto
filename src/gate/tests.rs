@@ -281,3 +281,133 @@ fn blinding_a_datagram_too_short_to_carry_a_header_changes_nothing() {
         assert_eq!(datagram, vec![0xc0; length]);
     }
 }
+
+/// A fake [`ServerSocket`] returning one preloaded batch and an explicit `admitted` bitmask.
+#[derive(Debug)]
+struct ScriptedSocket {
+    batch: Vec<Vec<u8>>,
+    admitted: u64,
+}
+
+impl AsyncUdpSocket for ScriptedSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        unreachable!("the tests poll the gate directly")
+    }
+
+    fn try_send(&self, _: &Transmit) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        _: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let count = self.batch.len().min(bufs.len()).min(metas.len());
+        for i in 0..count {
+            let bytes = &self.batch[i];
+            bufs[i][..bytes.len()].copy_from_slice(bytes);
+            metas[i] = RecvMeta {
+                addr: SocketAddr::from(([127, 0, 0, 1], 4433)),
+                len: bytes.len(),
+                stride: bytes.len(),
+                ..RecvMeta::default()
+            };
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::from(([127, 0, 0, 1], 4433)))
+    }
+}
+
+impl ServerSocket for ScriptedSocket {
+    fn poll_recv_admitted(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+        admitted: &mut u64,
+    ) -> Poll<io::Result<usize>> {
+        *admitted = self.admitted;
+        self.poll_recv(cx, bufs, metas)
+    }
+}
+
+/// A buffer marked admitted by `ServerSocket::poll_recv_admitted` passes `Gate::poll_recv`
+/// untouched without entering `Gate::hold`, while an unmarked buffer in the same batch is still
+/// held and blinded.
+#[test]
+fn admitted_buffers_bypass_gate_hold_while_unmarked_buffers_are_held() {
+    let key = Arc::new(EchKey::generate("public.example", 7, 0).expect("a key"));
+    let expected = Expected::new(keyed(key));
+    let admitted_initial =
+        sealed_initial(&[0x51; 8], 0, &[0x06, 0x00, 0x04, 0x01, 0x00, 0x01, 0x00]);
+    let plain_initial = sealed_initial(&[0x52; 8], 0, &[0x06, 0x00, 0x04, 0x01, 0x00, 0x01, 0x00]);
+    let inner = Arc::new(ScriptedSocket {
+        batch: vec![admitted_initial.clone(), plain_initial.clone()],
+        admitted: 0b01,
+    });
+    let gate = Gate::with_server_socket(inner, expected.clone());
+
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut b0 = vec![0u8; 2048];
+    let mut b1 = vec![0u8; 2048];
+    let mut metas = [RecvMeta::default(); 2];
+    let count = {
+        let mut bufs = [IoSliceMut::new(&mut b0), IoSliceMut::new(&mut b1)];
+        match gate.poll_recv(&mut cx, &mut bufs, &mut metas) {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("expected Ready(Ok(2)), got {other:?}"),
+        }
+    };
+    assert_eq!(count, 2);
+    assert_eq!(
+        &b0[..metas[0].len],
+        admitted_initial.as_slice(),
+        "admitted buffer must pass untouched"
+    );
+    assert_eq!(
+        b1[DCID_LENGTH_OFFSET], IMPOSSIBLE_CID_LENGTH,
+        "unmarked buffer must be blinded in place"
+    );
+    assert_eq!(
+        expected.memory().hold.flights(),
+        1,
+        "only the unmarked flight enters Gate::hold"
+    );
+}
+
+/// During shutdown grace (`Expected::close()`), `Gate::poll_recv` still blinds every Initial
+/// packet even when the underlying `ServerSocket` would mark the buffer admitted.
+#[test]
+fn closed_gate_still_blinds_admitted_initial_buffers() {
+    let key = Arc::new(EchKey::generate("public.example", 7, 0).expect("a key"));
+    let expected = Expected::new(keyed(key));
+    expected.close();
+    let admitted_initial =
+        sealed_initial(&[0x51; 8], 0, &[0x06, 0x00, 0x04, 0x01, 0x00, 0x01, 0x00]);
+    let inner = Arc::new(ScriptedSocket {
+        batch: vec![admitted_initial],
+        admitted: 0b01,
+    });
+    let gate = Gate::with_server_socket(inner, expected);
+
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut b0 = vec![0u8; 2048];
+    let mut metas = [RecvMeta::default(); 1];
+    let count = {
+        let mut bufs = [IoSliceMut::new(&mut b0)];
+        match gate.poll_recv(&mut cx, &mut bufs, &mut metas) {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("expected Ready(Ok(1)), got {other:?}"),
+        }
+    };
+    assert_eq!(count, 1);
+    assert_eq!(
+        b0[DCID_LENGTH_OFFSET], IMPOSSIBLE_CID_LENGTH,
+        "a closed gate must blind every Initial regardless of admission"
+    );
+}

@@ -1246,3 +1246,524 @@ fn a_handshake_a_tls_panic_ended_writes_its_line() {
     assert_eq!(logged.matches("q3v8ktd2").count(), 1, "{logged}");
     assert!(logged.contains("remote=127.0.0.1:4433"), "{logged}");
 }
+
+/// Tests that obfuscation-admitted `bauta` first Initials bypass `Gate::hold` while preserving ECH,
+/// SNI, replay, plain-packet, and shutdown-grace enforcement.
+mod obfuscation_gate_bypass {
+    use super::*;
+    use crate::config::ObfuscationKey;
+    use crate::gate::{QUIC_V1, starts_with_an_initial};
+    use crate::quic::{Datapath, client_endpoint};
+    use crate::tls::{ClientSettings, EchKey};
+    use serde::Deserialize as _;
+
+    /// The TLS `handshake_failure` alert (RFC 8446 section 6.2).
+    const ALERT_HANDSHAKE_FAILURE: u8 = 40;
+
+    /// The TLS `unrecognized_name` alert (RFC 6066 section 3).
+    const ALERT_UNRECOGNIZED_NAME: u8 = 112;
+
+    /// Long header packet type mask and Handshake packet type (RFC 9000 section 17.2).
+    const LONG_HEADER_FORM: u8 = 0x80;
+    const LONG_PACKET_TYPE: u8 = 0x30;
+    const HANDSHAKE_PACKET_TYPE: u8 = 0x20;
+
+    /// How long a silence assertion waits for an answer that must not arrive.
+    const SILENCE: Duration = Duration::from_millis(500);
+
+    fn obfuscation_key() -> ObfuscationKey {
+        let deserializer =
+            serde::de::value::BorrowedStrDeserializer::<serde::de::value::Error>::new;
+        ObfuscationKey::deserialize(deserializer(crate::config::tests::OBFUSCATION_KEY))
+            .expect("the test obfuscation key")
+    }
+
+    fn cert_fingerprint(cert: &Path) -> [u8; 32] {
+        use rustls_pki_types::pem::PemObject as _;
+        let der = rustls_pki_types::CertificateDer::from_pem_file(cert)
+            .expect("read the minted certificate");
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der.as_ref())
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 is 32 bytes")
+    }
+
+    struct Harness {
+        server: Arc<Server>,
+        addr: SocketAddr,
+        ech: EchKey,
+        fingerprint: [u8; 32],
+        obf_key: ObfuscationKey,
+        obf_keys: Arc<obfuscation::Keys>,
+        task: tokio::task::JoinHandle<Stopped>,
+        _minted: Minted,
+    }
+
+    impl Harness {
+        fn start(shutdown_grace: u64) -> Self {
+            let minted = Minted::new(
+                &["localhost", "other.example"],
+                &rcgen::PKCS_ECDSA_P256_SHA256,
+            );
+            let ech = EchKey::generate("public.example", 7, 0).expect("generate an ECH key");
+            let ech_path = minted.dir.join("ech.pem");
+            crate::tls::write_new_key_file(&ech_path, &ech).expect("write the ECH key file");
+            let config_path = minted.dir.join("config.toml");
+            write_config(
+                &config_path,
+                &minted,
+                &format!(
+                    "shutdown_grace = {shutdown_grace}\n\
+                     ech_key = {:?}\n\
+                     obfuscation_key = {:?}\n\
+                     [security]\n\
+                     allow_private_networks = true\n\
+                     require_ech = true\n\
+                     expected_sni = [\"localhost\"]\n",
+                    ech_path.display().to_string(),
+                    crate::config::tests::OBFUSCATION_KEY,
+                ),
+            );
+            let config = Config::load(&config_path).expect("the harness config loads");
+            let server = Arc::new(Server::bind(Arc::new(config)).expect("bind the harness server"));
+            let addr = server.local_addr().expect("local address");
+            let task = tokio::spawn({
+                let server = server.clone();
+                async move { server.run().await }
+            });
+            let fingerprint = cert_fingerprint(&minted.cert);
+            let obf_key = obfuscation_key();
+            let obf_keys = Arc::new(obfuscation::Keys::new(&obf_key));
+            Self {
+                server,
+                addr,
+                ech,
+                fingerprint,
+                obf_key,
+                obf_keys,
+                task,
+                _minted: minted,
+            }
+        }
+
+        fn bauta_tls(&self, ech_list: Option<Vec<u8>>) -> quicapi::ClientConfig {
+            let mut settings = ClientSettings::new(self.fingerprint);
+            if let Some(list) = ech_list {
+                settings = settings.with_ech(list);
+            }
+            crate::tls::client_config(settings).expect("build bauta client TLS config")
+        }
+
+        /// Captures the masked first flight a `bauta` client sends toward a silent UDP socket.
+        async fn capture_masked_flight(&self, ech_list: Option<Vec<u8>>) -> Vec<Vec<u8>> {
+            let silent = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind silent socket");
+            let target = silent.local_addr().expect("silent address");
+            let endpoint = client_endpoint(
+                Some(target),
+                self.bauta_tls(ech_list),
+                Datapath::Socket,
+                Some(&self.obf_key),
+                false,
+                Duration::from_millis(100),
+                0,
+            )
+            .expect("build masked bauta client");
+            let _connecting = endpoint
+                .connect(target, "localhost")
+                .expect("start connecting");
+            let mut flight = Vec::new();
+            let mut buf = [0u8; 2048];
+            while let Ok(Ok(len)) =
+                tokio::time::timeout(Duration::from_millis(120), silent.recv(&mut buf)).await
+            {
+                flight.push(buf[..len].to_vec());
+            }
+            flight
+        }
+
+        /// Sends `datagrams` from one fresh UDP socket to the server and collects every reply
+        /// within `patience`.
+        async fn probe(&self, datagrams: &[Vec<u8>], patience: Duration) -> Vec<Vec<u8>> {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind probe socket");
+            for datagram in datagrams {
+                socket
+                    .send_to(datagram, self.addr)
+                    .await
+                    .expect("send probe");
+            }
+            let deadline = tokio::time::Instant::now() + patience;
+            let mut replies = Vec::new();
+            let mut buf = [0u8; 2048];
+            while let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+                match tokio::time::timeout(left, socket.recv(&mut buf)).await {
+                    Ok(Ok(len)) => replies.push(buf[..len].to_vec()),
+                    Ok(Err(error)) => panic!("probe recv failed: {error}"),
+                    Err(_) => break,
+                }
+            }
+            replies
+        }
+
+        /// A UDP relay that records every datagram sent from the server to the client.
+        async fn recording_relay(&self) -> (SocketAddr, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind relay");
+            let addr = socket.local_addr().expect("relay address");
+            let server = self.addr;
+            let from_server = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let record = from_server.clone();
+            tokio::spawn(async move {
+                let mut client = None;
+                let mut buf = vec![0u8; 65_536];
+                while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                    let to = if from == server {
+                        record.lock().expect("record").push(buf[..len].to_vec());
+                        let Some(client) = client else { continue };
+                        client
+                    } else {
+                        client = Some(from);
+                        server
+                    };
+                    let _ = socket.send_to(&buf[..len], to).await;
+                }
+            });
+            (addr, from_server)
+        }
+
+        fn unmask(&self, datagram: &[u8]) -> Vec<u8> {
+            let mut copy = datagram.to_vec();
+            self.obf_keys.unmask(&mut copy);
+            copy
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// Property 1: when packet 1 of a masked 2-packet `bauta` first flight is dropped, packet 0
+    /// bypasses `Gate::hold` and draws an immediate masked Initial ACK from quinn even under
+    /// `require_ech = true`.
+    #[tokio::test]
+    async fn partial_bauta_first_flight_draws_immediate_initial_ack() {
+        let h = Harness::start(1);
+        let flight = h.capture_masked_flight(Some(h.ech.config_list())).await;
+        assert!(
+            flight.len() >= 2,
+            "a post-quantum ClientHello with ECH must span at least two datagrams, got {}",
+            flight.len()
+        );
+        assert!(
+            flight[0].len() >= 1200,
+            "packet 0 must be padded to at least 1200 bytes, got {}",
+            flight[0].len()
+        );
+
+        let replies = h.probe(&flight[..1], SILENCE).await;
+        assert!(
+            !replies.is_empty(),
+            "packet 0 of an obfuscation-admitted bauta first flight must draw an immediate \
+             Initial ACK instead of being held in Gate::hold"
+        );
+        let first_reply = h.unmask(&replies[0]);
+        assert!(
+            starts_with_an_initial(&first_reply)
+                && first_reply.get(1..5) == Some(QUIC_V1.to_be_bytes().as_slice()),
+            "the reply must unmask to a QUIC v1 Initial ACK, got {:02x?}",
+            &first_reply[..first_reply.len().min(16)]
+        );
+    }
+
+    /// Property 2: bypassed `bauta` flights still pass through `judge_client_hello`, which admits
+    /// valid ECH + expected inner SNI, refuses missing or unaccepted ECH with `handshake_failure`
+    /// without leaking `retry_configs`, and refuses a wrong inner SNI with `unrecognized_name`.
+    #[tokio::test]
+    async fn tls_second_line_enforces_ech_and_inner_sni_without_leaking_retry_configs() {
+        let h = Harness::start(1);
+        let ech_list = h.ech.config_list();
+
+        // (a) Valid ECH + expected inner SNI ("localhost") succeeds.
+        let ok_client = client_endpoint(
+            Some(h.addr),
+            h.bauta_tls(Some(ech_list.clone())),
+            Datapath::Socket,
+            Some(&h.obf_key),
+            false,
+            Duration::from_millis(50),
+            0,
+        )
+        .expect("build valid bauta client");
+        let conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            ok_client.connect(h.addr, "localhost").expect("connect"),
+        )
+        .await
+        .expect("handshake must not time out")
+        .expect("valid ECH + expected inner SNI must succeed");
+        conn.close(0u32.into(), b"done");
+
+        // (b) Masked bauta without ECH fails with CRYPTO_ERROR(handshake_failure) and draws no
+        // Handshake packet or retry_configs.
+        let (relay_addr, recorded) = h.recording_relay().await;
+        let no_ech_client = client_endpoint(
+            Some(relay_addr),
+            h.bauta_tls(None),
+            Datapath::Socket,
+            Some(&h.obf_key),
+            false,
+            Duration::from_millis(50),
+            0,
+        )
+        .expect("build no-ECH bauta client");
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            no_ech_client
+                .connect(relay_addr, "localhost")
+                .expect("connect"),
+        )
+        .await
+        .expect("refusal alert must arrive without timing out")
+        .expect_err("missing ECH under require_ech must fail");
+        assert!(
+            matches!(
+                err,
+                quicapi::ConnectionError::ConnectionClosed(quicapi::ConnectionClose {
+                    error_code,
+                    ..
+                }) if error_code == quicapi::TransportErrorCode::crypto(ALERT_HANDSHAKE_FAILURE)
+            ),
+            "expected CRYPTO_ERROR(handshake_failure), got {err:?}"
+        );
+        for raw in recorded.lock().expect("record").iter() {
+            let plain = h.unmask(raw);
+            let is_handshake = plain.first().is_some_and(|&b| {
+                b & LONG_HEADER_FORM != 0 && b & LONG_PACKET_TYPE == HANDSHAKE_PACKET_TYPE
+            });
+            assert!(
+                !is_handshake,
+                "server must not write a Handshake packet when refusing in judge_client_hello"
+            );
+            assert!(
+                !plain
+                    .windows(ech_list.len())
+                    .any(|w| w == ech_list.as_slice()),
+                "server must not leak retry_configs"
+            );
+        }
+
+        // (c) Masked bauta with a wrong ECH key fails with CRYPTO_ERROR(handshake_failure) and
+        // draws no Handshake packet or retry_configs.
+        let wrong_ech = EchKey::generate("public.example", 9, 0).expect("wrong ECH key");
+        let (relay_addr, recorded) = h.recording_relay().await;
+        let wrong_ech_client = client_endpoint(
+            Some(relay_addr),
+            h.bauta_tls(Some(wrong_ech.config_list())),
+            Datapath::Socket,
+            Some(&h.obf_key),
+            false,
+            Duration::from_millis(50),
+            0,
+        )
+        .expect("build wrong-ECH bauta client");
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            wrong_ech_client
+                .connect(relay_addr, "localhost")
+                .expect("connect"),
+        )
+        .await
+        .expect("refusal alert must arrive without timing out")
+        .expect_err("wrong ECH key must fail");
+        assert!(
+            matches!(
+                err,
+                quicapi::ConnectionError::ConnectionClosed(quicapi::ConnectionClose {
+                    error_code,
+                    ..
+                }) if error_code == quicapi::TransportErrorCode::crypto(ALERT_HANDSHAKE_FAILURE)
+            ),
+            "expected CRYPTO_ERROR(handshake_failure), got {err:?}"
+        );
+        for raw in recorded.lock().expect("record").iter() {
+            let plain = h.unmask(raw);
+            let is_handshake = plain.first().is_some_and(|&b| {
+                b & LONG_HEADER_FORM != 0 && b & LONG_PACKET_TYPE == HANDSHAKE_PACKET_TYPE
+            });
+            assert!(
+                !is_handshake,
+                "server must not write a Handshake packet when refusing wrong ECH"
+            );
+            assert!(
+                !plain
+                    .windows(ech_list.len())
+                    .any(|w| w == ech_list.as_slice()),
+                "server must not leak retry_configs on wrong ECH"
+            );
+        }
+
+        // (d) Valid ECH + wrong inner SNI ("other.example") fails with unrecognized_name.
+        let wrong_sni_client = client_endpoint(
+            Some(h.addr),
+            h.bauta_tls(Some(ech_list)),
+            Datapath::Socket,
+            Some(&h.obf_key),
+            false,
+            Duration::from_millis(50),
+            0,
+        )
+        .expect("build wrong-SNI bauta client");
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            wrong_sni_client
+                .connect(h.addr, "other.example")
+                .expect("connect"),
+        )
+        .await
+        .expect("refusal alert must arrive without timing out")
+        .expect_err("wrong inner SNI must fail");
+        assert!(
+            matches!(
+                err,
+                quicapi::ConnectionError::ConnectionClosed(quicapi::ConnectionClose {
+                    error_code,
+                    ..
+                }) if error_code == quicapi::TransportErrorCode::crypto(ALERT_UNRECOGNIZED_NAME)
+            ),
+            "expected CRYPTO_ERROR(unrecognized_name), got {err:?}"
+        );
+    }
+
+    /// Property 3: an unmasked (plain) QUIC v1 Initial carrying a valid 16-byte `Keys::first_id`
+    /// DCID and a replayed masked `bauta` first Initial never bypass `Gate` and draw silence.
+    #[tokio::test]
+    async fn unmasked_and_replayed_initials_never_bypass_the_gate() {
+        let h = Harness::start(1);
+
+        // (a) Unmask a real no-ECH bauta flight so it is plain QUIC v1 with a genuine valid
+        // 16-byte `Keys::first_id` DCID. Neither packet 0 alone nor the full flight may bypass
+        // `Gate::hold`.
+        let masked_no_ech = h.capture_masked_flight(None).await;
+        assert!(masked_no_ech.len() >= 2);
+        let plain_no_ech: Vec<Vec<u8>> = masked_no_ech.iter().map(|d| h.unmask(d)).collect();
+        assert_eq!(plain_no_ech[0][5], 16, "valid 16-byte first_id DCID");
+        assert!(
+            h.obf_keys.is_first_id(&plain_no_ech[0][6..22]),
+            "DCID must verify under Keys::first_ids"
+        );
+
+        let replies_partial = h.probe(&plain_no_ech[..1], SILENCE).await;
+        assert!(
+            replies_partial.is_empty(),
+            "plain Initial with valid first_id DCID must not bypass Gate: got {} replies",
+            replies_partial.len()
+        );
+        let replies_full = h.probe(&plain_no_ech, SILENCE).await;
+        assert!(
+            replies_full.is_empty(),
+            "plain no-ECH flight with valid first_id DCID must be dropped silently by Gate: got \
+             {} replies",
+            replies_full.len()
+        );
+
+        // (b) Replayed masked bauta first Initial: first delivery draws an immediate ACK, second
+        // delivery of the exact same bytes/tail is refused by Obfuscated::admit and draws silence.
+        let masked_valid = h.capture_masked_flight(Some(h.ech.config_list())).await;
+        assert!(!masked_valid.is_empty());
+        let first = h.probe(&masked_valid[..1], SILENCE).await;
+        assert!(
+            !first.is_empty(),
+            "fresh masked bauta first Initial must draw an immediate Initial ACK"
+        );
+        let replay = h.probe(&masked_valid[..1], SILENCE).await;
+        assert!(
+            replay.is_empty(),
+            "replayed masked bauta first Initial must draw silence, got {} replies",
+            replay.len()
+        );
+    }
+
+    /// Property 4: once shutdown grace begins (`Expected::close()`), even a fresh valid masked
+    /// `bauta` first Initial is blinded by `Gate` and draws zero packets (no Stateless Reset).
+    #[tokio::test]
+    async fn shutdown_grace_still_blinds_admitted_bauta_first_initials() {
+        let mut h = Harness::start(3);
+        let target = echo_target().await;
+
+        // Hold one live connection with an open tunnel so the server stays in its shutdown grace
+        // period while the probe runs.
+        let client = client_endpoint(
+            Some(h.addr),
+            h.bauta_tls(Some(h.ech.config_list())),
+            Datapath::Socket,
+            Some(&h.obf_key),
+            false,
+            Duration::from_millis(50),
+            0,
+        )
+        .expect("build live client");
+        let conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.connect(h.addr, "localhost").expect("connect"),
+        )
+        .await
+        .expect("live client must connect")
+        .expect("live handshake");
+        let h3 = crate::h3api::ClientConnection::handshake(
+            conn.clone(),
+            Duration::from_secs(5),
+            10_000_000,
+            Arc::default(),
+            false,
+        )
+        .await
+        .expect("live H3 handshake");
+        let (mut writer, mut reader) = tunnel_to(&h3, target).await;
+        echo(&mut writer, &mut reader, 64)
+            .await
+            .expect("live tunnel echoes before drain");
+
+        // Capture a fresh valid masked first Initial before drain.
+        let fresh_flight = h.capture_masked_flight(Some(h.ech.config_list())).await;
+        assert!(!fresh_flight.is_empty());
+
+        // Trigger drain and let `Server::drain` close the gate and drop the server config under
+        // `live.hold()`.
+        h.server.shutdown_trigger().fire();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Acquiring and releasing `live.hold()` orders after `Server::drain` releases that lock
+        // right after `endpoint.set_server_config(None)`.
+        drop(h.server.live.hold());
+
+        let replies = h.probe(&fresh_flight[..1], SILENCE).await;
+        assert!(
+            replies.is_empty(),
+            "fresh masked bauta first Initial during shutdown grace must be blinded and draw 0 \
+             packets, got {} replies",
+            replies.len()
+        );
+
+        // The live tunnel is still served while the probe is out, so the silence is the closed
+        // gate's and not a stopped server's.
+        assert!(
+            !h.task.is_finished(),
+            "server must still be in its grace period"
+        );
+        echo(&mut writer, &mut reader, 64)
+            .await
+            .expect("live tunnel still echoes during grace");
+        drop((writer, reader, h3));
+        conn.close(0u32.into(), b"done");
+        let stopped = tokio::time::timeout(Duration::from_secs(5), &mut h.task)
+            .await
+            .expect("server must finish shutdown")
+            .expect("server task must not panic");
+        assert_eq!(stopped, Stopped::Shutdown);
+    }
+}

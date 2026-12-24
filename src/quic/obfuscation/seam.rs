@@ -89,9 +89,10 @@ impl Unmasking {
     }
 
     /// The server's layer receives `buf`, one datagram in a buffer of its own, while its clock
-    /// reads `now` in Unix seconds.
-    pub fn server_receives(&self, buf: &mut [u8], now: u32) {
-        self.server.receive(&meta(buf.len()), buf, &mut Some(now));
+    /// reads `now` in Unix seconds, returning whether the datagram was unmasked and admitted as a
+    /// fresh `bauta` first Initial.
+    pub fn server_receives(&self, buf: &mut [u8], now: u32) -> bool {
+        self.server.receive(&meta(buf.len()), buf, &mut Some(now))
     }
 
     /// `bauta`'s layer receives `buf`, one datagram in a buffer of its own.

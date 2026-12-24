@@ -399,12 +399,18 @@ impl Run {
         self.last = datagram.to_vec();
         let mut server = datagram.to_vec();
         if datagram.is_empty() {
-            self.layers.server_receives(&mut server, self.now);
+            let admitted = self.layers.server_receives(&mut server, self.now);
+            assert!(!admitted, "an empty buffer must not be admitted");
             assert!(server.is_empty(), "the server changed a length");
         } else {
             let unmasked = self.unmasked(datagram);
             let (expected, time) = self.expect(datagram, &unmasked);
-            self.layers.server_receives(&mut server, self.now);
+            let admitted = self.layers.server_receives(&mut server, self.now);
+            assert_eq!(
+                admitted,
+                expected == Expected::Admitted,
+                "server_receives admission flag did not match the oracle: {expected:?}"
+            );
             assert_eq!(server.len(), datagram.len(), "the server changed a length");
             self.datagrams += 1;
             let want = match expected {

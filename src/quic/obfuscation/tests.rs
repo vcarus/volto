@@ -1046,3 +1046,88 @@ async fn the_client_endpoint_sends_one_stateless_reset() {
     }
     assert_eq!(answers, [true, false], "one reset, then silence");
 }
+
+/// `Layer::receive` returns `true` only on `Side::Server` for a non-empty buffer in which every
+/// datagram was masked on the wire, unmasked to a version 1 first Initial, and admitted by
+/// `Tails::admit`.
+#[test]
+fn receive_returns_true_only_for_fresh_admitted_masked_first_initials() {
+    let layer = server();
+    let client_layer = Layer {
+        keys: keys(),
+        side: Side::Client,
+    };
+
+    // Empty buffer: false.
+    let mut empty = Vec::new();
+    assert!(!layer.receive(&meta(0, 0), &mut empty, &mut Some(NOW)));
+
+    // Fresh masked first Initial: true on first delivery, false on replay.
+    let first = masked(&initial_ending(&first_id(NOW, 1), 0x11));
+    let mut buf = first.clone();
+    assert!(layer.receive(&meta(buf.len(), buf.len()), &mut buf, &mut Some(NOW)));
+    let mut replay = first.clone();
+    assert!(!layer.receive(
+        &meta(replay.len(), replay.len()),
+        &mut replay,
+        &mut Some(NOW)
+    ));
+
+    // Plain (unmasked) Initial carrying a valid 16-byte `first_id`: false.
+    let mut plain_first = initial_ending(&first_id(NOW, 2), 0x22);
+    assert!(!layer.receive(
+        &meta(plain_first.len(), plain_first.len()),
+        &mut plain_first,
+        &mut Some(NOW)
+    ));
+
+    // Too short (< 17 bytes): false.
+    let mut tiny = vec![0xaa; 16];
+    assert!(!layer.receive(&meta(tiny.len(), tiny.len()), &mut tiny, &mut Some(NOW)));
+
+    // Unidentified noise: false.
+    let mut garbage = noise(1200, 9);
+    assert!(!layer.receive(
+        &meta(garbage.len(), garbage.len()),
+        &mut garbage,
+        &mut Some(NOW)
+    ));
+
+    // Masked Initial addressed to server's own CID (not a first Initial): unmasked, false.
+    let mut later = masked(&initial(server_cid().as_ref(), 1200));
+    assert!(!layer.receive(&meta(later.len(), later.len()), &mut later, &mut Some(NOW)));
+
+    // Masked short header addressed to server's own CID: unmasked, false.
+    let mut short_pkt = masked(&short(&server_cid(), 100));
+    assert!(!layer.receive(
+        &meta(short_pkt.len(), short_pkt.len()),
+        &mut short_pkt,
+        &mut Some(NOW)
+    ));
+
+    // Client side always returns false, even on a valid masked first Initial.
+    let mut on_client = masked(&initial_ending(&first_id(NOW, 3), 0x33));
+    assert!(!client_layer.receive(
+        &meta(on_client.len(), on_client.len()),
+        &mut on_client,
+        &mut Some(NOW)
+    ));
+
+    // Multi-datagram buffer: true only when every datagram is admitted; if one is not, the whole
+    // buffer returns false while still unmasking the remaining datagrams.
+    let a = masked(&initial_ending(&first_id(NOW, 4), 0x44));
+    let b = masked(&initial_ending(&first_id(NOW, 5), 0x55));
+    let mut both = [a.as_slice(), b.as_slice()].concat();
+    assert!(layer.receive(&meta(both.len(), a.len()), &mut both, &mut Some(NOW)));
+
+    let c = masked(&initial_ending(&first_id(NOW, 6), 0x66));
+    let d_plain = initial(server_cid().as_ref(), 1200);
+    let d_masked = masked(&d_plain);
+    let mut mixed = [c.as_slice(), d_masked.as_slice()].concat();
+    assert!(!layer.receive(&meta(mixed.len(), c.len()), &mut mixed, &mut Some(NOW)));
+    assert_eq!(
+        &mixed[c.len()..],
+        d_plain.as_slice(),
+        "the non-first-initial datagram in a mixed buffer must still be unmasked"
+    );
+}

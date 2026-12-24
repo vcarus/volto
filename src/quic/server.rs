@@ -117,14 +117,17 @@ fn layered(
     expected: Expected,
 ) -> Result<(Arc<dyn quicapi::AsyncUdpSocket>, Option<u64>)> {
     let socket = unbatch::unbatched(socket);
-    let (socket, own_cids): (Arc<dyn quicapi::AsyncUdpSocket>, _) = match obfuscation_keys {
-        None => (socket, None),
+    let (gate, own_cids) = match obfuscation_keys {
+        None => (Gate::new(socket, expected), None),
         Some(keys) => {
             let (masked, own_cids) = obfuscation::Obfuscated::server(socket, keys.clone(), fec)?;
-            (Arc::new(masked), Some(own_cids))
+            (
+                Gate::with_server_socket(Arc::new(masked), expected),
+                Some(own_cids),
+            )
         }
     };
-    Ok((Arc::new(Gate::new(socket, expected)), own_cids))
+    Ok((Arc::new(gate), own_cids))
 }
 
 impl Server {
