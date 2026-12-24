@@ -126,8 +126,9 @@ struct LoopState {
     answered: bool,
     /// Time and newest received source of the last tick; `None` before first tick or after wakeup.
     last: Option<(Instant, Option<u32>)>,
-    /// On the client, whether a settled `R = 0` from the rule was sent since start or last wakeup,
-    /// distinct from the initial t = 0 setup REPORT that may also ask for 0.
+    /// Whether a settled `R = 0` from the rule was sent since start or last wakeup, distinct from
+    /// the client's t = 0 setup REPORT and from an ask of 0 made before the wakeup. Either end
+    /// sends that REPORT again after a wakeup, so the peer's sender pauses again (D166).
     settled_zero_reported: bool,
     /// On the server, whether the client's initial t = 0 setup REPORT has been processed.
     seen_initial_report: bool,
@@ -457,7 +458,6 @@ impl<'a> Control<'a> {
                     let send_report = reading.repairs.filter(|&repairs| {
                         state.asked != Some(repairs)
                             || (state.dormant_enabled
-                                && matches!(end, End::Client(_))
                                 && repairs == 0
                                 && !state.settled_zero_reported)
                     });
@@ -467,9 +467,7 @@ impl<'a> Control<'a> {
                         {
                             return ended;
                         }
-                        if matches!(end, End::Client(_)) {
-                            state.settled_zero_reported = repairs == 0;
-                        }
+                        state.settled_zero_reported = repairs == 0;
                     }
                 }
                 read = self.read() => {
@@ -546,10 +544,10 @@ impl<'a> Control<'a> {
                         state.last = None;
                         state.settled_zero_reported = false;
                         *tick = ticks(Instant::now() + SETTLING_PERIOD, SETTLING_PERIOD);
+                        // The count stays what the rule last asked until the reset window answers
+                        // again. A fixed count here outvoted the rule and stayed in the client's
+                        // table as the next flow's first ask (D166 addendum 2026-12-24).
                         self.send(Message::Framing(Framing::Ready)).await?;
-                        if state.asked.unwrap_or(0) == 0 {
-                            self.report(end, flow, 4, &mut state.asked).await?;
-                        }
                     }
                     Framing::Ready => {
                         if matches!(state.send_mode, SendMode::Waking) {

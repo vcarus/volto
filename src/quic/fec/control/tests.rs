@@ -922,8 +922,9 @@ async fn legacy_peer_without_dormant_flag_stays_framed_at_zero_repairs() {
 /// Symmetric dormant control handshake: `Report(0)` pauses outgoing framing and sends `Paused`;
 /// incoming `Paused` waits two `PERIOD` ticks before disabling `receiving_framed`; `Wake` cancels
 /// drain, re-enables receiving, resets the sliding fate window while preserving settled counts,
-/// and replies with `Ready` + `Report(4)`; a non-zero `Report` while dormant sends `Wake` and
-/// waits for `Ready` before re-enabling outgoing framing.
+/// and replies with `Ready` alone, leaving the count and the table's memory at the rule's last
+/// answer; a non-zero `Report` while dormant sends `Wake` and waits for `Ready` before re-enabling
+/// outgoing framing.
 #[tokio::test]
 async fn dormant_pause_drain_and_wake_ready_handshake() {
     let flows = Flows::for_tests();
@@ -1011,7 +1012,8 @@ async fn dormant_pause_drain_and_wake_ready_handshake() {
     assert!(!flows.any_receiving());
 
     // Server sends Wake -> client re-enables receiving, resets window, preserves cumulative
-    // settled counts, replies with Ready, and immediately asks for R = 4.
+    // settled counts, and replies with Ready. It asks for no count of its own: the rule's last
+    // answer stays in force and in the table until the reset window answers again.
     server_writer
         .send_data_in_place(Message::Framing(Framing::Wake).encode())
         .await
@@ -1020,17 +1022,13 @@ async fn dormant_pause_drain_and_wake_ready_handshake() {
         .await
         .expect("client Ready");
     assert_eq!(ready, Message::Framing(Framing::Ready));
-    let wake_report = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
-        .await
-        .expect("client post-wake REPORT 4");
-    assert_eq!(
-        wake_report,
-        Message::Report {
-            repairs: 4,
-            ceiling: Some(CEILING),
-            dormant: true,
-        }
-    );
+    let no_report = tokio::time::timeout(
+        Duration::from_millis(300),
+        next(&mut server_reader, &mut decoder),
+    )
+    .await;
+    assert!(no_report.is_err(), "no REPORT after Ready: {no_report:?}");
+    assert_eq!(flow.first_ask(), 0, "the table remembers the rule's answer");
     assert!(flow.shared().is_receiving_framed());
     assert!(flows.any_receiving());
     assert_eq!(flow.reading().repairs, None, "sliding fate window reset");
@@ -1074,6 +1072,76 @@ async fn dormant_pause_drain_and_wake_ready_handshake() {
     .await
     .expect("client resumes framing after Ready");
     assert!(flows.any_sending());
+
+    task.abort();
+    drop(connection);
+    drop(server);
+}
+
+/// The server's receiving end after a client's `Wake`: it replies with `Ready` alone, and once the
+/// reset window settles at zero again it sends that zero again even though its last ask was
+/// already zero, so the client's sender pauses a second time (D166 addendum 2026-12-24).
+#[tokio::test]
+async fn the_server_reports_a_settled_zero_again_after_a_wake() {
+    let server_flows = Flows::for_tests();
+    let (client, server_quic) = crate::quic::tests::default_loopback_pair().await;
+    let (connection, _quic, mut server) = halves(client, server_quic.clone(), true).await;
+    let ((mut writer, mut reader), (mut server_writer, mut server_reader)) =
+        tokio::time::timeout(TIMEOUT, async {
+            tokio::join!(requested(&connection), answered(&mut server))
+        })
+        .await
+        .expect("request in time");
+    let flow = Arc::new(server_flows.assign().expect("free number"));
+    arrive(&flow, 0..700, 10_000);
+
+    tokio::time::pause();
+    let task = tokio::spawn({
+        let flow = flow.clone();
+        async move {
+            let mut stream = Control::new(&mut server_writer, &mut server_reader, &server_quic);
+            stream.run(End::Server, &flow, false).await
+        }
+    });
+    writer
+        .send_data_in_place(
+            Message::Report {
+                repairs: 0,
+                ceiling: Some(CEILING),
+                dormant: true,
+            }
+            .encode(),
+        )
+        .await
+        .expect("client setup REPORT");
+    let zero = Message::Report {
+        repairs: 0,
+        ceiling: None,
+        dormant: false,
+    };
+    let mut decoder = CapsuleDecoder::keeping(TYPES);
+    let first = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
+        .await
+        .expect("server settled REPORT");
+    assert_eq!(first, zero);
+
+    writer
+        .send_data_in_place(Message::Framing(Framing::Wake).encode())
+        .await
+        .expect("client Wake");
+    let ready = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
+        .await
+        .expect("server Ready");
+    assert_eq!(ready, Message::Framing(Framing::Ready));
+    let no_report =
+        tokio::time::timeout(Duration::from_millis(300), next(&mut reader, &mut decoder)).await;
+    assert!(no_report.is_err(), "no REPORT after Ready: {no_report:?}");
+
+    arrive(&flow, 700..1400, 10_000);
+    let again = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
+        .await
+        .expect("server settled REPORT after the wake");
+    assert_eq!(again, zero);
 
     task.abort();
     drop(connection);

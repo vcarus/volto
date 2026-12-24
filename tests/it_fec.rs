@@ -674,9 +674,9 @@ async fn a_client_without_fec_is_served_unprotected_by_a_server_with_it() {
 }
 
 /// On a clean line past 512 fates, both ends pause 14-byte wire framing (`R = 0` dormant mode).
-/// When relay loss starts while dormant, QUIC packet loss triggers `Wake -> Ready`, resumes wire
-/// trailers and repairs in both directions, and turning loss off again returns both ends to
-/// dormant mode with zero corruption.
+/// When relay loss starts while dormant, QUIC packet loss triggers `Wake -> Ready` and resumes wire
+/// trailers in both directions, the rule's answer from fresh fates brings repairs that recover, and
+/// turning loss off again returns both ends to dormant mode with zero corruption.
 #[tokio::test]
 async fn clean_line_enters_dormant_mode_wakes_on_loss_and_returns_to_dormancy() {
     let log = log();
@@ -710,9 +710,13 @@ async fn clean_line_enters_dormant_mode_wakes_on_loss_and_returns_to_dormancy() 
         "server must stop framing once dormant"
     );
 
-    // Phase 2: turning loss on while dormant wakes both ends via Wake -> Ready and sends repairs.
+    // Phase 2: turning loss on while dormant wakes both ends via Wake -> Ready. The count stays at
+    // the rule's last answer, 0, until 512 fresh fates let the rule answer again, so the loss runs
+    // for a third transfer that the rule's repairs then recover.
     losing.store(true, Ordering::Relaxed);
     let mark_wake = record.lock().expect("the record").len();
+    echo_through(&bauta, tcp, 1_500_000).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     echo_through(&bauta, tcp, 1_500_000).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     echo_through(&bauta, tcp, 1_500_000).await;
