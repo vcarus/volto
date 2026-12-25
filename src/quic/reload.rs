@@ -17,7 +17,7 @@ use crate::{tls, tunnel};
 #[cfg(doc)]
 use super::Server;
 use super::socket::{SocketBuffer, warn_if_fd_budget_is_tight};
-use super::transport::transport_config;
+use super::transport::{masked_transport_config, transport_config};
 use super::{UNACCEPTED_BUFFER, UNACCEPTED_BUFFER_TOTAL, UNACCEPTED_CONNECTIONS};
 
 /// Builds the generation `config` makes: the quinn server configuration (TLS identity plus
@@ -38,24 +38,35 @@ use super::{UNACCEPTED_BUFFER, UNACCEPTED_BUFFER_TOTAL, UNACCEPTED_CONNECTIONS};
 /// Connections already open keep the transport parameters they negotiated at handshake time. QUIC
 /// has no way to renegotiate them mid-connection, so this is a property of the protocol rather than
 /// a shortcut.
-pub(super) fn server_config(config: &Arc<Config>) -> Result<Built> {
+pub(super) fn server_config(config: &Arc<Config>, masked: bool) -> Result<Built> {
     let crypto = tls::server_config(config)?;
     let ech = crypto.ech().cloned();
+    let crypto: Arc<dyn quicapi::crypto::ServerConfig> = Arc::new(crypto);
     let policy = Policy::new(
         Names::new(&config.security.expected_sni),
         ech.clone(),
         config.security.require_ech,
     );
-    let mut quic = quicapi::ServerConfig::with_crypto(Arc::new(crypto));
-    quic.transport_config(Arc::new(transport_config(&config.limits)?));
-    // What quinn holds for connection attempts the accept loop has not taken; each constant says
-    // why its value is ours and not quinn's default.
-    quic.max_incoming(UNACCEPTED_CONNECTIONS)
-        .incoming_buffer_size(UNACCEPTED_BUFFER)
-        .incoming_buffer_size_total(UNACCEPTED_BUFFER_TOTAL);
+    let build_quic = |transport: quicapi::TransportConfig| {
+        let mut quic = quicapi::ServerConfig::with_crypto(Arc::clone(&crypto));
+        quic.transport_config(Arc::new(transport));
+        // What quinn holds for connection attempts the accept loop has not taken; each constant
+        // says why its value is ours and not quinn's default.
+        quic.max_incoming(UNACCEPTED_CONNECTIONS)
+            .incoming_buffer_size(UNACCEPTED_BUFFER)
+            .incoming_buffer_size_total(UNACCEPTED_BUFFER_TOTAL);
+        Arc::new(quic)
+    };
+    let quic = build_quic(transport_config(&config.limits)?);
+    let quic_masked = if masked {
+        Some(build_quic(masked_transport_config(&config.limits)?))
+    } else {
+        None
+    };
     let live = Arc::new(Live {
         generation: Arc::new(tunnel::Generation::new(config.clone())),
-        quic: Arc::new(quic),
+        quic,
+        quic_masked,
     });
 
     Ok(Built { live, ech, policy })
@@ -85,6 +96,11 @@ pub(super) struct Live {
     /// than read back out of it, because quinn exposes no getter and because the endpoint's copy
     /// may be a generation old by the time a connection is accepted ([`Server::serve`] says why).
     pub(super) quic: Arc<quicapi::ServerConfig>,
+    /// Server configuration for connections admitted by `[server] obfuscation_key`, sharing
+    /// `quic`'s TLS identity and incoming buffer limits with the 8 MiB per-stream receive window
+    /// ([`super::MASKED_STREAM_RECEIVE_WINDOW`]). `Some` iff the socket was bound with
+    /// `obfuscation_key`.
+    pub(super) quic_masked: Option<Arc<quicapi::ServerConfig>>,
 }
 
 /// The live generation, replaced whole on reload, behind the one lock that also orders a reload
@@ -181,9 +197,11 @@ impl ReloadHandle {
         let config = Arc::new(Config::load(path)?);
 
         // Loads and parses the certificate and key, which is the step most likely to fail during a
-        // renewal, and the ECH key. Done before anything is swapped.
-        let Built { live, ech, policy } = server_config(&config)
-            .context("the new configuration's certificate and key are not usable")?;
+        // renewal, and the ECH key. Done before anything is swapped. `obfuscation_key` is a
+        // startup-only socket property, so the masked variant tracks `self.bound`.
+        let Built { live, ech, policy } =
+            server_config(&config, self.bound.server.obfuscation_key.is_some())
+                .context("the new configuration's certificate and key are not usable")?;
 
         // Rendered before the guard is taken, because it opens and parses the certificate chains a
         // second time (see `Config::warnings`), and the drain and every accept wait for the guard.

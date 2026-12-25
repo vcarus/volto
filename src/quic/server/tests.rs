@@ -1920,3 +1920,143 @@ fn refusal_summary_fires_only_after_the_period_and_only_on_non_zero_deltas() {
         });
     });
 }
+
+/// Writes on a single unread stream until the peer's connection window (`DATA_BLOCKED`) or stream
+/// window (`STREAM_DATA_BLOCKED`) is exhausted, returning `(bytes_written, hit_data_blocked)`.
+async fn fill_single_unread_stream(
+    client: &quicapi::Connection,
+    send: &mut quicapi::SendStream,
+) -> (u64, bool) {
+    let chunk = vec![0u8; 64 * 1024];
+    let spent_data = client.stats().frame_tx.data_blocked;
+    let spent_stream = client.stats().frame_tx.stream_data_blocked;
+    let fill = async {
+        let mut written_total = 0u64;
+        loop {
+            tokio::select! {
+                written = send.write(&chunk) => {
+                    let written = written.expect("peer must accept stream data");
+                    written_total += u64::try_from(written).expect("fits in u64");
+                }
+                () = tokio::time::sleep(Duration::from_millis(10)) => {
+                    let frames = client.stats().frame_tx;
+                    if frames.data_blocked > spent_data {
+                        return (written_total, true);
+                    }
+                    if frames.stream_data_blocked > spent_stream {
+                        return (written_total, false);
+                    }
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), fill)
+        .await
+        .expect("single-stream fill must hit flow control within timeout")
+}
+
+/// Connects one client (masked when `obf_key` is `Some`, plain QUIC when `None`) to `bound`,
+/// accepts it via [`Server::admit`] and [`Server::quic_config_for`], and verifies that:
+/// (1) before authentication it is capped at 1 MiB (`INITIAL_CONNECTION_RECEIVE_WINDOW`), and
+/// (2) after authentication (`admit_configured_streams`) a single unread stream accepts exactly
+/// `expected_stream_window` bytes.
+async fn assert_single_stream_windows(
+    bound: &Bound,
+    obf_key: Option<&crate::config::ObfuscationKey>,
+    expected_stream_window: u64,
+) {
+    let addr = bound.server.local_addr().expect("bound addr");
+    let endpoint = crate::quic::client_endpoint(
+        Some(addr),
+        client_trusting(&bound.minted.cert),
+        crate::quic::Datapath::Socket,
+        obf_key,
+        false,
+        Duration::from_millis(50),
+        0,
+    )
+    .expect("build client endpoint");
+    let connecting = endpoint.connect(addr, "localhost").expect("start connect");
+    let incoming = tokio::time::timeout(Duration::from_secs(5), bound.server.endpoint.accept())
+        .await
+        .expect("accept arrival in time")
+        .expect("server endpoint open");
+    let (incoming, live) = bound.server.admit(incoming).expect("server admits arrival");
+    let quic_config = bound.server.quic_config_for(&incoming, &live);
+    let server_connecting = incoming.accept_with(quic_config).expect("accept_with");
+    let (client_conn, server_conn) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(connecting, server_connecting)
+    })
+    .await
+    .expect("handshake finishes in time")
+    .expect("handshake succeeds");
+
+    let (mut send, _recv) = client_conn.open_bi().await.expect("open bidi stream");
+    let (pre_auth, hit_data_blocked) = fill_single_unread_stream(&client_conn, &mut send).await;
+    assert!(
+        hit_data_blocked,
+        "pre-auth single stream must hit DATA_BLOCKED at 1 MiB"
+    );
+    assert_eq!(
+        pre_auth,
+        crate::quic::INITIAL_CONNECTION_RECEIVE_WINDOW.into_inner(),
+        "pre-auth unread data must stay capped at 1 MiB"
+    );
+
+    crate::quic::admit_configured_streams(
+        &server_conn,
+        bound.server.config().limits.max_streams_bidi,
+    );
+    let (post_auth_more, hit_data_blocked) =
+        fill_single_unread_stream(&client_conn, &mut send).await;
+    assert!(
+        !hit_data_blocked,
+        "authenticated single stream must hit STREAM_DATA_BLOCKED, not DATA_BLOCKED"
+    );
+    assert_eq!(
+        pre_auth + post_auth_more,
+        expected_stream_window,
+        "authenticated single stream window must match expected value"
+    );
+
+    client_conn.close(0u32.into(), b"done");
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_conn.closed()).await;
+}
+
+/// On a server bound with `obfuscation_key`, a masked client connection receives the 8 MiB
+/// [`crate::quic::MASKED_STREAM_RECEIVE_WINDOW`] once authenticated while remaining capped at 1 MiB
+/// before authentication, whereas an unmasked client on the very same server stays capped at the
+/// 2 MiB [`crate::quic::STREAM_RECEIVE_WINDOW`]; both hold after [`ReloadHandle::reload`].
+#[tokio::test]
+async fn masked_clients_get_8_mib_stream_window_and_unmasked_stay_at_2_mib_across_reload() {
+    let extra = format!(
+        "obfuscation_key = {:?}\n",
+        crate::config::tests::OBFUSCATION_KEY
+    );
+    let bound = bound_server(&extra);
+    let obf_key = bound
+        .server
+        .bound
+        .server
+        .obfuscation_key
+        .clone()
+        .expect("bound obfuscation key");
+    let masked_window = crate::quic::MASKED_STREAM_RECEIVE_WINDOW.into_inner();
+    let plain_window = crate::quic::STREAM_RECEIVE_WINDOW.into_inner();
+
+    assert_single_stream_windows(&bound, Some(&obf_key), masked_window).await;
+    assert_single_stream_windows(&bound, None, plain_window).await;
+
+    // Reload changing a reloadable limit while omitting `obfuscation_key` in the file: because
+    // `obfuscation_key` is a startup-only socket property, `ReloadHandle::reload` still builds
+    // `Live::quic_masked` from `self.bound`.
+    bound.rewrite("[limits]\nmax_streams_bidi = 128\n");
+    bound
+        .server
+        .reload_handle()
+        .reload(&bound.config_path)
+        .expect("reload succeeds");
+
+    assert_single_stream_windows(&bound, Some(&obf_key), masked_window).await;
+    assert_single_stream_windows(&bound, None, plain_window).await;
+}

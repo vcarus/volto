@@ -59,6 +59,37 @@ fn the_stream_and_send_windows_are_set() {
     );
 }
 
+/// [`masked_transport_config`] raises only the per-stream receive window to 8 MiB while keeping
+/// the 1 MiB pre-authentication connection window and 16-stream initial allowance unchanged.
+#[test]
+fn masked_transport_config_raises_only_the_stream_receive_window() {
+    let rendered = format!(
+        "{:?}",
+        masked_transport_config(&crate::config::Limits::default()).expect("valid limits")
+    );
+
+    assert!(
+        rendered.contains(&format!(
+            "stream_receive_window: {}",
+            MASKED_STREAM_RECEIVE_WINDOW.into_inner()
+        )),
+        "masked transport must advertise an 8 MiB per-stream receive window: {rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            ", receive_window: {}",
+            INITIAL_CONNECTION_RECEIVE_WINDOW.into_inner()
+        )),
+        "masked transport must keep the 1 MiB pre-auth connection window: {rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "max_concurrent_bidi_streams: {INITIAL_BIDI_STREAMS}"
+        )),
+        "masked transport must keep the 16-stream pre-auth bidi allowance: {rendered}"
+    );
+}
+
 /// The two buffers that used to be inherited really reach the wire.
 ///
 /// Both are held by a peer that has authenticated nothing, so what they are set to is part of what

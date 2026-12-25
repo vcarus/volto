@@ -612,12 +612,14 @@ impl Link {
     /// in them.
     ///
     /// The task also watches the connection's congestion controller, as the server's connection
-    /// task does (`congestion::watch_controller`, without the silence rule's tickets). When a panic
-    /// has failed the controller it writes one error line and closes the connection with
+    /// task does (`congestion::watch_controller`, with silence tickets enabled and waking quinn's
+    /// driver through [`h3api::Closer::wake_driver`] for D158 post-outage uplink recovery). When a
+    /// panic has failed the controller it writes one error line and closes the connection with
     /// H3_INTERNAL_ERROR, so that the connection does not go on under the failed controller's
     /// window of two packets. The tunnels on it end as on any close by this client, it takes no
     /// more requests ([`ClientConnection::takes_requests`]), and the next request opens a new
-    /// connection.
+    /// connection. Before writing `i5hynbmv`, the task emits [`crate::congestion::Record::log_at_close`]
+    /// at `volto::congestion::record` debug level when the controller still has a record.
     ///
     /// The task holds a handle of the QUIC connection and a [`std::sync::Weak`] reference to
     /// `connection`, so it keeps nothing open: the drop of `connection` closes the QUIC connection
@@ -626,13 +628,16 @@ impl Link {
         let quic = connection.quic().clone();
         let weak = Arc::downgrade(connection);
         let closer = connection.closer();
+        let waker = connection.closer();
         let goaway = connection.goaway();
         let server = self.server.to_string();
         let opened = Instant::now();
         tokio::spawn(async move {
             let closed = quic.closed();
             tokio::pin!(closed);
-            let controller = crate::congestion::watch_controller(quic.clone(), false, || {});
+            let controller = crate::congestion::watch_controller(quic.clone(), true, move || {
+                waker.wake_driver();
+            });
             tokio::pin!(controller);
             let tx_work = |q: &quicapi::Connection| {
                 let f = q.stats().frame_tx;
@@ -683,6 +688,14 @@ impl Link {
                 None => crate::quic::client_ending(error),
             };
             let stats = quic.stats();
+            if let Ok(controller) = quic
+                .congestion_state()
+                .into_any()
+                .downcast::<crate::congestion::Guarded>()
+                && let Some(record) = controller.record()
+            {
+                record.log_at_close(quic.remote_address());
+            }
             info!(
                 log_id = "i5hynbmv",
                 %server,

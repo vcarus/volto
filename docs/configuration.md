@@ -63,7 +63,7 @@ Keep the outer `public_name` **out** of `[security].expected_sni`: listing `publ
 
 ### Obfuscation
 
-Setting `obfuscation_key` (generated via `openssl rand -base64 32`) masks QUIC headers on every UDP datagram exchanged with `bauta` without adding wire overhead or affecting standard QUIC clients on the same port. Obfuscation defeats stateless QUIC wire pattern matching; TLS 1.3 and QUIC still provide confidentiality and integrity, while packet lengths and inter-arrival timings remain observable.
+Setting `obfuscation_key` (generated via `openssl rand -base64 32`) masks QUIC headers on every UDP datagram exchanged with `bauta` without adding wire overhead or affecting standard QUIC clients on the same port. Masked `bauta` connections also negotiate `MASKED_STREAM_RECEIVE_WINDOW` = 8 MiB per stream (versus `STREAM_RECEIVE_WINDOW` = 2 MiB for unmasked peers) so uploads sustain throughput under packet loss while keeping pre-authentication memory capped at `INITIAL_CONNECTION_RECEIVE_WINDOW` = 1 MiB and `UNAUTHENTICATED_RECEIVE_BUDGET` = 9 MiB. Obfuscation defeats stateless QUIC wire pattern matching; TLS 1.3 and QUIC still provide confidentiality and integrity, while packet lengths and inter-arrival timings remain observable.
 
 Give every server its own unique `obfuscation_key` and restart `volto` after changing it (`obfuscation=true` appears on the startup log line). Because `bauta` authenticates its first Initial packet with a wall-clock Unix timestamp and an HMAC tag ([Obfuscation](architecture.md#obfuscation)), the client and server clocks must agree within **two minutes**. When clock skew exceeds two minutes or a packet is replayed, the server ignores the masked Initial and logs `refusing a masked first Initial` at `debug` with `reason="time"` (plus `server_ahead_seconds=`) or `reason="replay"`.
 
@@ -238,7 +238,7 @@ Investigation targets expose internal telemetry whose fields may change across r
 
 #### `volto::congestion::record`
 
-Emits one `controller record at close` line per `bbr` connection right before `connection closed` (joined by `remote=`):
+Emits one `controller record at close` line per `bbr` connection right before `connection closed` on the server (and right before `the connection to the server ended` in `bauta`, joined by `remote=`):
 
 - `window_limited_ms=`, `window_floor_ms=`, `window_floor_lossless_ms=`: post-startup milliseconds limited by BBR's cwnd, time spent at the 240 kB cwnd floor, and lossless floor time.
 - `peak_bytes_per_sec=`: highest measured delivery rate while window-limited.

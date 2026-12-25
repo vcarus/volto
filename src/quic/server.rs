@@ -151,7 +151,8 @@ impl Server {
     /// The second reason for expanding it is the socket layers between the runtime's socket and
     /// quinn, which `layered` builds.
     pub fn bind(config: Arc<Config>) -> Result<Self> {
-        let Built { live, ech, policy } = server_config(&config)?;
+        let Built { live, ech, policy } =
+            server_config(&config, config.server.obfuscation_key.is_some())?;
 
         let socket = std::net::UdpSocket::bind(config.server.listen)
             .with_context(|| format!("failed to bind UDP socket {}", config.server.listen))?;
@@ -235,7 +236,7 @@ impl Server {
     /// calls this for its second reading of a start's files, after a start refused one of them,
     /// while another process may already hold the address `bind` would take.
     pub fn read_files(config: &Arc<Config>) -> Result<()> {
-        server_config(config).map(drop)
+        server_config(config, config.server.obfuscation_key.is_some()).map(drop)
     }
 
     /// A handle that starts the graceful shutdown.

@@ -550,6 +550,20 @@ fn crate_constants() -> BTreeMap<&'static str, (u64, Dimension)> {
             ),
         ),
         (
+            "STREAM_RECEIVE_WINDOW",
+            (
+                volto::quic::STREAM_RECEIVE_WINDOW.into_inner(),
+                Dimension::Bytes,
+            ),
+        ),
+        (
+            "MASKED_STREAM_RECEIVE_WINDOW",
+            (
+                volto::quic::MASKED_STREAM_RECEIVE_WINDOW.into_inner(),
+                Dimension::Bytes,
+            ),
+        ),
+        (
             "UNACCEPTED_CONNECTIONS",
             (volto::quic::UNACCEPTED_CONNECTIONS as u64, Dimension::Count),
         ),

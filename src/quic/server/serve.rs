@@ -169,6 +169,21 @@ impl Server {
             .is_some_and(|keys| keys.is_first_id(&incoming.orig_dst_cid()))
     }
 
+    /// The `quinn::ServerConfig` [`Self::serve`] accepts `incoming` with: `live.quic_masked` (8 MiB
+    /// per-stream receive window, D47/D139) when `incoming` was admitted by `obfuscation_key`, and
+    /// `live.quic` (2 MiB) for every other peer.
+    pub(super) fn quic_config_for(
+        &self,
+        incoming: &quicapi::Incoming,
+        live: &Live,
+    ) -> Arc<quicapi::ServerConfig> {
+        if self.admitted_by_obfuscation(incoming) {
+            live.quic_masked.as_ref().unwrap_or(&live.quic).clone()
+        } else {
+            live.quic.clone()
+        }
+    }
+
     /// Runs one accepted connection to completion.
     ///
     /// Split out of the accept loop so it can be a `'static` future for the `JoinSet`: everything
@@ -251,7 +266,8 @@ impl Server {
         // Snapshotted per connection in [`Self::admit`] from one read of `Live` (D22), and
         // accepted here, before the task exists; "The configuration snapshot" above says why.
         let generation = live.generation.clone();
-        let (accepted, driver) = drivers::accepting(|| incoming.accept_with(live.quic.clone()));
+        let quic_config = self.quic_config_for(&incoming, &live);
+        let (accepted, driver) = drivers::accepting(|| incoming.accept_with(quic_config));
 
         let shutdown = self.shutdown.clone();
         let grace_expired = self.grace_expired.clone();

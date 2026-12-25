@@ -102,6 +102,18 @@ pub(super) fn transport_config(limits: &crate::config::Limits) -> Result<quicapi
     Ok(transport)
 }
 
+/// [`transport_config`] for connections admitted by `[server] obfuscation_key`, raising the
+/// per-stream receive window to [`MASKED_STREAM_RECEIVE_WINDOW`] while keeping every
+/// pre-authentication bound ([`INITIAL_CONNECTION_RECEIVE_WINDOW`], [`INITIAL_BIDI_STREAMS`])
+/// unchanged (D47, D139).
+pub(super) fn masked_transport_config(
+    limits: &crate::config::Limits,
+) -> Result<quicapi::TransportConfig> {
+    let mut transport = transport_config(limits)?;
+    transport.stream_receive_window(MASKED_STREAM_RECEIVE_WINDOW);
+    Ok(transport)
+}
+
 /// The QUIC transport parameters of a client (D139).
 ///
 /// The server's defaults are the base, so the controller, the loss thresholds, the MTU settings and
@@ -367,6 +379,21 @@ pub const INITIAL_CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(1024 * 10
 /// to us and is not settable here.
 pub const STREAM_RECEIVE_WINDOW: VarInt = VarInt::from_u32(2 * 1024 * 1024);
 
+/// Per-stream flow-control window for masked `bauta` connections, in bytes (D47, D139).
+///
+/// Under 5% packet loss on a 150 Mbit/s, 60 ms path, `bauta`'s upload throughput is capped at
+/// 71.3 Mbit/s by the 2 MiB [`STREAM_RECEIVE_WINDOW`]; raising the per-stream window to 8 MiB
+/// reaches 139.9 Mbit/s. Surge requires 2 MiB to avoid collapsing under loss, so unmasked peers
+/// stay on [`STREAM_RECEIVE_WINDOW`] byte-for-byte, and this window is selected in `Server::serve`
+/// only for connections admitted by `[server] obfuscation_key`.
+///
+/// Pre-authentication memory is unchanged: masked connections still start on the 1 MiB
+/// [`INITIAL_CONNECTION_RECEIVE_WINDOW`] and are still bounded by
+/// [`UNAUTHENTICATED_RECEIVE_BUDGET`] (9 MiB). Once authenticated, aggregate unread stream data
+/// stays capped by [`CONNECTION_RECEIVE_WINDOW`] (16 MiB), leaving room for two simultaneously
+/// saturated upload tunnels at their full per-stream window.
+pub const MASKED_STREAM_RECEIVE_WINDOW: VarInt = VarInt::from_u32(8 * 1024 * 1024);
+
 /// quinn's own default per-stream receive window, in bytes.
 ///
 /// Not a value this server uses, [`STREAM_RECEIVE_WINDOW`] is what reaches the wire, but the number
@@ -430,6 +457,12 @@ const _: () =
     assert!(STREAM_RECEIVE_WINDOW.into_inner() <= CONNECTION_RECEIVE_WINDOW.into_inner() / 8);
 const _: () = assert!(STREAM_RECEIVE_WINDOW.into_inner() < 4 * 1024 * 1024);
 const _: () = assert!(SEND_WINDOW >= STREAM_RECEIVE_WINDOW.into_inner());
+const _: () =
+    assert!(MASKED_STREAM_RECEIVE_WINDOW.into_inner() > STREAM_RECEIVE_WINDOW.into_inner());
+const _: () = assert!(
+    MASKED_STREAM_RECEIVE_WINDOW.into_inner() <= CONNECTION_RECEIVE_WINDOW.into_inner() / 2
+);
+const _: () = assert!(SEND_WINDOW >= MASKED_STREAM_RECEIVE_WINDOW.into_inner());
 
 // The initial window only ever lowers, and it leaves room for one request's largest field section
 // and a SETTINGS frame of the same cap with nothing read.

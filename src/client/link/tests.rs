@@ -1283,3 +1283,92 @@ async fn idle_connection_stays_alive_with_jittered_keep_alives_and_skips_when_ac
         "active interval should emit zero keep-alive stream frames"
     );
 }
+
+/// Closing a `bauta` connection emits `volto::congestion::record`'s `controller record at close`
+/// debug line right before `i5hynbmv` (`the connection to the server ended`).
+#[test]
+fn close_logs_controller_record_before_connection_ended() {
+    let logged = crate::logfmt::captured("volto=info,volto::congestion::record=debug", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(async {
+                let (link, mut served) = served_link(TestClocks::new(), false);
+                let first = link.connection().await.expect("a connection");
+                served.half().await;
+                answered(&first).await;
+                first
+                    .quic()
+                    .close(h3api::varint(Code::H3_NO_ERROR), b"done");
+                first.quic().closed().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            });
+    });
+    let record_at = logged
+        .find("controller record at close")
+        .unwrap_or_else(|| panic!("missing controller record line in:\n{logged}"));
+    let ended_at = logged
+        .find("i5hynbmv")
+        .unwrap_or_else(|| panic!("missing i5hynbmv close line in:\n{logged}"));
+    assert!(
+        record_at < ended_at,
+        "controller record must be logged before i5hynbmv:\n{logged}"
+    );
+}
+
+/// `Link::log_end` runs `watch_controller` with silence tickets enabled and wakes quinn's driver
+/// via `Closer::wake_driver` when a full-window uplink silence elapses (D158).
+#[test]
+fn silence_sends_fires_on_full_window_outage_and_wakes_driver() {
+    let logged = crate::logfmt::captured("volto=info,volto::congestion::record=debug", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(async {
+                let (link, mut served) = served_link(TestClocks::new(), false);
+                let first = link.connection().await.expect("a connection");
+                served.half().await;
+
+                // Cut the relay before filling the uplink congestion window so no ACKs arrive.
+                served.cut.store(true, Ordering::Relaxed);
+                let (mut send, _recv) = first.quic().open_bi().await.expect("open bidi stream");
+                let payload = vec![0xab; 512 * 1024];
+                send.write_all(&payload)
+                    .await
+                    .expect("queue uplink stream data");
+
+                // Advance virtual time past `SILENCE` (1 s) plus `watch_controller`'s `1.0..1.5` s
+                // look interval so a silence ticket is issued and `Closer::wake_driver` fires.
+                tokio::time::pause();
+                for _ in 0..8 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                tokio::time::resume();
+
+                first
+                    .quic()
+                    .close(h3api::varint(Code::H3_NO_ERROR), b"done");
+                first.quic().closed().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            });
+    });
+    let record_line = logged
+        .lines()
+        .find(|line| line.contains("controller record at close"))
+        .unwrap_or_else(|| panic!("missing controller record line in:\n{logged}"));
+    let silence_sends: u64 = record_line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("silence_sends="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("missing silence_sends field in: {record_line}"));
+    assert!(
+        silence_sends >= 1,
+        "expected silence_sends >= 1 after full-window uplink outage, got {silence_sends} \
+         in: {record_line}"
+    );
+}
