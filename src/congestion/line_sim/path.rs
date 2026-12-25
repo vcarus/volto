@@ -149,6 +149,12 @@ pub(super) struct Scenario {
     /// The task's wait after a look that found the silence due: the longest, 1.5 s, by default, or
     /// the shortest, 1.0 s, for a silence whose last send comes soonest.
     pub(super) wait: Duration,
+    /// When an active FEC sender crosses its bulk ceiling into unprotected sending and calls
+    /// `Watch::note_unprotected_transition` (D150).
+    pub(super) unprotected_at: Option<Duration>,
+    /// A timed small flow-control window `(from, until, bytes)` that keeps the sender app-limited
+    /// at a trickle rate before lifting to bulk sending at `until`.
+    pub(super) app_limited_window: Option<(Duration, Duration, u64)>,
     pub(super) seed: u64,
 }
 
@@ -188,6 +194,8 @@ impl Scenario {
             trace_stretch: 1,
             watch: true,
             wait: LONGEST_WAIT,
+            unprotected_at: None,
+            app_limited_window: None,
             seed,
         }
     }

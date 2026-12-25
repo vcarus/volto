@@ -2859,3 +2859,90 @@ async fn dormant_framing_bypasses_send_and_receive_paths_and_resumes_cleanly() {
     assert!(!client_flows.any_sending());
     assert!(!client_flows.any_receiving());
 }
+
+fn test_watch() -> Arc<crate::congestion::Watch> {
+    use crate::quicapi::congestion::ControllerFactory;
+    let controller = Arc::new(crate::congestion::BbrConfig)
+        .build(std::time::Instant::now(), 1200)
+        .into_any()
+        .downcast::<crate::congestion::Guarded>()
+        .expect("BbrConfig builds Guarded");
+    controller.watch()
+}
+
+/// Ceiling cutoffs notify `Watch::unprotected_epoch` once per protected-to-unprotected transition
+/// (whether crossed by source bytes in `Sender::sent` or by extra repair bytes in
+/// `Sender::transmit`), stay silent when `repairs == 0` or `depth == 0`, and fire again only after
+/// the bucket refills above `depth / 2` and protects a new burst.
+#[tokio::test(start_paused = true)]
+async fn ceiling_cutoff_notifies_watch_only_after_real_protection() {
+    // 1. Source bytes crossing the ceiling fire once, and re-arm after refilling past depth / 2.
+    let (server, _client, on_server, _on_client) = pair(1, 32);
+    let watch = test_watch();
+    on_server.set_watch(Some(watch.clone()));
+    on_server.set_ceiling(2500, 1000);
+    let mut rng = Rng::new(81);
+    server.source(&mut rng, 0, 1000);
+    server.source(&mut rng, 1, 1000);
+    assert_eq!(watch.unprotected_epoch(), 0, "still under ceiling");
+    // Third 1000-byte source drains past 2500 bytes and puts the flow over.
+    server.source(&mut rng, 2, 1000);
+    assert_eq!(watch.unprotected_epoch(), 1, "notified once on cutoff");
+    // Further sources while already over must not advance the epoch again.
+    server.source(&mut rng, 3, 1000);
+    server.source(&mut rng, 4, 1000);
+    assert_eq!(watch.unprotected_epoch(), 1);
+    // Let the open burst and its quiet repairs finish, then refill past depth / 2 (1250 bytes),
+    // open a new protected burst, and cross the ceiling again.
+    pass(flows::BURST_TIME).await;
+    pass(flows::FIRST_AGE).await;
+    pass(Duration::from_millis(1400)).await;
+    server.source(&mut rng, 5, 1000);
+    assert_eq!(watch.unprotected_epoch(), 1, "new protected burst opened");
+    server.source(&mut rng, 6, 1000);
+    assert_eq!(
+        watch.unprotected_epoch(),
+        2,
+        "fires again after refilling and protecting a new burst"
+    );
+
+    // 2. Extra repair bytes in Sender::transmit crossing the ceiling also fire once.
+    let (server, _client, on_server, _on_client) = pair(1, 32);
+    let watch = test_watch();
+    on_server.set_watch(Some(watch.clone()));
+    on_server.set_ceiling(3000, 1000);
+    server.source(&mut rng, 10, 1000);
+    assert_eq!(watch.unprotected_epoch(), 0);
+    pass(flows::BURST_TIME).await;
+    assert_eq!(
+        watch.unprotected_epoch(),
+        1,
+        "extra repair bytes crossing ceiling notify watch"
+    );
+    server.source(&mut rng, 11, 1000);
+    assert_eq!(
+        watch.unprotected_epoch(),
+        1,
+        "subsequent over-ceiling source does not double-notify"
+    );
+
+    // 3. repairs == 0 never fires even when crossing the ceiling.
+    let (server, _client, on_server, _on_client) = pair(1, 0);
+    let watch = test_watch();
+    on_server.set_watch(Some(watch.clone()));
+    on_server.set_ceiling(1500, 1000);
+    for id in 20..25 {
+        server.source(&mut rng, id, 1000);
+    }
+    assert_eq!(watch.unprotected_epoch(), 0);
+
+    // 4. depth == 0 never fires even when repairs > 0.
+    let (server, _client, on_server, _on_client) = pair(1, 32);
+    let watch = test_watch();
+    on_server.set_watch(Some(watch.clone()));
+    on_server.set_ceiling(0, 1000);
+    for id in 30..35 {
+        server.source(&mut rng, id, 1000);
+    }
+    assert_eq!(watch.unprotected_epoch(), 0);
+}

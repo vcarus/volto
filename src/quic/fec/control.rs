@@ -675,10 +675,12 @@ impl<'a> Control<'a> {
         Ok(())
     }
 
-    /// Gives `flow` the connection's remote address when it is not `peer`, the one given last.
+    /// Gives `flow` the connection's remote address when it is not `peer`, the one given last, and
+    /// attaches the current path's congestion-controller watch for ceiling cutoffs (D150).
     fn follow(&self, flow: &Flow, peer: &mut Option<std::net::SocketAddr>) {
         let remote = self.quic.remote_address();
         if *peer != Some(remote) {
+            flow.set_watch(crate::congestion::watch_of(self.quic));
             flow.set_peer(remote);
             *peer = Some(remote);
         }

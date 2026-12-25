@@ -554,3 +554,10 @@ fn an_open_span_counts_no_packet_sent_after_its_eventual_end() {
     let reading = b.reading.expect("a reading");
     assert_eq!((reading.acked, reading.lost), (40_000, 0));
 }
+
+#[test]
+fn share_ppm_handles_large_sums_without_saturating() {
+    assert_eq!(share_ppm(u64::MAX, u64::MAX, 1), Some(500_000));
+    assert_eq!(share_ppm(u64::MAX, 0, 1), Some(0));
+    assert_eq!(share_ppm(0, u64::MAX, 1), Some(1_000_000));
+}

@@ -92,8 +92,8 @@ use rate::{DeliveryRate, Sample};
 use record::Counted;
 pub(crate) use record::Record;
 use recovery::Recovery;
-pub(crate) use silence::Ended;
-use silence::{Silence, Watch};
+use silence::Silence;
+pub(crate) use silence::{Ended, Watch};
 use startup::Startup;
 
 /// The window a connection starts with, and the floor of the window outside a probe and a recovery:
@@ -157,7 +157,7 @@ const _: () = assert!(
 /// What the `bbr` controller of `quic`'s current path shares with the task of [`watch_controller`];
 /// `None` under another controller. quinn hands out a copy of the controller, and the copy holds the
 /// same [`Watch`].
-fn watch_of(quic: &crate::quicapi::Connection) -> Option<Arc<Watch>> {
+pub(crate) fn watch_of(quic: &crate::quicapi::Connection) -> Option<Arc<Watch>> {
     let controller = quic
         .congestion_state()
         .into_any()
@@ -171,8 +171,7 @@ fn watch_of(quic: &crate::quicapi::Connection) -> Option<Arc<Watch>> {
 /// returns [`Ended::Failed`] once a panic has failed the controller (`guard.rs`), at once when the
 /// controller it watches fails, and otherwise runs until it is dropped. Under a controller other
 /// than `bbr` it returns [`Ended::Other`] at its first look. `src/conn.rs` runs it for each
-/// connection of the server under `bbr`, and `src/client/link.rs` for each of `bauta`'s, without
-/// tickets.
+/// connection of the server under `bbr`, and `src/client/link.rs` for each of `bauta`'s.
 pub(crate) async fn watch_controller(
     quic: crate::quicapi::Connection,
     tickets: bool,
@@ -341,7 +340,7 @@ impl Bbr {
         // A probe holds the window below the path's rate on purpose, so its ACKs count as
         // app-limited and its low samples do not lower the estimate.
         let probing = self.probe.is_some();
-        self.rate.on_ack(sent, bytes, app_limited || probing);
+        self.rate.on_ack(now, sent, bytes, app_limited || probing);
         self.acks.on_ack(now, srtt, rtt);
         self.on_rtt_sample(now, sent, rtt, app_limited);
         // After the sample, which can end the reading's span before this packet is counted.
@@ -539,10 +538,30 @@ impl Controller for Bbr {
         }
         let probe_ended = self.update_probe(now, in_flight);
         let closed = self.on_reading(now);
+        // Wait until Startup ends and any active ProbeRTT finishes so a mid-Startup cutoff arms an
+        // unprotected probe on exit and an active probe finishes cleanly before its mixed reading
+        // is discarded (D150).
+        let unprotected_handoff = if self.startup.ended
+            && self.probe.is_none()
+            && self.silence.take_unprotected_transition()
+        {
+            self.base.clear_unprotected();
+            self.confirm = None;
+            self.probe_due = true;
+            self.repeat = true;
+            true
+        } else {
+            false
+        };
         let recovery_changed = self.update_recovery(now, in_flight);
         // Nothing above reads the window, so one refresh covers them all. The slow-start limit
         // moved with the bytes this batch acknowledged.
-        if probe_ended || closed || recovery_changed || self.slow_start.is_some() {
+        if probe_ended
+            || closed
+            || unprotected_handoff
+            || recovery_changed
+            || self.slow_start.is_some()
+        {
             self.refresh();
         }
         if let Some(sample) = &sample {

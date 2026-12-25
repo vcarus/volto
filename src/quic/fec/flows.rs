@@ -325,6 +325,12 @@ impl Flow {
         self.peer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Attaches the connection's congestion-controller watch so ceiling cutoffs notify base-loss
+    /// probing (D150).
+    pub(crate) fn set_watch(&self, watch: Option<Arc<crate::congestion::Watch>>) {
+        self.shared.sender().set_watch(watch);
+    }
+
     /// Sets the repairs a full burst plans, which the peer asked for; above 32 reads as 32. The
     /// burst open now keeps what it planned.
     pub(crate) fn set_repairs(&self, repairs: u8) {

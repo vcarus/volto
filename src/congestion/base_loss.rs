@@ -134,12 +134,12 @@ pub(super) const EARLY_PROBE_PPM: u64 = 50_000;
 
 /// The loss share of `lost` bytes among `acked + lost`, in parts per million; `None` when the two
 /// are fewer than `least` bytes.
-pub(super) fn share_ppm(acked: u64, lost: u64, least: u64) -> Option<u64> {
-    let bytes = acked.saturating_add(lost);
-    if bytes == 0 || bytes < least {
+pub(crate) fn share_ppm(acked: u64, lost: u64, least: u64) -> Option<u64> {
+    let bytes = u128::from(acked) + u128::from(lost);
+    if bytes == 0 || bytes < u128::from(least) {
         return None;
     }
-    u64::try_from(u128::from(lost) * 1_000_000 / u128::from(bytes)).ok()
+    u64::try_from(u128::from(lost) * 1_000_000 / bytes).ok()
 }
 
 /// The readings of the base loss and the one in progress; see the [module documentation](super).
@@ -303,6 +303,17 @@ impl BaseLoss {
             .min()
             .unwrap_or(0)
             .min(self.bound_ppm())
+    }
+
+    /// Discards FEC-masked readings, any open reading, and carried bytes when an active FEC sender
+    /// crosses its bulk ceiling into unprotected sending (D150).
+    pub(super) fn clear_unprotected(&mut self) {
+        self.len = 0;
+        self.next = 0;
+        self.reading = None;
+        self.before = None;
+        self.empty = 0;
+        self.carry = (0, 0);
     }
 
     /// Keeps a reading, in place of the oldest when there are [`READINGS`] already.

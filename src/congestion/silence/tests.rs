@@ -509,10 +509,10 @@ fn without_the_task_no_ticket_is_issued_and_the_window_is_the_stored_one() {
 }
 
 /// Each look clones the controller under quinn's lock; the module documentation gives its size,
-/// 1440 bytes in this build, which has a few fields more than the shipped one.
+/// 1472 bytes in this build, which has a few fields more than the shipped one.
 #[test]
-fn the_controller_cloned_at_each_look_is_at_most_1440_bytes() {
-    assert!(std::mem::size_of::<crate::congestion::Guarded>() <= 1440);
+fn the_controller_cloned_at_each_look_is_at_most_1472_bytes() {
+    assert!(std::mem::size_of::<crate::congestion::Guarded>() <= 1472);
 }
 
 /// Every wait is from 1.0 to 1.5 s, and the draws are spread over the range.

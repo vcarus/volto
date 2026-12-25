@@ -109,9 +109,9 @@
 //! window takes the ticket. A look that finds a ticket open does nothing more: a wake that led to
 //! no reading is not repeated, because quinn reads the window by itself once it has data to send.
 //! The count, the tickets taken and the time the silence is due are atomics in [`Watch`], which
-//! the controller and the task share. In the client, which runs the task without tickets, in the
-//! tests that build the controller alone, and under a server's `silence_sends = false`, which also
-//! runs the task without tickets, no ticket is ever issued and the rule never acts.
+//! the controller and the task share. In the tests that build the controller alone, and under a
+//! server's `silence_sends = false`, which runs the task without tickets, no ticket is ever issued
+//! and the rule never acts.
 //!
 //! The same task watches for a panic in the controller: [`Watch`] also carries the flag that the
 //! boundary of `super::guard` raises, and [`run`] returns when it is raised, so that
@@ -131,7 +131,7 @@
 //! but it has its own count of sends, so one silence can then get more than [`SENDS_PER_SILENCE`]
 //! sends, and its count of tickets taken is stale, so its next batch counts as a send. Each look
 //! clones the controller under the connection's lock: one allocation of the size of
-//! [`Guarded`](super::Guarded), at most 1440 bytes, a copy, and the clone of two `Arc`s of one
+//! [`Guarded`](super::Guarded), at most 1472 bytes, a copy, and the clone of two `Arc`s of one
 //! [`Watch`], all freed at once. The controller owns nothing else on the heap. The task looks once
 //! more when it starts. `src/conn.rs` spawns the task only under `bbr`; under another controller
 //! `current` would answer `None` and the task would end at its first look. Otherwise the task ends
@@ -250,6 +250,9 @@ pub(crate) struct Watch {
     /// Set once the connection's task has closed the connection of a failed controller
     /// ([`Failure::release_window`]).
     closing: AtomicBool,
+    /// Incremented each time an active FEC sender crosses its bulk ceiling into unprotected sending
+    /// so `Bbr` clears stale FEC-masked base-loss readings and probes the unmasked path (D150).
+    unprotected_epoch: AtomicU64,
 }
 
 impl Watch {
@@ -262,7 +265,18 @@ impl Watch {
             failed: AtomicBool::new(false),
             failure: Notify::new(),
             closing: AtomicBool::new(false),
+            unprotected_epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Records that an active FEC sender crossed its bulk ceiling into unprotected sending (D150).
+    pub(crate) fn note_unprotected_transition(&self) {
+        self.unprotected_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The count of active-to-unprotected FEC ceiling transitions recorded on this controller.
+    pub(crate) fn unprotected_epoch(&self) -> u64 {
+        self.unprotected_epoch.load(Ordering::Relaxed)
     }
 
     /// When the controller was built: what the times here count from.
@@ -435,6 +449,8 @@ pub(super) struct Silence {
     sends: u64,
     /// The time of the latest event, for a change of the window that comes with no time.
     last: Instant,
+    /// The latest [`Watch::unprotected_epoch`] value already handed off to `Bbr`.
+    unprotected_epoch: u64,
 }
 
 impl Silence {
@@ -447,7 +463,19 @@ impl Silence {
             limit: SILENCE,
             sends: 0,
             last: base,
+            unprotected_epoch: 0,
         }
+    }
+
+    /// Returns whether the FEC sender crossed into unprotected sending since the last handoff, and
+    /// advances the observed epoch when it did.
+    pub(super) fn take_unprotected_transition(&mut self) -> bool {
+        let epoch = self.watch.unprotected_epoch();
+        if epoch == self.unprotected_epoch {
+            return false;
+        }
+        self.unprotected_epoch = epoch;
+        true
     }
 
     /// The state the task of the connection needs.

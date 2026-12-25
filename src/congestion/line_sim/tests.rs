@@ -911,3 +911,91 @@ fn lost_acks_25_ms_apart_set_samples_aside_and_change_nothing() {
         }
     }
 }
+
+/// D150 bulk-ceiling cutoff to D117 BaseLoss handoff: a 150 Mbit/s, 60 ms policed path runs at 1
+/// percent residual loss for 45 s (filling all 4 BaseLoss slots with ~1 percent readings) and then
+/// steps to 23 percent unmasked base loss at 45 s. Without `note_unprotected_transition`, the four
+/// stale low readings pin `BaseLoss::ppm()` near 1 percent while waiting out regular 10 s probes,
+/// collapsing delivered rate near the floor for over 20 s. With `note_unprotected_transition` at
+/// 45 s, an immediate unprotected probe reads the ~23 percent base loss within 2.5 s and holds high
+/// bulk goodput across 45..60 s.
+#[test]
+fn fec_unprotected_handoff_recovers_from_23_percent_loss_step() {
+    let mean_delivered = |r: &Report, from: usize, to: usize| {
+        let bytes: u64 = r.seconds[from..to].iter().map(|s| s.delivered).sum();
+        to_f64(bytes) * 8.0 / 1e6 / to_f64(u64::try_from(to - from).unwrap_or(1))
+    };
+    let first_high_base_after = |r: &Report, from: usize| {
+        r.seconds[from..]
+            .iter()
+            .position(|s| s.nanos > 0.0 && s.base / s.nanos >= 0.15)
+    };
+    for seed in SEEDS {
+        let mut without = Scenario::new(60, 0.01, seed).policer(150.0, 1e6);
+        without.drop_steps = &[(45, 0.23)];
+        without.seconds = 70;
+        let r_without = run("FEC cutoff without handoff", without, false);
+
+        let mut with = without;
+        with.unprotected_at = Some(Duration::from_secs(45));
+        let r_with = run("FEC cutoff with handoff", with, false);
+
+        let without_mbps = mean_delivered(&r_without, 45, 60);
+        let with_mbps = mean_delivered(&r_with, 45, 60);
+        let without_delay = first_high_base_after(&r_without, 45);
+        let with_reading = r_with
+            .readings
+            .iter()
+            .find(|&&(at, ppm)| at >= 45.0 && ppm >= 0.15)
+            .map(|&(at, _)| at - 45.0);
+        println!(
+            "FEC_HANDOFF seed {seed}: without={without_mbps:.1} Mbit/s (high base after \
+             {without_delay:?} s), with={with_mbps:.1} Mbit/s (reading after {with_reading:?} s)"
+        );
+        assert!(
+            without_delay.is_none_or(|s| s >= 20),
+            "seed {seed}: without handoff recovered too early at +{without_delay:?} s"
+        );
+        assert!(
+            without_mbps < 50.0,
+            "seed {seed}: without handoff should collapse near floor, got {without_mbps:.1} Mbit/s"
+        );
+        assert!(
+            with_reading.is_some_and(|dt| dt < 2.5),
+            "seed {seed}: with handoff did not read 23% base loss within 2.5 s: {with_reading:?}"
+        );
+        assert!(
+            with_mbps >= 80.0,
+            "seed {seed}: with handoff delivered only {with_mbps:.1} Mbit/s across 45..60 s"
+        );
+    }
+}
+
+/// After a warm 150 Mbit/s connection spends 2 s (~33 RTTs, > SAMPLES = 10) app-limited at a
+/// 2-packet trickle window and then resumes bulk sending, pre-burst trickle ACKs arriving with
+/// `app_limited = false` must not expire the warm bandwidth estimate.
+#[test]
+fn burst_resume_after_app_limited_trickle_keeps_warm_bandwidth_estimate() {
+    for seed in SEEDS {
+        let mut sc = Scenario::new(60, 0.0, seed).policer(150.0, 1e6);
+        sc.seconds = 12;
+        sc.warmup = 0;
+        sc.app_limited_window = Some((Duration::from_secs(5), Duration::from_secs(7), 2 * 1436));
+        let r = run("burst resume after app-limited trickle", sc, false);
+        let est_at_7 = r.seconds[7].estimate / r.seconds[7].nanos.max(1.0);
+        let delivered_7_10: u64 = r.seconds[7..10].iter().map(|s| s.delivered).sum();
+        let mbps_7_10 = to_f64(delivered_7_10) * 8.0 / 1e6 / 3.0;
+        println!(
+            "BURST_RESUME seed {seed}: estimate at 7..8 s = {est_at_7:.1} Mbit/s, delivered \
+             7..10 s = {mbps_7_10:.1} Mbit/s"
+        );
+        assert!(
+            est_at_7 >= 100.0,
+            "seed {seed}: warm estimate collapsed on burst resume to {est_at_7:.1} Mbit/s"
+        );
+        assert!(
+            mbps_7_10 >= 120.0,
+            "seed {seed}: post-resume delivered rate dropped to {mbps_7_10:.1} Mbit/s"
+        );
+    }
+}

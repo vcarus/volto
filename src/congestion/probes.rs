@@ -276,4 +276,87 @@ mod tests {
             "arrivals that did not fall end the repeat"
         );
     }
+
+    #[test]
+    fn unprotected_transition_clears_stale_base_loss_and_arms_probe_in_steady_state() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        c.startup.ended = true;
+        for _ in 0..4 {
+            c.base.push(10_000);
+        }
+        c.confirm = Some(5);
+        assert_eq!(c.base.ppm(), 10_000);
+
+        c.watch().note_unprotected_transition();
+        end_acks(&mut c, t0 + SRTT, false);
+
+        assert!(!c.base.has_reading(), "stale FEC-masked readings cleared");
+        assert_eq!(c.base.ppm(), 0);
+        assert_eq!(c.confirm, None);
+        assert!(c.probe_due && c.repeat, "early unprotected probe armed");
+
+        // Consuming the epoch once does not re-trigger on subsequent ACK batches.
+        c.probe_due = false;
+        c.repeat = false;
+        end_acks(&mut c, t0 + 2 * SRTT, false);
+        assert!(!c.probe_due && !c.repeat);
+    }
+
+    #[test]
+    fn unprotected_transition_mid_startup_waits_until_startup_ends() {
+        let mut c = starting();
+        let mut t = Instant::now();
+        end_acks(&mut c, t, false);
+        t = share_interval(&mut c, t, 10_000_000, 10_000);
+        // FEC cuts off during Startup while cumulative loss is still below 5 percent.
+        c.watch().note_unprotected_transition();
+        t = share_interval(&mut c, t, 20_000_000, 10_000);
+        assert!(!c.startup.ended);
+        assert!(!c.probe_due, "must not probe mid-Startup");
+
+        for rate in [40_000_000, 40_000_000, 40_000_000] {
+            t = share_interval(&mut c, t, rate, 10_000);
+        }
+        assert!(c.startup.ended);
+        assert!(
+            c.startup.lost_ppm() < c.base.early_probe_ppm(),
+            "startup loss alone would not have armed an early probe"
+        );
+        assert!(
+            c.probe_due && c.repeat,
+            "deferred unprotected transition arms early probe when Startup ends"
+        );
+    }
+
+    #[test]
+    fn unprotected_transition_during_active_probe_waits_for_probe_to_finish() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        c.startup.ended = true;
+        c.base.push(10_000);
+        c.probe_due = true;
+        // Enter ProbeRTT on an ACK above min_rtt.
+        let t1 = t0 + ms(20);
+        ack(&mut c, t1, ms(70), 1200, false);
+        c.on_end_acks(t1, 0, false, None);
+        assert!(c.probe.is_some());
+        assert!(!c.probe_due);
+
+        // Cutoff arrives mid-probe: probe continues and stale reading is not cleared yet.
+        c.watch().note_unprotected_transition();
+        end_acks(&mut c, t1 + ms(50), false);
+        assert!(c.probe.is_some());
+        assert!(c.base.has_reading());
+        assert!(!c.probe_due);
+
+        // Once a packet sent during the probe is acknowledged and PROBE_TIME elapses, the probe
+        // ends, the mixed reading is discarded, and a clean unprotected probe is armed immediately.
+        ack(&mut c, t1 + ms(100), MIN_RTT, 1200, false);
+        end_acks(&mut c, t1 + ms(250), false);
+        assert!(c.probe.is_none());
+        assert!(!c.base.has_reading());
+        assert!(!c.base.open());
+        assert!(c.probe_due && c.repeat);
+    }
 }

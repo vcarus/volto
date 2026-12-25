@@ -3,11 +3,13 @@
 //! A sample is bounded by the send interval of its packets as well as by its ACK interval, because
 //! ACKs that arrive together, as they do after a fall in RTT, would otherwise give a sample far
 //! above what the path carries, and quinn's app-limited report for a flow-control-blocked sender
-//! would keep the lower samples that follow out of the estimate. One limit remains: quinn's
-//! app-limited flag is the connection's state when the ACK arrives, not when the packet was sent,
-//! so the first sample stored after [`SAMPLES`] or more unstored intervals, which replaces the
-//! whole estimate, can measure packets sent while the sender was app-limited and put the window
-//! about one round trip low until the next sample.
+//! would keep the lower samples that follow out of the estimate. Because quinn reports
+//! `app_limited` at ACK arrival time rather than packet send time, [`DeliveryRate`] remembers the
+//! latest instant when the sender was known to be app-limited or probing and also marks any
+//! interval that acknowledges packets sent at or before that instant as app-limited. That keeps
+//! pre-burst trickle or probe-window ACKs from expiring all [`SAMPLES`] slots on burst resume,
+//! while full-window packets sent after that instant still store and expire stale samples within
+//! one to two round trips.
 
 use std::time::{Duration, Instant};
 
@@ -48,6 +50,10 @@ pub(super) struct DeliveryRate {
     bytes: u64,
     /// Whether any ACK in the current interval found the sender app-limited.
     app_limited: bool,
+    /// The latest ACK-arrival instant at which the sender was known to be app-limited or probing.
+    /// Any packet sent at or before this instant is treated as app-limited when acknowledged so
+    /// pre-burst trickle ACKs do not expire all [`SAMPLES`] slots on burst resume.
+    last_app_limited: Option<Instant>,
     /// The latest send time of any packet acknowledged so far.
     sent: Option<Instant>,
     /// The earliest send time among the packets acknowledged since the current interval started, or
@@ -67,14 +73,19 @@ pub(super) struct DeliveryRate {
 }
 
 impl DeliveryRate {
-    pub(super) fn on_ack(&mut self, sent: Instant, bytes: u64, app_limited: bool) {
+    pub(super) fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool) {
         if std::mem::take(&mut self.idle) {
             self.started = Some(sent);
             self.earliest = None;
             self.app_limited = false;
         }
         self.bytes = self.bytes.saturating_add(bytes);
-        self.app_limited |= app_limited;
+        if app_limited {
+            self.last_app_limited = Some(self.last_app_limited.map_or(now, |prev| prev.max(now)));
+            self.app_limited = true;
+        } else if self.last_app_limited.is_some_and(|at| sent <= at) {
+            self.app_limited = true;
+        }
         self.sent = self.sent.max(Some(sent));
         self.earliest = Some(self.earliest.map_or(sent, |earliest| earliest.min(sent)));
     }
@@ -86,6 +97,9 @@ impl DeliveryRate {
         app_limited: bool,
         round: Duration,
     ) -> Option<Sample> {
+        if app_limited {
+            self.last_app_limited = Some(self.last_app_limited.map_or(now, |prev| prev.max(now)));
+        }
         // A batch that acknowledged only ACK-only packets, which are not in flight, while the
         // interval waits for its first acknowledged one.
         if self.idle {
@@ -211,7 +225,7 @@ mod tests {
         // The peer acknowledges only the newest packet, sent at t0 + 90 ms, in the first interval,
         // which closes at t0 + 100 ms.
         rate.on_end_acks(t0, false, SRTT);
-        rate.on_ack(t0 + ms(90), 1_000_000, false);
+        rate.on_ack(t0 + SRTT, t0 + ms(90), 1_000_000, false);
         let first = rate
             .on_end_acks(t0 + SRTT, false, SRTT)
             .expect("the first interval closes");
@@ -219,8 +233,8 @@ mod tests {
 
         // A smoothed RTT later the peer acknowledges older packets, sent at t0 - 60 ms and t0 + 60
         // ms, so before the newest one. Their send span is longer than the 100 ms ACK interval.
-        rate.on_ack(t0 - ms(60), 1_000_000, false);
-        rate.on_ack(t0 + ms(60), 1_000_000, false);
+        rate.on_ack(t0 + 2 * SRTT, t0 - ms(60), 1_000_000, false);
+        rate.on_ack(t0 + 2 * SRTT, t0 + ms(60), 1_000_000, false);
         let second = rate
             .on_end_acks(t0 + 2 * SRTT, false, SRTT)
             .expect("the second interval closes");
@@ -381,5 +395,57 @@ mod tests {
             "a zero sample ten intervals later keeps the estimate"
         );
         assert!(c.cap.is_some(), "the cap stays while the estimate holds");
+    }
+
+    #[test]
+    fn pre_burst_trickle_acks_after_app_limited_stretch_do_not_expire_estimate() {
+        let mut rate = DeliveryRate::default();
+        let mut t = Instant::now();
+        // Warm 150 Mbit/s (18_750_000 B/s) estimate.
+        rate.on_end_acks(t, false, SRTT);
+        t += SRTT;
+        rate.on_ack(t, t - MIN_RTT, 1_875_000, false);
+        let warm = rate
+            .on_end_acks(t, false, SRTT)
+            .expect("warm interval closes");
+        assert_eq!(warm.rate, 18_750_000);
+        assert_eq!(rate.max(), Some(18_750_000));
+
+        // Twelve app-limited trickle intervals (~1 Mbit/s), exceeding SAMPLES = 10.
+        for _ in 0..12 {
+            t += SRTT;
+            rate.on_ack(t, t - MIN_RTT, 12_500, true);
+            let sample = rate
+                .on_end_acks(t, true, SRTT)
+                .expect("app-limited interval closes");
+            assert!(sample.app_limited);
+            assert!(!sample.stored);
+        }
+        let last_app_limited = t;
+        assert_eq!(rate.max(), Some(18_750_000));
+
+        // Burst resumes so quinn flips app_limited to false, but ACKs arriving in this interval
+        // belong to pre-burst trickle packets sent at or before `last_app_limited`.
+        t += SRTT;
+        rate.on_ack(t, last_app_limited - ms(10), 12_500, false);
+        rate.on_ack(t, last_app_limited, 12_500, false);
+        let trickle = rate
+            .on_end_acks(t, false, SRTT)
+            .expect("post-app-limited trickle interval closes");
+        assert!(
+            trickle.app_limited && !trickle.stored,
+            "packets sent at or before last_app_limited must not expire the warm estimate"
+        );
+        assert_eq!(rate.max(), Some(18_750_000));
+
+        // The next interval acknowledges full-window packets sent after `last_app_limited` at
+        // 30 Mbit/s (3_750_000 B/s), expiring the stale 150 Mbit/s sample immediately.
+        t += SRTT;
+        rate.on_ack(t, last_app_limited + ms(40), 375_000, false);
+        let dropped = rate
+            .on_end_acks(t, false, SRTT)
+            .expect("full-window interval closes");
+        assert!(!dropped.app_limited && dropped.stored);
+        assert_eq!(rate.max(), Some(3_750_000));
     }
 }

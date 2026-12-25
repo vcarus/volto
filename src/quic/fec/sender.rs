@@ -105,6 +105,12 @@ pub(super) struct Sender {
     /// close allocates nothing once it has grown to the largest.
     scratch: Vec<u8>,
     counts: SenderCounts,
+    /// Congestion-controller watch notified when an active protected flow crosses its ceiling into
+    /// unprotected sending (D150).
+    watch: Option<Arc<crate::congestion::Watch>>,
+    /// Whether this sender has opened a protected burst under the current ceiling span, so a
+    /// ceiling cutoff fires the unprotected-transition handoff only after real FEC protection.
+    protected_under_ceiling: bool,
 }
 
 impl Sender {
@@ -135,7 +141,19 @@ impl Sender {
             ceiling: Bucket::new(),
             scratch: Vec::new(),
             counts: SenderCounts::default(),
+            watch: None,
+            protected_under_ceiling: false,
         }
+    }
+
+    /// Attaches the connection's congestion-controller watch so ceiling cutoffs can hand off to
+    /// base-loss probing (D150).
+    pub(super) fn set_watch(&mut self, watch: Option<Arc<crate::congestion::Watch>>) {
+        self.watch = watch;
+    }
+
+    fn note_ceiling_over(&mut self) {
+        note_ceiling_over(&mut self.protected_under_ceiling, &self.watch);
     }
 
     /// Turns outgoing wire framing on or off. Turning it off drops any open burst or pending quiet
@@ -151,6 +169,7 @@ impl Sender {
                 let _ = self.encoder.close(super::now(), self.age);
             }
             self.pending = None;
+            self.protected_under_ceiling = false;
         } else if !self.framing {
             self.next = add(self.next, 1);
         }
@@ -219,8 +238,12 @@ impl Sender {
             self.pending
                 .take_if(|pending| matches!(pending.stage, Stage::Quiet(_)));
             let over = self.ceiling.drain(datagram.len(), now);
+            if over {
+                self.note_ceiling_over();
+            }
             if self.pending.is_none() && self.repairs > 0 && !over {
                 self.encoder.open(self.repairs);
+                self.protected_under_ceiling = true;
                 self.pending = Some(Pending {
                     due: now + BURST_TIME,
                     route: route.to_owned(),
@@ -338,8 +361,8 @@ impl Sender {
             let bodies = count * (each - TRAILER_LEN);
             let count = u64::try_from(count).unwrap_or(u64::MAX);
             if route.socket.try_send(&transmit).is_ok() {
-                if bodies > *paid {
-                    self.ceiling.drain(bodies - *paid, now);
+                if bodies > *paid && self.ceiling.drain(bodies - *paid, now) {
+                    note_ceiling_over(&mut self.protected_under_ceiling, &self.watch);
                 }
                 *paid = paid.saturating_sub(bodies);
                 self.counts.repairs_sent += count;
@@ -348,6 +371,18 @@ impl Sender {
             } else {
                 self.counts.repairs_refused += count;
             }
+        }
+    }
+}
+
+fn note_ceiling_over(
+    protected_under_ceiling: &mut bool,
+    watch: &Option<Arc<crate::congestion::Watch>>,
+) {
+    if *protected_under_ceiling {
+        *protected_under_ceiling = false;
+        if let Some(watch) = watch {
+            watch.note_unprotected_transition();
         }
     }
 }

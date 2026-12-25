@@ -80,6 +80,8 @@ pub(super) struct Sender {
     pub(super) app_limited: bool,
     /// When the task of `silence.rs` last found the silence due.
     pub(super) last_tick: Option<u64>,
+    /// Whether `Scenario::unprotected_at` has already fired on `Watch`.
+    pub(super) unprotected_notified: bool,
 }
 
 impl Sim {
@@ -120,6 +122,7 @@ impl Sim {
                 last_sent: 0,
                 app_limited: false,
                 last_tick: None,
+                unprotected_notified: false,
             },
             obs: Observations {
                 timeouts: 0,
@@ -248,6 +251,15 @@ impl Sim {
             if let Some(until) = self.idle_until(now) {
                 self.sender.app_limited = true;
                 self.sender.pacing_at = Some(until);
+                return;
+            }
+            if let Some((from, until, w)) = self.sc.app_limited_window
+                && now >= nanos(from)
+                && now < nanos(until)
+                && self.sender.in_flight + size > w
+            {
+                self.sender.app_limited = true;
+                self.sender.pacing_at = Some(nanos(until));
                 return;
             }
             if self
@@ -632,6 +644,10 @@ impl Sim {
                 self.sender.pacing_at,
                 self.pto_at(),
                 self.tick_at(),
+                self.sc
+                    .unprotected_at
+                    .filter(|_| !self.sender.unprotected_notified)
+                    .map(nanos),
             ]
             .into_iter()
             .flatten()
@@ -642,6 +658,14 @@ impl Sim {
                 break;
             }
             self.advance(next);
+            if self
+                .sc
+                .unprotected_at
+                .is_some_and(|at| !self.sender.unprotected_notified && next >= nanos(at))
+            {
+                self.sender.unprotected_notified = true;
+                self.c.watch().note_unprotected_transition();
+            }
             if self
                 .sender
                 .pending
