@@ -856,8 +856,8 @@ async fn answered(connection: &ClientConnection) {
 }
 
 /// With no request, a wake that finds the connection silent for the idle timeout closes it within
-/// [`SLEEP_CHECK_INTERVAL`] of awake time and opens nothing. The first request after it opens a
-/// connection and is served by it.
+/// [`crate::quic::CLIENT_KEEP_ALIVE_MAX`] of awake time and opens nothing. The first request after
+/// it opens a connection and is served by it.
 ///
 /// The path is dead from the wake until that request, as it is to a server that has ended the
 /// connection: the keep-alive the client sends after the wake gets no answer.
@@ -883,9 +883,12 @@ async fn with_no_request_a_wake_closes_the_connection_and_opens_none() {
     served.cut.store(true, Ordering::Relaxed);
     let initials = served.initials.load(Ordering::Relaxed);
     tokio::time::pause();
-    tokio::time::timeout(SLEEP_CHECK_INTERVAL + TIMEOUT, first.quic().closed())
-        .await
-        .expect("the link closes the connection");
+    tokio::time::timeout(
+        crate::quic::CLIENT_KEEP_ALIVE_MAX + TIMEOUT,
+        first.quic().closed(),
+    )
+    .await
+    .expect("the link closes the connection");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         served.initials.load(Ordering::Relaxed),
@@ -1172,4 +1175,111 @@ fn a_refused_certificate_stops_in_the_handshake_step() {
         );
         assert!(line.contains("certificate"), "{more} more names: {line}");
     }
+}
+
+/// `Retry::after` draws the first wait across `300..=500 ms` (`60%..=100%` of
+/// [`FIRST_RETRY_DELAY`]) while escalating `delay` cleanly along the doubling ladder up to
+/// [`LAST_RETRY_DELAY`].
+#[test]
+fn retry_after_jitters_wait_and_escalates_delay_cleanly() {
+    let clocks = TestClocks::new();
+    let reading = clocks.read();
+    let lo = FIRST_RETRY_DELAY * 3 / 5;
+    let mut seen = HashSet::new();
+    for _ in 0..64 {
+        let before = Instant::now();
+        let retry = Retry::after(None, 0, reading);
+        let after = Instant::now();
+        assert_eq!(retry.delay, FIRST_RETRY_DELAY);
+        assert!(
+            retry.at >= before + lo,
+            "wait {:?} below {lo:?}",
+            retry.at.saturating_duration_since(before)
+        );
+        assert!(
+            retry.at <= after + FIRST_RETRY_DELAY,
+            "wait {:?} above {FIRST_RETRY_DELAY:?}",
+            retry.at.saturating_duration_since(after)
+        );
+        // Bucket by 5 ms so scheduler jitter cannot mask real spread.
+        seen.insert(retry.at.saturating_duration_since(before).as_millis() / 5);
+    }
+    assert!(
+        seen.len() > 1,
+        "expected varying retry waits in {lo:?}..={FIRST_RETRY_DELAY:?}"
+    );
+
+    let mut current = Retry::after(None, 0, reading);
+    for expected in [
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+        Duration::from_secs(8),
+        LAST_RETRY_DELAY,
+        LAST_RETRY_DELAY,
+    ] {
+        assert_eq!(current.delay, expected);
+        current = Retry::after(Some(current), 0, reading);
+    }
+}
+
+/// An idle connection stays open past 45 s against a server with `keep_alive_interval = None` and
+/// a 30 s idle timeout via `Link::log_end`'s jittered control-stream keep-alives, and sends zero
+/// keep-alive frames during intervals where outbound datagram work was transmitted.
+#[tokio::test]
+async fn idle_connection_stays_alive_with_jittered_keep_alives_and_skips_when_active() {
+    let clocks = TestClocks::new();
+    let (link, mut served) = served_link(clocks.clone(), false);
+    let conn = link.connection().await.expect("a connection");
+    served.half().await;
+
+    let streams_before = conn.quic().stats().frame_tx.stream;
+    tokio::time::pause();
+
+    // Advance 45 s of idle virtual time in 1 s steps, letting loopback UDP deliver each probe/ACK.
+    for _ in 0..45 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        std::thread::sleep(Duration::from_millis(2));
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(
+        conn.quic().close_reason().is_none(),
+        "connection closed despite jittered keep-alives: {:?}",
+        conn.quic().close_reason()
+    );
+    let streams_after_idle = conn.quic().stats().frame_tx.stream;
+    assert!(
+        streams_after_idle >= streams_before + 3,
+        "expected at least 3 idle keep-alive frames over 45 s, got {}",
+        streams_after_idle - streams_before
+    );
+
+    // During an active interval (sending a datagram every 2 s for 25 s), `log_end` sees outbound
+    // application work on every 8..=12 s tick and emits zero control-stream keep-alive frames.
+    let streams_before_active = conn.quic().stats().frame_tx.stream;
+    for step in 0..25 {
+        if step % 2 == 0 {
+            conn.quic()
+                .send_datagram(bytes::Bytes::from_static(&[0, 0]))
+                .expect("send datagram");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        std::thread::sleep(Duration::from_millis(2));
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(
+        conn.quic().close_reason().is_none(),
+        "active connection closed: {:?}",
+        conn.quic().close_reason()
+    );
+    assert_eq!(
+        conn.quic().stats().frame_tx.stream,
+        streams_before_active,
+        "active interval should emit zero keep-alive stream frames"
+    );
 }

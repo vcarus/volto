@@ -26,24 +26,33 @@ use crate::quic::ClientEndpoint;
 use crate::quic::clocks::Reading;
 use crate::quicapi;
 
-/// When an attempt sends another first flight, counted from its first flight, if it has received
-/// no datagram from the server by then ([`ClientEndpoint::handshake_datagrams`]).
+/// Base centers for when an attempt sends another first flight, counted from its first flight, if
+/// it has received no datagram from the server by then ([`ClientEndpoint::handshake_datagrams`]).
+/// Each attempt draws its actual offsets uniformly around these centers using
+/// [`SILENT_FLIGHT_SPREADS`] (`1.5..2.1 s` and `4.5..6.5 s`).
 ///
 /// With the default `initial_rtt_ms` of 333, quinn sends a first flight again at about 1, 3 and 7
 /// s after it: its probe timeout starts near 1 s and doubles each time. A path that was dead when
 /// the attempt began and returns between two of those is otherwise used only at the next. Each
-/// offset sits between two of them: 1.8 s between 1 and 3 s, and 5.5 s between 3 and 7 s.
+/// jittered window sits strictly between two of them: 1.5 to 2.1 s between 1 and 3 s, and 4.5 to
+/// 6.5 s between 3 and 7 s.
 ///
 /// On a path that stays dead for the whole attempt, quinn sends each of the three flights again on
-/// its own schedule: the first at 0, 1, 3 and 7 s, the second at 1.8, 2.8, 4.8 and 8.8 s, and the
-/// third at 5.5, 6.5 and 8.5 s. That is about 11 sends of a first flight in the 10 s of the
-/// attempt, where one flight made 4, each of at least two datagrams of 1200 bytes, and one padded
-/// CONNECTION_CLOSE for each flight closed at the end.
+/// its own schedule: the first at 0, 1, 3 and 7 s, the second around 1.8, 2.8, 4.8 and 8.8 s, and
+/// the third around 5.5, 6.5 and 8.5 s. That is about 11 sends of a first flight in the 10 s of
+/// the attempt, where one flight made 4, each of at least two datagrams of 1200 bytes, and one
+/// padded CONNECTION_CLOSE for each flight closed at the end.
 ///
 /// While nothing has come back, no server holds state for the flights that are lost, and a flight
 /// that arrives costs the server one accept. After a datagram has come back the path works, and a
 /// second flight would only add a second handshake on the server.
 const SILENT_FLIGHTS_AT: [Duration; 2] = [Duration::from_millis(1800), Duration::from_millis(5500)];
+
+/// Half-width jitter spreads around [`SILENT_FLIGHTS_AT`]: `1500..=2100 ms` sits strictly between
+/// quinn's 1 s and 3 s PTOs (and below 2.5 s), and `4500..=6500 ms` sits strictly between 3 s and
+/// 7 s PTOs.
+const SILENT_FLIGHT_SPREADS: [Duration; 2] =
+    [Duration::from_millis(300), Duration::from_millis(1000)];
 
 /// The most first flights an attempt sends on path events ([`ClientEndpoint::path_events`]). A
 /// path event on the Network.framework datapath says that a flow is ready or viable again, so a
@@ -114,7 +123,9 @@ struct Plan {
     last: Instant,
     /// The flights sent.
     sent: usize,
-    /// The offsets of [`SILENT_FLIGHTS_AT`] that have passed.
+    /// Jittered silent-flight offsets drawn around [`SILENT_FLIGHTS_AT`].
+    offsets: [Duration; 2],
+    /// The offsets of `offsets` that have passed.
     passed: usize,
     /// The flights sent on path events.
     on_events: usize,
@@ -123,22 +134,42 @@ struct Plan {
 }
 
 impl Plan {
-    /// The plan of an attempt whose first flight was sent at `now`.
+    /// The plan of an attempt whose first flight was sent at `now`, with jittered silent-flight
+    /// offsets drawn around [`SILENT_FLIGHTS_AT`] using [`SILENT_FLIGHT_SPREADS`].
     fn new(now: Instant) -> Self {
+        let offsets = std::array::from_fn(|i| {
+            let base = SILENT_FLIGHTS_AT[i];
+            let spread = SILENT_FLIGHT_SPREADS[i];
+            crate::jitter::between(base.saturating_sub(spread), base + spread)
+        });
         Self {
             started: now,
             last: now,
             sent: 1,
+            offsets,
             passed: 0,
             on_events: 0,
             waiting: false,
         }
     }
 
-    /// When the next offset of [`SILENT_FLIGHTS_AT`] passes, while one is left and a flight may
-    /// still be sent.
+    /// Deterministic constructor for unit tests verifying flight-scheduling rules at exact offsets.
+    #[cfg(test)]
+    fn with_offsets(now: Instant, offsets: [Duration; 2]) -> Self {
+        Self {
+            started: now,
+            last: now,
+            sent: 1,
+            offsets,
+            passed: 0,
+            on_events: 0,
+            waiting: false,
+        }
+    }
+
+    /// When the next offset of `offsets` passes, while one is left and a flight may still be sent.
     fn next_offset(&self) -> Option<Instant> {
-        let offset = SILENT_FLIGHTS_AT.get(self.passed)?;
+        let offset = self.offsets.get(self.passed)?;
         (self.sent < MAX_FLIGHTS).then(|| self.started + *offset)
     }
 
@@ -313,7 +344,7 @@ mod tests {
     #[test]
     fn the_flights_of_an_attempt_follow_their_rules() {
         let start = Instant::now();
-        let mut plan = Plan::new(start);
+        let mut plan = Plan::with_offsets(start, SILENT_FLIGHTS_AT);
         assert_eq!(plan.next_offset(), Some(start + SILENT_FLIGHTS_AT[0]));
         // A datagram came back: the offset passes with no flight.
         assert!(!plan.offset_passed(false));
@@ -348,7 +379,7 @@ mod tests {
     #[test]
     fn four_flights_at_most() {
         let start = Instant::now();
-        let mut plan = Plan::new(start);
+        let mut plan = Plan::with_offsets(start, SILENT_FLIGHTS_AT);
         for offset in SILENT_FLIGHTS_AT {
             assert_eq!(plan.next_offset(), Some(start + offset));
             assert!(plan.offset_passed(true));
@@ -359,5 +390,38 @@ mod tests {
         plan.sent(start + Duration::from_secs(6), true);
         assert_eq!(plan.sent, MAX_FLIGHTS);
         assert!(!plan.takes_events());
+    }
+
+    /// `Plan::new` draws varying silent-flight offsets strictly inside `[1500..=2100 ms]` and
+    /// `[4500..=6500 ms]`.
+    #[test]
+    fn silent_flight_offsets_are_jittered_within_bounds() {
+        use std::collections::HashSet;
+
+        let start = Instant::now();
+        let mut first_seen = HashSet::new();
+        let mut second_seen = HashSet::new();
+        let lo0 = Duration::from_millis(1500);
+        let hi0 = Duration::from_millis(2100);
+        let lo1 = Duration::from_millis(4500);
+        let hi1 = Duration::from_millis(6500);
+
+        for _ in 0..64 {
+            let plan = Plan::new(start);
+            assert!(
+                (lo0..=hi0).contains(&plan.offsets[0]),
+                "first offset {:?} outside {lo0:?}..={hi0:?}",
+                plan.offsets[0]
+            );
+            assert!(
+                (lo1..=hi1).contains(&plan.offsets[1]),
+                "second offset {:?} outside {lo1:?}..={hi1:?}",
+                plan.offsets[1]
+            );
+            first_seen.insert(plan.offsets[0]);
+            second_seen.insert(plan.offsets[1]);
+        }
+        assert!(first_seen.len() > 1, "first offset should vary");
+        assert!(second_seen.len() > 1, "second offset should vary");
     }
 }

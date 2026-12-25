@@ -1519,3 +1519,86 @@ async fn session_authenticated_requires_both_ends_and_a_2xx_response() {
         );
     }
 }
+
+#[tokio::test]
+async fn send_keep_alive_never_blocks_and_resumes_a_one_byte_partial_frame() {
+    let preface = frame(
+        SETTINGS,
+        &crate::h3::settings::settings_payload(Role::Client, Extensions::default()),
+    );
+    let preface_len = 1 + preface.len();
+
+    let mut transport = quicapi::TransportConfig::default();
+    transport.stream_receive_window(quicapi::VarInt::from_u32(
+        u32::try_from(preface_len + 1).expect("small preface"),
+    ));
+    let (client_quic, server_quic) = crate::quic::tests::loopback_pair(transport).await;
+    let client = client_on(client_quic).await;
+
+    // Only 1 byte of control-stream credit remains after the client's SETTINGS preface: the first
+    // keep-alive writes `0x21` and returns immediately without blocking on flow control, and a
+    // second attempt while credit is still 0 returns `false` immediately.
+    let first = tokio::time::timeout(Duration::from_millis(100), client.send_keep_alive())
+        .await
+        .expect("send_keep_alive must not block when only 1 byte of credit remains");
+    assert!(
+        first,
+        "the 1-byte partial write queues an ack-eliciting STREAM frame"
+    );
+    let blocked = tokio::time::timeout(Duration::from_millis(100), client.send_keep_alive())
+        .await
+        .expect("send_keep_alive must not block at 0 credit");
+    assert!(
+        !blocked,
+        "0 bytes written when control-stream credit is exhausted"
+    );
+
+    // Find the client's control stream (`0x00`) among the three unidirectional streams and drain
+    // the preface plus the already-sent `0x21` byte so `MAX_STREAM_DATA` advances.
+    let mut control_recv = None;
+    for _ in 0..3 {
+        let mut recv = tokio::time::timeout(TIMEOUT, server_quic.accept_uni())
+            .await
+            .expect("uni stream arrives")
+            .expect("open");
+        let mut kind = [0_u8; 1];
+        recv.read_exact(&mut kind).await.expect("read stream type");
+        if kind == [0x00] {
+            control_recv = Some(recv);
+            break;
+        }
+    }
+    let mut control_recv = control_recv.expect("client opened control stream");
+    let mut drained = vec![0_u8; preface.len() + 1];
+    tokio::time::timeout(TIMEOUT, control_recv.read_exact(&mut drained))
+        .await
+        .expect("preface + 0x21 arrive")
+        .expect("read preface + 0x21");
+    assert_eq!(&drained[..preface.len()], &preface[..]);
+    assert_eq!(drained[preface.len()], 0x21);
+
+    // Wait for `MAX_STREAM_DATA` to reach the client, then resume the trailing `0x00` byte and
+    // send one more full `[0x21, 0x00]` keep-alive frame.
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        if client.send_keep_alive().await {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "MAX_STREAM_DATA credit never reopened control stream"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        client.send_keep_alive().await,
+        "full keep-alive succeeds once credit is open"
+    );
+
+    let mut tail = [0_u8; 3];
+    tokio::time::timeout(TIMEOUT, control_recv.read_exact(&mut tail))
+        .await
+        .expect("resumed 0x00 + next [0x21, 0x00] arrive")
+        .expect("read tail");
+    assert_eq!(tail, [0x00, 0x21, 0x00]);
+}

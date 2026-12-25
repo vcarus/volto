@@ -50,8 +50,21 @@ const ML_DSA: [u16; 3] = [
     MlDsaAlgorithm::MlDsa44.ssl_sign_id(),
 ];
 
-/// The size of a datagram that carries an Initial packet of this client.
+/// The size of a datagram that carries an Initial packet of an unmasked client.
 const INITIAL_DATAGRAM: usize = 1200;
+
+/// Maximum CRYPTO payload bytes that fit inside a masked Initial datagram of at most
+/// `MAX_RANDOMIZED_INITIAL_MTU` (1360) bytes after the QUIC Initial header, 16-byte first DCID,
+/// 8-byte SCID, packet number, CRYPTO frame header, and 16-byte AEAD tag (at least 55 bytes).
+const MAX_RANDOMIZED_INITIAL_CRYPTO: usize = 1305;
+
+/// Extra random padding spread on a masked ML-DSA ClientHello, so the final Initial datagram's
+/// wire length varies across handshakes.
+const ML_DSA_RANDOM_PADDING_MAX: usize = 180;
+
+/// Extra random padding spread on a masked classical ClientHello (whose post-quantum key share
+/// already spans 2 Initial datagrams), so the second Initial datagram varies in wire length.
+const CLASSICAL_RANDOM_PADDING_MAX: usize = 480;
 
 /// The fewest Initial datagrams a client with [`Pin::MlDsa`] sends its ClientHello in for
 /// `algorithm`.
@@ -105,6 +118,14 @@ const fn ml_dsa_hello_len(algorithm: Option<MlDsaAlgorithm>) -> usize {
     (ml_dsa_first_datagrams(algorithm) - 1) * INITIAL_DATAGRAM + 1
 }
 
+/// The shortest ClientHello a masked client with [`Pin::MlDsa`] sends for `algorithm`: one byte
+/// more than `ml_dsa_first_datagrams(algorithm) - 1` datagrams at `MAX_RANDOMIZED_INITIAL_MTU` can
+/// carry, guaranteeing at least `k` Initial datagrams for every `initial_mtu` in `1200..=1360` and
+/// preserving the 3x anti-amplification budget for 1-RTT ML-DSA handshakes.
+const fn randomized_ml_dsa_hello_len(algorithm: Option<MlDsaAlgorithm>) -> usize {
+    (ml_dsa_first_datagrams(algorithm) - 1) * MAX_RANDOMIZED_INITIAL_CRYPTO + 1
+}
+
 /// The identifier of the transport parameter that lengthens the ClientHello, in its two-byte
 /// variable-length encoding: 3127, which is 31 * 100 + 27. RFC 9000 §18.1 reserves identifiers of
 /// the form 31 * N + 27 to exercise the rule that a receiver ignores a transport parameter it does
@@ -121,6 +142,24 @@ const _: () = assert!(ml_dsa_hello_len(None) < 1 << 14);
 const _: () = assert!(ml_dsa_hello_len(Some(MlDsaAlgorithm::MlDsa44)) < 1 << 14);
 const _: () = assert!(ml_dsa_hello_len(Some(MlDsaAlgorithm::MlDsa65)) < 1 << 14);
 const _: () = assert!(ml_dsa_hello_len(Some(MlDsaAlgorithm::MlDsa87)) < 1 << 14);
+const _: () = assert!(randomized_ml_dsa_hello_len(None) + ML_DSA_RANDOM_PADDING_MAX < 1 << 14);
+const _: () = assert!(
+    randomized_ml_dsa_hello_len(Some(MlDsaAlgorithm::MlDsa44)) + ML_DSA_RANDOM_PADDING_MAX
+        < 1 << 14
+);
+const _: () = assert!(CLASSICAL_RANDOM_PADDING_MAX < 1 << 14);
+
+/// Appends [`PADDING_PARAMETER`] carrying `value_len` zero bytes to `encoded`. `value_len` must
+/// fit the two-byte QUIC varint encoding (`< 2^14`), enforced by the const assertions above.
+fn append_padding(encoded: &[u8], value_len: usize) -> Vec<u8> {
+    let mut padded = Vec::with_capacity(encoded.len() + PADDING_HEADER_LEN + value_len);
+    padded.extend_from_slice(encoded);
+    let [high, low] = u16::try_from(value_len).unwrap_or_default().to_be_bytes();
+    padded.extend_from_slice(&PADDING_PARAMETER);
+    padded.extend_from_slice(&[0x40 | high, low]);
+    padded.resize(padded.len() + value_len, 0);
+    padded
+}
 
 /// `encoded` with [`PADDING_PARAMETER`] after it, long enough that a ClientHello of `hello_base`
 /// bytes plus the parameters is at least `min_hello_len` bytes long, or `encoded` alone when it
@@ -133,17 +172,12 @@ const _: () = assert!(ml_dsa_hello_len(Some(MlDsaAlgorithm::MlDsa87)) < 1 << 14)
 /// copy as a reference to the outer extension. The server name is not counted, so the ClientHello
 /// is longer than the minimum by the name's extension when it has one.
 fn pad_parameters(encoded: &[u8], hello_base: usize, min_hello_len: usize) -> Vec<u8> {
-    let mut padded = encoded.to_vec();
     let short = min_hello_len.saturating_sub(hello_base.saturating_add(encoded.len()));
     if short > 0 {
-        let value = short.saturating_sub(PADDING_HEADER_LEN);
-        // `value` is below 2^14 (the assertions above), so the two bytes hold it.
-        let [high, low] = u16::try_from(value).unwrap_or_default().to_be_bytes();
-        padded.extend_from_slice(&PADDING_PARAMETER);
-        padded.extend_from_slice(&[0x40 | high, low]);
-        padded.resize(padded.len() + value, 0);
+        append_padding(encoded, short.saturating_sub(PADDING_HEADER_LEN))
+    } else {
+        encoded.to_vec()
     }
-    padded
 }
 
 /// The server certificate a client accepts: the SHA-256 fingerprint of its leaf, taken over the
@@ -172,6 +206,9 @@ pub struct ClientSettings {
     /// An ECHConfigList: what `volto ech-config` prints, base64-decoded. With one, the client
     /// offers ECH and fails every handshake on which the server did not accept it.
     pub(crate) ech_config_list: Option<Vec<u8>>,
+    /// Randomizes ClientHello transport-parameter padding per handshake so masked first flights do
+    /// not emit a fixed wire-length pattern.
+    pub(crate) randomized_hello_padding: bool,
 }
 
 impl ClientSettings {
@@ -180,6 +217,7 @@ impl ClientSettings {
         Self {
             pin: Pin::Any(fingerprint),
             ech_config_list: None,
+            randomized_hello_padding: false,
         }
     }
 
@@ -193,6 +231,7 @@ impl ClientSettings {
                 algorithm: None,
             },
             ech_config_list: None,
+            randomized_hello_padding: false,
         }
     }
 
@@ -206,6 +245,7 @@ impl ClientSettings {
                 algorithm: Some(algorithm),
             },
             ech_config_list: None,
+            randomized_hello_padding: false,
         }
     }
 
@@ -214,6 +254,14 @@ impl ClientSettings {
     /// list from its configuration.
     pub fn with_ech(mut self, ech_config_list: Vec<u8>) -> Self {
         self.ech_config_list = Some(ech_config_list);
+        self
+    }
+
+    /// Enables per-handshake randomized ClientHello padding via a reserved QUIC transport
+    /// parameter, used on masked connections (`server.obfuscation_key` set) so the final Initial
+    /// datagram varies in wire length.
+    pub fn with_randomized_hello_padding(mut self) -> Self {
+        self.randomized_hello_padding = true;
         self
     }
 }
@@ -227,14 +275,20 @@ pub fn client_config(settings: ClientSettings) -> Result<quicapi::ClientConfig> 
     Ok(quicapi::ClientConfig::new(ClientConfig::new(settings)?))
 }
 
-/// How [`pad_parameters`] lengthens a [`Pin::MlDsa`] ClientHello.
+/// How [`Session::client`] pads transport parameters to shape the ClientHello length.
 #[derive(Debug, Clone, Copy)]
-struct HelloPadding {
-    /// The length of a ClientHello on this configuration without its transport parameters and
-    /// server name.
-    base: usize,
-    /// The shortest ClientHello to send.
-    min_len: usize,
+enum HelloPadding {
+    /// Unmasked [`Pin::MlDsa`]: fixed minimum ClientHello length.
+    Fixed { base: usize, min_len: usize },
+    /// Masked [`Pin::MlDsa`]: minimum ClientHello length sized for `MAX_RANDOMIZED_INITIAL_MTU`
+    /// plus a uniform random spread in `0..=spread`.
+    RandomizedMin {
+        base: usize,
+        min_len: usize,
+        spread: usize,
+    },
+    /// Masked [`Pin::Any`]: appends `0..=max_extra` zero bytes of [`PADDING_PARAMETER`].
+    RandomizedExtra { max_extra: usize },
 }
 
 /// The client side of the provider: one `SSL_CTX`, shared by every session.
@@ -242,8 +296,8 @@ pub struct ClientConfig {
     pub(super) ctx: SslCtx,
     fingerprint: [u8; FINGERPRINT_LEN],
     ech_config_list: Option<Vec<u8>>,
-    /// With [`Pin::MlDsa`], the base length and minimum ClientHello length [`pad_parameters`] pads
-    /// to. `None` otherwise, and the transport parameters go out as quinn wrote them.
+    /// ClientHello padding policy applied in [`Session::client`]. `None` for unmasked classical
+    /// handshakes, where transport parameters go out as quinn wrote them.
     hello_padding: Option<HelloPadding>,
 }
 
@@ -308,15 +362,27 @@ impl ClientConfig {
                  ECH"
             );
         }
-        if let Pin::MlDsa { algorithm, .. } = settings.pin {
+        let hello_padding = match (settings.pin, settings.randomized_hello_padding) {
+            (Pin::MlDsa { algorithm, .. }, false) => Some(HelloPadding::Fixed {
+                base: first.len().saturating_sub(CHECK_PARAMS.len()),
+                min_len: ml_dsa_hello_len(algorithm),
+            }),
+            (Pin::MlDsa { algorithm, .. }, true) => Some(HelloPadding::RandomizedMin {
+                base: first.len().saturating_sub(CHECK_PARAMS.len()),
+                min_len: randomized_ml_dsa_hello_len(algorithm),
+                spread: ML_DSA_RANDOM_PADDING_MAX,
+            }),
+            (Pin::Any(_), true) => Some(HelloPadding::RandomizedExtra {
+                max_extra: CLASSICAL_RANDOM_PADDING_MAX,
+            }),
+            (Pin::Any(_), false) => None,
+        };
+        if let Some(padding) = hello_padding {
             // The session is dropped, and nothing else holds the configuration yet.
             let Some(unique) = Arc::get_mut(&mut config) else {
                 bail!("the client configuration is shared before it is built");
             };
-            unique.hello_padding = Some(HelloPadding {
-                base: first.len().saturating_sub(CHECK_PARAMS.len()),
-                min_len: ml_dsa_hello_len(algorithm),
-            });
+            unique.hello_padding = Some(padding);
         }
         Ok(config)
     }
@@ -387,9 +453,21 @@ impl Session {
             pinned: Some(config.fingerprint),
             ..Shared::default()
         };
-        let padded = config
-            .hello_padding
-            .map(|padding| pad_parameters(encoded, padding.base, padding.min_len));
+        let padded = config.hello_padding.map(|padding| match padding {
+            HelloPadding::Fixed { base, min_len } => pad_parameters(encoded, base, min_len),
+            HelloPadding::RandomizedMin {
+                base,
+                min_len,
+                spread,
+            } => pad_parameters(
+                encoded,
+                base,
+                min_len + crate::jitter::range_usize(0, spread),
+            ),
+            HelloPadding::RandomizedExtra { max_extra } => {
+                append_padding(encoded, crate::jitter::range_usize(0, max_extra))
+            }
+        });
         let encoded = padded.as_deref().unwrap_or(encoded);
         let mut session = start(Origin::Client(config.clone()), shared, version, encoded)?;
         let ssl = session.ssl.as_ptr();

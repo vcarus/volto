@@ -87,12 +87,6 @@ const LAST_RETRY_DELAY: Duration = Duration::from_secs(10);
 /// this time still takes requests, and the request is not sent again.
 const REJECTION_WAIT: Duration = Duration::from_secs(2);
 
-/// How often the task that writes a connection's end applies the sleep rule ([`SleepRule`]),
-/// whether requests come or not: the keep-alive's interval. A timer on tokio's clock does not run
-/// while the machine sleeps, so after a wake the check comes within this much awake time. A
-/// request applies the rule at once.
-const SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(10);
-
 /// The connection to the server.
 pub(super) struct Link {
     endpoint: ClientEndpoint,
@@ -260,13 +254,16 @@ struct Retry {
 impl Retry {
     /// The wait after an attempt that began at `began`, with the endpoint's count of path events
     /// at `path_events`, and has failed now: twice `before`, the wait that held when the attempt
-    /// began, up to [`LAST_RETRY_DELAY`], or [`FIRST_RETRY_DELAY`] when none held.
+    /// began, up to [`LAST_RETRY_DELAY`], or [`FIRST_RETRY_DELAY`] when none held. `delay` tracks
+    /// the clean doubling ladder so repeated doublings do not drift, while `at` draws uniformly
+    /// from `60%..=100%` of `delay`.
     fn after(before: Option<Self>, path_events: u64, began: Reading) -> Self {
         let delay = before.map_or(FIRST_RETRY_DELAY, |retry| {
             (retry.delay * 2).min(LAST_RETRY_DELAY)
         });
+        let wait = crate::jitter::between(delay * 3 / 5, delay);
         Self {
-            at: Instant::now() + delay,
+            at: Instant::now() + wait,
             delay,
             path_events,
             began,
@@ -354,7 +351,8 @@ struct Failed {
     /// The first flights the attempt sent.
     flights: usize,
     /// What the attempt's QUIC connection received from the server: datagrams and bytes. `None`
-    /// before the QUIC handshake completed, since quinn gives no counts for a handshake in progress.
+    /// before the QUIC handshake completed, since quinn gives no counts for a handshake in
+    /// progress.
     received: Option<(u64, u64)>,
 }
 
@@ -519,9 +517,9 @@ impl Link {
                     self.endpoint.received().clone(),
                     connection.quic().clone(),
                 ));
+                let connection = Arc::new(connection);
                 self.log_end(&connection, rule.clone());
                 self.release_after_goaway(&connection);
-                let connection = Arc::new(connection);
                 self.protect(&connection);
                 *state = State::Connected(Current {
                     connection: connection.clone(),
@@ -602,9 +600,12 @@ impl Link {
     /// connection: the datagrams and bytes it sent and received, the packets it declared lost, the
     /// smoothed round trip time, and the ACK frames it sent and received.
     ///
-    /// Until then the task applies `rule` every [`SLEEP_CHECK_INTERVAL`]; a close by the rule opens
-    /// nothing. When the rule closed the connection, the reason is `slept`, with the whole seconds
-    /// slept during the silence in `slept_s`, and there is no code.
+    /// Until then the task wakes on a jittered interval between
+    /// [`crate::quic::CLIENT_KEEP_ALIVE_MIN`] and [`crate::quic::CLIENT_KEEP_ALIVE_MAX`], applies
+    /// `rule`, and sends a two-byte RFC 9114 §7.2.8 keep-alive frame on the HTTP/3 control stream
+    /// when no outbound `STREAM` or `DATAGRAM` frames left since the previous tick. A close by the
+    /// rule opens nothing; its reason is `slept`, with the whole seconds slept during the silence
+    /// in `slept_s`, and there is no code.
     ///
     /// The counts are quinn's, so they count the QUIC datagrams and not what the layers under quinn
     /// add or send of their own: the trailers and the repairs of forward error correction are not
@@ -618,10 +619,12 @@ impl Link {
     /// more requests ([`ClientConnection::takes_requests`]), and the next request opens a new
     /// connection.
     ///
-    /// The task holds a handle of the QUIC connection and not `connection`, so it keeps nothing
-    /// open: the drop of `connection` closes the QUIC connection whatever handles remain.
-    fn log_end(&self, connection: &ClientConnection, rule: Arc<SleepRule>) {
+    /// The task holds a handle of the QUIC connection and a [`std::sync::Weak`] reference to
+    /// `connection`, so it keeps nothing open: the drop of `connection` closes the QUIC connection
+    /// whatever handles remain.
+    fn log_end(&self, connection: &Arc<ClientConnection>, rule: Arc<SleepRule>) {
         let quic = connection.quic().clone();
+        let weak = Arc::downgrade(connection);
         let closer = connection.closer();
         let goaway = connection.goaway();
         let server = self.server.to_string();
@@ -631,6 +634,11 @@ impl Link {
             tokio::pin!(closed);
             let controller = crate::congestion::watch_controller(quic.clone(), false, || {});
             tokio::pin!(controller);
+            let tx_work = |q: &quicapi::Connection| {
+                let f = q.stats().frame_tx;
+                f.stream.saturating_add(f.datagram)
+            };
+            let mut last_tx_work = tx_work(&quic);
             let mut watching = true;
             let error = loop {
                 tokio::select! {
@@ -650,8 +658,22 @@ impl Link {
                             closer.wake_driver();
                         }
                     }
-                    () = tokio::time::sleep(SLEEP_CHECK_INTERVAL) => {
+                    () = crate::jitter::sleep_between(
+                        crate::quic::CLIENT_KEEP_ALIVE_MIN,
+                        crate::quic::CLIENT_KEEP_ALIVE_MAX,
+                    ) => {
                         rule.check();
+                        if rule.closed().is_none() {
+                            let current_work = tx_work(&quic);
+                            if current_work <= last_tx_work
+                                && let Some(conn) = weak.upgrade()
+                                && conn.send_keep_alive().await
+                            {
+                                last_tx_work = current_work.saturating_add(1);
+                            } else {
+                                last_tx_work = current_work;
+                            }
+                        }
                     }
                 }
             };
@@ -733,9 +755,9 @@ impl Link {
         })
     }
 
-    /// The attempt [`Link::open`] runs, which records in `progress` the step it is in. For a name it
-    /// asks Surge where the server is and has the endpoint send there through that interface; then
-    /// it runs the QUIC and the HTTP/3 handshakes.
+    /// The attempt [`Link::open`] runs, which records in `progress` the step it is in. For a name
+    /// it asks Surge where the server is and has the endpoint send there through that interface;
+    /// then it runs the QUIC and the HTTP/3 handshakes.
     async fn attempt(
         &self,
         progress: &std::sync::Mutex<Progress>,
@@ -872,8 +894,8 @@ impl Link {
         .await;
     }
 
-    /// Completes once the QUIC endpoint has stopped on a socket panic or fatal non-`ConnectionReset`
-    /// receive error.
+    /// Completes once the QUIC endpoint has stopped on a socket panic or fatal
+    /// non-`ConnectionReset` receive error.
     pub(super) async fn endpoint_stopped(&self) {
         self.endpoint.stopped().await;
     }

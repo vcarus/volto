@@ -180,8 +180,8 @@ impl PeerSettings {
 pub(in crate::h3) struct Established {
     pub(in crate::h3) handle: Handle,
     /// This endpoint's control stream. The server half writes GOAWAY on it; the client half writes
-    /// nothing after SETTINGS.
-    pub(in crate::h3) control: quicapi::SendStream,
+    /// RFC 9114 §7.2.8 zero-length reserved keep-alive frames on it during idle intervals.
+    pub(in crate::h3) control: tokio::sync::Mutex<quicapi::SendStream>,
     /// The QPACK encoder and decoder streams.
     ///
     /// Never written to again, and never dropped before the connection is: dropping a
@@ -255,7 +255,7 @@ impl Established {
 
         Ok(Self {
             handle,
-            control,
+            control: tokio::sync::Mutex::new(control),
             _qpack: [encoder, decoder],
             peer,
             datagrams,
@@ -341,7 +341,7 @@ impl Established {
         let [control, encoder, decoder] = streams;
         Self {
             handle,
-            control,
+            control: tokio::sync::Mutex::new(control),
             _qpack: [encoder, decoder],
             peer: tokio::spawn(async {}),
             datagrams: tokio::spawn(async {}),

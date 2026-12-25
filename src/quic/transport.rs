@@ -109,8 +109,9 @@ pub(super) fn transport_config(limits: &crate::config::Limits) -> Result<quicapi
 ///
 /// * the server may open no bidirectional stream, because HTTP/3 gives it none (RFC 9114 §6.1);
 /// * the two receive windows, which set the download ceiling; see [`CLIENT_STREAM_RECEIVE_WINDOW`];
-/// * the idle timeout and the keep-alive; see [`CLIENT_IDLE_TIMEOUT`] and
-///   [`CLIENT_KEEP_ALIVE_INTERVAL`];
+/// * the idle timeout ([`CLIENT_IDLE_TIMEOUT`]) with quinn's fixed keep-alive disabled so
+///   `client::link` drives jittered `CLIENT_KEEP_ALIVE_MIN..=CLIENT_KEEP_ALIVE_MAX` keep-alives
+///   instead;
 /// * `initial_rtt`, which is the client's own `server.initial_rtt_ms`. Each end times the packets
 ///   it sends, so the server's value does nothing for a client's first flight.
 ///
@@ -124,7 +125,27 @@ pub(super) fn client_transport_config(
     fec: bool,
     proxy_overhead: u16,
 ) -> Result<quicapi::TransportConfig> {
-    let mut transport = transport_config(&client_limits(fec, proxy_overhead))?;
+    client_transport_config_with_initial_mtu(
+        initial_rtt,
+        fec,
+        proxy_overhead,
+        crate::config::MIN_INITIAL_MTU,
+    )
+}
+
+/// [`client_transport_config`] with a per-attempt `initial_mtu`, clamped to
+/// `MIN_INITIAL_MTU..=limits.mtu_upper_bound()` while leaving `mtu_upper_bound` untouched so 1-RTT
+/// data packets run full DPLPMTUD with zero padding.
+pub(super) fn client_transport_config_with_initial_mtu(
+    initial_rtt: std::time::Duration,
+    fec: bool,
+    proxy_overhead: u16,
+    initial_mtu: u16,
+) -> Result<quicapi::TransportConfig> {
+    let mut limits = client_limits(fec, proxy_overhead);
+    limits.initial_mtu =
+        initial_mtu.clamp(crate::config::MIN_INITIAL_MTU, limits.mtu_upper_bound());
+    let mut transport = transport_config(&limits)?;
     transport.initial_rtt(initial_rtt);
     transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
     transport.receive_window(CLIENT_CONNECTION_RECEIVE_WINDOW);
@@ -132,7 +153,8 @@ pub(super) fn client_transport_config(
     transport.max_idle_timeout(Some(
         IdleTimeout::try_from(CLIENT_IDLE_TIMEOUT).context("the client idle timeout")?,
     ));
-    transport.keep_alive_interval(Some(CLIENT_KEEP_ALIVE_INTERVAL));
+    // `client::link` drives jittered 8..=12 s keep-alives instead of quinn's fixed 10 s timer.
+    transport.keep_alive_interval(None);
     Ok(transport)
 }
 
@@ -179,25 +201,35 @@ const CLIENT_STREAM_RECEIVE_WINDOW: VarInt = VarInt::from_u32(16 * 1024 * 1024);
 /// connection, so this bounds what one server can make the client hold, and nothing else.
 const CLIENT_CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(64 * 1024 * 1024);
 
-/// How often a client sends a keep-alive.
-///
-/// Half the server's default of 20 s. A client behind a NAT or a relay made the UDP mapping, and
-/// its own keep-alive is what refreshes it. Three intervals fit in [`CLIENT_IDLE_TIMEOUT`], so the
-/// interval is below half the idle timeout, as the server's pairing is: one lost keep-alive does
-/// not end the connection.
+/// Safe pre-DPLPMTUD handshake datagram ceiling for masked client connections. Clamped by
+/// `client_limits(fec, proxy_overhead).mtu_upper_bound()` when FEC or a SOCKS5 proxy narrows the
+/// outer path ceiling.
+pub(crate) const MAX_RANDOMIZED_INITIAL_MTU: u16 = 1360;
+
+/// Nominal client keep-alive interval, used as the sleep-detection threshold
+/// (`clocks::SLEEP_IN_A_SILENCE`). Actual keep-alives are driven by `client::link` on a jittered
+/// [`CLIENT_KEEP_ALIVE_MIN`]..=[`CLIENT_KEEP_ALIVE_MAX`] schedule.
 pub(super) const CLIENT_KEEP_ALIVE_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(10);
+
+/// Shortest interval between idle keep-alive probes driven by `client::link`.
+pub(crate) const CLIENT_KEEP_ALIVE_MIN: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Longest interval between idle keep-alive probes driven by `client::link`. Below half of
+/// [`CLIENT_IDLE_TIMEOUT`] so one lost keep-alive does not end the connection.
+pub(crate) const CLIENT_KEEP_ALIVE_MAX: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// The idle timeout a client advertises, and the bound of its HTTP/3 waits.
 ///
 /// The value Surge advertises; the server's default is 60 s, and the shorter of the two is the one
-/// in force (RFC 9000 §10.1). Three keep-alives fit in it.
+/// in force (RFC 9000 §10.1).
 pub(crate) const CLIENT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const _: () = assert!(
     CLIENT_STREAM_RECEIVE_WINDOW.into_inner() <= CLIENT_CONNECTION_RECEIVE_WINDOW.into_inner()
 );
 const _: () = assert!(CLIENT_KEEP_ALIVE_INTERVAL.as_secs() * 2 < CLIENT_IDLE_TIMEOUT.as_secs());
+const _: () = assert!(CLIENT_KEEP_ALIVE_MAX.as_secs() * 2 < CLIENT_IDLE_TIMEOUT.as_secs());
 
 /// The bidirectional stream allowance a connection is accepted with.
 ///

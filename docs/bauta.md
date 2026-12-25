@@ -137,7 +137,7 @@ listen = "127.0.0.1:19323"
 
 ### Obfuscation
 
-Set `server.obfuscation_key` to the exact 32-byte base64 key configured in the server's [`[server].obfuscation_key`](configuration.md#obfuscation). Every datagram is then masked so path middleboxes cannot fingerprint QUIC headers. Each server should use a distinct key.
+Set `server.obfuscation_key` to the exact 32-byte base64 key configured in the server's [`[server].obfuscation_key`](configuration.md#obfuscation). Every datagram is then masked so path middleboxes cannot fingerprint QUIC headers. Masked connections also randomize per-attempt handshake Initial datagram sizes (`1200..1360` bytes, clamped to the path ceiling) and ClientHello padding so first flights do not emit fixed `N x 1200`-byte runs, while leaving 1-RTT data packets unpadded. Each server should use a distinct key.
 
 The Mac and server system clocks must agree within two minutes. If clock skew exceeds two minutes, the server silently ignores the masked initial packet and connection attempts time out in `step=answer` (logged on the server at `debug` with `reason="time"`). Open connections are unaffected by subsequent clock drift.
 
@@ -165,13 +165,13 @@ Print a redacted support bundle (effective settings, derived MTU bounds, decoded
 
 ## The connection to the server
 
-`bauta` connects at startup and sends QUIC keep-alives every 10 s against a 30 s idle timeout. Concurrent requests arriving while no connection is open share one 10 s connection attempt; if that attempt fails, waiting requests fail immediately and subsequent requests trigger a fresh attempt after exponential backoff (0.5 s doubling to 10 s, cleared immediately by a network path event or system sleep).
+`bauta` connects at startup and sends keep-alives on a jittered `8..12` s interval against a 30 s idle timeout, skipping keep-alive frames during intervals that already sent outbound stream or datagram traffic. Concurrent requests arriving while no connection is open share one 10 s connection attempt; if that attempt fails, waiting requests fail immediately and subsequent requests trigger a fresh attempt after jittered exponential backoff (`60%..100%` of a 0.5 s ladder doubling to 10 s, cleared immediately by a network path event or system sleep).
 
 When the server sends `GOAWAY` during a reload or shutdown, new requests open a replacement connection while existing tunnels finish on the draining connection. Any request sent just before `GOAWAY` that the server rejects with `H3_REQUEST_REJECTED` is retried once on the new connection (waiting up to 2 s), replaying up to 16 KiB of buffered early TCP upload in order.
 
-To recover quickly when a path comes back mid-outage, a 10 s connection attempt launches up to four independent QUIC first flights from the same socket (at 0 s, at 1.8 s and 5.5 s if no server datagram has arrived, plus up to two immediate flights on Network.framework path-ready events spaced at least 0.5 s apart). The first flight to complete its handshake wins and closes the rest.
+To recover quickly when a path comes back mid-outage, a 10 s connection attempt launches up to four independent QUIC first flights from the same socket (at 0 s, and at jittered windows of `1.5..2.1` s and `4.5..6.5` s if no server datagram has arrived, plus up to two immediate flights on Network.framework path-ready events spaced at least 0.5 s apart). The first flight to complete its handshake wins and closes the rest.
 
-Because macOS suspends `tokio` timers during system sleep while the server's idle clock keeps running, `bauta` compares awake time against a sleep-aware monotonic clock before reusing a connection and every 10 s while awake. If no server packet arrived for 30 s or more on that clock and the machine slept for at least 10 s during that silence, `bauta` closes the stale connection (`reason=slept`) so the next request dials cleanly; sleeping 20 s or more during an in-progress connection attempt aborts that attempt immediately. See [The client](architecture.md#the-client) for the multi-flight retransmission schedule and sleep-clock mechanics.
+Because macOS suspends `tokio` timers during system sleep while the server's idle clock keeps running, `bauta` compares awake time against a sleep-aware monotonic clock before reusing a connection and on each `8..12` s keep-alive tick while awake. If no server packet arrived for 30 s or more on that clock and the machine slept for at least 10 s during that silence, `bauta` closes the stale connection (`reason=slept`) so the next request dials cleanly; sleeping 20 s or more during an in-progress connection attempt aborts that attempt immediately. See [The client](architecture.md#the-client) for the multi-flight retransmission schedule and sleep-clock mechanics.
 
 ## Stopping
 

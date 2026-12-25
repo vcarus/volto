@@ -112,7 +112,7 @@ fn a_client_takes_the_server_transport_with_its_own_windows_and_timers() {
         ", receive_window: 67108864,",
         "stream_receive_window: 16777216,",
         "max_idle_timeout: Some(30000)",
-        "keep_alive_interval: Some(10s)",
+        "keep_alive_interval: None",
         &format!("send_window: {SEND_WINDOW},"),
         &format!("packet_threshold: {},", u32::MAX),
         "time_threshold: 1.25,",

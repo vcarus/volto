@@ -605,6 +605,9 @@ impl Loaded {
             }
             None => None,
         };
+        if server.obfuscation_key.is_some() {
+            settings = settings.with_randomized_hello_padding();
+        }
         // The error of `client_config` names the part that failed, such as the ECHConfigList, so
         // the context names only the table.
         let tls = crate::tls::client_config(settings)

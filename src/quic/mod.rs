@@ -41,7 +41,10 @@ pub use transport::{
     BLACK_HOLE_COOLDOWN, CONNECTION_RECEIVE_WINDOW, INITIAL_BIDI_STREAMS,
     INITIAL_CONNECTION_RECEIVE_WINDOW, MAX_PEER_UNI_STREAMS, SEND_WINDOW, STREAM_RECEIVE_WINDOW,
 };
-pub(crate) use transport::{CLIENT_IDLE_TIMEOUT, admit_configured_streams, client_limits};
+pub(crate) use transport::{
+    CLIENT_IDLE_TIMEOUT, CLIENT_KEEP_ALIVE_MAX, CLIENT_KEEP_ALIVE_MIN, admit_configured_streams,
+    client_limits,
+};
 pub(crate) use unauthenticated::{AuthGate, MarkOutcome};
 pub use unauthenticated::{
     UNACCEPTED_BUFFER, UNACCEPTED_BUFFER_TOTAL, UNACCEPTED_CONNECTIONS,

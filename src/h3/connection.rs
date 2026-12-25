@@ -317,7 +317,7 @@ impl Connection {
 
         // Written before the answer is judged, so the borrow of `self.core.control` is over by the
         // time `self.core.handle` is asked what a failure means.
-        let written = self.core.control.write_all(&goaway).await;
+        let written = self.core.control.lock().await.write_all(&goaway).await;
         written.map_err(|error| self.core.handle.critical_write(error))
     }
 

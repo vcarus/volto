@@ -227,13 +227,7 @@ pub(super) const LONGEST_WAIT: Duration = INTERVAL.saturating_add(SPREAD);
 /// A wait drawn uniformly from [`INTERVAL`] to [`INTERVAL`] plus [`SPREAD`], from AWS-LC's random
 /// number generator. The longest wait if the generator fails.
 fn wait() -> Duration {
-    let mut bytes = [0_u8; 2];
-    let spread = u64::try_from(SPREAD.as_micros()).unwrap_or(u64::MAX);
-    let micros = match crate::tls::random_bytes(&mut bytes) {
-        Ok(()) => spread * u64::from(u16::from_le_bytes(bytes)) / (u64::from(u16::MAX) + 1),
-        Err(_) => spread,
-    };
-    INTERVAL + Duration::from_micros(micros)
+    crate::jitter::between(INTERVAL, INTERVAL + SPREAD)
 }
 
 /// What the controller and the task of its connection share.

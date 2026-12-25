@@ -17,6 +17,8 @@
 //! * [`gate`]: the SNI gate: which handshakes reach quinn at all.
 //! * `names`: the host-name list both SNI gates accept, and the host-name rule (a private module).
 //! * [`hello`]: the ClientHello parser the gate, the TLS provider and the tests share.
+//! * `jitter`: bounded uniform random sampling for timer jitter and handshake size randomization
+//!   (a private module).
 //! * [`quic`]: the QUIC endpoint, transport parameters and the accept loop.
 //! * [`quicapi`]: the facade over quinn, and the only file that names it.
 //! * `congestion`: the default `bbr` controller, volto's own (a private module).
@@ -85,6 +87,7 @@ pub mod gate;
 pub mod h3;
 pub mod h3api;
 pub mod hello;
+mod jitter;
 pub mod logfmt;
 mod names;
 pub mod net;

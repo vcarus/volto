@@ -78,9 +78,9 @@ use crate::quicapi;
 /// The close is quinn's local close, so it sends one CONNECTION_CLOSE, as any close by this end
 /// does. A server that has forgotten the connection drops it, and sends nothing back.
 ///
-/// The connection is checked when a request asks the link for it, and every
-/// `link::SLEEP_CHECK_INTERVAL` of awake time by the task that writes its end, which closes it and
-/// opens nothing.
+/// The connection is checked when a request asks the link for it, and on every jittered keep-alive
+/// tick (`crate::quic::CLIENT_KEEP_ALIVE_MIN..=CLIENT_KEEP_ALIVE_MAX`) of awake time by the task
+/// that writes its end, which closes it and opens nothing.
 pub(super) struct SleepRule {
     received: crate::quic::Received,
     quic: quicapi::Connection,

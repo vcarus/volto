@@ -3,7 +3,7 @@
 //! Datagrams may be sent before it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -31,6 +31,9 @@ pub struct ClientConnection {
     /// What both halves hold. A wait for the server's SETTINGS ends one idle timeout after the
     /// handshake began.
     core: Established,
+    /// True when a keep-alive write queued the type byte (`0x21`) before running out of control-
+    /// stream flow-control credit, so the next keep-alive resumes with the length byte (`0x00`).
+    keep_alive_pending_zero: AtomicBool,
 }
 
 impl ClientConnection {
@@ -80,7 +83,10 @@ impl ClientConnection {
         )
         .await?;
 
-        Ok(Self { core })
+        Ok(Self {
+            core,
+            keep_alive_pending_zero: AtomicBool::new(false),
+        })
     }
 
     /// Whether both ends advertised `SETTING_VOLTO_SESSION = 1` and at least one 2xx response has
@@ -119,6 +125,45 @@ impl ClientConnection {
     /// A receiver of the identifier of the server's last GOAWAY.
     pub fn goaway(&self) -> watch::Receiver<Option<u64>> {
         self.core.handle.shared.goaway()
+    }
+
+    /// Polls a non-blocking write of a two-byte zero-length reserved HTTP/3 frame (`0x21`, length
+    /// `0`) on the client's control stream to keep the QUIC connection and any NAT/relay mapping
+    /// alive without ever blocking `client::link::Link::log_end` on exhausted flow control.
+    ///
+    /// `quinn::Connection` in `quinn` 0.11 does not expose QUIC `PING` directly; RFC 9114 §7.2.8
+    /// reserves frame types of the form `0x1f * N + 0x21` (`N = 0` here) with no semantics to be
+    /// ignored by receivers on any stream where frames are allowed, so writing `[0x21, 0x00]`
+    /// produces an ack-eliciting QUIC `STREAM` frame without affecting HTTP/3 state. If only 1
+    /// byte of credit was available, [`Self::keep_alive_pending_zero`] remembers the remaining
+    /// `0x00` length byte for the next probe so control-stream framing stays intact.
+    pub(crate) async fn send_keep_alive(&self) -> bool {
+        const KEEP_ALIVE_FRAME: [u8; 2] = [0x21, 0x00];
+        let Ok(mut control) = self.core.control.try_lock() else {
+            return false;
+        };
+        let mut pending = if self.keep_alive_pending_zero.load(Ordering::Relaxed) {
+            &KEEP_ALIVE_FRAME[1..]
+        } else {
+            &KEEP_ALIVE_FRAME[..]
+        };
+        std::future::poll_fn(|cx| {
+            let mut wrote_any = false;
+            while !pending.is_empty() {
+                let mut write = std::pin::pin!(control.write(pending));
+                match write.as_mut().poll(cx) {
+                    std::task::Poll::Ready(Ok(n)) if n > 0 => {
+                        wrote_any = true;
+                        pending = &pending[n..];
+                    }
+                    _ => break,
+                }
+            }
+            self.keep_alive_pending_zero
+                .store(pending.len() == 1, Ordering::Relaxed);
+            std::task::Poll::Ready(wrote_any)
+        })
+        .await
     }
 
     /// Sends a classic CONNECT for `authority`, with `fields` after the pseudo-header fields.

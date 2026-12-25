@@ -775,6 +775,261 @@ async fn a_handshake_with_its_client_hello_in_two_datagrams_completes() {
     accepted.expect("the server accepts");
 }
 
+/// Wire-level verification of masked `ClientEndpoint::connect` handshake randomization:
+/// 1. Classical masked handshakes vary Initial UDP datagram wire sizes across `[1200, 1360]` and
+///    leave 1-RTT data packets unpadded.
+/// 2. ML-DSA-44 masked handshakes emit `>= 3` client Initial datagrams of varying sizes in
+///    `[1200, 1360]` and complete in 1 RTT (even when the relay drops all non-Initial client
+///    packets so server anti-amplification stays capped at 3x the client's Initials).
+#[tokio::test]
+async fn masked_client_randomizes_initial_datagrams_and_keeps_ml_dsa_44_one_rtt() {
+    use crate::quic::transport::MAX_RANDOMIZED_INITIAL_MTU;
+    use crate::quic::{Datapath, client_endpoint};
+    use crate::quicapi;
+    use crate::tls::{ClientSettings, MlDsaAlgorithm, client_config, probe_server_config};
+
+    fn masked_endpoint(server_cfg: quicapi::ServerConfig) -> quicapi::Endpoint {
+        let runtime = quicapi::default_runtime().expect("runtime");
+        let sock = runtime
+            .wrap_udp_socket(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"))
+            .expect("wrap");
+        let (masked, own) = Obfuscated::server(sock, keys(), None).expect("obfuscation layer");
+        quicapi::Endpoint::new_with_abstract_socket(
+            crate::quic::cid::endpoint_config(Some(own)),
+            Some(server_cfg),
+            Arc::new(masked),
+            runtime,
+        )
+        .expect("server ep")
+    }
+
+    fn is_only_initial(keys: &Keys, wire: &[u8]) -> bool {
+        let mut plain = wire.to_vec();
+        keys.unmask(&mut plain);
+        let mut at = 0;
+        while at < plain.len() {
+            let Some(&first) = plain.get(at) else {
+                return false;
+            };
+            if first & 0x80 == 0 || first & 0x30 != 0 {
+                return false;
+            }
+            at += 5;
+            for _ in 0..2 {
+                let Some(&len) = plain.get(at) else {
+                    return false;
+                };
+                at += 1 + usize::from(len);
+            }
+            let Some((token, n)) = crate::varint::peek_varint(plain.get(at..).unwrap_or(&[]))
+            else {
+                return false;
+            };
+            at += n + usize::try_from(token).unwrap_or(usize::MAX);
+            let Some((length, n)) = crate::varint::peek_varint(plain.get(at..).unwrap_or(&[]))
+            else {
+                return false;
+            };
+            at += n + usize::try_from(length).unwrap_or(usize::MAX);
+            if at > plain.len() {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn spawn_relay(
+        server: SocketAddr,
+        keys: Arc<Keys>,
+        drop_non_initial_client: bool,
+    ) -> (
+        SocketAddr,
+        Arc<Mutex<Vec<(bool, usize)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("relay socket");
+        let addr = sock.local_addr().expect("relay addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        let task = tokio::spawn(async move {
+            let mut client = None;
+            let mut buf = vec![0u8; 65536];
+            while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+                let wire = &buf[..len];
+                if from == server {
+                    if let Some(c) = client {
+                        let _ = sock.send_to(wire, c).await;
+                    }
+                } else {
+                    client = Some(from);
+                    let only_init = is_only_initial(&keys, wire);
+                    seen_bg.lock().unwrap().push((only_init, len));
+                    if drop_non_initial_client && !only_init {
+                        continue;
+                    }
+                    let _ = sock.send_to(wire, server).await;
+                }
+            }
+        });
+        (addr, seen, task)
+    }
+
+    // 1. Classical masked handshakes: varying Initial wire sizes in [1200, 1360] + unpadded 1-RTT.
+    let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+    let cert_der = issued.cert.der().to_vec();
+    let key_der = issued.signing_key.serialize_der();
+    let fp: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cert_der)
+        .as_ref()
+        .try_into()
+        .expect("32 bytes");
+    let crypto = probe_server_config(&cert_der, &key_der, None, None).expect("server tls");
+    let server = masked_endpoint(quicapi::ServerConfig::with_crypto(crypto));
+    let server_addr = server.local_addr().expect("server addr");
+
+    let tls =
+        client_config(ClientSettings::new(fp).with_randomized_hello_padding()).expect("client tls");
+    let client = client_endpoint(
+        Some(server_addr),
+        tls,
+        Datapath::Socket,
+        Some(&configured_key()),
+        false,
+        crate::config::Limits::default().initial_rtt(),
+        0,
+    )
+    .expect("client ep");
+
+    let mut classical_init_sizes = HashSet::new();
+    let mut small_1rtt_seen = false;
+    for attempt in 0..8 {
+        let (relay_addr, seen, relay_task) = spawn_relay(server_addr, keys(), false).await;
+        let (c_res, s_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async { client.connect(relay_addr, "localhost").unwrap().await },
+                async { server.accept().await.unwrap().await },
+            )
+        })
+        .await
+        .expect("classical handshake in time");
+        let conn = c_res.expect("client connects");
+        let _srv = s_res.expect("server accepts");
+
+        if attempt == 0 {
+            let before = seen.lock().unwrap().len();
+            conn.send_datagram(bytes::Bytes::from_static(b"hi"))
+                .expect("send 1-RTT datagram");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let entries = seen.lock().unwrap();
+            small_1rtt_seen = entries[before..]
+                .iter()
+                .any(|&(only_init, len)| !only_init && len < 200);
+        }
+        for &(only_init, len) in seen.lock().unwrap().iter() {
+            if only_init {
+                assert!(
+                    (usize::from(crate::config::MIN_INITIAL_MTU)
+                        ..=usize::from(MAX_RANDOMIZED_INITIAL_MTU))
+                        .contains(&len),
+                    "Initial wire length {len} outside 1200..={MAX_RANDOMIZED_INITIAL_MTU}"
+                );
+                classical_init_sizes.insert(len);
+            }
+        }
+        conn.close(0u32.into(), b"done");
+        relay_task.abort();
+    }
+    assert!(
+        classical_init_sizes.len() > 1,
+        "expected varying masked Initial sizes, got {classical_init_sizes:?}"
+    );
+    assert!(
+        small_1rtt_seen,
+        "expected unpadded small 1-RTT datagram (< 200 bytes)"
+    );
+
+    // 2. ML-DSA-44 masked handshakes: >= 3 Initials, varying sizes in [1200, 1360], 1-RTT complete.
+    let ml_key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_44).expect("ml-dsa-44 key");
+    let ml_cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .expect("params")
+        .self_signed(&ml_key_pair)
+        .expect("ml-dsa-44 cert");
+    let ml_cert_der = ml_cert.der().to_vec();
+    let ml_key_der = ml_key_pair.serialize_der();
+    let ml_fp: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &ml_cert_der)
+        .as_ref()
+        .try_into()
+        .expect("32 bytes");
+    let ml_crypto =
+        probe_server_config(&cert_der, &key_der, Some((&ml_cert_der, &ml_key_der)), None)
+            .expect("ml-dsa server tls");
+    let ml_server = masked_endpoint(quicapi::ServerConfig::with_crypto(ml_crypto));
+    let ml_server_addr = ml_server.local_addr().expect("ml server addr");
+
+    let ml_tls = client_config(
+        ClientSettings::ml_dsa_with(MlDsaAlgorithm::MlDsa44, ml_fp).with_randomized_hello_padding(),
+    )
+    .expect("ml client tls");
+    let ml_client = client_endpoint(
+        Some(ml_server_addr),
+        ml_tls,
+        Datapath::Socket,
+        Some(&configured_key()),
+        false,
+        crate::config::Limits::default().initial_rtt(),
+        0,
+    )
+    .expect("ml client ep");
+
+    let mut ml_init_sizes = HashSet::new();
+    for _ in 0..4 {
+        let (relay_addr, seen, relay_task) = spawn_relay(ml_server_addr, keys(), true).await;
+        let accept_task = tokio::spawn({
+            let ml_server = ml_server.clone();
+            async move {
+                if let Some(inc) = ml_server.accept().await {
+                    let _ = inc.await;
+                }
+            }
+        });
+        let conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            ml_client.connect(relay_addr, "localhost").unwrap(),
+        )
+        .await
+        .expect("ML-DSA-44 1-RTT handshake in time")
+        .expect("ML-DSA-44 client completes before address validation");
+        let init_lens: Vec<usize> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|&(only_init, len)| only_init.then_some(len))
+            .collect();
+        assert!(
+            init_lens.len() >= 3,
+            "expected >= 3 Initial datagrams for ML-DSA-44, got {}",
+            init_lens.len()
+        );
+        for len in init_lens {
+            assert!(
+                (usize::from(crate::config::MIN_INITIAL_MTU)
+                    ..=usize::from(MAX_RANDOMIZED_INITIAL_MTU))
+                    .contains(&len),
+                "ML-DSA-44 Initial wire length {len} outside 1200..={MAX_RANDOMIZED_INITIAL_MTU}"
+            );
+            ml_init_sizes.insert(len);
+        }
+        conn.close(0u32.into(), b"done");
+        accept_task.abort();
+        relay_task.abort();
+    }
+    assert!(
+        ml_init_sizes.len() > 1,
+        "expected varying ML-DSA-44 Initial sizes, got {ml_init_sizes:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The send rule
 // ---------------------------------------------------------------------------

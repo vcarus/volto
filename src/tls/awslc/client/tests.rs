@@ -809,3 +809,68 @@ fn a_ticket_the_client_kept_would_not_offer_early_data_either() {
         "early data was offered: {offered:?}"
     );
 }
+
+/// With `with_randomized_hello_padding`, masked classical and ML-DSA ClientHellos append
+/// [`PADDING_PARAMETER`] with varying lengths inside their expected bounds, and quinn-proto
+/// parses the resulting transport parameters cleanly.
+#[test]
+fn randomized_hello_padding_varies_classical_and_ml_dsa_hellos() {
+    use std::collections::HashSet;
+
+    let mut classical_lens = HashSet::new();
+    for _ in 0..32 {
+        let settings = ClientSettings::new([7; 32]).with_randomized_hello_padding();
+        let (hello, parameters) = first_hello(settings, "localhost");
+        let (quinn, padding) = parameters.split_at(PARAMS.len());
+        assert_eq!(quinn, PARAMS);
+        let (id, rest) = padding.split_at(2);
+        assert_eq!(id, super::PADDING_PARAMETER);
+        let value_len = usize::from(u16::from_be_bytes([rest[0], rest[1]]) & 0x3fff);
+        assert_eq!(value_len, rest.len() - 2);
+        assert!(value_len <= super::CLASSICAL_RANDOM_PADDING_MAX);
+        assert!(
+            quicapi::crypto::TransportParameters::read(
+                quicapi::crypto::Side::Server,
+                &mut std::io::Cursor::new(&parameters),
+            )
+            .is_ok()
+        );
+        classical_lens.insert(hello.len());
+    }
+    assert!(
+        classical_lens.len() > 1,
+        "classical randomized ClientHello length should vary"
+    );
+
+    let sni = 9 + "localhost".len();
+    for algorithm in [None, Some(MlDsaAlgorithm::MlDsa44)] {
+        let min_len = super::randomized_ml_dsa_hello_len(algorithm);
+        let max_len = min_len + super::ML_DSA_RANDOM_PADDING_MAX + sni;
+        let mut lens = HashSet::new();
+        for _ in 0..32 {
+            let base = match algorithm {
+                Some(alg) => ClientSettings::ml_dsa_with(alg, [7; 32]),
+                None => ClientSettings::ml_dsa([7; 32]),
+            };
+            let (hello, parameters) =
+                first_hello(base.with_randomized_hello_padding(), "localhost");
+            assert!(
+                (min_len..=max_len).contains(&hello.len()),
+                "alg {algorithm:?}: {} outside {min_len}..={max_len}",
+                hello.len()
+            );
+            assert!(
+                quicapi::crypto::TransportParameters::read(
+                    quicapi::crypto::Side::Server,
+                    &mut std::io::Cursor::new(&parameters),
+                )
+                .is_ok()
+            );
+            lens.insert(hello.len());
+        }
+        assert!(
+            lens.len() > 1,
+            "ML-DSA ({algorithm:?}) randomized ClientHello length should vary"
+        );
+    }
+}
