@@ -165,7 +165,7 @@ fn every_packaged_path_still_exists() {
 /// The `docs/` directory has to reach the host as well.
 ///
 /// Not by name, because `release.yml` copies the directory whole and a new page needs no change
-/// there — but the copy itself is one line, and deleting it would put every `docs/…` pointer both
+/// there -- but the copy itself is one line, and deleting it would put every `docs/…` pointer both
 /// scripts print back to naming a file that is not on the host.
 #[test]
 fn the_documentation_the_scripts_point_at_is_packaged() {

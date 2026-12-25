@@ -74,7 +74,7 @@ env:
   CARGO_FUZZ_VERSION: 0.13.2
   SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '600' }}
   # The targets whose failing input is kept out of the log and the artifacts.
-  WITHHELD: gate hold obfuscation tls tls_client
+  WITHHELD: fec gate hold obfuscation tls tls_client
   # libFuzzer's memory and time limits for one input, passed to every command
   # that runs a target, so an input the run admitted is judged by the same
   # limits when the corpus is minimised. Two flags, expanded unquoted.

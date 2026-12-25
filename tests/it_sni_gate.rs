@@ -1,8 +1,8 @@
 //! The SNI gate, asserted from outside the process (D106).
 //!
 //! What the gate promises is a *negative*: a client that cannot name this server gets nothing back
-//! at all. Nothing internal can be inspected to check that — the whole property is about bytes that
-//! do not appear on the wire — so every test here drives a real client, or a raw UDP socket,
+//! at all. Nothing internal can be inspected to check that -- the whole property is about bytes
+//! that do not appear on the wire -- so every test here drives a real client, or a raw UDP socket,
 //! against a real server and judges what came back.
 //!
 //! # Telling silence from a refusal
@@ -12,7 +12,7 @@
 //! names, `localhost` and `other.example`, and every negative test that names a host asks for one
 //! the certificate would have accepted. A `ConnectionError::TimedOut` is then the gate working: the
 //! client asked for a name it could have completed a handshake under, and heard nothing. Anything
-//! else — a transport error, a connection closed — means the server replied.
+//! else -- a transport error, a connection closed -- means the server replied.
 //!
 //! The same pair of names is what makes the gate-off tests a red proof rather than a formality: the
 //! identical client, asking for the identical name, opens a connection when the list is empty and
@@ -233,8 +233,8 @@ async fn an_unknown_version_draws_nothing_at_all_with_the_gate_on() {
 }
 
 /// The probe a port scanner actually sends: an empty datagram, and a short one of arbitrary bytes.
-/// Neither draws anything, gate or no gate — this is the baseline the gate does not have to improve
-/// on, pinned so that a change to it is noticed.
+/// Neither draws anything, gate or no gate -- this is the baseline the gate does not have to
+/// improve on, pinned so that a change to it is noticed.
 #[tokio::test]
 async fn an_empty_probe_draws_nothing_either_way() {
     for extra in [GATE_OFF, GATE_LOCALHOST] {
@@ -577,8 +577,8 @@ async fn an_empty_list_answers_to_any_name_the_certificate_covers() {
     drop(opened);
 }
 
-/// With the gate off, a name the certificate does *not* cover still gets an answer — the wrong one,
-/// from the client's point of view, but an answer.
+/// With the gate off, a name the certificate does *not* cover still gets an answer -- the wrong
+/// one, from the client's point of view, but an answer.
 ///
 /// This is what separates "the gate is off" from "the gate is on and this name happens to be
 /// allowed": off, the server replies to everybody and the client is the one that objects.

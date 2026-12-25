@@ -64,12 +64,19 @@ impl alloc::Record for Counting {
 #[global_allocator]
 static GLOBAL: alloc::PassThrough<Counting> = alloc::PassThrough::new();
 
-/// Runs `body` with the tally armed, and returns what it counted.
+/// Runs `body` with the tally armed, disarming even if `body` panics, and returns what it counted.
 async fn while_counting<F: std::future::Future>(body: F) -> (F::Output, u64) {
+    struct ArmGuard;
+    impl Drop for ArmGuard {
+        fn drop(&mut self) {
+            ARMED.store(false, Ordering::Relaxed);
+        }
+    }
     BIG_ALLOCATIONS.store(0, Ordering::Relaxed);
     ARMED.store(true, Ordering::Relaxed);
+    let _guard = ArmGuard;
     let out = body.await;
-    ARMED.store(false, Ordering::Relaxed);
+    drop(_guard);
     (out, BIG_ALLOCATIONS.load(Ordering::Relaxed))
 }
 

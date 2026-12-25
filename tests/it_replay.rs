@@ -40,40 +40,34 @@
 //!   behaviour are then not under test at all. `initial_rtt_ms` is set to the production value so
 //!   the server's own timers start where production's do, which is as close as loopback gets.
 //!
-//!   `VOLTO_REPLAY_NETEM` removes that limit where the host allows it: on Linux
-//!   with `CAP_NET_ADMIN` it puts a real qdisc on the QUIC four-tuple -- 90 ms
-//!   round trip, per-packet loss, a rate and a 1500-byte device MTU -- and
-//!   leaves the server-to-target hop alone. See `replay/netem.rs` for what it
-//!   shapes and why, and `replay/lossy-lab.sh` for the container that can run
-//!   it. A shaped run checks itself: it asserts that the server independently
-//!   measured the round trip it was given, because a replay that believes it is
-//!   lossy and is not would file a loopback result under a lossy heading.
-//! * **Payload sizes.** The log records transport bytes per connection, not
-//!   payload per tunnel, so a tunnel's transfer size is derived from
-//!   `tx_bytes + rx_bytes` divided by the connection's tunnel count. That
-//!   over-counts (it includes QUIC framing, ACKs, retransmissions) and it
+//!   `VOLTO_REPLAY_NETEM` removes that limit where the host allows it: on Linux with
+//!   `CAP_NET_ADMIN` it puts a real qdisc on the QUIC four-tuple -- 90 ms round trip, per-packet
+//!   loss, a rate and a 1500-byte device MTU -- and leaves the server-to-target hop alone. See
+//!   `replay/netem.rs` for what it shapes and why, and `replay/lossy-lab.sh` for the container
+//!   that can run it. A shaped run checks itself: it asserts that the server independently
+//!   measured the round trip it was given, because a replay that believes it is lossy and is not
+//!   would file a loopback result under a lossy heading.
+//! * **Payload sizes.** The log records transport bytes per connection, not payload per tunnel, so
+//!   a tunnel's transfer size is derived from `tx_bytes + rx_bytes` divided by the connection's
+//!   tunnel count. That over-counts (it includes QUIC framing, ACKs, retransmissions) and it
 //!   flattens the variation between tunnels on one connection.
-//! * **Tunnel lifetime.** Nothing at INFO level records when a tunnel *ends*,
-//!   so a replayed tunnel lives exactly as long as its transfer takes.
-//! * **Time, and with it connection lifetime.** Wall-clock hours are compressed
-//!   by a configurable factor. What compression preserves is every *ratio* --
-//!   tunnels per connection, the close-reason mix, the arrival-to-lifetime
-//!   relationship -- because arrivals, lifetimes and spacings are all divided
-//!   by the same number.
+//! * **Tunnel lifetime.** Nothing at INFO level records when a tunnel *ends*, so a replayed tunnel
+//!   lives exactly as long as its transfer takes.
+//! * **Time, and with it connection lifetime.** Wall-clock hours are compressed by a configurable
+//!   factor. What compression preserves is every *ratio* -- tunnels per connection, the
+//!   close-reason mix, the arrival-to-lifetime relationship -- because arrivals, lifetimes and
+//!   spacings are all divided by the same number.
 //!
-//!   A connection's quiet time cannot be replayed: the keep-alive that carries
-//!   production connections through long gaps would also stop an idle-ended
-//!   connection from ever timing out.
+//!   A connection's quiet time cannot be replayed: the keep-alive that carries production
+//!   connections through long gaps would also stop an idle-ended connection from ever timing out.
 //!
-//!   So the planner shortens what it cannot hold: a gap longer than the lab's
-//!   idle timeout, and the quiet tail after a connection's last tunnel. Both
-//!   are counted and printed. The consequence is that a replayed connection
-//!   lives for its working time plus one idle timeout and no more, and
-//!   **lifetime and concurrency are the two rows a comparison should not
-//!   believe**. They read high at strong compression, where one idle timeout
-//!   dwarfs a working phase compressed to milliseconds, and low at weak
-//!   compression, where the clamped tail is shorter than production's. Every
-//!   other row is unaffected.
+//!   So the planner shortens what it cannot hold: a gap longer than the lab's idle timeout, and
+//!   the quiet tail after a connection's last tunnel. Both are counted and printed. The
+//!   consequence is that a replayed connection lives for its working time plus one idle timeout
+//!   and no more, and **lifetime and concurrency are the two rows a comparison should not
+//!   believe**. They read high at strong compression, where one idle timeout dwarfs a working
+//!   phase compressed to milliseconds, and low at weak compression, where the clamped tail is
+//!   shorter than production's. Every other row is unaffected.
 //!
 //! # Running it
 //!
@@ -118,21 +112,19 @@
 //!   Quarter-Stream-ID mix-up in the server's answers does not, and the cross-talk check below is
 //!   what catches it.
 //!
-//!   The path relaxes this assertion, to the shape the path can cause and no
-//!   further. A session sends its next packet only
-//!   once the last was answered and gives up on the first answer that does not
-//!   come back, so a lossy path can cost each session exactly one drop -- the
-//!   packet it gets away after the server's `udp_session_timeout` has reclaimed
-//!   the session. A shaped run is therefore held to one drop per session where
-//!   an unshaped one is still held to zero. Production's own 0.038 drops per
-//!   connection are this phenomenon.
-//! * **No cross-talk.** Every tunnel's echo carries that tunnel's own tag, and
-//!   no answer arrives under a Quarter Stream ID no session of its connection
-//!   ever claimed (see `Router`): a misrouted answer lands on another session
-//!   or, far more often with UDP this rare, on an id nothing holds.
-//! * **No lost UDP answer on an unshaped run.** Loopback loses nothing, so a
-//!   session left waiting for an answer is the server's doing. This is the
-//!   other assertion the path relaxes: a shaped run is not held to it.
+//!   The path relaxes this assertion, to the shape the path can cause and no further. A session
+//!   sends its next packet only once the last was answered and gives up on the first answer that
+//!   does not come back, so a lossy path can cost each session exactly one drop -- the packet it
+//!   gets away after the server's `udp_session_timeout` has reclaimed the session. A shaped run is
+//!   therefore held to one drop per session where an unshaped one is still held to zero.
+//!   Production's own 0.038 drops per connection are this phenomenon.
+//! * **No cross-talk.** Every tunnel's echo carries that tunnel's own tag, and no answer arrives
+//!   under a Quarter Stream ID no session of its connection ever claimed (see `Router`): a
+//!   misrouted answer lands on another session or, far more often with UDP this rare, on an id
+//!   nothing holds.
+//! * **No lost UDP answer on an unshaped run.** Loopback loses nothing, so a session left waiting
+//!   for an answer is the server's doing. This is the other assertion the path relaxes: a shaped
+//!   run is not held to it.
 
 // The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the capture
 // arithmetic is over numbers this file counted itself.

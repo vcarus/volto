@@ -1,7 +1,7 @@
 //! Every inbound request must be logged at DEBUG, with credentials redacted.
 //!
-//! This is how Surge's actual wire behaviour will be established on first contact — which header it
-//! carries credentials in, which URI template it uses for CONNECT-UDP — so the logging is a
+//! This is how Surge's actual wire behaviour will be established on first contact -- which header
+//! it carries credentials in, which URI template it uses for CONNECT-UDP -- so the logging is a
 //! deliverable in its own right, not a debugging aid. Without a subscriber installed the logging
 //! code short-circuits and never runs, hence this dedicated test binary with a capturing
 //! subscriber.

@@ -1,7 +1,7 @@
 //! Four modes on the RFC 9297 capsule decoder, chosen by the first byte.
 //!
 //! Inputs whose two low bits are 2: arbitrary bytes pushed in varying chunks into the decoder that
-//! keeps the two control messages of forward error correction, `volto::quic::fec_messages`. The
+//! keeps the three control messages of forward error correction, `volto::quic::fec_messages`. The
 //! oracle: the messages read, encoded again and read again, give the same encodings, so a message
 //! survives its round trip whatever value carried it.
 //!

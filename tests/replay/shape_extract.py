@@ -60,6 +60,7 @@ releases.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import gzip
 import json
 import math
@@ -198,6 +199,33 @@ MSG_POLICY_DENIED = "every address of the target is prohibited by policy"
 MSG_GOAWAY = "sent GOAWAY, draining tunnels"
 MSG_OVERSIZE = "target packet too large for a QUIC datagram, dropping"
 MSG_EVICTION = "QUIC datagram send buffer full, older datagrams evicted"
+MSG_REFUSAL_SUMMARY = "summarised pre-handshake and handshake refusals"
+MSG_LIVE_STATUS = "live server status"
+
+REFUSAL_FIELDS = (
+    "total",
+    "mask_time",
+    "mask_other",
+    "gate_ech_required",
+    "gate_ech_failed",
+    "gate_sni",
+    "gate_replay",
+    "gate_other",
+    "full_refused",
+    "handshake_failed",
+    "handshake_peer",
+    "handshake_crypto",
+    "handshake_other",
+    "handshake_timeout",
+)
+
+DROPPED_SUBFIELDS = (
+    "dropped_early",
+    "dropped_unclaimed",
+    "dropped_ended",
+    "dropped_queue_full",
+    "dropped_other",
+)
 
 # Every message that stands for one request stream that reached the routing
 # layer. A blackholed or policy-denied target consumed a stream and a resolver
@@ -487,6 +515,11 @@ class Connection:
         "sent_packets",
         "lost_packets",
         "dropped_datagrams",
+        "dropped_early",
+        "dropped_unclaimed",
+        "dropped_ended",
+        "dropped_queue_full",
+        "dropped_other",
         "mtu",
         "mtu_black_holes",
         "migrated",
@@ -510,6 +543,11 @@ class Connection:
         self.sent_packets: int | None = None
         self.lost_packets: int | None = None
         self.dropped_datagrams: int | None = None
+        self.dropped_early: int | None = None
+        self.dropped_unclaimed: int | None = None
+        self.dropped_ended: int | None = None
+        self.dropped_queue_full: int | None = None
+        self.dropped_other: int | None = None
         self.mtu: int | None = None
         self.mtu_black_holes: int | None = None
         self.migrated = False
@@ -563,6 +601,9 @@ def reconstruct(events: list[tuple]) -> dict:
     oversize_lines = 0
     datagram_evictions = 0
     eviction_lines = 0
+    refusal_lines = 0
+    refusal_totals: Counter = Counter()
+    status_snapshots = 0
     versions: Counter = Counter()
 
     # Open connections, keyed by (pid, peer address). The peer address is the
@@ -620,6 +661,11 @@ def reconstruct(events: list[tuple]) -> dict:
                 ("sent_packets", "sent_packets"),
                 ("lost_packets", "lost_packets"),
                 ("dropped_datagrams", "dropped_datagrams"),
+                ("dropped_early", "dropped_early"),
+                ("dropped_unclaimed", "dropped_unclaimed"),
+                ("dropped_ended", "dropped_ended"),
+                ("dropped_queue_full", "dropped_queue_full"),
+                ("dropped_other", "dropped_other"),
                 ("mtu", "mtu"),
                 ("mtu_black_holes", "mtu_black_holes"),
                 ("rtt_ms", "rtt_close_ms"),
@@ -640,6 +686,16 @@ def reconstruct(events: list[tuple]) -> dict:
         if message.startswith(MSG_EVICTION):
             eviction_lines += 1
             datagram_evictions += sampled_count(fields, "evictions")
+            continue
+        if message == MSG_REFUSAL_SUMMARY:
+            refusal_lines += 1
+            for field in REFUSAL_FIELDS:
+                raw = fields.get(field)
+                if raw is not None and raw.isdigit():
+                    refusal_totals[field] += int(raw)
+            continue
+        if message == MSG_LIVE_STATUS:
+            status_snapshots += 1
             continue
 
         kind = next(
@@ -703,6 +759,9 @@ def reconstruct(events: list[tuple]) -> dict:
         "oversize_lines": oversize_lines,
         "datagram_evictions": datagram_evictions,
         "eviction_lines": eviction_lines,
+        "refusal_lines": refusal_lines,
+        "refusal_totals": refusal_totals,
+        "status_snapshots": status_snapshots,
         "versions": versions,
         "distinct_targets": len(targets),
         "distinct_peers": len(peers),
@@ -752,15 +811,7 @@ def summarize(values: list[int | float], unit: str) -> dict:
     edges = ladder(max(ordered[-1], 1))
     counts = [0] * len(edges)
     for value in ordered:
-        # The ladder is short (about 30 entries), so a scan beats a bisect
-        # import and reads better.
-        slot = 0
-        for index, edge in enumerate(edges):
-            if value >= edge:
-                slot = index
-            else:
-                break
-        counts[slot] += 1
+        counts[bisect_right(edges, value) - 1] += 1
 
     return {
         "unit": unit,
@@ -838,12 +889,7 @@ def joint(connections: list[Connection]) -> dict:
     tunnel_edges = ladder(1_000_000)
 
     def bucket(edges: list[int], value: float) -> tuple[int, int]:
-        slot = 0
-        for index, edge in enumerate(edges):
-            if value >= edge:
-                slot = index
-            else:
-                break
+        slot = bisect_right(edges, value) - 1
         low = edges[slot]
         high = edges[slot + 1] if slot + 1 < len(edges) else max(low * 2, low + 1)
         return low, high
@@ -1113,6 +1159,12 @@ def build_profile(name: str, world: dict, counts: dict, sources: list[str]) -> d
                 ],
                 "datagrams",
             ),
+            "dropped_by_kind": {
+                field: sum(
+                    getattr(c, field) for c in connections if getattr(c, field) is not None
+                )
+                for field in DROPPED_SUBFIELDS
+            },
         },
         "tunnels": {
             "attempts": attempts,
@@ -1222,6 +1274,11 @@ def build_profile(name: str, world: dict, counts: dict, sources: list[str]) -> d
                 "N - N // 2 since the previous one on its session. The events after "
                 "a session's last INFO line, fewer than its N, are not seen"
             ),
+        },
+        "refusals": {
+            "summaries_logged": world["refusal_lines"],
+            "status_snapshots_logged": world["status_snapshots"],
+            "totals": {field: world["refusal_totals"].get(field, 0) for field in REFUSAL_FIELDS},
         },
         "by_server_version": by_release(connections, tunnels),
     }

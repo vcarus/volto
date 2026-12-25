@@ -29,7 +29,7 @@ fn the_help_advertises_the_probed_flag_and_says_nothing_about_how_it_is_built() 
 /// The everyday answer: the file loads, one line says so, nothing is started.
 ///
 /// The port in the file is one this test is already holding, which is what makes "nothing is
-/// started" an assertion rather than a claim — a run that bound the listener would fail with the
+/// started" an assertion rather than a claim -- a run that bound the listener would fail with the
 /// address in use. The directory is checked afterwards for good measure: a check that writes is not
 /// a check.
 #[test]

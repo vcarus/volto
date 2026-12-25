@@ -43,15 +43,13 @@ async fn an_unimplemented_connect_protocol_is_answered_501() {
 
 /// A `:protocol` that is not a token makes the request malformed.
 ///
-/// RFC 8441 §4: "A new pseudo-header field :protocol MAY be included on request
-/// HEADERS indicating the desired protocol to be spoken on the tunnel created by
-/// CONNECT.  The pseudo-header field is single valued and contains a value from
-/// the "Hypertext Transfer Protocol (HTTP) Upgrade Token Registry"". RFC 9110
-/// §16.7 says that registry "defines the namespace for protocol-name tokens" and
-/// §7.8 defines `protocol-name = token`, so a value that is not an RFC 9110
-/// §5.6.2 token names nothing the registry could hold. RFC 9114 §4.3:
-/// "Endpoints MUST treat a request or response that contains undefined or
-/// invalid pseudo-header fields as malformed."
+/// RFC 8441 §4: "A new pseudo-header field :protocol MAY be included on request HEADERS indicating
+/// the desired protocol to be spoken on the tunnel created by CONNECT.  The pseudo-header field is
+/// single valued and contains a value from the "Hypertext Transfer Protocol (HTTP) Upgrade Token
+/// Registry"". RFC 9110 §16.7 says that registry "defines the namespace for protocol-name tokens"
+/// and §7.8 defines `protocol-name = token`, so a value that is not an RFC 9110 §5.6.2 token names
+/// nothing the registry could hold. RFC 9114 §4.3: "Endpoints MUST treat a request or response
+/// that contains undefined or invalid pseudo-header fields as malformed."
 ///
 /// CR LF because RFC 9114 §10.3 names carriage return and line feed among the characters that
 /// "might be exploited by an attacker if they are translated verbatim".

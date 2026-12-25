@@ -1,5 +1,5 @@
 //! Client address migration (RFC 9000 §9): the server must carry a connection and its tunnels
-//! across a mid-life change of the peer's address — what a phone produces when it hops from
+//! across a mid-life change of the peer's address -- what a phone produces when it hops from
 //! cellular onto Wi-Fi. This test fails if the server config disables migration.
 
 mod common;

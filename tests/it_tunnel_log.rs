@@ -111,8 +111,8 @@ async fn blackhole_is_information(buffer: &SharedBuffer) {
 ///
 /// This is the only reading we have on whether the peer still accepts datagrams of the size we
 /// assumed. Its failure mode is why it needs a test: if the line is demoted or the call site
-/// bypassed, the journal shows zero occurrences — byte for byte what "no drops are happening" looks
-/// like.
+/// bypassed, the journal shows zero occurrences -- byte for byte what "no drops are happening"
+/// looks like.
 ///
 /// Driven one packet at a time and asserted after each reported drop, so a failure names the drop.
 async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuffer) {
@@ -152,7 +152,7 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
                 .await;
             // The numbers are the reading. A line saying only "too large" would tell an operator
             // nothing about how much too large, which is what decides whether
-            // `max_datagram_frame_size` moved or the targets simply got chattier — and `drops` is
+            // `max_datagram_frame_size` moved or the targets simply got chattier -- and `drops` is
             // what says how long it has been happening, which is the half the unsampled version
             // never told anybody.
             assert!(

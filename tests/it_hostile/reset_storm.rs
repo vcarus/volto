@@ -20,7 +20,7 @@ use super::*;
 /// announcement is read by nobody -- and the storm would pass through the charge path not once.
 ///
 /// The storm runs on an authenticated connection, because seventeen streams at once is one past
-/// what an unauthenticated one may hold (`quic::INITIAL_BIDI_STREAMS`) — and because that is where
+/// what an unauthenticated one may hold (`quic::INITIAL_BIDI_STREAMS`) -- and because that is where
 /// the property matters: a leaked charge is a leak against the 1024 streams a connection past the
 /// door has to spend, not against sixteen.
 #[tokio::test(flavor = "multi_thread")]

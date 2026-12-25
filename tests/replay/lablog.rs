@@ -37,6 +37,18 @@ pub(crate) struct LabLog {
     pub(crate) transport_endings: BTreeMap<String, u64>,
     pub(crate) tunnels: u64,
     pub(crate) dropped_datagrams: u64,
+    pub(crate) dropped_early: u64,
+    pub(crate) dropped_unclaimed: u64,
+    pub(crate) dropped_ended: u64,
+    pub(crate) dropped_queue_full: u64,
+    pub(crate) dropped_other: u64,
+    pub(crate) refusal_summaries: u64,
+    pub(crate) refused_total: u64,
+    pub(crate) handshake_failed: u64,
+    pub(crate) handshake_peer: u64,
+    pub(crate) handshake_crypto: u64,
+    pub(crate) handshake_other: u64,
+    pub(crate) handshake_timeout: u64,
     pub(crate) lost_packets: u64,
     pub(crate) sent_packets: u64,
 
@@ -66,6 +78,11 @@ impl LabLog {
         self.closed += 1;
         self.tunnels += number(line, "tunnels");
         self.dropped_datagrams += number(line, "dropped_datagrams");
+        self.dropped_early += number(line, "dropped_early");
+        self.dropped_unclaimed += number(line, "dropped_unclaimed");
+        self.dropped_ended += number(line, "dropped_ended");
+        self.dropped_queue_full += number(line, "dropped_queue_full");
+        self.dropped_other += number(line, "dropped_other");
         self.lost_packets += number(line, "lost_packets");
         self.sent_packets += number(line, "sent_packets");
         self.rtt_ms.push(number(line, "rtt_ms"));
@@ -116,6 +133,14 @@ pub(crate) fn read_log(text: &str) -> LabLog {
     for line in text.lines() {
         if line.contains("connection established") {
             log.established += 1;
+        } else if line.contains("summarised pre-handshake and handshake refusals") {
+            log.refusal_summaries += 1;
+            log.refused_total += number(line, "total");
+            log.handshake_failed += number(line, "handshake_failed");
+            log.handshake_peer += number(line, "handshake_peer");
+            log.handshake_crypto += number(line, "handshake_crypto");
+            log.handshake_other += number(line, "handshake_other");
+            log.handshake_timeout += number(line, "handshake_timeout");
         } else if line.contains("connection closed with error") {
             log.absorb(line);
 
@@ -153,7 +178,8 @@ pub(crate) fn read_log(text: &str) -> LabLog {
 /// Closing lines in the shape `src/quic/close.rs` writes them, one per bucket `read_log` files them
 /// in. The addresses are documentation ones.
 const CLOSING_LINES: &str = "\
-2026-12-05T10:00:01.000000Z  INFO volto::quic::close: connection closed log_id=\"8ro19wv6\" remote=192.0.2.1:51001 remote_now=192.0.2.1:51001 reason=\"idle\" rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=3 dropped_datagrams=0 dropped_early=0 dropped_unclaimed=0 dropped_ended=0 dropped_queue_full=0 dropped_other=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T10:00:01.000000Z  INFO volto::quic::close: connection closed log_id=\"8ro19wv6\" remote=192.0.2.1:51001 remote_now=192.0.2.1:51001 reason=\"idle\" rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=3 dropped_datagrams=3 dropped_early=0 dropped_unclaimed=0 dropped_ended=2 dropped_queue_full=1 dropped_other=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T10:00:01.500000Z  INFO volto::quic::status: summarised pre-handshake and handshake refusals log_id=\"m4r8k2p9\" total=5 mask_time=1 mask_other=0 gate_ech_required=0 gate_ech_failed=0 gate_sni=0 gate_replay=0 gate_other=0 full_refused=0 handshake_failed=3 handshake_peer=1 handshake_crypto=1 handshake_other=1 handshake_timeout=1
 2026-12-05T10:00:02.000000Z  INFO volto::quic::close: connection closed log_id=\"8ro19wv6\" remote=192.0.2.2:40002 remote_now=192.0.2.2:40002 reason=\"grace_expired\" rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=1 dropped_datagrams=0 dropped_early=0 dropped_unclaimed=0 dropped_ended=0 dropped_queue_full=0 dropped_other=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 2026-12-05T10:00:03.000000Z  WARN volto::quic::close: connection closed with error log_id=\"9pds6tk6\" remote=192.0.2.3:40003 remote_now=192.0.2.3:40003 error=closed by this server: H3_FRAME_UNEXPECTED: a frame a request stream may not carry rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 dropped_early=0 dropped_unclaimed=0 dropped_ended=0 dropped_queue_full=0 dropped_other=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 2026-12-05T10:00:04.000000Z  WARN volto::quic::close: connection closed with error log_id=\"9pds6tk6\" remote=192.0.2.4:40004 remote_now=192.0.2.4:40004 error=ApplicationClose: H3_GENERAL_PROTOCOL_ERROR rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 dropped_early=0 dropped_unclaimed=0 dropped_ended=0 dropped_queue_full=0 dropped_other=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
@@ -170,6 +196,29 @@ fn read_log_files_each_closing_line_by_who_decided_it() {
 
     assert_eq!(log.closed, 7);
     assert_eq!(log.tunnels, 4);
+    assert_eq!(log.dropped_datagrams, 3);
+    assert_eq!(
+        (
+            log.dropped_early,
+            log.dropped_unclaimed,
+            log.dropped_ended,
+            log.dropped_queue_full,
+            log.dropped_other,
+        ),
+        (0, 0, 2, 1, 0)
+    );
+    assert_eq!(
+        (
+            log.refusal_summaries,
+            log.refused_total,
+            log.handshake_failed,
+            log.handshake_peer,
+            log.handshake_crypto,
+            log.handshake_other,
+            log.handshake_timeout,
+        ),
+        (1, 5, 3, 1, 1, 1, 1)
+    );
     let mut reasons: Vec<_> = log.by_reason.iter().collect();
     reasons.sort();
     assert_eq!(

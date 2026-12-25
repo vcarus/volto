@@ -369,7 +369,7 @@ async fn target_reset_becomes_h3_connect_error() {
 /// The same target reset, noticed by the *write* pump instead.
 ///
 /// The client keeps uploading and does not read the tunnel while it does, which parks the write
-/// pump in `write_all` and the read pump in `send_data_in_place` — so when the RST lands only the
+/// pump in `write_all` and the read pump in `send_data_in_place` -- so when the RST lands only the
 /// write pump is in a position to see it. A dropped `quinn::SendStream` finishes rather than
 /// resets, so a pump that returned here would end the response direction with a clean FIN. That is
 /// the truncation shape, and what an upload-shaped protocol through the tunnel would read as a
@@ -424,8 +424,8 @@ async fn target_reset_during_a_client_upload_becomes_h3_connect_error() {
 /// The same target reset again, read off the *request* direction.
 ///
 /// [`target_reset_becomes_h3_connect_error`] pins the response direction, where the pump that met
-/// the reset puts the code on its own writer. The other pump is somewhere else entirely — waiting
-/// for the client's next chunk — and learns of the teardown only through the reason the first one
+/// the reset puts the code on its own writer. The other pump is somewhere else entirely -- waiting
+/// for the client's next chunk -- and learns of the teardown only through the reason the first one
 /// raised. What it makes of that reason is the client's STOP_SENDING, and the two directions have
 /// to carry the same verdict: a cancellation in its place tells the client the proxy gave up on the
 /// request, where what happened is that the target connection failed.
@@ -631,7 +631,7 @@ async fn a_client_stop_sending_cancels_the_request_direction_too() {
 
     // The echo comes back on a direction nobody is reading, which is where the server meets the
     // STOP_SENDING. The write itself may lose a race it cannot win: the server's cancellation of
-    // the request direction — the behavior under test — can arrive before the payload leaves, and
+    // the request direction -- the behavior under test -- can arrive before the payload leaves, and
     // quinn then refuses the write with the very stop code asserted below.
     match send.write_all(&frame(FRAME_DATA, b"echo me")).await {
         Ok(()) => {}
@@ -654,8 +654,8 @@ async fn a_client_stop_sending_cancels_the_request_direction_too() {
 ///
 /// The shape needed to park *both* of the proxy's pumps at once. Never reading fills every buffer
 /// between the client and the target, so the proxy's client → target pump ends up inside
-/// `write_all`; writing without ever being read — the client under test does not read the tunnel
-/// either — fills the other direction, so the target → client pump ends up inside
+/// `write_all`; writing without ever being read -- the client under test does not read the tunnel
+/// either -- fills the other direction, so the target → client pump ends up inside
 /// `send_data_in_place`, which is the only place it can notice a client's STOP_SENDING.
 ///
 /// The end is reported from the blocked write rather than from a read, because reading is exactly
@@ -718,7 +718,7 @@ async fn a_client_abort_closes_a_target_that_stopped_reading() {
 
 /// The other way a client abandons a stalled tunnel: RESET_STREAM rather than STOP_SENDING.
 ///
-/// RFC 9114 §4.4 names both in one sentence — "If the proxy detects that the client has reset the
+/// RFC 9114 §4.4 names both in one sentence -- "If the proxy detects that the client has reset the
 /// stream or aborted reading from the stream, it MUST close the TCP connection". A reset reaches
 /// the proxy as an error on a *read* of the request stream, and with both pumps parked in writes
 /// nobody is reading: the client → target pump sits in `write_all` on a target that never reads,
@@ -776,8 +776,8 @@ async fn spawn_mute_target() -> SocketAddr {
 /// The third pump position: a client that abandons a tunnel it has already half-closed.
 ///
 /// Dropping a request stream is a FIN plus a `STOP_SENDING`, which is every signal a client has for
-/// "I am done with this request". The FIN ends the client → target pump — by design, it raises no
-/// teardown — so the only pump left is target → client, parked in a read of a target that will
+/// "I am done with this request". The FIN ends the client → target pump -- by design, it raises no
+/// teardown -- so the only pump left is target → client, parked in a read of a target that will
 /// never speak.
 ///
 /// RFC 9114 §4.4: "If the proxy detects that the client has reset the stream or aborted reading
@@ -785,7 +785,7 @@ async fn spawn_mute_target() -> SocketAddr {
 ///
 /// The slot is what the leak is measured by, because it is what a leak costs a real client: with
 /// room for one tunnel, the next CONNECT is refused until the abandoned one is closed. The RST the
-/// same paragraph asks for is deliberately *not* asserted — the socket is in FIN_WAIT_2 by then,
+/// same paragraph asks for is deliberately *not* asserted -- the socket is in FIN_WAIT_2 by then,
 /// where Linux sends none; `tcp::relay::abort_target` has the platform note.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tunnel_abandoned_after_its_own_fin_frees_its_slot() {
@@ -843,7 +843,7 @@ const HALF_CLOSED_BUDGET: Duration = Duration::from_secs(1);
 
 /// How long the tests below give a bound of one second to fire.
 ///
-/// Five times the bound, so only a tunnel that is never cut at all fails — never a slow machine.
+/// Five times the bound, so only a tunnel that is never cut at all fails -- never a slow machine.
 const CUT_WITHIN: Duration = Duration::from_secs(5);
 
 /// A per-stream receive window too small to take one relay chunk.
@@ -937,13 +937,13 @@ async fn a_half_closed_tunnel_whose_client_stops_reading_is_cut() {
     assert_eq!(status_of(&payload), "200", "the tunnel must be accepted");
 
     // The half-close, and then nothing: the target's burst is more than the window allows, so the
-    // proxy is parked in `send_data_in_place`. Reading here is what must not happen — a read would
+    // proxy is parked in `send_data_in_place`. Reading here is what must not happen -- a read would
     // grant credit, the write would complete, and the next one would start on a budget of its own.
     send.finish().expect("finish the sending side");
 
     // What the cut looks like from the target depends on the kernel. The proxy's clean FIN went out
-    // the moment the client half-closed — that is the RFC 9114 §4.4 behaviour — so by cut time its
-    // socket is in FIN_WAIT_2, and the armed reset can only chase a FIN the target already has.
+    // the moment the client half-closed -- that is the RFC 9114 §4.4 behaviour -- so by cut time
+    // its socket is in FIN_WAIT_2, and the armed reset can only chase a FIN the target already has.
     // macOS sends that trailing RST; Linux's `tcp_need_reset()` does not include FIN_WAIT_2, so the
     // close there is silent and the target keeps reading a clean EOF. The proof the cut happened is
     // therefore split: the target-side reset is asserted where the stack can express it, and the
@@ -1013,10 +1013,10 @@ async fn spawn_bounded_flood_target(total: usize) -> SocketAddr {
 /// alone, however long a write parks.
 ///
 /// This is the case the bound must not reach, and the reason it is gated on the half-close rather
-/// than armed for every write. While both directions are live each pump is the other's watchdog — a
-/// client that has abandoned the stream is noticed by the read pump or by the reset watcher beside
-/// its write — so a stalled write there is a client that is merely slow, and cutting it would break
-/// every tunnel whose client pauses longer than an idle timeout before reading on.
+/// than armed for every write. While both directions are live each pump is the other's watchdog --
+/// a client that has abandoned the stream is noticed by the read pump or by the reset watcher
+/// beside its write -- so a stalled write there is a client that is merely slow, and cutting it
+/// would break every tunnel whose client pauses longer than an idle timeout before reading on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tunnel_whose_client_has_not_finished_survives_a_long_stall() {
     /// Comfortably past the client's 1.25 MB stream flow-control window, so the proxy really is
@@ -1151,7 +1151,7 @@ async fn spawn_eof_then_deaf_target() -> (
 /// reading must not hold the tunnel open either.
 ///
 /// Target EOF ends the target → client pump through its own no-teardown arm, so the client → target
-/// pump is the one left unwatched — parked in `write_all` on a target that has stopped taking
+/// pump is the one left unwatched -- parked in `write_all` on a target that has stopped taking
 /// bytes, with the client still uploading. The verdict differs from its mirror because the party at
 /// fault does: the target is, so the client's sending side is stopped with `H3_CONNECT_ERROR`
 /// rather than cancelled, and the target socket is closed with a reset.
@@ -1415,7 +1415,7 @@ async fn a_200_that_fails_aborts_the_target_connection() {
 ///
 /// The response is the whole of what a refused request gets: no tunnel is opened behind it and
 /// there is nothing further to send. A stream left open after it puts a client that reads to the
-/// end of a message — the ordinary way to read an HTTP response — into a wait that only the idle
+/// end of a message -- the ordinary way to read an HTTP response -- into a wait that only the idle
 /// timeout ends, for a message it already holds in full. Every refusal this server sends is written
 /// and closed by the one helper, so any one of them pins the shape for all.
 ///
@@ -1506,7 +1506,7 @@ fn the_test_client_refuses_a_malformed_response() {
 }
 
 /// A target that swallows SYNs must cost the client its connect budget and then a refusal, rather
-/// than holding the tunnel slot for the operating system's own retry schedule — around two minutes
+/// than holding the tunnel slot for the operating system's own retry schedule -- around two minutes
 /// on Linux.
 ///
 /// In RFC 9114 §4.4's order, the one where the refusal is a status; the test after this one holds
@@ -1748,8 +1748,8 @@ async fn a_request_still_connecting_ends_with_its_connection_in(order: &str) {
 /// Decision D40, and the reason the second half of this test exists: a status that is immediately
 /// followed by a RESET_STREAM is worse than useless, because the client is entitled to read the
 /// reset as "the proxy broke" and may retry or fail over instead of surfacing the 400. Only reading
-/// past the response to a clean end of stream tells the two apart — `recv_response` succeeds either
-/// way.
+/// past the response to a clean end of stream tells the two apart -- `recv_response` succeeds
+/// either way.
 #[tokio::test]
 async fn refuses_an_authority_without_a_port() {
     let server = TestServer::start().await;
@@ -2022,7 +2022,7 @@ async fn concurrent_tunnels_on_one_connection_stay_independent() {
 }
 
 /// RFC 9114 §4.4 permits only DATA on a stream whose CONNECT has completed, and makes any other
-/// known frame a connection error — a trailer section included, which is the one an ordinary
+/// known frame a connection error -- a trailer section included, which is the one an ordinary
 /// request would be allowed.
 #[tokio::test]
 async fn a_trailer_section_on_a_live_tunnel_ends_the_connection() {
@@ -2051,7 +2051,7 @@ async fn a_trailer_section_on_a_live_tunnel_ends_the_connection() {
 /// and here the two disagree: both frames leave in one write, so the second is already sitting in
 /// the request stream's decoder while that decoder is still reading a *request*, where a HEADERS
 /// frame is ordinary. What decides the verdict is when the frame is **read**, and nothing reads
-/// again until `Stream::split` has narrowed the decoder to a tunnel's rules — so a frame that
+/// again until `Stream::split` has narrowed the decoder to a tunnel's rules -- so a frame that
 /// arrived before the CONNECT completed is judged as one that arrived after it, and the answer is
 /// the one above.
 ///
@@ -2061,7 +2061,7 @@ async fn a_trailer_section_on_a_live_tunnel_ends_the_connection() {
 /// CONNECTION_CLOSE is a race, and the client learns the connection failed either way.
 ///
 /// What is asserted besides the code is that the target connection built in that moment does not
-/// survive it — RFC 9114 §4.4's "if a proxy detects an error with the stream or the QUIC
+/// survive it -- RFC 9114 §4.4's "if a proxy detects an error with the stream or the QUIC
 /// connection, it MUST close the TCP connection", on the one path where the tunnel is torn down
 /// before it ever carried a byte.
 ///

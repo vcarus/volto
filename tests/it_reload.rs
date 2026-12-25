@@ -2,7 +2,7 @@
 //!
 //! The two properties that matter operationally:
 //!
-//! * a **good** reload takes effect for new connections — new credentials work, withdrawn ones stop
+//! * a **good** reload takes effect for new connections -- new credentials work, withdrawn ones stop
 //!   working, without dropping anyone who is connected;
 //! * a **bad** reload changes nothing at all. The usual sender of this signal is
 //!   `certbot --deploy-hook` at three in the morning, so "config file is broken" must mean "carry
@@ -105,7 +105,7 @@ async fn connect_as(
 }
 
 /// The headline case: rotate the credentials, reload, and the change is in force for new
-/// connections — old password out, new password in.
+/// connections -- old password out, new password in.
 #[tokio::test]
 async fn reloading_replaces_the_accepted_credentials() {
     let server = TestServer::start_with(&format!(
@@ -420,7 +420,7 @@ async fn a_handshake_queued_before_a_reload_is_accepted_on_the_reloaded_paramete
     );
 }
 
-/// A broken configuration file must be rejected whole, leaving the running one in force — and the
+/// A broken configuration file must be rejected whole, leaving the running one in force -- and the
 /// server must keep serving throughout.
 #[tokio::test]
 async fn a_broken_configuration_changes_nothing() {
@@ -557,7 +557,7 @@ async fn a_broken_configuration_changes_nothing() {
 /// Reloading a certificate must keep the endpoint serving.
 ///
 /// The new certificate here is a *different* self-signed one, so a client that trusts only the
-/// original CA must now fail to handshake — which proves the swap reached the endpoint rather than
+/// original CA must now fail to handshake -- which proves the swap reached the endpoint rather than
 /// being accepted and dropped.
 #[tokio::test]
 async fn reloading_swaps_the_certificate() {

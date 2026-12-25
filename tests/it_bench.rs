@@ -2,7 +2,7 @@
 //!
 //! Every test here is `#[ignore]`d, and the binary itself is behind the `operator-runs` feature, so
 //! `cargo test` neither builds, runs nor is slowed by them. Naming the target without the feature
-//! is an error rather than an empty pass — see the feature's comment in `Cargo.toml`. Run the set
+//! is an error rather than an empty pass -- see the feature's comment in `Cargo.toml`. Run the set
 //! with
 //!
 //! ```sh
@@ -57,8 +57,8 @@
 //!
 //! * On macOS `quinn-udp` runs with a batch size of one and no GSO/GRO, while the Linux deployment
 //!   has both. Absolute UDP packet rates measured here are therefore a floor, not a prediction;
-//!   what does carry over is the *relative* cost of the work inside this crate — encode, route,
-//!   channel, allocate — against the syscall and crypto around it.
+//!   what does carry over is the *relative* cost of the work inside this crate -- encode, route,
+//!   channel, allocate -- against the syscall and crypto around it.
 //! * Loopback has no loss, no reordering and a sub-millisecond RTT, so the congestion controller
 //!   and the loss recovery timers barely participate.
 //!
@@ -308,13 +308,14 @@ fn header() {
         }
         println!(
             "bench header: threads={}, mb={}, packets={}, cycles={}, concurrent={}, sessions={}, \
-             reps={}, seconds={:?}",
+             connections={}, reps={}, seconds={:?}",
             std::thread::available_parallelism().map_or(0, |n| n.get()),
             megabytes() / (1024 * 1024),
             packets(),
             cycles(),
             concurrent(),
             sessions(),
+            connections(),
             reps(),
             seconds(),
         );
@@ -424,7 +425,7 @@ async fn spawn_udp_sink(window: Arc<Semaphore>) -> (SocketAddr, Arc<AtomicU64>) 
 /// A UDP target that answers each packet with a burst of `burst` replies.
 ///
 /// The client meters the bursts, so the packets in flight towards it stay bounded while the target
-/// still gets to send back to back — which is the shape of the download direction the proxy
+/// still gets to send back to back -- which is the shape of the download direction the proxy
 /// actually has to survive.
 async fn spawn_udp_burst_target(size: usize, burst: usize) -> (SocketAddr, Arc<AtomicU64>) {
     let socket = UdpSocket::bind("127.0.0.1:0")
@@ -858,6 +859,7 @@ impl EchoConnection {
 
         let started = Instant::now();
         let mut last_seen = started;
+        let mut last_reset = started;
 
         for request in self.requests.values() {
             self.client
@@ -881,13 +883,18 @@ impl EchoConnection {
                     payload_bytes += decoded.payload.len() as u64;
                     last_seen = Instant::now();
 
-                    if received.is_multiple_of(64) {
-                        idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(400));
-                        if let Some(budget) = budget
-                            && started.elapsed() >= budget
-                        {
-                            stopping = true;
-                        }
+                    let reset_due =
+                        last_seen.saturating_duration_since(last_reset) >= Duration::from_millis(100);
+                    if reset_due {
+                        idle.as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_millis(400));
+                        last_reset = last_seen;
+                    }
+                    if (reset_due || received.is_multiple_of(64))
+                        && let Some(budget) = budget
+                        && started.elapsed() >= budget
+                    {
+                        stopping = true;
                     }
                     stopping = stopping || sent >= count;
 
@@ -998,6 +1005,52 @@ async fn idle_connections(connections: usize, length: Duration) -> Rep {
         assert!(
             client.quic.close_reason().is_none(),
             "an idle connection did not last the run"
+        );
+    }
+
+    let units = connections as f64 * length.as_secs_f64();
+    Rep::new(totals, units, 0.0, 0.0, 0.0)
+}
+
+/// `connections` authenticated client connections (each having completed and closed one authorized
+/// TCP `CONNECT` before the measured window) that stay open and carry nothing for `length` while
+/// the proxy keeps each alive once a second.
+async fn idle_connections_authenticated(connections: usize, length: Duration) -> Rep {
+    let server = start_proxy(&format!(
+        "[auth]\nusers = [{{ username = \"bench\", password = \"secret\" }}]\n\
+         [limits]\nmax_connections = {}\nkeep_alive_interval = 1\n{ALLOW_PRIVATE}",
+        connections + 8
+    ));
+    let target = common::spawn_echo_target().await;
+    let authority = target.to_string();
+    let credentials = common::basic_credentials("bench", "secret");
+    let mut open = Vec::with_capacity(connections);
+    for _ in 0..connections {
+        let mut client = H3Client::connect(&server).await;
+        let mut req = common::connect_request(&authority);
+        common::authorize(&mut req, &credentials);
+        let mut stream = client
+            .send
+            .send_request(req)
+            .await
+            .expect("send authenticating request");
+        let resp = stream
+            .recv_response()
+            .await
+            .expect("receive authenticating 200");
+        assert_eq!(resp.status, volto::h3api::Status::OK);
+        close_and_drain(&mut stream).await;
+        open.push(client);
+    }
+
+    let window = Window::open();
+    tokio::time::sleep(length).await;
+    let totals = window.close();
+
+    for client in &open {
+        assert!(
+            client.quic.close_reason().is_none(),
+            "an authenticated idle connection did not last the run"
         );
     }
 
@@ -1373,6 +1426,21 @@ async fn bench_idle_connections() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_idle_connections_authenticated() {
+    let _bench = begin("idle_connections_authenticated");
+    let connections = connections();
+    let length = seconds().unwrap_or(Duration::from_secs(10));
+
+    idle_connections_authenticated(connections, length / 8).await;
+    let mut results = Vec::new();
+    for _ in 0..reps() {
+        results.push(idle_connections_authenticated(connections, length).await);
+    }
+    report("idle_connections_authenticated", Kind::Cycles, &results);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
 async fn bench_udp_flow() {
     let _bench = begin("udp_flow");
 
@@ -1457,8 +1525,8 @@ async fn bench_tunnel_churn() {
 ///
 /// `ru_maxrss` is a high-water mark: once another benchmark in the same process has pushed the peak
 /// up, a later delta reads as zero however much memory the tunnels really take. Run this one on its
-/// own — `--features operator-runs --test it_bench -- --ignored bench_concurrent_tunnels` — and the
-/// peak it reports is its own.
+/// own -- `--features operator-runs --test it_bench -- --ignored bench_concurrent_tunnels` -- and
+/// the peak it reports is its own.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
 async fn bench_concurrent_tunnels() {

@@ -7,7 +7,7 @@
 //! # How the fault is injected
 //!
 //! `setrlimit(RLIMIT_NOFILE)` down to the lowest descriptor number that is currently free, which
-//! makes every *new* allocation fail while leaving every descriptor already open untouched — see
+//! makes every *new* allocation fail while leaving every descriptor already open untouched -- see
 //! [`FdClamp`]. That is process-wide, so this binary holds exactly one test function and the clamp
 //! is released by a guard rather than by a line at the end of it.
 //!
@@ -17,7 +17,7 @@
 //!   lives, no GOAWAY is sent, and every tunnel already running keeps relaying in both directions.
 //! * **The answer says whose fault it was.** A local exhaustion is `proxy_internal_error` (RFC 9209
 //!   §2.3.30, "an internal error unrelated to the origin") and names no `next-hop`, rather than
-//!   telling the client a healthy destination is down and echoing its address — D89.
+//!   telling the client a healthy destination is down and echoing its address -- D89.
 //! * **A target this host cannot probe gets the same answer.** A non-loopback target is dialled
 //!   only once a probe socket shows this host does not hold the address. Without that socket the
 //!   answer is the same 500, and the closing line counts it with the other failed connects.
@@ -25,7 +25,7 @@
 //!   opened is refused before any 2xx, not accepted and then silently black-holed.
 //! * **A refused tunnel gives its slot back.** `max_targets_per_conn` is set far below the number
 //!   of refusals the run drives, so a slot leaked per failure would turn the later refusals into
-//!   `503 connection_limit_reached` — a different `Proxy-Status` on the wire, which is what the
+//!   `503 connection_limit_reached` -- a different `Proxy-Status` on the wire, which is what the
 //!   assertion reads.
 //! * **And its Quarter Stream ID.** A CONNECT-UDP session claims one before the resolver is asked
 //!   anything, so a refusal has to give the routing entry back; a datagram named for a refused
@@ -35,7 +35,7 @@
 //!   essentially nothing to its log, which a `socket()` retry loop could not manage, and every
 //!   refusal arrives inside [`REFUSAL_BOUND`].
 //! * **A reload during the fault changes nothing.** `SIGHUP` cannot read the configuration file
-//!   without a descriptor, and the reload has to fail whole rather than half-apply — the case
+//!   without a descriptor, and the reload has to fail whole rather than half-apply -- the case
 //!   `certbot --deploy-hook` walks into.
 //! * **The recovery is complete.** The budget comes back and the very next request opens a working
 //!   tunnel, a new CONNECT-UDP session still routes datagrams by Quarter Stream ID, a reload
@@ -89,8 +89,8 @@ const DNS_STORM: usize = 12;
 
 /// Upper bound on how long one refusal may take to arrive.
 ///
-/// Generous by three orders of magnitude against what it costs — a `socket()` that fails is one
-/// syscall — so only a refusal that waits on something can fail it.
+/// Generous by three orders of magnitude against what it costs -- a `socket()` that fails is one
+/// syscall -- so only a refusal that waits on something can fail it.
 const REFUSAL_BOUND: Duration = Duration::from_secs(2);
 
 /// Lines the server may write while the fault lasts and no client says anything.
@@ -189,7 +189,7 @@ fn reported_status(response: &Response) -> String {
 ///
 /// Three things at once, because they are one verdict: the status RFC 9209 §2.3.30 recommends for
 /// `proxy_internal_error`, that error type rather than one that blames the target, and no
-/// `next-hop` — the proxy never contacted one, so there is none to name (D89).
+/// `next-hop` -- the proxy never contacted one, so there is none to name (D89).
 #[track_caller]
 fn assert_local_failure(response: &Response, what: &str) {
     let status = reported_status(response);

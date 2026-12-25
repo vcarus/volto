@@ -722,7 +722,9 @@ fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
         let in_binding = relative.starts_with("tls/awslc/");
         for (index, line) in code.iter().enumerate() {
             let Some(line) = line else { continue };
-            if line.contains("allow(unsafe_code)") || line.contains("expect(unsafe_code)") {
+            if has_word(line, "unsafe_code")
+                && (has_word(line, "allow") || has_word(line, "expect"))
+            {
                 allows.push(format!("src/{relative}"));
             }
             if !has_word(line, "unsafe") {

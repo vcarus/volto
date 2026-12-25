@@ -55,8 +55,8 @@ pub(crate) fn load_average() -> [f64; 3] {
 /// Peak resident set size in bytes.
 ///
 /// `ru_maxrss` is bytes on macOS and kibibytes on Linux, and it is a high-water mark rather than a
-/// current reading — a difference between two samples is "how much further the peak moved", never a
-/// decrease.
+/// current reading -- a difference between two samples is "how much further the peak moved", never
+/// a decrease.
 pub(crate) fn max_rss_bytes() -> u64 {
     let raw = rusage().ru_maxrss.max(0) as u64;
     if cfg!(target_os = "macos") {
@@ -313,8 +313,8 @@ impl Window {
 
     /// Closes the window with an explicit end instant.
     ///
-    /// Used where the last useful event and the moment the test notices it are not the same thing —
-    /// a drain loop polling for the final packets, say.
+    /// Used where the last useful event and the moment the test notices it are not the same thing
+    /// -- a drain loop polling for the final packets, say.
     pub(crate) fn close_at(self, end: Instant) -> Totals {
         let usage = rusage();
         // Field initialisers run in the order written, so the named threads are read after

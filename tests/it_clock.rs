@@ -2,7 +2,7 @@
 //!
 //! The two clocks are not interchangeable. `Instant` is monotonic: it counts forward from an
 //! arbitrary origin, never jumps, and is what every deadline in this tree is built on. `SystemTime`
-//! is the wall clock, and on the production host it is a moving target — `systemd-timesyncd` steps
+//! is the wall clock, and on the production host it is a moving target -- `systemd-timesyncd` steps
 //! it at boot and slews it afterwards, and a VM that is paused, migrated or snapshotted comes back
 //! with it wherever the host says. A timeout measured against it would expire early, late, or in
 //! the past.
@@ -27,8 +27,8 @@
 //! wall clock is in its file.
 //!
 //! `SystemTime::now()` is the natural thing to reach for when a log line, a metric or a cache wants
-//! a date, and the mistake is not the reaching — it is that the value then gets compared to another
-//! one and becomes a decision.
+//! a date, and the mistake is not the reaching -- it is that the value then gets compared to
+//! another one and becomes a decision.
 //!
 //! Rendering a timestamp *is* the wall clock's job, and this server does that: every log line
 //! carries one. It just does not do it here. The timestamp is `tracing-subscriber`'s, formatted
@@ -41,19 +41,19 @@
 //!
 //! # What is scanned, and what is not
 //!
-//! Every `.rs` file under `src/`, comments excluded — so the paragraph you are reading does not
+//! Every `.rs` file under `src/`, comments excluded -- so the paragraph you are reading does not
 //! trip the gate it describes. Test code is included on purpose: a test that pinned a deadline
 //! against the wall clock would be a test that fails when the host slews, and there is no reason
 //! for one to exist.
 //!
 //! Dependencies are out of scope and are a separate matter, written down rather than enforced.
 //! `quinn-proto` really does use `SystemTime`, for the issue time inside an address-validation
-//! token (`token.rs`) and for the two-period bookkeeping of `BloomTokenLog` — both of which this
+//! token (`token.rs`) and for the two-period bookkeeping of `BloomTokenLog` -- both of which this
 //! server enables deliberately (the `bloom` feature, see `Cargo.toml`). A backwards step there
 //! costs a returning client the round trip its `NEW_TOKEN` would have saved, because a token that
 //! fails either check is treated as no token at all (`IncomingToken::from_header` returns the
 //! unvalidated state rather than an error). That is a degradation and not a fault, it is quinn's to
-//! fix if it ever becomes one, and it is bounded — which is exactly why it is worth knowing that
+//! fix if it ever becomes one, and it is bounded -- which is exactly why it is worth knowing that
 //! nothing on *this* side of the boundary adds to it.
 
 #[path = "common/scripts.rs"]
@@ -214,6 +214,27 @@ fn no_source_file_reads_the_wall_clock() {
          tracing subscriber:\n  {}",
         offences.join("\n  ")
     );
+
+    let has_code_line = |file: &str, expected: &str| {
+        code_lines(&read_text(&root.join(file)))
+            .into_iter()
+            .flatten()
+            .any(|line| line.trim() == expected)
+    };
+    assert!(
+        has_code_line(READING.0, READING.1),
+        "stale READING allowlist entry in src/{}: {:?}",
+        READING.0,
+        READING.1
+    );
+    for entry in SLEEP.1 {
+        assert!(
+            has_code_line(SLEEP.0, entry),
+            "stale SLEEP allowlist entry in src/{}: {:?}",
+            SLEEP.0,
+            entry
+        );
+    }
 }
 
 /// The one allowed reading passes in its file once, and nowhere else: the same line in another file
@@ -277,8 +298,8 @@ fn the_sleep_readings_are_allowed_once_and_only_in_their_file() {
 /// The gate can fail, which is the half a passing gate never shows.
 ///
 /// Both halves of the scanner are exercised: a banned identifier in code is found, and the same
-/// identifier in the comment that explains why it is banned is not — the second being the case that
-/// would otherwise have made this file unable to describe itself.
+/// identifier in the comment that explains why it is banned is not -- the second being the case
+/// that would otherwise have made this file unable to describe itself.
 #[test]
 fn the_scanner_tells_code_from_the_comment_about_it() {
     // One line of source, as the gate sees it.

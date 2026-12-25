@@ -2,7 +2,7 @@
 //! one connection hold.
 //!
 //! All three are cheap defences against a peer that has proved nothing, and all three are asserted
-//! the way the rest of this suite asserts things — by watching what happens on the wire, not by
+//! the way the rest of this suite asserts things -- by watching what happens on the wire, not by
 //! reading counters out of the server.
 
 use crate::common;
@@ -565,7 +565,7 @@ fn deaf_transport() -> quicapi::TransportConfig {
     transport
 }
 
-/// Correct credentials are unaffected by the cap, however many times they are used — the counter
+/// Correct credentials are unaffected by the cap, however many times they are used -- the counter
 /// must only move on failure.
 #[tokio::test]
 async fn successful_authentication_does_not_consume_the_budget() {
@@ -594,7 +594,7 @@ async fn successful_authentication_does_not_consume_the_budget() {
 ///
 /// The cap is meant to price guessing, and a guesser never gets a success in between. A long-lived
 /// client does: a password rotated at one end, an app that omits the header on some request, and
-/// the count creeps to the cap over hours — at which point the connection goes, every live tunnel
+/// the count creeps to the cap over hours -- at which point the connection goes, every live tunnel
 /// with it. Two failures with a success between them are exactly that shape at
 /// `max_auth_failures = 2`.
 #[tokio::test]
@@ -639,7 +639,7 @@ async fn a_success_clears_the_failures_before_it() {
 /// valid credential a way out of the cap: guess at user2, spend a good request as user1, guess
 /// again, and the count never reaches the limit however long it goes on. The same three requests as
 /// `a_success_clears_the_failures_before_it`, with the failures aimed at a user the success is not
-/// for — and the opposite outcome.
+/// for -- and the opposite outcome.
 #[tokio::test]
 async fn a_success_does_not_clear_another_users_failures() {
     let server = server_with_budget(&[("user1", "s3cret"), ("user2", "hunter2")], 2).await;
@@ -909,7 +909,7 @@ async fn a_unidirectional_stream_that_never_names_its_type_is_abandoned() {
 const STREAMS_PAST_THE_BUDGET: usize = FULL_SIZED_FRAMES_THAT_FIT + 4;
 
 /// Every frame here is within what the server will buffer for one frame, and no stream breaks a
-/// rule of its own — so the bound that has to catch this is the one on their sum, and what it
+/// rule of its own -- so the bound that has to catch this is the one on their sum, and what it
 /// catches is the request rather than the connection carrying it (D77).
 ///
 /// Authenticated first: an unauthenticated connection is held to `quic::INITIAL_BIDI_STREAMS` = 16
@@ -1006,7 +1006,7 @@ async fn a_connection_of_complete_requests_never_reaches_the_budget() {
 /// A CONNECT request padded to the largest field section this server advertises.
 ///
 /// Legal on both of the counts that bound one, which is what makes it the shape this bound has to
-/// be judged on: the RFC 9114 §4.2.2 size — name plus value plus 32 bytes a field — is exactly
+/// be judged on: the RFC 9114 §4.2.2 size -- name plus value plus 32 bytes a field -- is exactly
 /// `SETTINGS_MAX_FIELD_SECTION_SIZE`, and the encoded frame is smaller still, since the formula
 /// charges 32 bytes a field that no encoding of it pays. A peer sending sixteen of these at once
 /// has broken no rule about any one of them.
@@ -1035,8 +1035,8 @@ fn full_sized_connect_section(authority: &str) -> BytesMut {
 /// with one request (D77).
 ///
 /// Sixteen full-sized field sections may be in flight at once and every one of them is served; a
-/// seventeenth is answered with 431 and stopped, and the connection — sixteen requests and sixteen
-/// tunnels still on it — carries on.
+/// seventeenth is answered with 431 and stopped, and the connection -- sixteen requests and sixteen
+/// tunnels still on it -- carries on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_past_the_buffering_budget_costs_only_that_request() {
     let server = TestServer::start().await;
@@ -1139,10 +1139,10 @@ const TINY_VALUE: &[u8] = b"v";
 /// Tiny fields enough for the *decoded* section to overshoot `MAX_FIELD_SECTION_SIZE` while the
 /// encoded block stays a few kilobytes.
 ///
-/// At 34 bytes apiece — see
+/// At 34 bytes apiece -- see
 /// [`a_field_section_decoding_past_the_advertised_size_costs_only_that_request`] for where the
-/// number comes from — this is roughly 68000 against an advertised 65536, and the test asserts both
-/// halves of that rather than trusting the arithmetic here.
+/// number comes from -- this is roughly 68000 against an advertised 65536, and the test asserts
+/// both halves of that rather than trusting the arithmetic here.
 const TINY_FIELDS_PAST_THE_SECTION_SIZE: usize = 2000;
 
 /// A field section that is small on the wire and past the advertised size once decoded costs the
@@ -1157,7 +1157,7 @@ const TINY_FIELDS_PAST_THE_SECTION_SIZE: usize = 2000;
 /// calculated based on the uncompressed size of fields, including the length of the name and value
 /// in bytes plus an overhead of 32 bytes for each field." A one-byte name and a one-byte value
 /// therefore cost 34 bytes of the bound and four bytes of the wire, so a few kilobytes of them
-/// decode past a 64 KiB section — and the test asserts the encoded frame stays under both of the
+/// decode past a 64 KiB section -- and the test asserts the encoded frame stays under both of the
 /// other two limits, so the answer here can only have come from the decoder.
 ///
 /// What that answer has to be is the shape D77's budget uses: 431, the receiving side stopped with

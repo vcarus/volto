@@ -36,8 +36,8 @@ const CHURN_SLOTS: u32 = 32;
 /// Runs `count` tunnels at once on a single connection, each verifying that what comes back is its
 /// own data.
 ///
-/// Cross-talk between tunnels — the failure mode that a shared buffer or a mis-keyed routing table
-/// produces — shows up as a payload from the wrong tunnel rather than as an error.
+/// Cross-talk between tunnels -- the failure mode that a shared buffer or a mis-keyed routing table
+/// produces -- shows up as a payload from the wrong tunnel rather than as an error.
 async fn concurrent_tunnels(count: usize) {
     let server = TestServer::start_with(&format!(
         "[limits]\nmax_targets_per_conn = {}\n{ALLOW_PRIVATE}",

@@ -2,7 +2,7 @@
 //!
 //! D97 settled that log volume is a bounded resource: `journald` rate limiting counts *lines*, per
 //! unit, so a peer that can provoke one production-level line per request does not merely fill a
-//! disk — it spends this service's whole allowance and the genuine lines that follow are dropped.
+//! disk -- it spends this service's whole allowance and the genuine lines that follow are dropped.
 //! The rule it left behind is that a production line a peer can repeat at will goes through
 //! [`volto::logfmt::Sampler`]'s doubling schedule, or is deliberately unsampled for a reason
 //! somebody wrote down.
@@ -43,7 +43,7 @@
 //! unless the filter in force shows that crate at DEBUG. `it_log_amplification` drives the
 //! dependency line a peer could buy one per packet (D97, audit 33 F1) and counts what reaches the
 //! journal. `error!` is in even though nothing a peer does
-//! reaches one today — the point of the gate is that the first one to be reachable is a decision
+//! reaches one today -- the point of the gate is that the first one to be reachable is a decision
 //! rather than an accident.
 //!
 //! A line a connection can write before it has authenticated is bounded per connection, and at the
@@ -56,8 +56,8 @@
 //!
 //! Comments are excluded, so the prose explaining a line does not count as the
 //! line. Test-only items are excluded, and so is a file its parent declares
-//! test-only, so the syslog-formatter test in `subscriber/tests.rs` — which
-//! writes one event per level on purpose — is not mistaken for something a
+//! test-only, so the syslog-formatter test in `subscriber/tests.rs` -- which
+//! writes one event per level on purpose -- is not mistaken for something a
 //! peer can reach. An item is test-only when its `#[cfg]` can hold only under
 //! `test`: `#[cfg(test)]`, and a compound such as `#[cfg(all(test, unix))]`.
 //! `#[cfg(any(test, feature = "x"))]` is production code, because a build
@@ -103,9 +103,9 @@ enum Bound {
     BeforeAuthentication,
     /// Written by a timer, at most once per period for the whole process, whatever peers send.
     Periodic,
-    /// One per tunnel or session: the access log. Deliberately unsampled — an access log that drops
-    /// records is not an access log. For a CONNECT-UDP session, `it_log_amplification` pins the
-    /// whole INFO cost to exactly this one line.
+    /// One per tunnel or session: the access log. Deliberately unsampled -- an access log that
+    /// drops records is not an access log. For a CONNECT-UDP session, `it_log_amplification` pins
+    /// the whole INFO cost to exactly this one line.
     PerTunnel,
     /// Peer-repeatable, and bounded by [`volto::logfmt::Sampler`]'s doubling schedule.
     Sampled,
@@ -180,7 +180,7 @@ struct Accounted {
     /// [`every_level_a_page_states_beside_a_log_id_is_the_level_it_is_written_at`] holds the pages
     /// to it.
     level: Level,
-    /// The message it writes, exactly — the last string literal of the macro invocation, with
+    /// The message it writes, exactly -- the last string literal of the macro invocation, with
     /// Rust's escapes resolved.
     ///
     /// A column for the reader, for the same reason the file is one, and held to the source by the
@@ -2388,29 +2388,41 @@ fn quoted_log_ids(text: &str) -> Vec<(usize, String)> {
 /// the journald priority name, and "logs one warning (`log_id=…`, …)". The rest are the same phrase
 /// with the other spellings a page uses for a level: the priority name in backticks, or the
 /// formatter's word in capitals.
-const STATED_LEVELS: [(&str, Level); 11] = [
+const STATED_LEVELS: [(&str, Level); 15] = [
     ("at `err`", Level::Error),
     ("at `error`", Level::Error),
+    ("at `ERROR`", Level::Error),
     ("at ERROR", Level::Error),
     ("at `warning`", Level::Warn),
     ("at `warn`", Level::Warn),
+    ("at `WARN`", Level::Warn),
     ("at WARN", Level::Warn),
     ("one warning", Level::Warn),
     ("a warning", Level::Warn),
     ("at `info`", Level::Info),
+    ("at `INFO`", Level::Info),
     ("at INFO", Level::Info),
     ("at `debug`", Level::Debug),
+    ("at `DEBUG`", Level::Debug),
 ];
 
-/// The sentence of `text` that holds the byte `at`: from the end of the sentence before it to the
-/// end of its own, where a sentence ends at a `.` followed by white space or at a blank line.
+/// The sentence (or single markdown table row) of `text` that holds the byte `at`: from the end of
+/// the sentence before it to the end of its own, where a sentence ends at a `.` followed by white
+/// space, a blank line, or a markdown table boundary.
 fn sentence_around(text: &str, at: usize) -> &str {
+    let line_start = text[..at].rfind('\n').map_or(0, |pos| pos + 1);
+    let line_end = text[at..].find('\n').map_or(text.len(), |pos| at + pos);
+    let line = text[line_start..line_end].trim();
+    if line.starts_with('|') {
+        return line;
+    }
     let ends = |text: &str| -> Vec<usize> {
         let mut ends: Vec<usize> = text
             .match_indices(". ")
             .chain(text.match_indices(".\n"))
             .map(|(end, _)| end + 1)
             .chain(text.match_indices("\n\n").map(|(end, _)| end))
+            .chain(text.match_indices("\n|").map(|(end, _)| end))
             .collect();
         ends.sort_unstable();
         ends
@@ -2420,11 +2432,24 @@ fn sentence_around(text: &str, at: usize) -> &str {
     text[start..end].trim()
 }
 
-/// The levels the phrases of [`STATED_LEVELS`] state in `sentence`, each phrase matched as whole
-/// words.
+/// The level stated in the first cell of a markdown table row (`| \`error\` | ...`), if any.
+fn table_row_level(row: &str) -> Option<Level> {
+    let cell = row.strip_prefix('|')?.split('|').next()?.trim();
+    let token = cell.strip_prefix('`')?.strip_suffix('`')?;
+    match token {
+        "err" | "error" | "ERROR" => Some(Level::Error),
+        "warn" | "warning" | "WARN" => Some(Level::Warn),
+        "info" | "INFO" => Some(Level::Info),
+        "debug" | "DEBUG" => Some(Level::Debug),
+        _ => None,
+    }
+}
+
+/// The levels the phrases of [`STATED_LEVELS`] (or a leading level column in a markdown table row)
+/// state in `sentence`, each phrase matched as whole words.
 fn stated_levels(sentence: &str) -> BTreeSet<Level> {
     let word = |ch: char| ch.is_alphanumeric() || ch == '_';
-    STATED_LEVELS
+    let mut levels: BTreeSet<Level> = STATED_LEVELS
         .iter()
         .filter(|(phrase, _)| {
             sentence.match_indices(phrase).any(|(at, _)| {
@@ -2436,7 +2461,11 @@ fn stated_levels(sentence: &str) -> BTreeSet<Level> {
             })
         })
         .map(|(_, level)| *level)
-        .collect()
+        .collect();
+    if let Some(level) = table_row_level(sentence) {
+        levels.insert(level);
+    }
+    levels
 }
 
 /// A level a page states beside a quoted `log_id` is the level the table, and so the source, writes
@@ -2484,9 +2513,9 @@ fn every_level_a_page_states_beside_a_log_id_is_the_level_it_is_written_at() {
     }
 
     assert!(
-        held >= 2,
-        "only {held} quoted `log_id` had a level read beside it, and \
-         docs/deployment.md states one for four: the reader is broken, not the pages"
+        held >= 12,
+        "only {held} quoted `log_id` had a level read beside it across docs/deployment.md, \
+         docs/architecture.md, and docs/bauta.md: the reader is broken, not the pages"
     );
     assert!(
         wrong.is_empty(),
@@ -2589,7 +2618,7 @@ fn every_line_before_authentication_draws_on_the_budget() {
 ///
 /// A smoke check, not a proof: what really pins the wiring is `it_log_amplification`, which counts
 /// the lines a storm buys, and the unit tests beside each sampler. What this catches is the cheap
-/// mistake — marking a line `Sampled` in a file where no sampler exists — which is exactly what
+/// mistake -- marking a line `Sampled` in a file where no sampler exists -- which is exactly what
 /// somebody reaching for the quietest entry in the enum would do.
 #[test]
 fn a_sampled_entry_lives_beside_a_sampler() {

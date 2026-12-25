@@ -2,20 +2,20 @@
 //!
 //! Everything else in this tree tests volto from inside: `tests/common` builds a `Config` and a
 //! `Server` in the test process, which is the right level for protocol behaviour and useless for
-//! the two questions this file asks. Both are about the binary as `script/deploy.sh` meets it — a
+//! the two questions this file asks. Both are about the binary as `script/deploy.sh` meets it -- a
 //! file on disk, run with arguments, judged by its exit status and its two output streams.
 //!
 //! `--check-config` is the flag that answers "can *this* binary read *that* file", which is the
 //! question a rollback turns on (D93): a configuration file is forward-only, because every table is
 //! `deny_unknown_fields`, so a host installed at a later release carries keys an earlier binary
-//! refuses — and it refuses the whole file, so the service does not start at all. Answering that
+//! refuses -- and it refuses the whole file, so the service does not start at all. Answering that
 //! before the binary is swapped is what turns a doomed downgrade from something discovered at three
 //! in the morning into something refused at the door.
 //!
 //! What the tests below pin, therefore, is not only that the flag works but the exact shape
 //! `deploy.sh` reads it by: the flag is named in `--help` (the capability probe), a refusal exits 1
 //! with the reason on stderr, and an unknown *argument* fails a different way than an unknown *key*
-//! — the misreading that would turn "your volto is too old to check" into "your config is broken".
+//! -- the misreading that would turn "your volto is too old to check" into "your config is broken".
 //!
 //! The tests are in four modules: [`reports`] for `--help`, `--check-config` and `--diagnostics`,
 //! [`ech`] for the ECH subcommands and the checks of the key and certificate files, [`ml_dsa`] for

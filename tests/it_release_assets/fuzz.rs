@@ -171,7 +171,7 @@ fn the_fuzz_filter_withholds_the_failing_input_in_every_form() {
         .flat_map(|names| names.split_whitespace().map(str::to_owned))
         .collect();
     let targets = fuzz_target_files();
-    for name in ["gate", "hold", "obfuscation", "tls", "tls_client"] {
+    for name in ["fec", "gate", "hold", "obfuscation", "tls", "tls_client"] {
         assert!(
             withheld.iter().any(|withheld| withheld == name),
             "fuzz.yml's `WITHHELD` does not name `{name}`, which covers code run \

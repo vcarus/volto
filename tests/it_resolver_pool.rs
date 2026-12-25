@@ -4,7 +4,7 @@
 //! call cannot be cancelled. `[limits] connect_timeout` bounds the *answer* a client gets, not the
 //! thread the lookup is on: the thread stays in the resolver until the stub gives up on its own,
 //! tens of seconds later. The pool is process-wide, so without a budget one client's black-holed
-//! names park threads that every other connection's lookups need — including names that never
+//! names park threads that every other connection's lookups need -- including names that never
 //! needed the resolver at all (D90).
 //!
 //! # How the fault is injected
@@ -13,7 +13,7 @@
 //! `/etc/resolv.conf` naming it with a [`RESOLVER_HANG`]-second timeout. A bound port is the point:
 //! with nothing listening the kernel answers ICMP port-unreachable and the stub fails fast, which
 //! is the opposite of the fault under test. Both are process- and host-wide, so this binary holds
-//! exactly one test, is `#[ignore]`d, and refuses to run outside a container it may modify — see
+//! exactly one test, is `#[ignore]`d, and refuses to run outside a container it may modify -- see
 //! [`BlackholeResolver`]. The binary is behind the `operator-runs` feature for the same reason, so
 //! `cargo test` does not build it at all; naming the target without the feature is an error rather
 //! than an empty pass (see the feature's comment in `Cargo.toml`). The run takes about
@@ -28,7 +28,7 @@
 //!
 //! * **A connection always has a lookup slot.** Four connections park every permit the shared
 //!   allowance has ([`SHARED_LOOKUPS`] of them, each connection taking its reserved one plus
-//!   [`BURST_LOOKUPS`]), and a connection that arrives after that still opens a tunnel — and
+//!   [`BURST_LOOKUPS`]), and a connection that arrives after that still opens a tunnel -- and
 //!   carries bytes through it.
 //! * **Serial at worst means all of them, not the first of them.** The same victim's
 //!   [`CONCURRENT_VICTIM_LOOKUPS`] simultaneous lookups all resolve, chaining through the one
@@ -46,8 +46,8 @@
 //!   `connect_timeout`, unchanged by the budget: what the fix bounds is the resource, not the
 //!   answer.
 //!
-//! The other half of the design — that the pool is sized to have a thread for every slot the budget
-//! can hand out — is arithmetic, and is asserted in `src/net/resolve/tests.rs`.
+//! The other half of the design -- that the pool is sized to have a thread for every slot the
+//! budget can hand out -- is arithmetic, and is asserted in `src/net/resolve/tests.rs`.
 
 #![cfg(target_os = "linux")]
 // A test binary, like its siblings: the widening casts below are between counts the test itself
@@ -114,7 +114,7 @@ const CONCURRENT_VICTIM_LOOKUPS: usize = 8;
 /// How long the victim's tunnel may take to open while the fault lasts.
 ///
 /// Its lookup is a `/etc/hosts` hit and its slot is reserved, so this is three orders of magnitude
-/// over what it costs — but well under [`RESOLVER_HANG`], which is what a failure of the guarantee
+/// over what it costs -- but well under [`RESOLVER_HANG`], which is what a failure of the guarantee
 /// would cost.
 const VICTIM_BOUND: Duration = Duration::from_secs(3);
 

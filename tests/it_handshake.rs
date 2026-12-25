@@ -205,7 +205,7 @@ async fn a_peer_that_only_fails_authentication_is_closed_by_the_bound() {
 /// The invariant that makes the bound safe to ship: Surge keeps a connection open between requests,
 /// and a proxy that hung up on it every couple of idle timeouts would cost a handshake every time.
 /// Here the server's own keep-alive holds the transport open, so the only thing that could close
-/// the connection during the wait is the bound — and it must not.
+/// the connection during the wait is the bound -- and it must not.
 #[tokio::test]
 async fn an_authenticated_connection_is_not_bounded() {
     // A 3s idle timeout with keep-alives on, so the transport itself keeps the connection alive
@@ -320,10 +320,9 @@ async fn an_unbroken_churn_of_request_streams_does_not_extend_the_bound() {
             H3_NO_ERROR,
             "the bound closes with nothing to report"
         ),
-        // Also the server having ended it, and the one ending this test cannot rule out: the churn
-        // fills both sockets' buffers, so the loopback kernel can drop the CONNECTION_CLOSE itself,
-        // after which the client learns only from the stateless reset the endpoint sends for a
-        // connection it no longer has. Which code the bound closes with is pinned by
+        // Kept from before `NoStatelessReset` (`src/quic/cid.rs`) suppressed server stateless
+        // resets, in case a transport-level reset token ever fires when churn drops
+        // CONNECTION_CLOSE. Which code the bound closes with is pinned by
         // `a_peer_that_never_sends_a_request_is_closed_by_the_bound`, where nothing is flooding;
         // what this test is about is *when*.
         quicapi::ConnectionError::Reset => {}
@@ -1172,7 +1171,7 @@ async fn an_authenticated_connection_keeps_quinns_closing_period() {
 ///
 /// One layer below everything else in this file. The slot is taken when the accept loop spawns the
 /// connection task, which is *before* the QUIC and TLS handshake happens, and quinn has no
-/// handshake-specific timer — any authenticated packet in any packet number space refreshes its
+/// handshake-specific timer -- any authenticated packet in any packet number space refreshes its
 /// idle timer, so a peer that keeps sending Initials and never completes the handshake keeps the
 /// slot.
 ///
@@ -1617,9 +1616,9 @@ async fn a_server_with_room_asks_no_newcomer_to_validate_its_address() {
 ///
 /// A Retry is not the only way an address gets validated. quinn's `bloom` feature is on
 /// (`Cargo.toml`), so this server sends NEW_TOKEN frames on every connection whose path it
-/// validated — RFC 9000 §8.1 calls that the second way the token is delivered — and quinn's client
-/// keeps them. So the client that comes back is already validated when its Initial arrives, and the
-/// extra round trip lands only on an address the server holds no token from.
+/// validated -- RFC 9000 §8.1 calls that the second way the token is delivered -- and quinn's
+/// client keeps them. So the client that comes back is already validated when its Initial arrives,
+/// and the extra round trip lands only on an address the server holds no token from.
 ///
 /// Both connections go through the same relay so the server sees one address: the token names the
 /// IP it was issued for and is refused for any other.
@@ -1636,8 +1635,8 @@ async fn a_client_that_has_connected_before_evicts_without_a_retry() {
         .await
         .expect("the first connection is simply admitted");
     // The NEW_TOKEN frames are queued the moment the server processes the client's Handshake
-    // packet, which is before the HTTP/3 layer has opened anything — so the arrival of the server's
-    // control stream is proof that the packet carrying them has been processed too.
+    // packet, which is before the HTTP/3 layer has opened anything -- so the arrival of the
+    // server's control stream is proof that the packet carrying them has been processed too.
     let control = server_control_stream(&first).await;
     first.close(0u32.into(), b"");
     drop(control);
@@ -1663,14 +1662,14 @@ async fn a_client_that_has_connected_before_evicts_without_a_retry() {
 /// The eviction signal reaches a connection still inside its QUIC handshake.
 ///
 /// The slot is taken before the handshake starts, so a peer that never finishes one is holding a
-/// slot that the roster can take back — and the branch that takes it is a `select!` arm racing the
+/// slot that the roster can take back -- and the branch that takes it is a `select!` arm racing the
 /// handshake itself, on a connection that has no `conn::handle` future to drop yet. Without this
 /// test, replacing that arm with `std::future::pending()` leaves every other eviction test green,
 /// because the roster frees the slot whether or not the victim hears about it.
 ///
 /// So this watches the victim rather than the newcomer. The relay carries the client's first flight
 /// and no more, so the server never sees the client's Finished and stays in `Connecting`, while the
-/// client — which completes on the server's flight — is left with a connection to watch. What
+/// client -- which completes on the server's flight -- is left with a connection to watch. What
 /// arrives on it is the close the eviction sends, well inside the handshake deadline of one idle
 /// timeout.
 ///
@@ -1844,8 +1843,8 @@ impl ClientSessionStore for CountingSessionStore {
 /// Carries packets one way only: client to `server`, and nothing back. Also returns how many
 /// datagrams the server sent that were not carried.
 ///
-/// The socket hears both ends — the client sends to it, and the server answers to it, since that is
-/// the address its packets came from — so the direction is decided by who a packet came from.
+/// The socket hears both ends -- the client sends to it, and the server answers to it, since that
+/// is the address its packets came from -- so the direction is decided by who a packet came from.
 async fn one_way_relay(server: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
     let dropped = Arc::new(AtomicUsize::new(0));
     let count = dropped.clone();
@@ -1871,7 +1870,7 @@ async fn one_way_relay(server: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
 /// The asymmetry is the point. The client's Initial gets through, so the server builds a connection
 /// and takes a slot for it; the client's Finished does not, so the server's handshake never
 /// completes and the slot stays held. The other direction is left open because the client is the
-/// observer here — a peer that cannot hear the server cannot report what the server did.
+/// observer here -- a peer that cannot hear the server cannot report what the server did.
 async fn deaf_after_the_first_flight(server: SocketAddr) -> SocketAddr {
     let mut forwarded = 0;
     udp_relay(server, move |leg, _| match leg {
@@ -1890,7 +1889,7 @@ async fn deaf_after_the_first_flight(server: SocketAddr) -> SocketAddr {
 /// sends and the Initial datagrams the client sends without a token.
 ///
 /// A Retry is the one server packet a test can recognise without any keys, which is what makes this
-/// an on-wire observation rather than a reading of the server's own state — and it has to be
+/// an on-wire observation rather than a reading of the server's own state -- and it has to be
 /// observed here, because quinn's client answers a Retry without telling the application anything
 /// at all.
 async fn retry_counting_relay(
@@ -1936,8 +1935,8 @@ fn initial_token_length(datagram: &[u8]) -> Option<u64> {
 
 /// Whether `datagram` starts with a QUIC version 1 Retry packet.
 ///
-/// RFC 9000 §17.2.5 gives a Retry a long header — "Header Form (1) = 1, Fixed Bit (1) = 1, Long
-/// Packet Type (2) = 3" — with four Unused bits below them, so the first byte is `0b1111xxxx`; the
+/// RFC 9000 §17.2.5 gives a Retry a long header -- "Header Form (1) = 1, Fixed Bit (1) = 1, Long
+/// Packet Type (2) = 3" -- with four Unused bits below them, so the first byte is `0b1111xxxx`; the
 /// version follows, and the type bits only mean what §17.2's Table 5 says they mean in version 1.
 /// RFC 9000 §12.2 puts a Retry last in its datagram, and this server sends it alone, so the first
 /// packet is the only one worth looking at.

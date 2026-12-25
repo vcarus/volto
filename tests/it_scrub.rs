@@ -415,14 +415,18 @@ fn cjk_violations(files: &[Listed]) -> Vec<String> {
 
         for (label, bytes) in &file.copies {
             let name = file.name(label);
+            if file.is_binary() {
+                match png_validate_and_scan_cjk(&name, bytes, &mut violations) {
+                    Ok(()) if png_has_compressed_text(bytes) => violations.push(format!(
+                        "{name}: carries a compressed text chunk, which the search cannot read"
+                    )),
+                    Ok(()) => {}
+                    Err(reason) => violations.push(reason),
+                }
+                continue;
+            }
             let text = match std::str::from_utf8(bytes) {
                 Ok(text) => text,
-                Err(_) if file.is_binary() => {
-                    if let Err(reason) = png_validate_and_scan_cjk(&name, bytes, &mut violations) {
-                        violations.push(reason);
-                    }
-                    continue;
-                }
                 Err(error) => {
                     violations.push(format!(
                         "{name}: not UTF-8 ({error}), and its extension is not one of \
@@ -663,6 +667,56 @@ fn no_tracked_file_contains_cjk_characters() {
     assert!(
         violations.is_empty(),
         "tracked files must be English only ({} occurrence(s)):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+/// Every em-dash character (`U+2014`) in a tracked path or non-binary text file.
+fn em_dash_violations(files: &[Listed]) -> Vec<String> {
+    const EM_DASH: char = '\u{2014}';
+    let mut violations = Vec::new();
+    for file in files {
+        for (column, ch) in file.path.chars().enumerate() {
+            if ch == EM_DASH {
+                violations.push(format!(
+                    "{} (in the path, column {}) U+2014",
+                    file.path,
+                    column + 1
+                ));
+            }
+        }
+        if file.is_binary() {
+            continue;
+        }
+        for (label, bytes) in &file.copies {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            let name = file.name(label);
+            for (number, line) in text.lines().enumerate() {
+                for (column, ch) in line.chars().enumerate() {
+                    if ch == EM_DASH {
+                        violations.push(format!("{name}:{}:{} U+2014", number + 1, column + 1));
+                    }
+                }
+            }
+        }
+    }
+    violations
+}
+
+/// No tracked prose, comment, or source file may contain the em-dash character (`U+2014`).
+#[test]
+fn no_tracked_file_contains_em_dash() {
+    let Some(files) = checkout_listing() else {
+        return;
+    };
+
+    let violations = em_dash_violations(files);
+    assert!(
+        violations.is_empty(),
+        "tracked files must not contain U+2014 em-dashes ({} occurrence(s)):\n{}",
         violations.len(),
         violations.join("\n")
     );
@@ -959,4 +1013,37 @@ fn the_mode_line_says_which_checks_ran_and_reaches_the_step_summary() {
         fs::read_to_string(&summary).expect("read the summary"),
         "an earlier step's line\nfirst\nsecond\n"
     );
+}
+
+/// A UTF-8 file committed under a `.png` extension still fails signature validation, a compressed
+/// PNG text chunk fails `cjk_violations` even without `VOLTO_SCRUB_PATTERNS`, and `U+2014`
+/// em-dashes are caught in text files while raw binary PNG bytes are skipped.
+#[test]
+fn png_validation_and_em_dash_checks_run_without_a_word_list() {
+    let root = scratch_repository("png-and-em-dash");
+    fs::write(root.join("fake.png"), "plain UTF-8 text\n").expect("write fake png");
+    let mut ztxt_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    ztxt_png.extend_from_slice(&5u32.to_be_bytes());
+    ztxt_png.extend_from_slice(b"zTXtk\0\0xx");
+    ztxt_png.extend_from_slice(&[0; 4]);
+    fs::write(root.join("compressed.png"), ztxt_png).expect("write compressed png");
+    let mut clean_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    clean_png.extend_from_slice(&3u32.to_be_bytes());
+    clean_png.extend_from_slice(b"IDAT\xe2\x80\x94");
+    clean_png.extend_from_slice(&[0; 4]);
+    fs::write(root.join("clean.png"), clean_png).expect("write clean png");
+    fs::write(root.join("prose.md"), "before \u{2014} after\n").expect("write prose");
+
+    let gate = scratch_gate(&root);
+    let files = listing(&gate)
+        .expect("scratch repo lists")
+        .expect("non-empty listing");
+    assert_eq!(
+        cjk_violations(&files),
+        [
+            "compressed.png: carries a compressed text chunk, which the search cannot read",
+            "fake.png: binary .png file lacks a valid PNG signature",
+        ]
+    );
+    assert_eq!(em_dash_violations(&files), ["prose.md:1:8 U+2014"]);
 }

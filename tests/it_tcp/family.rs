@@ -51,7 +51,7 @@ async fn localhost_is_dual_stack() -> bool {
 
 /// A pair of TCP listeners on the same port, one per loopback family.
 ///
-/// `None` means this host cannot host the experiment — either `::1` is not bindable, or every
+/// `None` means this host cannot host the experiment -- either `::1` is not bindable, or every
 /// ephemeral port tried was already taken on the IPv6 side.
 async fn dual_stack_tcp_listeners() -> Option<(TcpListener, TcpListener, u16)> {
     if TcpListener::bind("[::1]:0").await.is_err() {
@@ -164,7 +164,7 @@ fn skip_or_fail(test: &str, dual_stack: bool) {
 }
 
 /// The TCP tunnel walks the resolved list in order, so the preference decides which family is
-/// dialled first and — both targets being up — which answers.
+/// dialled first and -- both targets being up -- which answers.
 #[tokio::test]
 async fn connect_dials_the_preferred_family_first() {
     let dual_stack = localhost_is_dual_stack().await;
@@ -200,8 +200,8 @@ async fn connect_dials_the_preferred_family_first() {
     );
 }
 
-/// The CONNECT-UDP path has no failover at all — the socket is connected to the first address with
-/// a route — so on that path the ordering is the whole decision, which makes this the more
+/// The CONNECT-UDP path has no failover at all -- the socket is connected to the first address with
+/// a route -- so on that path the ordering is the whole decision, which makes this the more
 /// important of the two.
 #[tokio::test]
 async fn connect_udp_binds_a_socket_to_the_preferred_family() {

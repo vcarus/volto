@@ -633,7 +633,7 @@ async fn a_datagram_without_a_quarter_stream_id_closes_the_connection() {
 /// does not is **dropped**, and the session survives.
 ///
 /// RFC 9297 §2.1 states its two connection errors about the Quarter Stream ID field only, and RFC
-/// 9298 §5 says nothing about a truncated Context ID — so escalating this one would let any peer
+/// 9298 §5 says nothing about a truncated Context ID -- so escalating this one would let any peer
 /// kill every session on a connection with a single one-byte datagram.
 #[tokio::test]
 async fn a_truncated_context_id_is_dropped_without_closing_the_connection() {
@@ -935,7 +935,7 @@ async fn an_oversized_datagram_capsule_is_reset_as_a_parse_error() {
     let (_, mut stream) = open_udp_session(&mut client, &server, target).await;
 
     // Only the header: the decoder rejects the declared length before it waits for a single byte of
-    // the value, which is the point — buffering 64 KiB to find out it was never valid is exactly
+    // the value, which is the point -- buffering 64 KiB to find out it was never valid is exactly
     // what the limit prevents.
     let mut wire = bytes::BytesMut::new();
     varint::put_varint(&mut wire, capsule::CAPSULE_TYPE_DATAGRAM);
@@ -994,8 +994,8 @@ async fn a_datagram_capsule_without_a_context_id_is_a_malformed_message() {
 /// datagram at all, which is the malformation the session is aborted for. The two sides of that
 /// rule are one byte apart and nothing pinned which side the boundary value itself falls on.
 ///
-/// The target socket refuses this payload — an IPv4 datagram has room for fewer bytes than an HTTP
-/// datagram may carry — and RFC 9298 §5 makes a payload the link cannot take a discard rather than
+/// The target socket refuses this payload -- an IPv4 datagram has room for fewer bytes than an HTTP
+/// datagram may carry -- and RFC 9298 §5 makes a payload the link cannot take a discard rather than
 /// a fault, so a session that judged the size correctly is still there afterwards. The second
 /// capsule is what shows it: the stream is ordered, so it is forwarded only after the first was
 /// judged.
@@ -1193,8 +1193,8 @@ async fn oversized_target_packets_are_dropped_not_sent_as_capsules() {
 /// to mean "no packet crossed the proxy" for it to do that job: a peer dripping one byte of a
 /// never-finished capsule every few seconds moves no packet anywhere, and if arrival alone re-armed
 /// the clock, that drip would hold the session's resources for ever on an authenticated connection
-/// nothing else bounds. So the clock is re-armed by forwarded traffic — a payload that reached the
-/// target, a packet that came back — and by nothing less; a session fed only unproductive bytes
+/// nothing else bounds. So the clock is re-armed by forwarded traffic -- a payload that reached the
+/// target, a packet that came back -- and by nothing less; a session fed only unproductive bytes
 /// closes on time, as if they had never come.
 #[tokio::test]
 async fn bytes_that_finish_no_capsule_do_not_postpone_the_session_timeout() {
@@ -1231,7 +1231,7 @@ async fn bytes_that_finish_no_capsule_do_not_postpone_the_session_timeout() {
         closed,
         "a drip of unproductive bytes must not hold the session open past its timeout"
     );
-    // Several drips landed first, so the close really did cut a stream that was still speaking —
+    // Several drips landed first, so the close really did cut a stream that was still speaking --
     // and the bytes themselves were legal, since an unknown capsule refused early would have ended
     // the stream on the spot.
     assert!(
@@ -1315,8 +1315,8 @@ async fn a_flood_of_skipped_capsule_bytes_does_not_postpone_the_timeout() {
 
 /// Payloads reaching a silent target postpone the session timeout on their own.
 ///
-/// The clock has exactly two re-arm points — a payload reaching the target, the target answering —
-/// and an echo target exercises both at once, which would let either quietly stop working behind
+/// The clock has exactly two re-arm points -- a payload reaching the target, the target answering
+/// -- and an echo target exercises both at once, which would let either quietly stop working behind
 /// the other. This target never answers, so outbound progress is the only progress there is: eight
 /// sends spanning three timeouts must all reach it, and the session must still be open when they
 /// stop. Its mirror below pins the inbound point the same way.
@@ -1522,8 +1522,8 @@ async fn a_session_whose_200_never_landed_forwards_nothing() {
 ///
 /// Sending to a port with nothing bound draws an ICMP port-unreachable, which the kernel reports on
 /// the *connected* socket as `ECONNREFUSED`. RFC 9298 §3.1 says that when the OS reports the socket
-/// unusable, the request stream must be closed — so the client learns the target is gone instead of
-/// waiting out the 180s idle timeout.
+/// unusable, the request stream must be closed -- so the client learns the target is gone instead
+/// of waiting out the 180s idle timeout.
 #[tokio::test]
 async fn an_unreachable_target_closes_the_session() {
     let server = TestServer::start().await;
@@ -1566,7 +1566,7 @@ async fn an_unreachable_target_closes_the_session() {
 }
 
 /// RFC 9297 §3.2: the body of a CONNECT-UDP request stream is a capsule sequence, so a field that
-/// frames HTTP content describes something that cannot be there — "A receiver that observes a
+/// frames HTTP content describes something that cannot be there -- "A receiver that observes a
 /// violation of these requirements MUST treat the HTTP message as malformed".
 ///
 /// The target is a working echo server and the same request without the offending field is accepted

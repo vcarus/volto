@@ -156,7 +156,7 @@ async fn a_policy_refusal_storm_is_sampled(buffer: &SharedBuffer) {
 /// The same treatment for the other refusal a peer can repeat at will.
 ///
 /// Reaching the tunnel limit costs a peer `max_targets_per_conn` live tunnels, which is real
-/// resource commitment — but once it is there, *every* further request is a warning, for ever, at
+/// resource commitment -- but once it is there, *every* further request is a warning, for ever, at
 /// one HEADERS frame apiece. The limit is set to one here so the storm is the point rather than the
 /// setup.
 async fn a_tunnel_limit_storm_is_sampled(buffer: &SharedBuffer) {
@@ -202,7 +202,7 @@ async fn a_tunnel_limit_storm_is_sampled(buffer: &SharedBuffer) {
 /// not just the connection.
 ///
 /// `security.max_auth_failures` exists to make guessing cost a handshake, and the warning per
-/// failure is deliberate — it is what a fail2ban rule reads. The property that keeps it from being
+/// failure is deliberate -- it is what a fail2ban rule reads. The property that keeps it from being
 /// a flood is that the budget is charged per connection and the connection is closed when it runs
 /// out, so the line count per handshake is bounded by a configured number rather than by how many
 /// streams the peer feels like opening.
@@ -298,7 +298,7 @@ async fn a_concurrent_authentication_storm_is_bounded_by_the_failure_budget(buff
     );
 }
 
-/// The closing line records its error with `Display`, which escapes nothing — so nothing
+/// The closing line records its error with `Display`, which escapes nothing -- so nothing
 /// peer-chosen may be inside it.
 ///
 /// A peer closing a QUIC connection chooses both the error code and a reason phrase, and the reason
@@ -311,8 +311,8 @@ async fn a_concurrent_authentication_storm_is_bounded_by_the_failure_budget(buff
 /// prose.
 ///
 /// This drives the *application* close, which is the one a peer can send through quinn's public API
-/// and so the one a test can reach. The transport close — frame type 0x1c, whose reason phrase is
-/// kept rather than dropped, bounded and escaped instead — needs a hostile QUIC stack to send, so
+/// and so the one a test can reach. The transport close -- frame type 0x1c, whose reason phrase is
+/// kept rather than dropped, bounded and escaped instead -- needs a hostile QUIC stack to send, so
 /// it is pinned in `volto::h3::error`'s own tests against the same conversion.
 async fn a_peer_close_reason_never_reaches_the_journal(buffer: &SharedBuffer) {
     /// The bytes a peer would like the journal to carry. The newline is the attack; the rest is
@@ -485,8 +485,8 @@ impl ServerCertVerifier for RefuseWith {
 /// The baseline every bound above is measured against: a tunnel is worth one line, and a peer that
 /// opens tunnels is *meant* to be able to write one line each.
 ///
-/// A CONNECT-UDP session is the cheapest of them — the target is never contacted, only bound and
-/// connected — so this is the floor on what an authorised client costs the journal. It is
+/// A CONNECT-UDP session is the cheapest of them -- the target is never contacted, only bound and
+/// connected -- so this is the floor on what an authorised client costs the journal. It is
 /// deliberately not bounded: an access log that drops records is not an access log. Pinned so that
 /// the number is a decision somebody made rather than an accident, and so a second line per session
 /// cannot be added without this saying so.

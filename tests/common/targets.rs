@@ -378,7 +378,7 @@ fn next_non_ephemeral_port() -> u16 {
 ///
 /// Sending here draws an ICMP port-unreachable, which a connected socket reports as `ECONNREFUSED`
 /// (the OS-level "socket is unusable" that RFC 9298 §3.1 requires the request stream to be closed
-/// for.
+/// for).
 pub async fn closed_udp_address() -> SocketAddr {
     for _ in 0..1_000 {
         let port = next_non_ephemeral_port();

@@ -69,7 +69,7 @@ async fn an_idle_connection_is_closed_after_the_configured_timeout() {
     );
 }
 
-/// A reload carries transport parameters to new connections — and leaves the ones already
+/// A reload carries transport parameters to new connections -- and leaves the ones already
 /// negotiated alone, because QUIC cannot renegotiate them mid-connection.
 #[tokio::test]
 async fn reloading_changes_the_transport_parameters_for_new_connections() {
@@ -124,7 +124,7 @@ const INITIAL_STREAMS: usize = 16;
 /// check is worth.
 ///
 /// Neither 16 nor a power of two nor the shipped default, so that a raise to *this* number cannot
-/// be confused with a raise to something else — or with no clamp having been applied in the first
+/// be confused with a raise to something else -- or with no clamp having been applied in the first
 /// place.
 const CONFIGURED_STREAMS: usize = 24;
 

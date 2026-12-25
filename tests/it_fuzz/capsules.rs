@@ -63,13 +63,11 @@ proptest! {
     /// An unknown capsule type may declare any length at all: it is discarded as it arrives, so
     /// there is nothing to bound and nothing to refuse.
     ///
-    /// The complement of `it_props`'s
-    /// `an_oversized_datagram_capsule_is_refused_from_its_header`: that cap is
-    /// specific to the DATAGRAM capsule, whose value has to be held whole
-    /// because a Context ID has to be read off the front of it. This pins that
-    /// the *absence* of a cap on the other types is not a hole -- a peer that
-    /// declares 2^62-1 bytes of an unknown capsule gets no error and costs no
-    /// memory, because the decoder never accumulates a byte of it.
+    /// The complement of `it_props`'s `an_oversized_datagram_capsule_is_refused_from_its_header`:
+    /// that cap is specific to the DATAGRAM capsule, whose value has to be held whole because a
+    /// Context ID has to be read off the front of it. This pins that the *absence* of a cap on the
+    /// other types is not a hole -- a peer that declares 2^62-1 bytes of an unknown capsule gets no
+    /// error and costs no memory, because the decoder never accumulates a byte of it.
     #[test]
     fn an_unknown_capsule_may_declare_any_length_and_is_never_buffered(
         capsule_type in any_varint().prop_filter(

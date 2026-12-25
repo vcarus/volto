@@ -67,9 +67,8 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
     //    Nothing slow may happen between connecting and closing, or the 1s idle timeout would
     //    decide this scenario instead.
     //
-    //    This is also the one connection here that does any work — a tunnel with
-    //    a payload echoed back through it — so it is where the traffic counters
-    //    are read with something in them.
+    //    This is also the one connection here that does any work (a tunnel with a payload echoed
+    //    back through it), so it is where the traffic counters are read with something in them.
     {
         let mark = buffer.mark();
         let mut client = H3Client::connect(&server).await;
@@ -238,8 +237,8 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
     }
 
     // 5. The peer breaks a protocol rule and this server is the one that hangs up. The level is not
-    //    in doubt — a violation is a fault — but the reason is: all the accept loop is told is that
-    //    the connection was closed locally, and the violation that caused it is kept on the
+    //    in doubt -- a violation is a fault -- but the reason is: all the accept loop is told is
+    //    that the connection was closed locally, and the violation that caused it is kept on the
     //    connection rather than in that error. A line that has lost it reports only that this
     //    endpoint hung up, which is the one thing an operator reading a warning already knows.
     {
@@ -282,8 +281,8 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         received_at_first_authentication(&line);
     }
 
-    // 6. A connection that had inbound datagrams dropped — an unknown Context ID, a truncated one,
-    //    a Quarter Stream ID no session claims — reports how many on its closing line. The drops
+    // 6. A connection that had inbound datagrams dropped -- an unknown Context ID, a truncated one,
+    //    a Quarter Stream ID no session claims -- reports how many on its closing line. The drops
     //    themselves are silent by design (RFC 9298 §5 says drop, RFC 9297 §2.1 permits it), so this
     //    counter is the only production-visible trace a misdirected flood leaves. Scenario 2's
     //    warning applies here doubled: this connection does a session handshake and five datagrams
@@ -466,7 +465,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         );
         // How much this connection carried: one tunnel count and four transport counters, all taken
         // from the same snapshot as the fields above. Their values depend on what the scenario did
-        // — scenario 2 is where they are checked against real traffic — but every close line owes
+        // -- scenario 2 is where they are checked against real traffic -- but every close line owes
         // them.
         for field in [
             "remote=",

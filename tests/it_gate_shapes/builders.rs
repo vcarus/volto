@@ -110,10 +110,10 @@ pub(crate) struct Shape {
     /// What keys the packet, if not `dcid`.
     ///
     /// `None` is a client's first packet, keyed by its own Destination Connection ID (RFC 9001
-    /// §5.2) — and still so after a Retry, since the keys are recomputed from the connection ID the
-    /// Retry supplied. `Some` is the shape of every client Initial after the server has answered:
-    /// the Destination Connection ID is now the server's, while the keys stay those of the first
-    /// packet (RFC 9000 §7.2).
+    /// §5.2) -- and still so after a Retry, since the keys are recomputed from the connection ID
+    /// the Retry supplied. `Some` is the shape of every client Initial after the server has
+    /// answered: the Destination Connection ID is now the server's, while the keys stay those of
+    /// the first packet (RFC 9000 §7.2).
     pub(crate) keyed_by: Option<Vec<u8>>,
     /// The Source Connection ID, which may be empty.
     pub(crate) scid: Vec<u8>,

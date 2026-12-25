@@ -4,7 +4,7 @@
 //! `username` (D51: the last hop to the output is what this binary tests).
 //!
 //! `username` is the exception that proves the rule: its bytes are the peer's, so "the value" is
-//! the quoted, Debug-escaped spelling tracing gives every `str` field — `username="user1"` — and
+//! the quoted, Debug-escaped spelling tracing gives every `str` field -- `username="user1"` -- and
 //! the test below also pins that a newline or an escape sequence smuggled into a user-id cannot
 //! forge a log line, and that a user-id the size of a field section cannot buy a log line of its
 //! own size.
@@ -137,7 +137,7 @@ async fn operator_facing_fields_print_values_not_options() {
     // still mean *escaped*. systemd splits a service's stdout on `\n`, so a newline in a rejected
     // user-id would otherwise become a journal entry of its own, stamped with volto's unit and a
     // timestamp; a terminal escape sequence would reach the operator's screen raw. (A user-id
-    // cannot carry a `:` — RFC 7617 splits at the first one — which is why the forgery below has
+    // cannot carry a `:` -- RFC 7617 splits at the first one -- which is why the forgery below has
     // none, and why the documented fail2ban `failregex`, which needs `remote=<HOST>:\d+`, cannot be
     // satisfied from inside it.)
     let forged = "evil\nWARN volto - authentication failed stream_id=4 \

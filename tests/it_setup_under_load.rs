@@ -411,7 +411,18 @@ async fn cell(setup: Setup) -> Cell {
                 Err(_) => timeouts += 1,
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let target_tag = format!("target={echo}");
+        let expected = waits.len();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while log
+                .lines_since(mark, &["tcp tunnel established", &target_tag])
+                .len()
+                < expected
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
     }
 
     let seconds = started.elapsed().as_secs_f64();

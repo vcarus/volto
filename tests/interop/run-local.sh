@@ -98,7 +98,7 @@ ECH_PID=$!
 # stops whatever still runs from it and nothing started outside this run.
 GO_TMP="$WORK/go-tmp"
 mkdir -p "$GO_TMP"
-trap 'kill "$SERVER_PID" "$ECH_PID" 2>/dev/null; pkill -f "$GO_TMP/" || true; wait "$SERVER_PID" "$ECH_PID" 2>/dev/null || true' EXIT
+trap 'kill "$SERVER_PID" "$ECH_PID" 2>/dev/null; pkill -f "$GO_TMP/" || true; pkill -f "$WORK/config-shutdown.toml" || true; wait "$SERVER_PID" "$ECH_PID" 2>/dev/null || true' EXIT
 
 "$ROOT/tests/interop/serve.sh" wait "$WORK/server.log" "$SERVER_PID"
 "$ROOT/tests/interop/serve.sh" wait "$WORK/server-ech.log" "$ECH_PID"

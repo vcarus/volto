@@ -1,8 +1,8 @@
 //! Authentication, the destination policy, quotas and abuse mitigations.
 //!
-//! Everything here is asserted on the wire — status codes and response header fields — rather than
-//! against internal state, so the tests keep their meaning if the implementation behind them is
-//! rearranged.
+//! Everything here is asserted on the wire -- status codes and response header fields -- rather
+//! than against internal state, so the tests keep their meaning if the implementation behind them
+//! is rearranged.
 
 mod common;
 
@@ -77,8 +77,8 @@ async fn bad_or_missing_credentials_are_refused_with_a_challenge() {
     let server = TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", auth_section(&[USER]))).await;
     let target = spawn_echo_target().await;
 
-    // Wrong password, wrong user, well-formed but unknown, and every flavour of malformed — none of
-    // them may open a tunnel.
+    // Wrong password, wrong user, well-formed but unknown, and every flavour of malformed -- none
+    // of them may open a tunnel.
     let bad = [
         basic_credentials(USER.0, "wrong"),
         basic_credentials("user2", USER.1),
@@ -187,8 +187,8 @@ async fn loopback_is_prohibited_by_default() {
     assert_refused(&response, Status::FORBIDDEN, "destination_ip_prohibited");
 }
 
-/// `::ffff:127.0.0.1` is loopback in IPv6 clothing — the bypass the policy normalizes for. The IPv6
-/// loopback literal goes the same way.
+/// `::ffff:127.0.0.1` is loopback in IPv6 clothing -- the bypass the policy normalizes for. The
+/// IPv6 loopback literal goes the same way.
 #[tokio::test]
 async fn ipv4_mapped_and_ipv6_loopback_are_prohibited() {
     let server = TestServer::start_with("").await;
@@ -217,7 +217,7 @@ const SPECIAL_PURPOSE_AND_TRANSITION: [&str; 3] = [
 /// RFC 6890's special-purpose space is not public space.
 ///
 /// `100.64.0.0/10` is where a carrier-grade NAT keeps its subscribers, so a proxy that dials it is
-/// reaching into somebody's private network with the proxy's own source address — the thing
+/// reaching into somebody's private network with the proxy's own source address -- the thing
 /// `allow_private_networks = false` exists to prevent. The same goes for a transition address that
 /// carries a private IPv4 address: `64:ff9b::7f00:1` is a route to 127.0.0.1 written as a
 /// global-looking IPv6 literal.
@@ -258,8 +258,8 @@ async fn the_translated_form_and_the_reserved_block_are_prohibited_by_default() 
 /// The other half: the switch reaches all three like any other private range.
 ///
 /// "Reachable" is asserted as "not refused by this proxy", and deliberately no further. What
-/// happens after the policy lets the address through belongs to the network the test runs on —
-/// 100.64.0.0/10 is unroutable on one host, the path to the ISP's own CGNAT on the next — so any
+/// happens after the policy lets the address through belongs to the network the test runs on --
+/// 100.64.0.0/10 is unroutable on one host, the path to the ISP's own CGNAT on the next -- so any
 /// answer other than the policy refusal is the whole observable difference. The connect budget is
 /// pinned low so a host where the range black-holes still answers promptly.
 ///
@@ -583,7 +583,7 @@ const UNSPECIFIED: [&str; 3] = ["0.0.0.0", "::", "::ffff:0.0.0.0"];
 /// wire. The same holds for each form in [`UNSPECIFIED`].
 ///
 /// The address is in the never-allowed bucket, so `allow_private_networks` makes no difference to
-/// it — it is on here to show that.
+/// it -- it is on here to show that.
 #[tokio::test]
 async fn a_blackholed_tcp_target_is_accepted_then_closed() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
@@ -658,7 +658,7 @@ async fn a_tunnel_closed_on_the_spot_stops_the_client_with_no_error() {
     stops_with_no_error_at_once(&mut stream).await;
 }
 
-/// Private space can be opened up deliberately — the deployments where reaching a private network
+/// Private space can be opened up deliberately -- the deployments where reaching a private network
 /// is the whole point.
 ///
 /// The server has no users, which disables authentication: the open-proxy case the startup warning
@@ -1023,7 +1023,7 @@ async fn answered_sessions_give_the_connection_total_back() {
     }
 }
 
-/// Once the target has answered, the conversation is consensual and the cap is gone — a budget of
+/// Once the target has answered, the conversation is consensual and the cap is gone -- a budget of
 /// one must not throttle a working flow.
 #[tokio::test]
 async fn the_cap_is_lifted_once_the_target_answers() {

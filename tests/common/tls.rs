@@ -141,7 +141,7 @@ pub fn client_endpoint(ca: &CertificateDer<'static>, alpn: &[&str]) -> quicapi::
 ///
 /// The escape hatch for tests whose subject is what the *peer's* transport parameters do to the
 /// server (a client that grants no unidirectional streams, say, which is a legal QUIC peer and an
-/// impossible HTTP/3 one.
+/// impossible HTTP/3 one).
 pub fn client_endpoint_with_transport(
     ca: &CertificateDer<'static>,
     alpn: &[&str],
@@ -308,7 +308,7 @@ pub async fn connect_quic(server: &TestServer) -> (quicapi::Endpoint, quicapi::C
 ///
 /// The handshake's *outcome* is returned rather than asserted, because several tests are about one
 /// that must fail (a connection past `max_connections`, a client left trusting a certificate that
-/// has been replaced. Only taking longer than [`TIMEOUT`] is a failure of the test rather than a
+/// has been replaced). Only taking longer than [`TIMEOUT`] is a failure of the test rather than a
 /// result, and that is what panics.
 #[track_caller]
 pub fn finish_connect(

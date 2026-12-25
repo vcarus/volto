@@ -71,9 +71,9 @@ async fn server_advertises_extended_connect_datagrams_and_a_header_limit() {
 ///
 /// Driven on a raw QUIC stream on purpose: the shared test client checks the advertised limit
 /// before it sends, and a test that stopped there would be asserting the client's arithmetic rather
-/// than the server's answer. What the server owes the peer is RFC 9114 §4.2.2's — "A server that
+/// than the server's answer. What the server owes the peer is RFC 9114 §4.2.2's -- "A server that
 /// receives a larger header section than it is willing to handle can send an HTTP 431 (Request
-/// Header Fields Too Large) status code" — followed by declining to read the rest of it.
+/// Header Fields Too Large) status code" -- followed by declining to read the rest of it.
 #[tokio::test]
 async fn an_oversized_header_section_is_refused() {
     let server = TestServer::start().await;
@@ -203,8 +203,8 @@ async fn server_advertises_max_datagram_frame_size() {
     );
 }
 
-/// The control stream must *open* with SETTINGS — a frame the server skips is still a frame, and so
-/// is one that carries nothing.
+/// The control stream must *open* with SETTINGS -- a frame the server skips is still a frame, and
+/// so is one that carries nothing.
 ///
 /// These are the two a greasing peer is most likely to send first, and neither leaves a payload for
 /// the control-stream rules to judge.
@@ -284,7 +284,7 @@ fn parse_settings(payload: &[u8]) -> HashMap<u64, u64> {
 ///
 /// The shared test client cannot produce that ordering: it sends SETTINGS as part of connection
 /// setup, before any request can be made. So the client here is raw quinn with a hand-encoded
-/// HEADERS frame, and the ordering is the whole point — request first, control stream second.
+/// HEADERS frame, and the ordering is the whole point -- request first, control stream second.
 #[tokio::test]
 async fn a_session_opened_before_the_peer_settings_moves_onto_datagrams() {
     let server = TestServer::start().await;
@@ -313,7 +313,7 @@ async fn a_session_opened_before_the_peer_settings_moves_onto_datagrams() {
     );
 
     // And with datagrams not known to be allowed, the reply travels as a capsule on the request
-    // stream — the fallback this test is about escaping.
+    // stream -- the fallback this test is about escaping.
     send_udp_payload(&connection, quarter_stream_id, b"before settings");
 
     let (frame_type, payload) = read_frame(&mut recv).await;
@@ -512,7 +512,7 @@ async fn a_session_set_up_once_the_settings_are_read_answers_on_datagrams() {
 ///
 /// The two halves of the datagram path are negotiated separately: the HTTP/3 setting (RFC 9297
 /// §2.1.1) and the `max_datagram_frame_size` transport parameter (RFC 9221 §3). A peer that sends
-/// the first without the second is contradicting itself, and neither RFC makes that an error — so
+/// the first without the second is contradicting itself, and neither RFC makes that an error -- so
 /// the session has to fall back to the capsule stream, which is the channel that exists. Reading
 /// the missing parameter as a limit of zero instead made every reply "too large" and the session a
 /// silent no-op.

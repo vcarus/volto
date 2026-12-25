@@ -15,7 +15,7 @@ import (
 
 // resend is how long exchange waits for a reply before it sends again.
 // `bauta` sends every payload to a new target as a DATAGRAM capsule on the
-// request stream until the judge's 200 has arrived, and masque-go v0.6.0
+// request stream until the judge's 200 has arrived, and masque-go v0.7.0
 // discards every capsule it reads. So the first payload to a new target never
 // comes back, and the one sent again after the 200 goes as a QUIC datagram. A
 // reply on loopback comes far sooner than resend, so a payload is sent again
@@ -225,7 +225,7 @@ func TestUDPAssociationEndsWithItsTCPConnection(t *testing.T) {
 // payload draws no reply, and the request goes on: a small datagram to the
 // same target then comes back.
 //
-// masque-go v0.6.0 writes "skipping capsule of type %d" to the standard logger
+// masque-go v0.7.0 writes "skipping capsule of type %d" to the standard logger
 // for each capsule it discards, and that line is what shows the payload
 // reached the judge as a capsule. The flow is opened first by an exchange,
 // whose first send goes before the 200 as a capsule and is discarded too; its

@@ -106,7 +106,7 @@ fn a_later_initial_keyed_by_the_first_packet_is_not_a_stranger() {
 /// That it opens at all is what makes it a first Initial rather than a later packet of a flight
 /// already admitted, and a first Initial has a floor of eight bytes (RFC 9000 §7.2). quinn answers
 /// this one with CONNECTION_CLOSE(PROTOCOL_VIOLATION) before it reads a frame, which is one of the
-/// three replies the gate exists to take away — so the header is judged ahead of anything the
+/// three replies the gate exists to take away -- so the header is judged ahead of anything the
 /// packet carries, and the two witnesses here carry nothing and carry a name on the list.
 #[test]
 fn a_first_initial_with_a_short_connection_id_is_refused() {

@@ -14,9 +14,9 @@
 //!
 //! Requests, one per line, blank lines and `#` comments ignored:
 //!
-//! * `section <hex>` — decode `<hex>` as a QPACK encoded field section (RFC 9204 §4.5), prefix
+//! * `section <hex>` -- decode `<hex>` as a QPACK encoded field section (RFC 9204 §4.5), prefix
 //!   included.
-//! * `encode <namehex>=<valuehex>[,<namehex>=<valuehex>]...` — encode those fields as a field
+//! * `encode <namehex>=<valuehex>[,<namehex>=<valuehex>]...` -- encode those fields as a field
 //!   section. `encode` alone is the empty section.
 //!
 //! Verdicts, one per line:

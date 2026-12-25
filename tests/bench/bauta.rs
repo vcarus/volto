@@ -31,7 +31,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Sleep;
 
 use crate::common::bauta::{
-    Bauta, DATAPATH_VARIABLE, DATAPATHS, OBFUSCATION_KEY, UDP_HEADER, associate,
+    Bauta, DATAPATH_VARIABLE, DATAPATHS, OBFUSCATION_KEY, Socks5UdpRelay, UDP_HEADER, associate,
     at_default_log_level, client_socket, config_text_on, obfuscation, start_bauta_in, tcp_connect,
     udp_datagram, with_obfuscation,
 };
@@ -76,25 +76,51 @@ fn begin_bauta(name: &'static str) -> Bench {
 /// A proxy with `extra` in its configuration, and a `bauta` in front of it on [`bauta_runtime`],
 /// the two masked unless the run says otherwise.
 async fn start(extra: &str) -> (TestServer, Bauta) {
-    let mask = if masked() {
+    start_custom(extra, false, None).await
+}
+
+/// Starts a proxy and `bauta` with optional bidirectional `fec` (requiring masking) and an
+/// optional upstream `socks5_proxy` address (forcing `datapath = "socket"`).
+async fn start_custom(
+    extra: &str,
+    fec: bool,
+    socks5_proxy: Option<SocketAddr>,
+) -> (TestServer, Bauta) {
+    let use_mask = fec || masked();
+    let mask = if use_mask {
         obfuscation(OBFUSCATION_KEY)
     } else {
         String::new()
     };
-    let server = start_proxy(&format!("{mask}{extra}"));
-    let datapath = datapath();
+    let fec_server = if fec { "fec = true\n" } else { "" };
+    let server = start_proxy(&format!("{mask}{fec_server}{extra}"));
+    let chosen_datapath = if socks5_proxy.is_some() {
+        "socket".to_owned()
+    } else {
+        datapath()
+    };
     let text = at_default_log_level(&config_text_on(
         server.addr,
         &server.ca,
-        "unused",
+        "secret",
         "127.0.0.1:0",
-        Some(&datapath),
+        Some(&chosen_datapath),
     ));
-    let text = if masked() {
+    let mut text = if use_mask {
         with_obfuscation(&text, OBFUSCATION_KEY)
     } else {
         text
     };
+    if fec {
+        text = text.replacen("[server]\n", "[server]\nfec = true\n", 1);
+    }
+    if let Some(proxy_addr) = socks5_proxy {
+        text = text.replacen(
+            "[server]\n",
+            &format!("[server]\nsocks5_proxy = \"{proxy_addr}\"\n"),
+            1,
+        );
+    }
     let bauta = start_bauta_in(bauta_runtime(), TempDir::new("bench-bauta"), &text).await;
     (server, bauta)
 }
@@ -104,7 +130,11 @@ async fn start(extra: &str) -> (TestServer, Bauta) {
 // ---------------------------------------------------------------------------
 
 async fn tcp_download(total: usize) -> Rep {
-    let (_server, bauta) = start(ALLOW_PRIVATE).await;
+    tcp_download_with(total, false).await
+}
+
+async fn tcp_download_with(total: usize, fec: bool) -> Rep {
+    let (_server, bauta) = start_custom(ALLOW_PRIVATE, fec, None).await;
     let target = spawn_tcp_source(total).await;
     let mut socket = tcp_connect(&bauta, target).await;
     let mut buf = vec![0u8; 256 * 1024];
@@ -185,10 +215,15 @@ async fn tcp_upload(total: usize) -> Rep {
 /// `count` SOCKS5 `CONNECT`s, one after the other, that each carry one request to the target and
 /// one response back, then close.
 async fn tcp_exchange(count: u64) -> Rep {
-    let (_server, bauta) = start(&format!(
-        "[limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"
-    ))
-    .await;
+    tcp_exchange_with_server(
+        count,
+        &format!("[limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"),
+    )
+    .await
+}
+
+async fn tcp_exchange_with_server(count: u64, extra: &str) -> Rep {
+    let (_server, bauta) = start(extra).await;
     warm_link(&bauta).await;
     let target = spawn_tcp_responder(EXCHANGE_REQUEST, EXCHANGE_RESPONSE).await;
     let request = [0x5au8; EXCHANGE_REQUEST];
@@ -266,7 +301,49 @@ async fn open_flow(socket: &UdpSocket, relay: SocketAddr, request: &[u8], answer
 /// for each datagram of [`FLOW_ACK`] the client sends, through one association with one target: the
 /// counterpart of the flow scenario.
 async fn udp_flow(size: usize, count: u64, budget: Option<Duration>) -> Rep {
-    let (_server, bauta) = start(ALLOW_PRIVATE).await;
+    udp_flow_with(size, count, budget, false, false).await
+}
+
+async fn udp_flow_with(
+    size: usize,
+    count: u64,
+    budget: Option<Duration>,
+    fec: bool,
+    via_socks5_proxy: bool,
+) -> Rep {
+    let (_server, bauta, _upstream_proxy) = if via_socks5_proxy {
+        let mask = if fec || masked() {
+            obfuscation(OBFUSCATION_KEY)
+        } else {
+            String::new()
+        };
+        let fec_server = if fec { "fec = true\n" } else { "" };
+        let server = start_proxy(&format!("{mask}{fec_server}{ALLOW_PRIVATE}"));
+        let relay = Socks5UdpRelay::start(server.addr, false).await;
+        let mut text = at_default_log_level(&config_text_on(
+            server.addr,
+            &server.ca,
+            "secret",
+            "127.0.0.1:0",
+            Some("socket"),
+        ));
+        if fec || masked() {
+            text = with_obfuscation(&text, OBFUSCATION_KEY);
+        }
+        if fec {
+            text = text.replacen("[server]\n", "[server]\nfec = true\n", 1);
+        }
+        text = text.replacen(
+            "[server]\n",
+            &format!("[server]\nsocks5_proxy = \"{}\"\n", relay.addr),
+            1,
+        );
+        let bauta = start_bauta_in(bauta_runtime(), TempDir::new("bench-bauta"), &text).await;
+        (server, bauta, Some(relay))
+    } else {
+        let (server, bauta) = start_custom(ALLOW_PRIVATE, fec, None).await;
+        (server, bauta, None)
+    };
     let (target, target_sent) = spawn_udp_burst_target(size, FLOW_BURST).await;
     let (_control, relay) = associate(&bauta).await;
     let socket = client_socket().await;
@@ -450,6 +527,7 @@ impl EchoSession {
 
         let started = Instant::now();
         let mut last_seen = started;
+        let mut last_reset = started;
         let end = loop {
             if sent >= count {
                 break Instant::now();
@@ -472,12 +550,17 @@ impl EchoSession {
             payload_bytes += (length - UDP_HEADER) as u64;
             last_seen = Instant::now();
 
-            if received.is_multiple_of(64) {
+            let reset_due =
+                last_seen.saturating_duration_since(last_reset) >= Duration::from_millis(100);
+            if reset_due {
                 idle.as_mut()
                     .reset(tokio::time::Instant::now() + Duration::from_millis(400));
-                if budget.is_some_and(|budget| started.elapsed() >= budget) {
-                    break last_seen;
-                }
+                last_reset = last_seen;
+            }
+            if (reset_due || received.is_multiple_of(64))
+                && budget.is_some_and(|budget| started.elapsed() >= budget)
+            {
+                break last_seen;
             }
         };
 
@@ -614,4 +697,120 @@ async fn bench_bauta_udp_echo() {
         |size, count, budget| udp_echo(sessions, size, count, budget),
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_bauta_fec_tcp_download() {
+    let _bench = begin_bauta("bauta_fec_tcp_download");
+    let total = megabytes();
+    tcp_download_with(total / 8, true).await;
+
+    let mut results = Vec::new();
+    for _ in 0..reps() {
+        results.push(tcp_download_with(total, true).await);
+    }
+    report("bauta_fec_tcp_download", Kind::Bytes, &results);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_bauta_fec_udp_flow() {
+    let _bench = begin_bauta("bauta_fec_udp_flow");
+
+    udp_direction(
+        "bauta_fec_udp_1200_down_40_up",
+        1200,
+        packets(),
+        seconds(),
+        |size, count, budget| udp_flow_with(size, count, budget, true, false),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_bauta_tcp_exchange_session_auth() {
+    let _bench = begin_bauta("bauta_tcp_exchange_session_auth");
+    let count = cycles();
+    let per_stream_cfg = format!(
+        "session_auth = false\n\
+         [auth]\nusers = [{{ username = \"user\", password = \"secret\" }}]\n\
+         [limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"
+    );
+    let session_cfg = format!(
+        "session_auth = true\n\
+         [auth]\nusers = [{{ username = \"user\", password = \"secret\" }}]\n\
+         [limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"
+    );
+
+    tcp_exchange_with_server(count / 8, &per_stream_cfg).await;
+    let mut per_stream = Vec::new();
+    for _ in 0..reps() {
+        per_stream.push(tcp_exchange_with_server(count, &per_stream_cfg).await);
+    }
+    report(
+        "bauta_tcp_exchange_per_stream_auth",
+        Kind::Cycles,
+        &per_stream,
+    );
+
+    tcp_exchange_with_server(count / 8, &session_cfg).await;
+    let mut session = Vec::new();
+    for _ in 0..reps() {
+        session.push(tcp_exchange_with_server(count, &session_cfg).await);
+    }
+    report("bauta_tcp_exchange_session_auth", Kind::Cycles, &session);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_bauta_socks5_proxy_udp_flow() {
+    let _bench = begin_bauta("bauta_socks5_proxy_udp_flow");
+
+    udp_direction(
+        "bauta_socks5_proxy_udp_1200_down_40_up",
+        1200,
+        packets(),
+        seconds(),
+        |size, count, budget| udp_flow_with(size, count, budget, false, true),
+    )
+    .await;
+}
+
+/// Regression test (`X3-B1`): `EchoSession::run` keeps its 400 ms idle deadline alive across 64
+/// sequential round trips paced at 10 ms apiece (~640 ms total, < 160 pkt/s).
+#[tokio::test]
+async fn echo_session_idle_timer_survives_ten_ms_round_trips() {
+    let responder = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind paced responder");
+    let relay = responder.local_addr().expect("responder addr");
+    let responder_task = tokio::spawn(async move {
+        let mut buf = [0u8; 256];
+        while let Ok((len, from)) = responder.recv_from(&mut buf).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if responder.send_to(&buf[..len], from).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dummy control");
+    let ctrl_addr = listener.local_addr().expect("dummy control addr");
+    let (_accept_hold, control) = tokio::join!(listener.accept(), TcpStream::connect(ctrl_addr));
+    let session = EchoSession {
+        _control: control.expect("connect dummy control"),
+        socket: client_socket().await,
+        relay,
+        request: udp_datagram("127.0.0.1:9".parse().expect("target"), &[0x5a; 32]),
+        datagram: vec![0u8; 512],
+    };
+
+    let run = session.run(64, None).await;
+    responder_task.abort();
+    assert_eq!(run.sent, 64);
+    assert_eq!(run.received, 64);
 }

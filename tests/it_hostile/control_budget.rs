@@ -19,7 +19,7 @@ use super::*;
 /// Filling the budget takes seventeen streams at once, which is one past what an unauthenticated
 /// connection may hold (`quic::INITIAL_BIDI_STREAMS`), so the door is walked through first. The
 /// control stream's own budget is not a property of who is on the connection, and the state this
-/// puts the connection in — request budget full, control frames arriving — is unchanged.
+/// puts the connection in -- request budget full, control frames arriving -- is unchanged.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_control_stream_does_not_share_the_request_buffering_budget() {
     let server = TestServer::start().await;

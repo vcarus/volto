@@ -133,11 +133,6 @@ impl Tally {
             }
             NoClient::Lost(other) => other.to_string(),
         };
-        self.no_client_named(kind);
-    }
-
-    /// Records a handshake that produced no client under `kind`.
-    fn no_client_named(&self, kind: String) {
         *self
             .handshake_endings
             .lock()
@@ -355,7 +350,6 @@ impl Targets {
 static CREDENTIALS: LazyLock<String> = LazyLock::new(|| basic_credentials(USER, PASSWORD));
 
 /// A CONNECT-UDP request for `target`, carrying this run's credentials.
-///
 fn connect_udp_request(proxy: SocketAddr, target: SocketAddr) -> Request {
     let mut request = common::connect_udp_request(proxy, &target.ip().to_string(), target.port());
     common::authorize(&mut request, &CREDENTIALS);
@@ -630,11 +624,9 @@ pub(crate) struct Run {
     pub(crate) keep_alive: Duration,
 }
 
-/// A client whose transport sends a keep-alive every `interval`, for a connection planned to
-/// outlive the run.
-/// Connects a client with a QUIC keep-alive so an [`Ending::Outlive`] connection stays open until
-/// the server shuts down, cancelling the handshake cleanly at [`HANDSHAKE_TIMEOUT`] without
-/// spawning a detached task that holds `Arc<TestServer>`.
+/// Connects a client with a QUIC keep-alive every `interval` so an [`Ending::Outlive`] connection
+/// stays open until the server shuts down, cancelling the handshake cleanly at
+/// [`HANDSHAKE_TIMEOUT`] without spawning a detached task that holds `Arc<TestServer>`.
 async fn connect_kept_alive(
     server: &TestServer,
     interval: Duration,

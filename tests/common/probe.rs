@@ -171,6 +171,16 @@ pub enum Relayed {
     ForwardAt(tokio::time::Instant),
 }
 
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// A running [`udp_relay`].
 pub struct Relay {
     /// Where the client sends.
@@ -178,8 +188,18 @@ pub struct Relay {
     /// The relay's one socket: the server sees the client at its address, so a test can send from
     /// there once `task` has stopped.
     pub socket: Arc<UdpSocket>,
-    /// The loop carrying datagrams.
+    /// The loop carrying datagrams, aborted automatically on drop unless taken with
+    /// [`Self::into_task`].
     pub task: JoinHandle<()>,
+    _abort: AbortOnDrop,
+}
+
+impl Relay {
+    /// Transfers ownership of the forwarding task without aborting it on drop.
+    pub fn into_task(mut self) -> JoinHandle<()> {
+        self._abort.0 = None;
+        self.task
+    }
 }
 
 /// A UDP relay between one client and `server`, on one loopback socket, with `hook` deciding the
@@ -236,5 +256,11 @@ pub async fn udp_relay(
             }
         }
     });
-    Relay { addr, socket, task }
+    let abort = AbortOnDrop(Some(task.abort_handle()));
+    Relay {
+        addr,
+        socket,
+        task,
+        _abort: abort,
+    }
 }

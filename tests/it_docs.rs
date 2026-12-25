@@ -1303,12 +1303,14 @@ fn bauta_config_keys_match_bauta_md() {
         .expect("docs/bauta.md carries `## The configuration file`");
     let section = &bauta_md[start + 1..];
     let mut doc_keys = BTreeSet::new();
+    let mut doc_defaults = BTreeMap::new();
     for line in section.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with('|') {
             continue;
         }
-        let Some(first_cell) = trimmed.split('|').nth(1) else {
+        let cells: Vec<&str> = trimmed.splitn(5, '|').collect();
+        let [_, first_cell, _, default_cell, ..] = cells.as_slice() else {
             continue;
         };
         let cell = first_cell.trim();
@@ -1317,6 +1319,7 @@ fn bauta_config_keys_match_bauta_md() {
         };
         if key.contains('.') {
             doc_keys.insert(key.to_owned());
+            doc_defaults.insert(key.to_owned(), default_cell.trim().to_owned());
         }
     }
     assert!(
@@ -1406,18 +1409,260 @@ fn bauta_config_keys_match_bauta_md() {
         )
     };
 
-    let tmp_dir = std::env::temp_dir();
-    let pid = std::process::id();
+    let scratch = scripts::scratch_tree("docs", "bauta-config", &[]);
     for (idx, cert_key) in ["certificate_sha256", "ml_dsa_certificate_sha256"]
         .into_iter()
         .enumerate()
     {
-        let path = tmp_dir.join(format!("volto-it-docs-bauta-{pid}-{idx}.toml"));
+        let path = scratch.join(format!("bauta-{idx}.toml"));
         fs::write(&path, make_toml(cert_key)).expect("write temp bauta config");
-        let result = volto::client::config::Config::load(&path);
-        let _ = fs::remove_file(&path);
-        result.unwrap_or_else(|err| panic!("bauta config with {cert_key} failed to load: {err:#}"));
+        volto::client::config::Config::load(&path)
+            .unwrap_or_else(|err| panic!("bauta config with {cert_key} failed to load: {err:#}"));
     }
+
+    // Verify the Default column of `docs/bauta.md` against `volto::client::config::Loaded::load`
+    // on minimal valid configurations.
+    let minimal_path = scratch.join("bauta-minimal.toml");
+    fs::write(
+        &minimal_path,
+        format!(
+            "[server]\n\
+             address = \"192.0.2.1:443\"\n\
+             sni = \"proxy.example.com\"\n\
+             certificate_sha256 = \"{fp}\"\n\
+             \n\
+             [auth]\n\
+             username = \"user1\"\n\
+             password = \"secret\"\n\
+             \n\
+             [socks5]\n\
+             listen = \"127.0.0.1:1080\"\n"
+        ),
+    )
+    .expect("write minimal bauta config");
+    let minimal = volto::client::config::Loaded::load(&minimal_path)
+        .expect("minimal bauta config loads")
+        .diagnostics;
+
+    let fec_defaults_path = scratch.join("bauta-fec-defaults.toml");
+    fs::write(
+        &fec_defaults_path,
+        format!(
+            "[server]\n\
+             address = \"192.0.2.1:443\"\n\
+             sni = \"proxy.example.com\"\n\
+             certificate_sha256 = \"{fp}\"\n\
+             obfuscation_key = \"{obf}\"\n\
+             fec = true\n\
+             \n\
+             [auth]\n\
+             username = \"user1\"\n\
+             password = \"secret\"\n\
+             \n\
+             [socks5]\n\
+             listen = \"127.0.0.1:1080\"\n"
+        ),
+    )
+    .expect("write fec-defaults bauta config");
+    let fec_defaults = volto::client::config::Loaded::load(&fec_defaults_path)
+        .expect("fec-defaults bauta config loads")
+        .diagnostics;
+    let (default_burst_mb, default_rate_mbps) =
+        fec_defaults.fec.expect("fec = true enables FEC defaults");
+
+    #[cfg(target_os = "macos")]
+    {
+        let surge_path = scratch.join("bauta-surge-default.toml");
+        fs::write(
+            &surge_path,
+            format!(
+                "[server]\n\
+                 address = \"proxy.example.com:443\"\n\
+                 sni = \"proxy.example.com\"\n\
+                 certificate_sha256 = \"{fp}\"\n\
+                 \n\
+                 [auth]\n\
+                 username = \"user1\"\n\
+                 password = \"secret\"\n\
+                 \n\
+                 [socks5]\n\
+                 listen = \"127.0.0.1:1080\"\n"
+            ),
+        )
+        .expect("write surge-default bauta config");
+        let surge_diag = volto::client::config::Loaded::load(&surge_path)
+            .expect("hostname bauta config loads on macOS")
+            .diagnostics;
+        let expected_cli = format!(
+            "`{:?}`",
+            surge_diag
+                .surge_cli
+                .expect("hostname without socks5_proxy populates surge_cli")
+        );
+        assert_eq!(doc_defaults.get("surge.cli"), Some(&expected_cli));
+    }
+
+    for key in [
+        "server.address",
+        "server.sni",
+        "auth.username",
+        "auth.password",
+        "socks5.listen",
+    ] {
+        assert_eq!(
+            doc_defaults.get(key).map(String::as_str),
+            Some("required"),
+            "docs/bauta.md Default column for {key}"
+        );
+    }
+    for key in [
+        "server.socks5_proxy",
+        "server.certificate_sha256",
+        "server.ml_dsa_certificate_sha256",
+        "server.ml_dsa_algorithm",
+        "server.ech_config",
+        "server.obfuscation_key",
+    ] {
+        assert_eq!(
+            doc_defaults.get(key).map(String::as_str),
+            Some("none"),
+            "docs/bauta.md Default column for {key}"
+        );
+    }
+    assert!(minimal.socks5_proxy.is_none());
+    assert!(minimal.ech.is_none());
+    assert!(!minimal.obfuscation_key_set);
+    assert!(minimal.fec.is_none());
+    assert_eq!(
+        doc_defaults.get("server.fec").map(String::as_str),
+        Some("`false`")
+    );
+    assert_eq!(
+        doc_defaults.get("server.fec_burst_mb"),
+        Some(&format!("`{default_burst_mb}`"))
+    );
+    assert_eq!(
+        doc_defaults.get("server.fec_rate_mbps"),
+        Some(&format!("`{default_rate_mbps}`"))
+    );
+    assert_eq!(
+        doc_defaults.get("server.initial_rtt_ms"),
+        Some(&format!("`{}`", minimal.initial_rtt_ms))
+    );
+    assert_eq!(
+        doc_defaults.get("log.level"),
+        Some(&format!("`{:?}`", minimal.log_level))
+    );
+    assert_eq!(
+        doc_defaults.get("surge.cli").map(String::as_str),
+        Some("`\"/Applications/Surge.app/Contents/Applications/surge-cli\"`")
+    );
+    let expected_datapath = if cfg!(target_os = "macos") {
+        "network-framework"
+    } else {
+        "socket"
+    };
+    assert_eq!(minimal.datapath, expected_datapath);
+    let datapath_cell = doc_defaults
+        .get("server.datapath")
+        .expect("server.datapath default cell");
+    assert!(
+        datapath_cell.contains("`\"network-framework\"`") && datapath_cell.contains("`\"socket\"`"),
+        "unexpected server.datapath default cell: {datapath_cell}"
+    );
+}
+
+/// The withheld-fuzz-target list, Kani proof count, and BFS model-checker count stated in
+/// `docs/architecture.md` match `.github/workflows/{fuzz,kani}.yml` and the source tree.
+#[test]
+fn architecture_md_verification_counts_match_workflows_and_source() {
+    let root = repo_root();
+    let fuzz_yml = read_text(&root.join(".github/workflows/fuzz.yml"));
+    let withheld: BTreeSet<String> = fuzz_yml
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("WITHHELD: "))
+        .expect("fuzz.yml defines WITHHELD")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    assert!(!withheld.is_empty(), "fuzz.yml WITHHELD is empty");
+
+    let mut kani_proofs = 0usize;
+    let mut bfs_models = 0usize;
+    for file in rust_files(&root.join("src")) {
+        for line in scripts::code_lines(&read_text(&file)).into_iter().flatten() {
+            let trimmed = line.trim();
+            if trimmed == "#[kani::proof]" {
+                kani_proofs += 1;
+            }
+            if trimmed.contains("fn model_check_") {
+                bfs_models += 1;
+            }
+        }
+    }
+    assert!(
+        kani_proofs >= 19,
+        "too few Kani proofs found: {kani_proofs}"
+    );
+    assert!(
+        bfs_models >= 13,
+        "too few BFS model checks found: {bfs_models}"
+    );
+
+    let kani_yml = read_text(&root.join(".github/workflows/kani.yml"));
+    let expected_kani_grep = format!(
+        "Complete - {kani_proofs} successfully verified harnesses, 0 failures, {kani_proofs} total"
+    );
+    assert!(
+        kani_yml.contains(&expected_kani_grep),
+        "kani.yml does not assert {kani_proofs} harnesses ({expected_kani_grep:?})"
+    );
+
+    let arch = read_text(&doc_path("architecture.md"));
+    let fuzz_bullet = arch
+        .lines()
+        .find(|line| line.contains("fuzz/withhold-input.awk"))
+        .expect("docs/architecture.md mentions fuzz/withhold-input.awk");
+    let expected_withheld_lead = format!(
+        "({} pre-authentication targets with failing inputs withheld from public CI logs by `fuzz/withhold-input.awk`:",
+        withheld.len()
+    );
+    assert!(
+        fuzz_bullet.contains(&expected_withheld_lead),
+        "docs/architecture.md withheld fuzz target count drifted from fuzz.yml ({withheld:?}):\n{fuzz_bullet}"
+    );
+    let after_colon = fuzz_bullet
+        .split_once("`fuzz/withhold-input.awk`:")
+        .expect("withheld list follows colon")
+        .1;
+    let listed_clause = after_colon
+        .split(';')
+        .next()
+        .expect("semicolon after withheld list");
+    let doc_withheld: BTreeSet<String> = backticked(listed_clause)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        doc_withheld, withheld,
+        "docs/architecture.md withheld target names differ from fuzz.yml WITHHELD"
+    );
+
+    let formal_bullet = arch
+        .lines()
+        .find(|line| line.contains("Two-tier formal verification"))
+        .expect("docs/architecture.md mentions Two-tier formal verification");
+    let expected_bfs =
+        format!("{bfs_models} exhaustive breadth-first reachable-state model checkers");
+    let expected_kani = format!("{kani_proofs} bit-precise symbolic bounded model-checking proofs");
+    assert!(
+        formal_bullet.contains(&expected_bfs),
+        "docs/architecture.md BFS model-checker count drifted from src/ ({bfs_models}):\n{formal_bullet}"
+    );
+    assert!(
+        formal_bullet.contains(&expected_kani),
+        "docs/architecture.md Kani proof count drifted from src/ ({kani_proofs}):\n{formal_bullet}"
+    );
 }
 
 // ---------------------------------------------------------------------------

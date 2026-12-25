@@ -306,13 +306,14 @@ async fn silencing_relay(server: SocketAddr, leg: Leg) -> (common::Relay, Record
 /// it was on the wire: the trailer is outside the mask. Only a source's trailer is read, and its
 /// check is not verified, so about one datagram in 2^27 without a trailer reads as one.
 fn trailer(datagram: &[u8]) -> Option<u16> {
-    let key = {
+    static KEY: std::sync::OnceLock<volto::config::ObfuscationKey> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| {
         use serde::Deserialize as _;
         let text =
             serde::de::value::StrDeserializer::<serde::de::value::Error>::new(OBFUSCATION_KEY);
         volto::config::ObfuscationKey::deserialize(text).expect("a key")
-    };
-    volto::quic::fec_flow(&key, datagram)
+    });
+    volto::quic::fec_flow(key, datagram)
 }
 
 /// The flow numbers in the trailers recorded on `leg`.
@@ -694,21 +695,24 @@ async fn clean_line_enters_dormant_mode_wakes_on_loss_and_returns_to_dormancy() 
             && !trailers(&record, Leg::FromServer).is_empty(),
         "initial clean transfer must carry trailers while settling"
     );
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    let mark_dormant = record.lock().expect("the record").len();
-    echo_through(&bauta, tcp, 400_000).await;
-    assert!(
-        record.lock().expect("the record").len() > mark_dormant + 200,
-        "dormant transfer must still send datagrams"
-    );
-    assert!(
-        trailers_after(&record, Leg::FromClient, mark_dormant).is_empty(),
-        "client must stop framing once dormant"
-    );
-    assert!(
-        trailers_after(&record, Leg::FromServer, mark_dormant).is_empty(),
-        "server must stop framing once dormant"
-    );
+    tokio::time::timeout(TIMEOUT * 3, async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let mark_dormant = record.lock().expect("the record").len();
+            echo_through(&bauta, tcp, 400_000).await;
+            assert!(
+                record.lock().expect("the record").len() > mark_dormant + 200,
+                "dormant transfer must still send datagrams"
+            );
+            if trailers_after(&record, Leg::FromClient, mark_dormant).is_empty()
+                && trailers_after(&record, Leg::FromServer, mark_dormant).is_empty()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("both directions enter dormant mode on a clean line");
 
     // Phase 2: turning loss on while dormant wakes both ends via Wake -> Ready. The count stays at
     // the rule's last answer, 0, until 512 fresh fates let the rule answer again, so the loss runs

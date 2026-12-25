@@ -63,9 +63,10 @@
 //! # Reading the tests
 //!
 //! Every test here drives raw QUIC streams or the shared client and asserts what the peer observes
-//! -- a status, a reset code, a close code, or nothing at all. None of them reads a counter out of
-//! the server, and none asserts that a stream allowance came back: a peer cannot see that, and the
-//! reset code is what it can.
+//! on the wire: a status, a reset code, a close code, a newly granted stream once credit returns,
+//! or nothing at all. None of them reads an internal counter out of the server. Pre-authentication
+//! masked-Initial gate rules (D165) and masked stream receive windows are pinned beside the
+//! accept loop in `src/quic/server/tests.rs`.
 //!
 //! The three `#[ignore]`d tests are the same rows with the shipped defaults (`max_idle_timeout` =
 //! 60s) instead of a tightened configuration, so an operator can prove the production numbers once:

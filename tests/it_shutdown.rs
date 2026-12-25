@@ -265,7 +265,7 @@ async fn a_request_below_the_goaway_identifier_is_served_during_the_drain() {
 /// committed to and the tunnel count cannot see. A drain that watches only the tunnel count reads
 /// "nothing left to do" and closes the connection out from under it.
 ///
-/// The order that breaks it is the last tunnel ending while such a request is still being read —
+/// The order that breaks it is the last tunnel ending while such a request is still being read --
 /// which is not exotic at all, since a client that has been told to take its new work elsewhere is
 /// closing its tunnels precisely then.
 ///
@@ -273,7 +273,7 @@ async fn a_request_below_the_goaway_identifier_is_served_during_the_drain() {
 /// establishes it is one the server answers *without* taking a tunnel slot: a connection-specific
 /// field is refused with 400 before the quota is asked for anything (RFC 9110 §7.6.1, judged by
 /// `tunnel::route`'s caller). So when the GOAWAY goes out this connection has accepted three
-/// requests and holds exactly one tunnel — the one the test then closes.
+/// requests and holds exactly one tunnel -- the one the test then closes.
 #[tokio::test]
 async fn a_promised_request_outlives_the_last_tunnel_on_the_connection() {
     use common::rawstream::{headers_frame, read_frame, status_of};
@@ -611,7 +611,7 @@ async fn an_idle_server_stops_promptly() {
     server.wait_until_stopped(PROMPT_STOP).await;
 }
 
-/// Shutdown before anything ever connects has to work too — the case a failed deployment hits when
+/// Shutdown before anything ever connects has to work too -- the case a failed deployment hits when
 /// it starts and stops the service in quick succession.
 #[tokio::test]
 async fn a_server_with_no_connections_stops() {
@@ -624,8 +624,8 @@ async fn a_server_with_no_connections_stops() {
 ///
 /// The exact twin of [`an_idle_server_stops_promptly`] above: one connection, no tunnels, nothing
 /// to drain, a grace period nobody should ever reach. The only difference is the client's
-/// flow-control window, which is set to exactly the 19 bytes of the server's own control preface —
-/// so the HTTP/3 handshake fits and the GOAWAY behind it does not — and the fact that this client
+/// flow-control window, which is set to exactly the 19 bytes of the server's own control preface --
+/// so the HTTP/3 handshake fits and the GOAWAY behind it does not -- and the fact that this client
 /// never reads that stream, so the window never reopens.
 ///
 /// The GOAWAY write is a `select!` arm of the connection's accept loop, so a write parked on the

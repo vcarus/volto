@@ -2,21 +2,21 @@
 //!
 //! Every other binary in this suite opens a handful of tunnels and asserts what happens to them.
 //! Nothing asserts what happens to the *connection* after a few hundred tunnels have come and gone
-//! on it — and that is where a different class of fault lives. A leak of one map entry, one task,
+//! on it -- and that is where a different class of fault lives. A leak of one map entry, one task,
 //! one descriptor or one uncounted event per cycle is invisible at N = 3 and fatal on a server that
 //! runs for weeks. So is a counter that double-counts by one in a rare branch, or an idle deadline
 //! that is re-armed by addition instead of from the clock.
 //!
 //! # What is driven
 //!
-//! One QUIC connection, [`CYCLES`] sequential mixed cycles on it — a TCP CONNECT tunnel and a
+//! One QUIC connection, [`CYCLES`] sequential mixed cycles on it -- a TCP CONNECT tunnel and a
 //! CONNECT-UDP session open at the same time, each used, each closed, the two kinds alternating how
-//! they close — followed by [`BATCHES`] batches of [`BATCH_WIDTH`] tunnels of each kind open
+//! they close -- followed by [`BATCHES`] batches of [`BATCH_WIDTH`] tunnels of each kind open
 //! concurrently. Then the same question one level up: [`CONNECTION_CYCLES`] whole connections, each
 //! opening a tunnel of each kind before it goes.
 //!
 //! Every number here is a constant at the top of the file: raise [`CYCLES`] alone for a deep local
-//! run — `CYCLES = 5_000` is 10 060 tunnels and 15 000 dropped datagrams on one connection and
+//! run -- `CYCLES = 5_000` is 10 060 tunnels and 15 000 dropped datagrams on one connection and
 //! takes about a minute in a debug build. The committed figures are sized for CI, where this runs
 //! on every push in the one test job, on Ubuntu, and for the macOS dev host, where the local suite
 //! runs it.
@@ -41,8 +41,8 @@
 //!   could never be evicted to make room for the next one.
 //! * **The counters on the closing line are exact.** The run drives a known number of tunnels and a
 //!   known number of drop-worthy datagrams, three shapes of them, and the line must report exactly
-//!   those totals — not approximately, and not off by the handful that a double-count in one arm or
-//!   a missed increment in another would produce. These counters are the only production-visible
+//!   those totals -- not approximately, and not off by the handful that a double-count in one arm
+//!   or a missed increment in another would produce. These counters are the only production-visible
 //!   trace the drops leave (RFC 9298 §5 and RFC 9297 §2.1 both ask for silence), so nothing else
 //!   would notice them drifting.
 //! * **The UDP idle deadline neither drifts nor sticks.** Sessions kept busy across many re-arms
@@ -90,8 +90,8 @@ use volto::varint;
 /// Sequential mixed cycles the committed soak runs.
 ///
 /// One cycle is one TCP tunnel and one CONNECT-UDP session, overlapping, both used and both closed.
-/// A hundred and twenty is chosen to clear [`CHURN_SLOTS`] many times over — the point is to run
-/// long past every per-connection limit, not to run long — while keeping the whole binary inside a
+/// A hundred and twenty is chosen to clear [`CHURN_SLOTS`] many times over -- the point is to run
+/// long past every per-connection limit, not to run long -- while keeping the whole binary inside a
 /// few seconds on both platforms it runs on: CI's Ubuntu job and the macOS dev host.
 ///
 /// This is the one-line change for a deeper local run; nothing else in the file needs touching.
@@ -110,15 +110,15 @@ const BATCH_WIDTH: usize = 5;
 ///
 /// Deliberately far below what the run consumes, so that anything not returned fails the run within
 /// a few cycles instead of at some unreachable scale. The headroom over `2 * BATCH_WIDTH` is for
-/// the server-side releases that trail the client's view of a closed tunnel by a scheduling turn —
+/// the server-side releases that trail the client's view of a closed tunnel by a scheduling turn --
 /// the same reason `it_stress` picks a number rather than the exact peak.
 const CHURN_SLOTS: u32 = 32;
 
 /// Drop-worthy datagrams sent per cycle, one of each shape.
 ///
 /// Three of the four ways the router drops an inbound datagram: an unknown Context ID, a Quarter
-/// Stream ID no session claims, and a datagram cut short of its Context ID. The fourth — a session
-/// whose queue is full — is left out on purpose: it is the one shape whose count depends on how
+/// Stream ID no session claims, and a datagram cut short of its Context ID. The fourth -- a session
+/// whose queue is full -- is left out on purpose: it is the one shape whose count depends on how
 /// fast the session drains, which is a race rather than an arrangement, and this assertion is about
 /// exactness.
 const DROPS_PER_CYCLE: u64 = 3;
@@ -137,8 +137,8 @@ const UNKNOWN_CONTEXT: u64 = 7;
 /// Connections opened, worked and closed one after another.
 ///
 /// The other axis of the same question: a server that runs for weeks churns connections as well as
-/// tunnels, and everything a connection owns — its roster slot, its `serve_peer` and
-/// `route_datagrams` tasks, its three unidirectional streams, its routing table — is released by a
+/// tunnels, and everything a connection owns -- its roster slot, its `serve_peer` and
+/// `route_datagrams` tasks, its three unidirectional streams, its routing table -- is released by a
 /// `Drop` somewhere rather than by a call at the end of a function. Nothing else in the suite opens
 /// more than a handful.
 const CONNECTION_CYCLES: usize = 60;
@@ -147,8 +147,8 @@ const CONNECTION_CYCLES: usize = 60;
 ///
 /// Far below [`CONNECTION_CYCLES`], and the roster's own release path is what keeps the run going:
 /// a slot that outlived its connection would leave every entry held by a connection that had
-/// authenticated, which is the one state the eviction rule refuses to break into — so the run would
-/// stop at connection 17 with a refused handshake rather than at some scale no test reaches.
+/// authenticated, which is the one state the eviction rule refuses to break into -- so the run
+/// would stop at connection 17 with a refused handshake rather than at some scale no test reaches.
 const CONNECTION_SLOTS: u32 = 16;
 
 /// UDP sessions kept busy in the deadline phase, and sessions left alone.
@@ -182,8 +182,8 @@ const QUIET_READ_BOUND: Duration = Duration::from_millis(250);
 
 /// How many descriptors the steady state may drift by between two samples.
 ///
-/// Not zero: the runtime opens and closes descriptors of its own — timers, wakers, the odd DNS
-/// handle — and a sample is a directory listing rather than a barrier. Measured drift between the
+/// Not zero: the runtime opens and closes descriptors of its own -- timers, wakers, the odd DNS
+/// handle -- and a sample is a directory listing rather than a barrier. Measured drift between the
 /// two samples on the dev host is zero or one, so this is an order of magnitude of headroom over
 /// the noise. A descriptor leaked per cycle comes to 86 or more between the tunnel churn's samples
 /// (80 cycles and 6 batches) and to 40 between the connection churn's, three to seven times this
@@ -236,13 +236,13 @@ fn send_the_three_drop_shapes(client: &H3Client, live: u64) {
 /// Awaits an open under a bound, naming the cycle if it does not complete.
 ///
 /// The bound is an assertion rather than scaffolding. `open_bi` waits for QUIC stream credit, and
-/// credit comes back only once the server is finished with a stream in both directions — so a
+/// credit comes back only once the server is finished with a stream in both directions -- so a
 /// teardown that leaves streams half-retired does not fail this run, it parks it, and a parked test
 /// is a CI timeout with nothing in it to read. Bounding every open turns that back into a failure
 /// that says which cycle stopped making progress.
 ///
 /// `what` rather than `#[track_caller]`: the attribute is a no-op on an `async fn` (D66), and the
-/// caller here is one of two lines in a loop — which cycle it was is the part worth reporting.
+/// caller here is one of two lines in a loop -- which cycle it was is the part worth reporting.
 async fn opened<T>(what: &str, open: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(TIMEOUT, open)
         .await
@@ -257,7 +257,7 @@ async fn opened<T>(what: &str, open: impl std::future::Future<Output = T>) -> T 
 /// Uses and closes one TCP tunnel, both directions, per RFC 9114 §4.4.
 ///
 /// The client's FIN reaches the target as a write shutdown, the target answers its EOF by closing,
-/// and the server finishes its own sending side — so this returns only once the tunnel is over at
+/// and the server finishes its own sending side -- so this returns only once the tunnel is over at
 /// both ends and its slot, socket and pump tasks are owed back.
 ///
 /// A synchronous function returning a future, so that a failure names the calling test's line
@@ -384,7 +384,7 @@ async fn a_long_mixed_run_leaks_nothing_and_counts_everything() {
         use_and_close_tcp(&mut tcp, &payload).await;
 
         // The two ways a client ends a session, alternating: the tidy FIN that waits for the
-        // server's own, and simply letting go — which quinn turns into a FIN plus STOP_SENDING and
+        // server's own, and simply letting go -- which quinn turns into a FIN plus STOP_SENDING and
         // the server has to treat as the same ending. Both must return the slot, the socket and the
         // routing entry.
         if cycle % 2 == 0 {
@@ -468,7 +468,7 @@ async fn a_long_mixed_run_leaks_nothing_and_counts_everything() {
     assert!(
         final_fds <= baseline_fds + FD_SLACK,
         "descriptors grew with the run: {baseline_fds} a third of the way in, {final_fds} after \
-         {CYCLES} cycles and {BATCHES} batches — a socket or a task per tunnel is not being \
+         {CYCLES} cycles and {BATCHES} batches -- a socket or a task per tunnel is not being \
          released"
     );
 
@@ -501,7 +501,7 @@ async fn a_long_mixed_run_leaks_nothing_and_counts_everything() {
 /// The same question one level up: a connection's own teardown, many times.
 ///
 /// Everything a connection owns is given back by a `Drop` rather than by a call at the end of a
-/// function — its place on the server's roster, the task reading the peer's streams and datagrams,
+/// function -- its place on the server's roster, the task reading the peer's streams and datagrams,
 /// the three unidirectional streams it opened, the table its sessions registered in. Each of those
 /// has exactly one release site, and a run that opens two connections cannot tell a release site
 /// that works from one that is never reached.
@@ -560,7 +560,7 @@ async fn connections_release_everything_they_held() {
     assert!(
         final_fds <= baseline_fds + FD_SLACK,
         "descriptors grew with the connections: {baseline_fds} a third of the way in, \
-         {final_fds} after {CONNECTION_CYCLES} — a connection is not giving back everything \
+         {final_fds} after {CONNECTION_CYCLES} -- a connection is not giving back everything \
          it held"
     );
 }

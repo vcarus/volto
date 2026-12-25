@@ -204,7 +204,7 @@ async fn interleaved_requests_delivered_a_byte_at_a_time_are_both_served() {
 /// The slot comes back a moment after the close lands, and that moment is not observable from out
 /// here: a probe that could see the roster would have to arrive at it, and an arrival at a full
 /// roster is the very thing that takes the parked peer's slot. So the round below is not waited out
-/// with a sleep long enough for the slowest machine — it is retried, giving the server longer to
+/// with a sleep long enough for the slowest machine -- it is retried, giving the server longer to
 /// reap each time, and the next round is started only while its settling still ends inside
 /// `TIMEOUT`. One round wins on an unloaded host; a machine slow enough to lose one costs the run a
 /// round rather than a failure, and a slot that is never returned loses every round there is.
@@ -232,7 +232,7 @@ async fn a_peer_that_closes_before_it_says_anything_frees_its_slot() {
 /// arrival find room rather than make it?
 ///
 /// `settling` is how long the server is given to reap the closer before the newcomer arrives.
-/// `false` means the newcomer found the roster full and the parked peer paid for it — either the
+/// `false` means the newcomer found the roster full and the parked peer paid for it -- either the
 /// reap had not happened yet, or the slot is never coming back, which is what repeating the round
 /// tells apart.
 ///

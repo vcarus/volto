@@ -160,7 +160,8 @@ anyhow = "1"
 # nowhere.
 #
 # `time` is `clock_gettime`, with which `bauta` reads a clock that counts the
-# time the machine sleeps (`src/quic/clocks.rs`).
+# time the machine sleeps (`src/quic/clocks.rs`) and `tests/bench/measure.rs`
+# reads `CLOCK_THREAD_CPUTIME_ID`.
 rustix = { version = "1", default-features = false, features = [
     "net",
     "process",
@@ -345,10 +346,6 @@ tokio = { version = "1.50", features = ["test-util"] }
 # `thread_info`, in `tests/bench/measure.rs`, the raw libc calls in the tree:
 # rustix wraps none of them.
 libc = "0.2"
-# `time`, for `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`, with which a test in
-# `tests/bench/measure.rs` burns a known CPU time. The crate is already a
-# dependency, so the lock file is unchanged.
-rustix = { version = "1", default-features = false, features = ["time"] }
 # Property tests over the parsers that read untrusted bytes, and the stable
 # half of a two-part arrangement: `cargo fuzz` needs a nightly toolchain, and
 # the dev host has stable Rust only, so coverage-guided fuzzing lives in the

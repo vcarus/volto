@@ -1,8 +1,8 @@
 //! A CONNECT-UDP session flooded with dropped HTTP Datagrams still closes on its idle timeout once
 //! the flood stops, and the flood crosses nothing.
 //!
-//! `it_udp` pins the deadline against the two shapes a peer can produce on the *request stream* — a
-//! drip of bytes that finish no capsule, and a flood of them. This is the third shape and the one
+//! `it_udp` pins the deadline against the two shapes a peer can produce on the *request stream* --
+//! a drip of bytes that finish no capsule, and a flood of them. This is the third shape and the one
 //! that reaches the deadline by the other road: HTTP Datagrams the RFC 9298 §7 unanswered-packet
 //! budget drops. They arrive on the session's own queue rather than on the stream, they move no
 //! packet across the proxy, and a peer can produce them as fast as its link allows.
@@ -17,7 +17,7 @@
 //!
 //! * The observation is the server's own DEBUG line, not the close arriving on the client's stream.
 //!   A client flooding hard enough to matter is also a client whose connection lock its own sender
-//!   is holding, and the close then reaches the test's reader seconds late — timing the wrong
+//!   is holding, and the close then reaches the test's reader seconds late -- timing the wrong
 //!   clock. The line is written by the session task on the step that ends it.
 //! * Installing that subscriber is also what makes the flood able to outrun the session, which is
 //!   what a loaded production host does for free: writing a line per dropped payload slows the
@@ -40,7 +40,7 @@ use volto::datagram;
 
 /// The session timeout the server is started with.
 ///
-/// Far below the two minutes RFC 9298 §3.1 recommends — which the config layer warns about —
+/// Far below the two minutes RFC 9298 §3.1 recommends -- which the config layer warns about --
 /// because no test can wait out a realistic one.
 const NOMINAL: Duration = Duration::from_secs(1);
 
@@ -66,7 +66,7 @@ const SLACK: Duration = Duration::from_secs(10);
 ///
 /// RFC 9298 §7 caps what a session may send before its target has answered, and the target below
 /// never answers. The first payload is forwarded and arms the deadline; every one after it is
-/// dropped, and a dropped payload re-arms nothing — which is what makes the flood idle traffic by
+/// dropped, and a dropped payload re-arms nothing -- which is what makes the flood idle traffic by
 /// the definition the timeout uses.
 const ONE_PACKET_BUDGET: &str = "unanswered_packet_budget = 1\n";
 
@@ -98,7 +98,7 @@ async fn a_flooded_session_closes_once_the_flood_stops_and_the_flood_crosses_not
     // crosses, arms the deadline, and every one after it is dropped. Flooding before the deadline
     // is armed keeps the dropped-payload count below independent of how fast a spawned task starts.
     // A flood that is already saturating the connection when the window opens has no such gap.
-    // Dropped payloads re-arm nothing — that is the property under test — so nothing about the
+    // Dropped payloads re-arm nothing -- that is the property under test -- so nothing about the
     // ordering changes what the deadline measures.
     //
     // One sender is the saturating shape: `send_datagram` replaces its own queued datagrams once
@@ -118,8 +118,8 @@ async fn a_flooded_session_closes_once_the_flood_stops_and_the_flood_crosses_not
         }
     });
 
-    // Waited for at the target, so the deadline is known to be armed — and armed by the flood's
-    // first packet, the only one the budget forwards — with the flood already at full rate behind
+    // Waited for at the target, so the deadline is known to be armed -- and armed by the flood's
+    // first packet, the only one the budget forwards -- with the flood already at full rate behind
     // it.
     let forwarded = tokio::time::timeout(common::TIMEOUT, async {
         while received.load(Ordering::Relaxed) < 1 {

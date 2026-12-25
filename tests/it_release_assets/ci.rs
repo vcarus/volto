@@ -99,16 +99,21 @@ fn only_runs_of_main_share_the_pages_deployment_group() {
 /// script raises the count, and the floor has to follow. Skipped when git cannot list the tree.
 #[test]
 fn the_shellcheck_floor_is_the_number_of_tracked_scripts() {
+    let root = repo_root();
     let listed = Command::new("git")
         .args(["ls-files", "*.sh"])
-        .current_dir(repo_root())
+        .current_dir(&root)
         .output();
     let scripts = match listed {
         Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter(|line| !line.is_empty())
             .count(),
-        _ => {
+        other => {
+            assert!(
+                std::env::var_os("CI").is_none() && !root.join("dev_docs").is_dir(),
+                "git ls-files failed on CI or the dev host: {other:?}"
+            );
             eprintln!("skipping: git ls-files did not answer");
             return;
         }
