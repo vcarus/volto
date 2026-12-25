@@ -1317,7 +1317,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "7dbwuq34",
-        file: "h3/handle.rs",
+        file: "h3/handle/established.rs",
         level: Level::Error,
         message: "a task serving the HTTP/3 connection stopped on a panic; closing the connection",
         fields: &["log_id", "remote", "task", "panics"],
