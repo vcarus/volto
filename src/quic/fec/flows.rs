@@ -214,6 +214,44 @@ impl Flows {
         self.0.active_receivers.load(Ordering::Acquire) > 0
     }
 
+    /// Number of registered flows currently framing outgoing datagrams, for formal model checks.
+    #[cfg(test)]
+    pub(crate) fn active_senders_count(&self) -> usize {
+        self.0.active_senders.load(Ordering::Acquire)
+    }
+
+    /// Number of registered flows currently expecting framed incoming datagrams, for formal model
+    /// checks.
+    #[cfg(test)]
+    pub(crate) fn active_receivers_count(&self) -> usize {
+        self.0.active_receivers.load(Ordering::Acquire)
+    }
+
+    /// Whether any registered flow currently frames outgoing datagrams, for formal model checks.
+    #[cfg(test)]
+    pub(crate) fn any_sending_for_test(&self) -> bool {
+        self.any_sending()
+    }
+
+    /// Whether any registered flow currently expects framed incoming datagrams, for formal model
+    /// checks.
+    #[cfg(test)]
+    pub(crate) fn any_receiving_for_test(&self) -> bool {
+        self.any_receiving()
+    }
+
+    /// Flow number currently mapped to `peer` in `by_peer`, for formal model checks.
+    #[cfg(test)]
+    pub(crate) fn peer_flow_number(&self, peer: SocketAddr) -> Option<u16> {
+        self.by_peer(peer).map(|shared| shared.number())
+    }
+
+    /// Whether `number` is currently registered in `by_number`, for formal model checks.
+    #[cfg(test)]
+    pub(crate) fn has_number(&self, number: u16) -> bool {
+        self.by_number(number).is_some()
+    }
+
     /// The flow that frames every masked datagram sent to `peer`, of whichever connection: the one
     /// that set it last, unless that flow ended or set another since, or the table forgot it
     /// ([`Flows::forget_peer`]).
@@ -399,6 +437,19 @@ impl Flow {
     /// The flow's state, for the layer's tests and its seam.
     pub(super) fn shared(&self) -> &Arc<Shared> {
         &self.shared
+    }
+
+    /// Whether outgoing wire framing is currently active on this flow, for formal model checks.
+    #[cfg(test)]
+    pub(crate) fn is_sending_framed(&self) -> bool {
+        self.shared.is_sending_framed()
+    }
+
+    /// Whether incoming trailer inspection is currently active on this flow, for formal model
+    /// checks.
+    #[cfg(test)]
+    pub(crate) fn is_receiving_framed(&self) -> bool {
+        self.shared.is_receiving_framed()
     }
 }
 

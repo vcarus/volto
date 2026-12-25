@@ -891,3 +891,288 @@ async fn the_claimed_window_follows_the_mark() {
     ));
     assert_eq!(router.drops.read().unclaimed, 3);
 }
+
+/// Exhaustively model-checks [`ClaimedWindow`] across multi-word 64-bit boundaries, out-of-order
+/// claims, and window-wide jumps (`>= 4096`) against an exact `BTreeSet<u64>` reference oracle
+/// (D169).
+#[test]
+fn model_check_claimed_window_against_btreeset_oracle() {
+    use std::collections::BTreeSet;
+
+    const IDS: [u64; 10] = [0, 1, 63, 64, 65, 127, 128, 4095, 4096, 4097];
+    const MAX_DEPTH: usize = 3;
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct Key {
+        highest: u64,
+        in_window: Vec<u64>,
+    }
+
+    let mut visited: BTreeSet<Key> = BTreeSet::new();
+    let mut queue: VecDeque<Vec<u64>> = VecDeque::new();
+    for &first in &IDS {
+        queue.push_back(vec![first]);
+    }
+
+    let mut traces_checked = 0usize;
+    while let Some(trace) = queue.pop_front() {
+        let mut window = ClaimedWindow::first(trace[0]);
+        let mut oracle: BTreeSet<u64> = BTreeSet::from([trace[0]]);
+        let mut highest = trace[0];
+
+        for &id in &trace[1..] {
+            window.record(id);
+            oracle.insert(id);
+            highest = highest.max(id);
+        }
+        assert_eq!(window.highest, highest);
+
+        // Probe every boundary id <= highest plus exact window-edge offsets.
+        let mut probes = Vec::from(IDS);
+        probes.push(highest.saturating_sub(CLAIMED_WINDOW));
+        probes.push(highest.saturating_sub(CLAIMED_WINDOW - 1));
+        probes.push(highest.saturating_sub(1));
+        probes.push(highest);
+        for probe in probes {
+            if probe <= highest {
+                let expected = (highest - probe >= CLAIMED_WINDOW) || oracle.contains(&probe);
+                assert_eq!(
+                    window.was_claimed(probe),
+                    expected,
+                    "oracle mismatch for trace={trace:?}, probe={probe}"
+                );
+            }
+        }
+        traces_checked += 1;
+
+        let in_window: Vec<u64> = oracle
+            .iter()
+            .copied()
+            .filter(|&id| highest - id < CLAIMED_WINDOW)
+            .collect();
+        let key = Key { highest, in_window };
+        if visited.insert(key) && trace.len() < MAX_DEPTH {
+            for &next_id in &IDS {
+                let mut next = trace.clone();
+                next.push(next_id);
+                queue.push_back(next);
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 150 && traces_checked >= 500,
+        "unexpectedly small ClaimedWindow state graph: visited={}, checked={traces_checked}",
+        visited.len()
+    );
+}
+
+/// Exhaustively model-checks [`Router`] datagram conservation across `claim`, `deliver_at` (with
+/// valid and unknown context IDs), `try_recv`, receiver `Drop`, `close_routes`, and clock advances
+/// across `EARLY_DATAGRAM_HOLD` (D169).
+#[test]
+fn model_check_router_datagram_conservation() {
+    use std::collections::BTreeSet;
+
+    const MAX_DELIVERIES: u64 = 2;
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct State {
+        /// Bitmask of currently live claimed QSIDs in `0..3`.
+        live_mask: u8,
+        /// Highest claimed QSID so far (`None` before first claim).
+        highest_claimed: Option<u64>,
+        /// Held `(qsid, arrived_step)` entries in FIFO order.
+        early: Vec<(u64, u8)>,
+        /// Queued counts per live QSID in `0..3`.
+        queued: [u8; 3],
+        /// Closed flag.
+        closed: bool,
+        /// Current discrete time step (`0..=2`, each step = `EARLY_DATAGRAM_HOLD / 2`).
+        step: u8,
+        /// Total delivered so far (bounds search depth).
+        delivered: u64,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Deliver { qsid: u64, unknown_ctx: bool },
+        Claim(u64),
+        Recv(u64),
+        Drop(u64),
+        AdvanceHalfHold,
+        Close,
+    }
+
+    let start = Instant::now();
+    let half = EARLY_DATAGRAM_HOLD / 2 + Duration::from_millis(1);
+
+    let replay = |trace: &[Op]| -> State {
+        let router = Arc::new(Router::default());
+        let mut receivers: [Option<DatagramReceiver>; 3] = [None, None, None];
+        let mut queued = [0u8; 3];
+        let mut received = 0u64;
+        let mut delivered = 0u64;
+        let mut step = 0u8;
+
+        for &op in trace {
+            let now = start + half * u32::from(step);
+            match op {
+                Op::Deliver { qsid, unknown_ctx } => {
+                    let ctx = if unknown_ctx {
+                        9
+                    } else {
+                        datagram::CONTEXT_ID_UDP_PAYLOAD
+                    };
+                    let was_live = receivers[usize::try_from(qsid).unwrap()].is_some();
+                    router.deliver_at(datagram(qsid, ctx, b"p"), || now);
+                    delivered += 1;
+                    if !unknown_ctx && was_live {
+                        queued[usize::try_from(qsid).unwrap()] += 1;
+                    }
+                }
+                Op::Claim(qsid) => {
+                    if let Some((rx, released)) = router.claim(qsid, || now) {
+                        let idx = usize::try_from(qsid).unwrap();
+                        receivers[idx] = Some(rx);
+                        queued[idx] += u8::try_from(released).unwrap();
+                    }
+                }
+                Op::Recv(qsid) => {
+                    let idx = usize::try_from(qsid).unwrap();
+                    if let Some(rx) = &mut receivers[idx]
+                        && rx.try_recv().is_some()
+                    {
+                        queued[idx] -= 1;
+                        received += 1;
+                    }
+                }
+                Op::Drop(qsid) => {
+                    let idx = usize::try_from(qsid).unwrap();
+                    if let Some(mut rx) = receivers[idx].take() {
+                        // Drain queued payloads into `received` count? No: unreceived queued
+                        // payloads are dropped with the receiver, so account for them explicitly.
+                        let mut abandoned = 0u64;
+                        while rx.try_recv().is_some() {
+                            abandoned += 1;
+                        }
+                        assert_eq!(abandoned, u64::from(queued[idx]));
+                        received += abandoned;
+                        queued[idx] = 0;
+                    }
+                }
+                Op::AdvanceHalfHold => {
+                    step += 1;
+                }
+                Op::Close => {
+                    router.close_routes();
+                }
+            }
+
+            let routes = router.lock();
+            assert!(routes.early.len() <= EARLY_DATAGRAMS);
+            for e in &routes.early {
+                assert!(
+                    !routes.sessions.contains_key(&e.quarter_stream_id),
+                    "held datagram for live session {}",
+                    e.quarter_stream_id
+                );
+            }
+            let queued_total: u64 = queued.iter().map(|&q| u64::from(q)).sum();
+            let held_total = u64::try_from(routes.early.len()).unwrap();
+            let dropped_total = router.drops.read().total();
+            assert_eq!(
+                received + queued_total + held_total + dropped_total,
+                delivered,
+                "datagram conservation mismatch after trace {trace:?}"
+            );
+        }
+
+        let routes = router.lock();
+        let mut live_mask = 0u8;
+        for (i, rx) in receivers.iter().enumerate() {
+            if rx.is_some() {
+                live_mask |= 1 << i;
+            }
+        }
+        let early: Vec<(u64, u8)> = routes
+            .early
+            .iter()
+            .map(|e| {
+                let s = if e.arrived == start {
+                    0
+                } else if e.arrived == start + half {
+                    1
+                } else {
+                    2
+                };
+                (e.quarter_stream_id, s)
+            })
+            .collect();
+        State {
+            live_mask,
+            highest_claimed: routes.claimed.as_deref().map(|w| w.highest),
+            early,
+            queued,
+            closed: routes.closed,
+            step,
+            delivered,
+        }
+    };
+
+    let init = replay(&[]);
+    let mut visited: BTreeSet<State> = BTreeSet::new();
+    let mut queue: VecDeque<(State, Vec<Op>)> = VecDeque::new();
+    visited.insert(init.clone());
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        let mut ops = Vec::new();
+        if state.delivered < MAX_DELIVERIES {
+            for qsid in 0u64..3 {
+                ops.push(Op::Deliver {
+                    qsid,
+                    unknown_ctx: false,
+                });
+            }
+            ops.push(Op::Deliver {
+                qsid: 1,
+                unknown_ctx: true,
+            });
+        }
+        for qsid in 0u64..3 {
+            let idx = usize::try_from(qsid).unwrap();
+            if (state.live_mask & (1 << idx)) == 0 {
+                ops.push(Op::Claim(qsid));
+            } else {
+                if state.queued[idx] > 0 {
+                    ops.push(Op::Recv(qsid));
+                }
+                ops.push(Op::Drop(qsid));
+            }
+        }
+        if state.step < 2 && !state.early.is_empty() {
+            ops.push(Op::AdvanceHalfHold);
+        }
+        if !state.closed {
+            ops.push(Op::Close);
+        }
+
+        for op in ops {
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            let next_state = replay(&next_trace);
+            transitions += 1;
+            if visited.insert(next_state.clone()) {
+                queue.push_back((next_state, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 200 && transitions >= 1000,
+        "unexpectedly small Router state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}

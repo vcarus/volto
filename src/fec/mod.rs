@@ -28,6 +28,8 @@ mod tinymt;
 
 pub use decoder::Decoder;
 pub(crate) use encoder::{Encoder, Window};
+#[cfg(kani)]
+pub(crate) use rule::PendingWindow;
 pub(crate) use rule::{Fates, MOST, repairs};
 
 /// The width of a sequence number. The wire trailer packs a type bit, an 11-bit flow number, the

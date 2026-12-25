@@ -786,3 +786,47 @@ pub(super) fn route_datagram(router: &Router, datagram: Bytes) -> Result<(), Vio
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{CLAIMED_WINDOW, CLAIMED_WORDS, ClaimedWindow};
+    use crate::datagram::MAX_QUARTER_STREAM_ID;
+
+    /// Proves over all legal Quarter Stream IDs (`<= 2^60 - 1`) that `ClaimedWindow::slot` always
+    /// yields a valid word index and single-bit mask, and that `ClaimedWindow::{first, record,
+    /// was_claimed}` matches exact set membership across every 64-bit word boundary and 4096-bit
+    /// ring wrap-around (`>= CLAIMED_WINDOW` jumps are exhaustively verified by Tier-1 BFS in
+    /// `tests::model_check_claimed_window_against_btreeset_oracle`, D169). Kept inside `src/h3/`
+    /// so HTTP/3 internals stay behind `src/h3api.rs` (D78).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_router_claimed_window_slot_and_record() {
+        let qsid: u64 = kani::any();
+        kani::assume(qsid <= MAX_QUARTER_STREAM_ID);
+        let (word, bit) = ClaimedWindow::slot(qsid);
+        assert!(word < CLAIMED_WORDS);
+        assert_eq!(bit.count_ones(), 1);
+
+        let first_id: u64 = kani::any();
+        let second_id: u64 = kani::any();
+        let probe_id: u64 = kani::any();
+        kani::assume(
+            first_id <= MAX_QUARTER_STREAM_ID
+                && second_id <= MAX_QUARTER_STREAM_ID
+                && probe_id <= MAX_QUARTER_STREAM_ID,
+        );
+        // Three symbolic steps from an unrestricted `first_id` cross every 64-bit word boundary
+        // and 4096-bit ring wrap-around while keeping CBMC's static loop unwind at 6 iterations.
+        kani::assume(second_id <= first_id.saturating_add(3));
+
+        let mut window = ClaimedWindow::first(first_id);
+        window.record(second_id);
+        assert_eq!(window.highest, first_id.max(second_id));
+
+        kani::assume(probe_id <= window.highest);
+        let expected = (window.highest - probe_id >= CLAIMED_WINDOW)
+            || probe_id == first_id
+            || probe_id == second_id;
+        assert_eq!(window.was_claimed(probe_id), expected);
+    }
+}

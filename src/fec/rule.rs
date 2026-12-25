@@ -92,6 +92,12 @@ pub(super) fn need(window: usize, repairs: u8) -> usize {
 }
 
 /// The highest sequence number seen, and which of the `REORDER` up to it arrived.
+#[derive(Default)]
+pub(crate) struct PendingWindow {
+    pending: Option<Pending>,
+    settled: (u64, u64),
+}
+
 struct Pending {
     highest: u32,
     /// Bit d: `highest - d` arrived.
@@ -100,17 +106,97 @@ struct Pending {
     known: u32,
 }
 
+impl PendingWindow {
+    /// Updates the 64-bit reorder window for `seq`, invoking `on_pending_fate` for each fate
+    /// retiring out of `pending` and returning `Some(skipped)` (`>= 0` lost fates past `REORDER`)
+    /// whenever `seq` advanced `highest` and settled at least one fate.
+    fn record(&mut self, seq: u32, mut on_pending_fate: impl FnMut(bool)) -> Option<u32> {
+        if seq > SEQ_MASK {
+            return None;
+        }
+        let Some(pending) = &mut self.pending else {
+            self.pending = Some(Pending {
+                highest: seq,
+                arrived: 1,
+                known: 1,
+            });
+            return None;
+        };
+        let behind = distance(seq, pending.highest);
+        if behind < REORDER {
+            pending.arrived |= 1 << behind;
+            return None;
+        }
+        if !is_after(seq, pending.highest) {
+            return None;
+        }
+        let ahead = distance(pending.highest, seq);
+        let mut settled_any = false;
+        for d in (REORDER.saturating_sub(ahead)..pending.known).rev() {
+            let arrived = pending.arrived >> d & 1 == 1;
+            on_pending_fate(arrived);
+            if arrived {
+                self.settled.0 += 1;
+            } else {
+                self.settled.1 += 1;
+            }
+            settled_any = true;
+        }
+        let skipped = ahead.saturating_sub(REORDER);
+        self.settled.1 += u64::from(skipped);
+        pending.arrived = pending.arrived.checked_shl(ahead).unwrap_or(0) | 1;
+        pending.known = REORDER.min(pending.known + ahead);
+        pending.highest = seq;
+        (settled_any || skipped > 0).then_some(skipped)
+    }
+
+    /// Symbolic stack-only entry point for Kani bit-level proofs over the 64-bit reorder bitmap
+    /// and settlement counters without `VecDeque` heap allocations (D169).
+    #[cfg(kani)]
+    pub(crate) fn record_symbolic(&mut self, seq: u32) {
+        let _ = self.record(seq, |_| {});
+    }
+
+    /// Cumulative settled `(arrived, lost)` counts.
+    #[cfg(kani)]
+    pub(crate) fn settled(&self) -> (u64, u64) {
+        self.settled
+    }
+
+    /// Asserts structural invariants of the 64-bit pending reorder window (D169).
+    #[cfg(any(test, kani))]
+    pub(crate) fn assert_invariants(&self) {
+        if let Some(pending) = &self.pending {
+            assert!(pending.highest <= SEQ_MASK);
+            assert!((1..=REORDER).contains(&pending.known));
+            assert_eq!(pending.arrived & 1, 1);
+        }
+    }
+
+    /// Whether no bit at or above `pending.known` is set in `pending.arrived`.
+    #[cfg(any(test, kani))]
+    pub(crate) fn high_bits_clear(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_none_or(|pending| pending.known == 64 || (pending.arrived >> pending.known) == 0)
+    }
+
+    /// Number of sequence numbers currently tracked in the pending reorder window (`0..=64`).
+    #[cfg(any(test, kani))]
+    pub(crate) fn known(&self) -> u32 {
+        self.pending.as_ref().map_or(0, |pending| pending.known)
+    }
+}
+
 /// The fates of a flow's sequence numbers, oldest first: whether each arrived by itself.
 ///
 /// It holds at most `KEPT` fates of a byte and `KEPT` batches of 24 bytes, one per call that
 /// settled any, so about 50 KiB in a steady flow; the queues' growth may hold up to twice that.
 pub(crate) struct Fates {
-    pending: Option<Pending>,
+    window: PendingWindow,
     fates: VecDeque<bool>,
     /// When each batch of `fates` was recorded and how many it holds, oldest first.
     batches: VecDeque<(Instant, usize)>,
-    /// The sequence numbers settled as arrived and as lost since the start, never reset.
-    settled: (u64, u64),
 }
 
 impl Fates {
@@ -122,10 +208,9 @@ impl Fates {
 
     pub(crate) fn new() -> Self {
         Self {
-            pending: None,
+            window: PendingWindow::default(),
             fates: VecDeque::with_capacity(KEPT),
             batches: VecDeque::new(),
-            settled: (0, 0),
         }
     }
 
@@ -137,43 +222,15 @@ impl Fates {
     /// replace them. Only the flow's own peer reaches this, since a datagram must pass the check
     /// under the flow's keys first, and a peer that skips numbers loses its own protection.
     pub(crate) fn arrived(&mut self, seq: u32, now: Instant) {
-        if seq > SEQ_MASK {
-            return;
-        }
-        let Some(pending) = &mut self.pending else {
-            self.pending = Some(Pending {
-                highest: seq,
-                arrived: 1,
-                known: 1,
-            });
+        let before = self.fates.len();
+        let Some(skipped) = self
+            .window
+            .record(seq, |arrived| self.fates.push_back(arrived))
+        else {
             return;
         };
-        let behind = distance(seq, pending.highest);
-        if behind < REORDER {
-            pending.arrived |= 1 << behind;
-            return;
-        }
-        if !is_after(seq, pending.highest) {
-            return;
-        }
-        let ahead = distance(pending.highest, seq);
-        let before = self.fates.len();
-        for d in (REORDER.saturating_sub(ahead)..pending.known).rev() {
-            let arrived = pending.arrived >> d & 1 == 1;
-            self.fates.push_back(arrived);
-            if arrived {
-                self.settled.0 += 1;
-            } else {
-                self.settled.1 += 1;
-            }
-        }
-        let skipped = ahead.saturating_sub(REORDER);
-        self.settled.1 += u64::from(skipped);
         let skipped = usize::try_from(skipped).map_or(KEPT, |n| n.min(KEPT));
         self.fates.extend(std::iter::repeat_n(false, skipped));
-        pending.arrived = pending.arrived.checked_shl(ahead).unwrap_or(0) | 1;
-        pending.known = REORDER.min(pending.known + ahead);
-        pending.highest = seq;
 
         let recorded = self.fates.len() - before;
         if recorded > 0 {
@@ -196,20 +253,20 @@ impl Fates {
     /// How many sequence numbers were settled as arrived and as lost since the start. A source the
     /// decoder recovered did not arrive by itself, so it is among the lost.
     pub(crate) fn settled(&self) -> (u64, u64) {
-        self.settled
+        self.window.settled
     }
 
     /// Clears the sliding fate window and reorder state while preserving cumulative `settled`
     /// counts and queue capacities, used when wire framing resumes after dormancy.
     pub(crate) fn reset_window(&mut self) {
-        self.pending = None;
+        self.window.pending = None;
         self.fates.clear();
         self.batches.clear();
     }
 
     /// The highest sequence number that arrived, `None` before the first.
     pub(crate) fn highest(&self) -> Option<u32> {
-        self.pending.as_ref().map(|pending| pending.highest)
+        self.window.pending.as_ref().map(|pending| pending.highest)
     }
 
     /// The fates recorded at most `MAX_AGE` before `now`, oldest first.
@@ -222,6 +279,40 @@ impl Fates {
             .map(|(_, count)| count)
             .sum();
         self.fates.range(self.fates.len() - count..).copied()
+    }
+
+    /// Asserts every structural invariant of `Fates` (D169): batch counts sum to `fates.len()`,
+    /// `fates.len() <= KEPT`, every batch has `count > 0`, and when `pending` is present its
+    /// `highest <= SEQ_MASK`, `1 <= known <= REORDER`, and bit 0 is set.
+    #[cfg(test)]
+    pub(crate) fn assert_invariants(&self) {
+        assert!(self.fates.len() <= KEPT);
+        let mut batch_sum = 0usize;
+        for &(_, count) in &self.batches {
+            assert!(count > 0);
+            batch_sum += count;
+        }
+        assert_eq!(batch_sum, self.fates.len());
+        self.window.assert_invariants();
+    }
+
+    /// Whether no bit at or above `pending.known` is set in `pending.arrived`, which holds
+    /// whenever every arrival since creation or `reset_window` was at or after the first arrival.
+    #[cfg(test)]
+    pub(crate) fn pending_high_bits_clear(&self) -> bool {
+        self.window.high_bits_clear()
+    }
+
+    /// Number of sequence numbers currently tracked in the pending reorder window (`0..=64`).
+    #[cfg(test)]
+    pub(crate) fn pending_known(&self) -> u32 {
+        self.window.known()
+    }
+
+    /// Number of settled fates currently retained in the sliding window (`0..=KEPT`).
+    #[cfg(test)]
+    pub(crate) fn kept_len(&self) -> usize {
+        self.fates.len()
     }
 }
 

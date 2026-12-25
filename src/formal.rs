@@ -10,11 +10,14 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
+use crate::fec::{self, Fates, SEQ_MASK};
 use crate::gate::hold::alike::{Numbers, expand};
 use crate::gate::initial::{Refused, Stream};
 use crate::percent;
 use crate::quic::drivers::Driver;
+use crate::quic::fec::Flows;
 use crate::quic::roster::{Registration, Roster};
 use crate::quic::unauthenticated::{
     AuthGate, MarkOutcome, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
@@ -669,4 +672,403 @@ fn model_check_percent_ascii_and_hex_escape_exhaustiveness() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 6. FEC Flows atomic counter conservation & by_peer ownership (D166, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FlowSlot {
+    Fresh,
+    Live {
+        sending: bool,
+        receiving: bool,
+        peer: Option<u8>,
+    },
+    Dropped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FlowsSpec {
+    slots: [FlowSlot; 2],
+    /// Which slot (`0` or `1`) currently owns `addr_a` and `addr_b` in `by_peer`.
+    by_peer: [Option<u8>; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FlowsOp {
+    Assign0,
+    Join1,
+    SetSending(usize, bool),
+    SetReceiving(usize, bool),
+    ResumeReceiving(usize),
+    SetPeer(usize, u8),
+    ForgetPeerA,
+    DropFlow(usize),
+}
+
+fn step_flows_spec(mut state: FlowsSpec, op: FlowsOp) -> FlowsSpec {
+    match op {
+        FlowsOp::Assign0 => {
+            state.slots[0] = FlowSlot::Live {
+                sending: true,
+                receiving: true,
+                peer: None,
+            };
+        }
+        FlowsOp::Join1 => {
+            state.slots[1] = FlowSlot::Live {
+                sending: true,
+                receiving: true,
+                peer: None,
+            };
+        }
+        FlowsOp::SetSending(i, active) => {
+            if let FlowSlot::Live { sending, .. } = &mut state.slots[i] {
+                *sending = active;
+            }
+        }
+        FlowsOp::SetReceiving(i, active) => {
+            if let FlowSlot::Live { receiving, .. } = &mut state.slots[i] {
+                *receiving = active;
+            }
+        }
+        FlowsOp::ResumeReceiving(i) => {
+            if let FlowSlot::Live { receiving, .. } = &mut state.slots[i] {
+                *receiving = true;
+            }
+        }
+        FlowsOp::SetPeer(i, p) => {
+            if let FlowSlot::Live { peer, .. } = &mut state.slots[i] {
+                if let Some(old) = peer.replace(p)
+                    && state.by_peer[usize::from(old)] == Some(u8::try_from(i).unwrap())
+                {
+                    state.by_peer[usize::from(old)] = None;
+                }
+                state.by_peer[usize::from(p)] = Some(u8::try_from(i).unwrap());
+            }
+        }
+        FlowsOp::ForgetPeerA => {
+            state.by_peer[0] = None;
+        }
+        FlowsOp::DropFlow(i) => {
+            if let FlowSlot::Live { peer, .. } = state.slots[i]
+                && let Some(p) = peer
+                && state.by_peer[usize::from(p)] == Some(u8::try_from(i).unwrap())
+            {
+                state.by_peer[usize::from(p)] = None;
+            }
+            state.slots[i] = FlowSlot::Dropped;
+        }
+    }
+    state
+}
+
+fn replay_flows_trace(trace: &[FlowsOp], expected: &FlowsSpec) {
+    let flows = Flows::for_tests();
+    let addrs = [peer(1), peer(2)];
+    let mut handles = [None, None];
+    let mut numbers: [Option<u16>; 2] = [None, None];
+    let mut spec = FlowsSpec {
+        slots: [FlowSlot::Fresh; 2],
+        by_peer: [None; 2],
+    };
+
+    for &op in trace {
+        spec = step_flows_spec(spec, op);
+        match op {
+            FlowsOp::Assign0 => {
+                let f = flows.assign().expect("free flow number");
+                numbers[0] = Some(f.number());
+                // Joining an already-registered number must be refused without mutating counters.
+                assert!(flows.join(f.number(), 99).is_none());
+                handles[0] = Some(f);
+            }
+            FlowsOp::Join1 => {
+                let f = flows.join(5, 42).expect("free joined number");
+                numbers[1] = Some(f.number());
+                handles[1] = Some(f);
+            }
+            FlowsOp::SetSending(i, active) => {
+                let f = handles[i].as_ref().expect("live flow");
+                f.set_sending_framed(active);
+                // Idempotent repeat must not double-count.
+                f.set_sending_framed(active);
+            }
+            FlowsOp::SetReceiving(i, active) => {
+                let f = handles[i].as_ref().expect("live flow");
+                f.set_receiving_framed(active);
+                f.set_receiving_framed(active);
+            }
+            FlowsOp::ResumeReceiving(i) => {
+                handles[i].as_ref().expect("live flow").resume_receiving();
+            }
+            FlowsOp::SetPeer(i, p) => {
+                handles[i]
+                    .as_ref()
+                    .expect("live flow")
+                    .set_peer(addrs[usize::from(p)]);
+            }
+            FlowsOp::ForgetPeerA => {
+                flows.forget_peer(addrs[0]);
+            }
+            FlowsOp::DropFlow(i) => {
+                handles[i] = None;
+            }
+        }
+
+        let mut live = 0usize;
+        let mut active_senders = 0usize;
+        let mut active_receivers = 0usize;
+        for i in 0..2 {
+            match spec.slots[i] {
+                FlowSlot::Live {
+                    sending, receiving, ..
+                } => {
+                    live += 1;
+                    active_senders += usize::from(sending);
+                    active_receivers += usize::from(receiving);
+                    let flow = handles[i].as_ref().expect("live handle");
+                    assert_eq!(flow.is_sending_framed(), sending);
+                    assert_eq!(flow.is_receiving_framed(), receiving);
+                    assert!(flows.has_number(flow.number()));
+                }
+                FlowSlot::Fresh => {
+                    assert!(handles[i].is_none());
+                }
+                FlowSlot::Dropped => {
+                    assert!(handles[i].is_none());
+                    if let Some(num) = numbers[i] {
+                        assert!(!flows.has_number(num));
+                    }
+                }
+            }
+        }
+        assert_eq!(flows.len(), live);
+        assert_eq!(flows.active_senders_count(), active_senders);
+        assert_eq!(flows.active_receivers_count(), active_receivers);
+        assert_eq!(flows.any_sending_for_test(), active_senders > 0);
+        assert_eq!(flows.any_receiving_for_test(), active_receivers > 0);
+        for (p_idx, addr) in addrs.iter().enumerate() {
+            let expected_num = spec.by_peer[p_idx].map(|slot| numbers[usize::from(slot)].unwrap());
+            assert_eq!(flows.peer_flow_number(*addr), expected_num);
+        }
+    }
+
+    assert_eq!(&spec, expected);
+    drop(handles);
+    assert_eq!(flows.len(), 0);
+    assert_eq!(flows.active_senders_count(), 0);
+    assert_eq!(flows.active_receivers_count(), 0);
+    assert!(!flows.any_sending_for_test());
+    assert!(!flows.any_receiving_for_test());
+    assert_eq!(flows.peer_flow_number(addrs[0]), None);
+    assert_eq!(flows.peer_flow_number(addrs[1]), None);
+}
+
+/// Exhaustively explores reachable states of a bounded 2-flow [`Flows`] table under `assign`,
+/// `join`, `set_sending_framed`, `set_receiving_framed`, `resume_receiving`, `set_peer`,
+/// `forget_peer`, and `Drop`, proving exact conservation of `len`, `active_senders`,
+/// `active_receivers`, `any_sending`, `any_receiving`, and `by_peer` ownership (D166, D169).
+#[tokio::test(start_paused = true)]
+async fn model_check_fec_flows_atomic_counter_conservation() {
+    let init = FlowsSpec {
+        slots: [FlowSlot::Fresh; 2],
+        by_peer: [None; 2],
+    };
+    let mut visited: BTreeSet<FlowsSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(FlowsSpec, Vec<FlowsOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_flows_trace(&trace, &state);
+
+        let mut ops = Vec::new();
+        if state.slots[0] == FlowSlot::Fresh {
+            ops.push(FlowsOp::Assign0);
+        }
+        if state.slots[1] == FlowSlot::Fresh {
+            ops.push(FlowsOp::Join1);
+        }
+        for i in 0..2 {
+            if let FlowSlot::Live {
+                sending,
+                receiving,
+                peer,
+            } = state.slots[i]
+            {
+                ops.push(FlowsOp::SetSending(i, !sending));
+                ops.push(FlowsOp::SetReceiving(i, !receiving));
+                if !receiving {
+                    ops.push(FlowsOp::ResumeReceiving(i));
+                }
+                for p in 0u8..2 {
+                    if peer != Some(p)
+                        || state.by_peer[usize::from(p)] != Some(u8::try_from(i).unwrap())
+                    {
+                        ops.push(FlowsOp::SetPeer(i, p));
+                    }
+                }
+                ops.push(FlowsOp::DropFlow(i));
+            }
+        }
+        if state.by_peer[0].is_some() {
+            ops.push(FlowsOp::ForgetPeerA);
+        }
+
+        for op in ops {
+            let next = step_flows_spec(state, op);
+            transitions += 1;
+            if visited.insert(next) {
+                let mut next_trace = trace.clone();
+                next_trace.push(op);
+                queue.push_back((next, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 200 && transitions >= 1000,
+        "unexpectedly small Flows state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. fec::rule::Fates reorder bitmap & batch conservation (D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum FatesOp {
+    /// Arrival relative to current highest (or `SEQ_MASK - 2` when empty).
+    Delta(i32),
+    /// Large skip past `KEPT = 2048` to exercise `fates.drain` + `batches` trim.
+    LargeSkip,
+    /// Clear sliding window while preserving cumulative `settled`.
+    ResetWindow,
+}
+
+/// Exhaustively explores bounded arrival sequences on [`Fates`] across in-order, duplicates,
+/// reorder `< REORDER`, boundary `63/64/65` advances, large skips `> KEPT`, 25-bit `SEQ_MASK`
+/// wrap-around (`SEQ_MASK - 2 ..= 2`), and `reset_window()`, asserting exact batch conservation,
+/// bitmap invariants, and monotonic `settled` accounting at every step (D169).
+#[test]
+fn model_check_fec_fates_conservation() {
+    const OPS: [FatesOp; 8] = [
+        FatesOp::Delta(0),
+        FatesOp::Delta(1),
+        FatesOp::Delta(-1),
+        FatesOp::Delta(63),
+        FatesOp::Delta(64),
+        FatesOp::Delta(65),
+        FatesOp::LargeSkip,
+        FatesOp::ResetWindow,
+    ];
+    const MAX_DEPTH: usize = 5;
+
+    let base_time = Instant::now();
+    let start_seq = SEQ_MASK - 2;
+
+    let mut visited: BTreeSet<(Option<u32>, u32, usize, u64, u64)> = BTreeSet::new();
+    let mut queue: VecDeque<Vec<FatesOp>> = VecDeque::new();
+    queue.push_back(Vec::new());
+
+    let mut sequences_checked = 0usize;
+
+    while let Some(trace) = queue.pop_front() {
+        let mut fates = Fates::new();
+        let mut prev_settled = 0u64;
+        let mut expected_settled = 0u64;
+        let mut first_in_window: Option<u32> = None;
+        let mut saw_pre_first = false;
+        let mut now = base_time;
+
+        for &op in &trace {
+            now += Duration::from_millis(10);
+            match op {
+                FatesOp::Delta(delta) => {
+                    let seq = match fates.highest() {
+                        None => start_seq,
+                        Some(h) if delta >= 0 => fec::add(h, u32::try_from(delta).unwrap()),
+                        Some(h) => fec::sub(h, u32::try_from(-delta).unwrap()),
+                    };
+                    if let Some(first) = first_in_window {
+                        if seq != first && !fec::is_after(seq, first) {
+                            saw_pre_first = true;
+                        }
+                    } else {
+                        first_in_window = Some(seq);
+                    }
+                    let old_highest = fates.highest();
+                    let old_known = fates.pending_known();
+                    fates.arrived(seq, now);
+                    if let Some(oh) = old_highest
+                        && fec::is_after(seq, oh)
+                    {
+                        let ahead = fec::distance(oh, seq);
+                        let new_known = 64u32.min(old_known + ahead);
+                        expected_settled += u64::from(old_known + ahead - new_known);
+                    }
+                }
+                FatesOp::LargeSkip => {
+                    let seq = match fates.highest() {
+                        None => start_seq,
+                        Some(h) => fec::add(h, 2100),
+                    };
+                    if first_in_window.is_none() {
+                        first_in_window = Some(seq);
+                    }
+                    let old_highest = fates.highest();
+                    let old_known = fates.pending_known();
+                    fates.arrived(seq, now);
+                    if let Some(oh) = old_highest {
+                        let ahead = fec::distance(oh, seq);
+                        let new_known = 64u32.min(old_known + ahead);
+                        expected_settled += u64::from(old_known + ahead - new_known);
+                    }
+                }
+                FatesOp::ResetWindow => {
+                    fates.reset_window();
+                    first_in_window = None;
+                    saw_pre_first = false;
+                }
+            }
+
+            fates.assert_invariants();
+            if !saw_pre_first {
+                assert!(fates.pending_high_bits_clear());
+            }
+            let (arrived, lost) = fates.settled();
+            let total_settled = arrived + lost;
+            assert!(total_settled >= prev_settled);
+            assert_eq!(total_settled, expected_settled);
+            prev_settled = total_settled;
+        }
+
+        sequences_checked += 1;
+        let (arrived, lost) = fates.settled();
+        let key = (
+            fates.highest(),
+            fates.pending_known(),
+            fates.kept_len(),
+            arrived,
+            lost,
+        );
+        if visited.insert(key) && trace.len() < MAX_DEPTH {
+            for op in OPS {
+                let mut next = trace.clone();
+                next.push(op);
+                queue.push_back(next);
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 150 && sequences_checked >= 700,
+        "unexpectedly small Fates state graph: visited={}, checked={sequences_checked}",
+        visited.len()
+    );
 }

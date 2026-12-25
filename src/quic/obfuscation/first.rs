@@ -192,6 +192,19 @@ impl Tails {
     /// Admits `tail`, of a datagram whose time is `time`, at the server's clock `now`, after
     /// letting go of every tail that may leave.
     pub(super) fn admit(&mut self, time: u32, tail: [u8; IV_LEN], now: u32) -> Result<(), Refused> {
+        self.admit_capped(time, tail, now, MAX_TAILS)
+    }
+
+    /// Core admission logic parameterized by capacity `cap` so exhaustive finite-state model
+    /// checks can exercise capacity saturation at small bounds while production uses [`MAX_TAILS`]
+    /// (D169).
+    fn admit_capped(
+        &mut self,
+        time: u32,
+        tail: [u8; IV_LEN],
+        now: u32,
+        cap: usize,
+    ) -> Result<(), Refused> {
         while let Some(&(oldest, gone)) = self.order.front()
             && ahead(now, oldest) > WINDOW.cast_signed()
         {
@@ -201,11 +214,213 @@ impl Tails {
         if self.held.contains(&tail) {
             return Err(Refused::Replay);
         }
-        if self.order.len() >= MAX_TAILS {
+        if self.order.len() >= cap {
             return Err(Refused::Full);
         }
         self.order.push_back((time, tail));
         self.held.insert(tail);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod formal_tests {
+    use std::collections::{BTreeSet, VecDeque};
+
+    use super::*;
+
+    const CAP: usize = 2;
+    const BASE_NOW: u32 = u32::MAX - 60;
+    const MAX_NOW_STEP: u32 = 300;
+    const OFFSETS: [i32; 3] = [-(WINDOW.cast_signed()), 0, WINDOW.cast_signed()];
+    const CLOCK_STEPS: [u32; 2] = [60, WINDOW + 1];
+
+    fn tail_bytes(id: u8) -> [u8; IV_LEN] {
+        [id; IV_LEN]
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct State {
+        elapsed: u32,
+        /// Held `(time, tail_id)` entries in FIFO admission order.
+        order: Vec<(u32, u8)>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Admit { tail: u8, offset: i32 },
+        Advance(u32),
+    }
+
+    fn replay_and_verify(trace: &[Op], expected: &State) {
+        let mut tails = Tails::default();
+        let mut now = BASE_NOW;
+        let mut admitted_history: Vec<(u32, u8)> = Vec::new();
+
+        for &op in trace {
+            match op {
+                Op::Admit { tail, offset } => {
+                    let time = now.wrapping_add_signed(offset);
+                    let res = tails.admit_capped(time, tail_bytes(tail), now, CAP);
+                    if res.is_ok() {
+                        admitted_history.push((time, tail));
+                    }
+                }
+                Op::Advance(delta) => {
+                    now = now.wrapping_add(delta);
+                }
+            }
+
+            // Structural set/queue conservation invariants.
+            assert_eq!(tails.order.len(), tails.held.len());
+            assert!(tails.order.len() <= CAP);
+            let mut seen = BTreeSet::new();
+            for &(_, t) in &tails.order {
+                assert!(tails.held.contains(&t));
+                assert!(seen.insert(t), "duplicate tail in order queue");
+            }
+            assert_eq!(seen.len(), tails.held.len());
+
+            // Anti-replay safety along monotonic clock paths: no previously admitted tail whose
+            // timestamp is still within WINDOW of `now` may ever be forgotten or re-admitted.
+            // Probe on a clone so lazy eviction during the assertion does not perturb `tails`.
+            for &(admitted_time, admitted_tail) in &admitted_history {
+                if ahead(now, admitted_time) <= WINDOW.cast_signed() {
+                    assert!(
+                        tails.held.contains(&tail_bytes(admitted_tail)),
+                        "tail {admitted_tail} evicted while time {admitted_time} is still within \
+                         WINDOW of now {now}"
+                    );
+                    let mut probe = Tails {
+                        order: tails.order.clone(),
+                        held: tails.held.clone(),
+                    };
+                    assert_eq!(
+                        probe.admit_capped(admitted_time, tail_bytes(admitted_tail), now, CAP),
+                        Err(Refused::Replay)
+                    );
+                }
+            }
+        }
+
+        let actual_order: Vec<(u32, u8)> = tails.order.iter().map(|&(t, b)| (t, b[0])).collect();
+        assert_eq!(actual_order, expected.order);
+        assert_eq!(now, BASE_NOW.wrapping_add(expected.elapsed));
+    }
+
+    fn step_spec(state: &State, op: Op) -> State {
+        let mut next = state.clone();
+        match op {
+            Op::Admit { tail, offset } => {
+                let now = BASE_NOW.wrapping_add(next.elapsed);
+                let time = now.wrapping_add_signed(offset);
+                while let Some(&(oldest, _)) = next.order.first()
+                    && ahead(now, oldest) > WINDOW.cast_signed()
+                {
+                    next.order.remove(0);
+                }
+                if !next.order.iter().any(|&(_, id)| id == tail) && next.order.len() < CAP {
+                    next.order.push((time, tail));
+                }
+            }
+            Op::Advance(delta) => {
+                next.elapsed += delta;
+            }
+        }
+        next
+    }
+
+    /// Exhaustively model-checks [`Tails`] admission, eviction, capacity-full refusal, and
+    /// anti-replay safety across `u32::MAX -> 0` timestamp wrap-around at `cap = 2`, plus direct
+    /// boundary verification at [`MAX_TAILS`] (D169).
+    #[test]
+    fn model_check_tails_anti_replay_and_window() {
+        let init = State {
+            elapsed: 0,
+            order: Vec::new(),
+        };
+        let mut visited: BTreeSet<State> = BTreeSet::new();
+        let mut queue: VecDeque<(State, Vec<Op>)> = VecDeque::new();
+        visited.insert(init.clone());
+        queue.push_back((init, Vec::new()));
+
+        let mut transitions = 0usize;
+        while let Some((state, trace)) = queue.pop_front() {
+            replay_and_verify(&trace, &state);
+
+            let mut ops = Vec::new();
+            for tail in 0u8..3 {
+                for offset in OFFSETS {
+                    ops.push(Op::Admit { tail, offset });
+                }
+            }
+            for delta in CLOCK_STEPS {
+                if state.elapsed + delta <= MAX_NOW_STEP {
+                    ops.push(Op::Advance(delta));
+                }
+            }
+
+            for op in ops {
+                let next = step_spec(&state, op);
+                transitions += 1;
+                if visited.insert(next.clone()) {
+                    let mut next_trace = trace.clone();
+                    next_trace.push(op);
+                    queue.push_back((next, next_trace));
+                }
+            }
+        }
+
+        assert!(
+            visited.len() >= 100 && transitions >= 1000,
+            "unexpectedly small Tails state graph: visited={}, transitions={transitions}",
+            visited.len()
+        );
+
+        // Direct production-capacity boundary check at MAX_TAILS across u32::MAX -> 0 wrap.
+        let mut full = Tails::default();
+        let now = u32::MAX - 10;
+        for i in 0..MAX_TAILS {
+            let mut tail = [0u8; IV_LEN];
+            tail[..8].copy_from_slice(&u64::try_from(i).unwrap().to_be_bytes());
+            assert_eq!(full.admit(now, tail, now), Ok(()));
+        }
+        assert_eq!(full.order.len(), MAX_TAILS);
+        assert_eq!(full.held.len(), MAX_TAILS);
+        assert_eq!(full.admit(now, [0xff; IV_LEN], now), Err(Refused::Full));
+        let later = now.wrapping_add(WINDOW + 1);
+        assert_eq!(full.admit(later, [0xff; IV_LEN], later), Ok(()));
+        assert_eq!(full.order.len(), 1);
+        assert_eq!(full.held.len(), 1);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{WINDOW, ahead};
+
+    /// Proves over all 2^64 `(now, time)` pairs that modular `ahead(now, time)` never panics,
+    /// satisfies signed offset identities across `u32::MAX -> 0`, and accepts `|ahead| <= WINDOW`
+    /// iff either modular distance is within `WINDOW` (D169).
+    #[kani::proof]
+    fn proof_obfuscation_ahead_modular_window() {
+        let now: u32 = kani::any();
+        let time: u32 = kani::any();
+
+        assert_eq!(ahead(now, now), 0);
+
+        let delta: u32 = kani::any();
+        kani::assume(delta <= WINDOW);
+        assert_eq!(ahead(time.wrapping_add(delta), time), delta.cast_signed());
+        assert_eq!(
+            ahead(time, time.wrapping_add(delta)),
+            -(delta.cast_signed())
+        );
+
+        let diff = ahead(now, time);
+        let in_window = diff.unsigned_abs() <= WINDOW;
+        let modular_in_window =
+            now.wrapping_sub(time) <= WINDOW || time.wrapping_sub(now) <= WINDOW;
+        assert_eq!(in_window, modular_in_window);
     }
 }

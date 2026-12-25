@@ -10,7 +10,7 @@ use crate::datagram::{
     self, CONTEXT_ID_UDP_PAYLOAD, DecodeError, MAX_QUARTER_STREAM_ID, UDP_PAYLOAD_PREFIX_MAX,
     put_udp_payload_prefix, quarter_stream_id, udp_payload_prefix_len,
 };
-use crate::fec::{self, SEQ_BITS, SEQ_MASK};
+use crate::fec::{self, PendingWindow, SEQ_BITS, SEQ_MASK};
 use crate::gate::hold::alike::expand;
 use crate::gate::initial::{InitialHeader, fragment_range, words, zero_run};
 use crate::hello::MAX_INITIAL_FLIGHT;
@@ -337,4 +337,42 @@ fn proof_fec_sequence_ring_laws() {
     assert!(fec::is_after(ahead, seq));
     assert!(!fec::is_after(seq, ahead));
     assert_eq!(fec::distance(seq, ahead), step);
+}
+
+/// Proves over symbolic 25-bit FEC sequence triples (`first`, `second` within 4 steps of `first`,
+/// and `third` up to 1,000,000 steps after `first`, covering duplicates, `< 64` reordering,
+/// `64`-slot boundary retirement, large skips, and wrap-around across `SEQ_MASK -> 0` with at most
+/// 5 pending slots retired in the loop) that `PendingWindow::record` never panics or shifts
+/// `>= 64`, preserves pending bitmap invariants, and conserves
+/// `settled.0 + settled.1 + pending.known == distance(first, highest) + 1` (D169).
+#[kani::proof]
+#[kani::unwind(7)]
+fn proof_fec_fates_arrived_bitmask_and_batch_invariants() {
+    let first: u32 = kani::any();
+    let second: u32 = kani::any();
+    let third: u32 = kani::any();
+    kani::assume(first <= SEQ_MASK && second <= SEQ_MASK && third <= SEQ_MASK);
+
+    let d2 = fec::distance(first, second);
+    let d3 = fec::distance(first, third);
+    kani::assume(d2 <= 4 && d3 <= 1_000_000);
+
+    let mut window = PendingWindow::default();
+    window.record_symbolic(first);
+    window.assert_invariants();
+    assert!(window.high_bits_clear());
+
+    window.record_symbolic(second);
+    window.assert_invariants();
+    assert!(window.high_bits_clear());
+
+    window.record_symbolic(third);
+    window.assert_invariants();
+    assert!(window.high_bits_clear());
+
+    let (arrived, lost) = window.settled();
+    assert_eq!(
+        arrived + lost + u64::from(window.known()),
+        u64::from(d2.max(d3)) + 1
+    );
 }
