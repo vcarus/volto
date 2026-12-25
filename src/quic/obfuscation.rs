@@ -528,22 +528,10 @@ impl Obfuscated {
     /// the mask if there are any, and the key the endpoint's connection ID generator has to be
     /// built with, which the layer tells the server's own connection IDs by. The key is drawn at
     /// random, as quinn draws its default generator's.
-    #[cfg(test)]
     pub(crate) fn server(
         inner: Arc<dyn AsyncUdpSocket>,
         keys: Arc<Keys>,
         fec: Option<Flows>,
-    ) -> Result<(Self, u64)> {
-        Self::server_with_refusals(inner, keys, fec, None)
-    }
-
-    /// As [`Obfuscated::server`], recording masked first-Initial refusals into `refusals` when
-    /// provided.
-    pub(crate) fn server_with_refusals(
-        inner: Arc<dyn AsyncUdpSocket>,
-        keys: Arc<Keys>,
-        fec: Option<Flows>,
-        refusals: Option<Arc<Refusals>>,
     ) -> Result<(Self, u64)> {
         let mut own = [0; 8];
         crate::tls::random_bytes(&mut own)?;
@@ -552,9 +540,13 @@ impl Obfuscated {
             own: HashedConnectionIdGenerator::from_key(own),
             tails: Mutex::default(),
         };
-        let mut socket = Self::new(inner, keys, side, fec);
-        socket.refusals = refusals;
-        Ok((socket, own))
+        Ok((Self::new(inner, keys, side, fec), own))
+    }
+
+    /// Attaches per-endpoint refusal counters so masked first-Initial refusals are summarised.
+    pub(crate) fn with_refusals(mut self, refusals: Arc<Refusals>) -> Self {
+        self.refusals = Some(refusals);
+        self
     }
 }
 

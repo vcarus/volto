@@ -199,6 +199,11 @@ impl Flows {
         self.0.count.load(Ordering::Acquire) > 0
     }
 
+    /// How many flows are currently registered.
+    pub(crate) fn len(&self) -> usize {
+        self.0.count.load(Ordering::Acquire)
+    }
+
     /// Whether any registered flow currently frames outgoing datagrams.
     pub(super) fn any_sending(&self) -> bool {
         self.0.active_senders.load(Ordering::Acquire) > 0

@@ -588,6 +588,14 @@ At most once every 10 s, and only when a line was withheld, the server writes on
 journalctl -u volto --since -24h | grep log_id=q2piagmb
 ```
 
+Pre-handshake refusals (obfuscation clock skew or invalid tags, SNI or ECH gate drops, and connection-cap refusals) and failed or timed-out QUIC handshakes are logged individually at `debug`. Every 60 s, and only when at least one refusal occurred during that interval, the server writes one summary at `info` (`log_id=m4r8k2p9`) carrying `total=` and the per-class delta counts (`mask_time`, `mask_other`, `gate_ech_required`, `gate_ech_failed`, `gate_sni`, `gate_replay`, `gate_other`, `full_refused`, `handshake_failed`, `handshake_timeout`).
+
+To inspect live endpoint counts on demand without restarting or disturbing open tunnels, send `SIGUSR1` (`systemctl kill -s USR1 volto`). The server writes one snapshot at `info` (`log_id=p6n3v8t4`) with `open_connections`, `living_slots`, `closing_slots`, `unauthenticated_charge`, `fec_flows`, and the cumulative refusal counters since startup. A burst of `SIGUSR1` signals is rate-limited to at most one snapshot per second:
+
+```sh
+journalctl -u volto --since -1m | grep log_id=p6n3v8t4
+```
+
 See [`[log]`](configuration.md#log) for the rest of the line format.
 
 `volto --diagnostics --config /etc/volto/config.toml` prints a support bundle with the passwords redacted; see [collecting a support bundle](configuration.md#collecting-a-support-bundle).

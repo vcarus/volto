@@ -3,6 +3,8 @@
 
 #[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::time::Duration;
 
 #[cfg(unix)]
 use tracing::error;
@@ -11,6 +13,11 @@ use volto::shutdown::Trigger;
 
 #[cfg(unix)]
 use volto::subscriber::LogFilter;
+
+/// Minimum interval between two `SIGUSR1` status snapshots so a burst of signals writes at most
+/// one line per second.
+#[cfg(unix)]
+const STATUS_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// The signal streams [`run`] creates before it does anything else.
 ///
@@ -26,11 +33,13 @@ pub(super) struct Signals {
     pub(super) interrupt: std::io::Result<tokio::signal::unix::Signal>,
     /// `SIGHUP`, for [`watch_for_reload`].
     pub(super) hangup: std::io::Result<tokio::signal::unix::Signal>,
+    /// `SIGUSR1`, for [`watch_for_status`].
+    pub(super) status: std::io::Result<tokio::signal::unix::Signal>,
 }
 
 #[cfg(unix)]
 impl Signals {
-    /// Creates the three streams. Must run inside the runtime.
+    /// Creates the four streams. Must run inside the runtime.
     pub(super) fn create() -> Self {
         use tokio::signal::unix::{SignalKind, signal};
 
@@ -38,6 +47,7 @@ impl Signals {
             terminate: signal(SignalKind::terminate()),
             interrupt: signal(SignalKind::interrupt()),
             hangup: signal(SignalKind::hangup()),
+            status: signal(SignalKind::user_defined1()),
         }
     }
 }
@@ -109,6 +119,47 @@ pub(super) async fn watch_for_reload(
                  may have changed"
             ),
         }
+    }
+}
+
+/// Logs a live endpoint status snapshot on `SIGUSR1`, at most once per [`STATUS_COOLDOWN`].
+///
+/// Installing the `SIGUSR1` stream in [`Signals::create`] before startup also prevents POSIX's
+/// default action for `SIGUSR1`, which would terminate the process.
+#[cfg(unix)]
+pub(super) async fn watch_for_status(
+    status: std::io::Result<tokio::signal::unix::Signal>,
+    handle: volto::quic::StatusHandle,
+) {
+    watch_for_status_with(status, move || handle.log_snapshot()).await;
+}
+
+/// Inner loop of [`watch_for_status`], parameterised over the snapshot action for tests.
+#[cfg(unix)]
+async fn watch_for_status_with(
+    status: std::io::Result<tokio::signal::unix::Signal>,
+    mut report: impl FnMut(),
+) {
+    let mut status = match status {
+        Ok(stream) => stream,
+        Err(error) => {
+            warn!(
+                log_id = "w2k9x5m7",
+                %error,
+                "could not install the SIGUSR1 handler; live status is unavailable"
+            );
+            return;
+        }
+    };
+
+    let mut last: Option<tokio::time::Instant> = None;
+    while status.recv().await.is_some() {
+        let now = tokio::time::Instant::now();
+        if last.is_some_and(|prev| now.saturating_duration_since(prev) < STATUS_COOLDOWN) {
+            continue;
+        }
+        last = Some(now);
+        report();
     }
 }
 
@@ -225,5 +276,80 @@ mod tests {
         assert_eq!(name, Some("SIGTERM"));
 
         assert_eq!(first_termination(None, None).await, None);
+    }
+
+    /// A broken `SIGUSR1` stream returns immediately without panicking or reporting a snapshot.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn broken_sigusr1_stream_exits_without_reporting() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        watch_for_status_with(Err(std::io::Error::other("simulated")), move || {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+        })
+        .await;
+
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    /// A burst of `SIGUSR1` signals within [`STATUS_COOLDOWN`] writes one snapshot, and another
+    /// signal after the cooldown writes the next.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn sigusr1_enforces_one_second_cooldown() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use rustix::process::{Signal, getpid, kill_process};
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let stream = signal(SignalKind::user_defined1()).expect("a SIGUSR1 stream");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let task = tokio::spawn(watch_for_status_with(Ok(stream), move || {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+        }));
+        tokio::task::yield_now().await;
+
+        kill_process(getpid(), Signal::USR1).expect("first SIGUSR1");
+        for _ in 0..20 {
+            if calls.load(Ordering::Relaxed) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "first signal must report");
+
+        // A second signal inside the 1 s cooldown is dropped.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        kill_process(getpid(), Signal::USR1).expect("second SIGUSR1 within cooldown");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "signal inside cooldown must not report"
+        );
+
+        // Once the cooldown has elapsed, the next signal reports again.
+        tokio::time::advance(Duration::from_millis(600)).await;
+        kill_process(getpid(), Signal::USR1).expect("third SIGUSR1 after cooldown");
+        for _ in 0..20 {
+            if calls.load(Ordering::Relaxed) == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "signal after cooldown must report"
+        );
+
+        task.abort();
     }
 }

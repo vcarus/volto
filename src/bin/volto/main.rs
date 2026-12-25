@@ -24,7 +24,7 @@ use volto::systemd::write_to_stderr;
 use crate::diagnostics::{report_config_check, report_diagnostics, to_stderr, to_stdout};
 use crate::signals::watch_for_signals;
 #[cfg(unix)]
-use crate::signals::{Signals, watch_for_reload};
+use crate::signals::{Signals, watch_for_reload, watch_for_status};
 
 // mimalloc on the musl targets, `System` elsewhere. `volto::alloc` says why.
 #[global_allocator]
@@ -438,19 +438,21 @@ async fn run(path: PathBuf, config: Config) -> Result<()> {
     // runs, which may be shortly after the accept loop has started: the stop is graceful either
     // way.
     #[cfg(unix)]
-    {
+    let (reload_task, status_task) = {
         tokio::spawn(watch_for_signals(
             signals.terminate,
             signals.interrupt,
             server.shutdown_trigger(),
         ));
-        tokio::spawn(watch_for_reload(
+        let reload_task = tokio::spawn(watch_for_reload(
             signals.hangup,
             server.reload_handle(),
             path.clone(),
             log_filter,
         ));
-    }
+        let status_task = tokio::spawn(watch_for_status(signals.status, server.status_handle()));
+        (reload_task, status_task)
+    };
     #[cfg(not(unix))]
     tokio::spawn(watch_for_signals(server.shutdown_trigger()));
 
@@ -473,6 +475,12 @@ async fn run(path: PathBuf, config: Config) -> Result<()> {
     let stopped =
         volto::systemd::with_keep_alive(notifier.as_ref(), server.open_connections(), server.run())
             .await;
+
+    #[cfg(unix)]
+    {
+        reload_task.abort();
+        status_task.abort();
+    }
 
     served(stopped)
 }

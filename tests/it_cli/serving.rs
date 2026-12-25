@@ -929,3 +929,60 @@ fn a_start_whose_port_is_taken_exits_1() {
         "{stderr}"
     );
 }
+
+/// Sending `SIGUSR1` to a running `volto` process logs one live status snapshot (`log_id=p6n3v8t4`)
+/// with active counts and cumulative refusal counters, and leaves the server running until
+/// `SIGTERM`.
+#[cfg(unix)]
+#[test]
+fn sigusr1_logs_live_server_status_and_keeps_serving() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let dir = scratch_tree("cli", "sigusr1-status", &[]);
+    let mut server = Serving::start(&dir, "[security]\nexpected_sni = [\"localhost\"]\n", &[]);
+    server.wait_for("accepting QUIC connections");
+
+    // Send a 1200-byte unsupported-version QUIC long header so the SNI gate increments
+    // `refused_gate_other` before the snapshot.
+    let mut probe = vec![0u8; 1200];
+    probe[0] = 0xc0;
+    probe[1..5].copy_from_slice(&0x0a0a_0a0au32.to_be_bytes());
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind probe socket");
+    sender
+        .send_to(&probe, server.addr)
+        .expect("send version probe");
+    std::thread::sleep(Duration::from_millis(100));
+
+    kill_process(Pid::from_child(&server.child.0), Signal::USR1)
+        .expect("SIGUSR1 must be deliverable");
+    server.wait_for("live server status");
+
+    let snapshot = server
+        .seen
+        .iter()
+        .find(|line| line.contains("live server status"))
+        .expect("status snapshot line")
+        .clone();
+    for expected in [
+        "log_id=\"p6n3v8t4\"",
+        "open_connections=0",
+        "living_slots=0",
+        "closing_slots=0",
+        "unauthenticated_charge=0",
+        "fec_flows=0",
+        "refused_gate_other=1",
+    ] {
+        assert!(
+            snapshot.contains(expected),
+            "missing {expected} in {snapshot}"
+        );
+    }
+
+    // The server stayed up after SIGUSR1 and exits cleanly on SIGTERM.
+    let (status, lines, stderr) = server.stop();
+    assert!(
+        status.success(),
+        "expected clean SIGTERM exit after SIGUSR1, got {status}; stderr:\n{stderr}\nstdout:\n{}",
+        lines.join("\n")
+    );
+}

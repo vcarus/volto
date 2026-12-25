@@ -312,6 +312,16 @@ const ACCOUNTED: &[Accounted] = &[
                  entirely.",
     },
     Accounted {
+        id: "w2k9x5m7",
+        file: "bin/volto/signals.rs",
+        level: Level::Warn,
+        message: "could not install the SIGUSR1 handler; live status is unavailable",
+        fields: &["log_id", "error"],
+        bound: Bound::Lifecycle,
+        reason: "Once at startup, on the path that then gives up on SIGUSR1 \
+                 status snapshots.",
+    },
+    Accounted {
         id: "ihxwv0oi",
         file: "bin/volto/signals.rs",
         level: Level::Info,
@@ -523,6 +533,33 @@ const ACCOUNTED: &[Accounted] = &[
         reason: "Written by `Server::run` at most once per `REFUSAL_SUMMARY_PERIOD` of \
                  60 s and only when at least one refusal occurred, carrying numeric \
                  counts only.",
+    },
+    Accounted {
+        id: "p6n3v8t4",
+        file: "quic/status.rs",
+        level: Level::Info,
+        message: "live server status",
+        fields: &[
+            "log_id",
+            "open_connections",
+            "living_slots",
+            "closing_slots",
+            "unauthenticated_charge",
+            "fec_flows",
+            "refused_mask_time",
+            "refused_mask_other",
+            "refused_gate_ech_required",
+            "refused_gate_ech_failed",
+            "refused_gate_sni",
+            "refused_gate_replay",
+            "refused_gate_other",
+            "refused_full",
+            "refused_handshake_failed",
+            "refused_handshake_timeout",
+        ],
+        bound: Bound::Lifecycle,
+        reason: "Written on operator-sent SIGUSR1 and rate-limited by a 1 s \
+                 cooldown; never reachable by a peer.",
     },
     Accounted {
         id: "77jqt7xj",

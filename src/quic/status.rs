@@ -7,12 +7,16 @@
 //! visible at the shipped `info` level at a fixed cost of at most one line per minute.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tracing::info;
 
+use super::fec::Flows;
+use super::roster::Roster;
+use super::unauthenticated::UnauthenticatedTotal;
 use crate::gate::{Dropped, Refusal};
+use crate::quicapi;
 
 /// How often [`super::Server::run`] writes a summary of pre-handshake and handshake refusals when
 /// at least one refusal happened during the interval.
@@ -160,6 +164,79 @@ impl Refusals {
             handshake_failed,
             handshake_timeout,
             "summarised pre-handshake and handshake refusals"
+        );
+    }
+}
+
+/// A lightweight handle for logging a live status snapshot of one [`super::Server`] endpoint.
+///
+/// Cloned by the binary's `SIGUSR1` handler so an operator can inspect active connection counts,
+/// unauthenticated receive charge, active FEC flows, and cumulative refusal counters on demand.
+#[derive(Clone)]
+pub struct StatusHandle {
+    endpoint: quicapi::Endpoint,
+    roster: Arc<Roster>,
+    unauthenticated: UnauthenticatedTotal,
+    fec: Option<Flows>,
+    refusals: Arc<Refusals>,
+}
+
+impl StatusHandle {
+    /// Builds a handle reading from one [`super::Server`]'s endpoint state.
+    pub(super) fn new(
+        endpoint: quicapi::Endpoint,
+        roster: Arc<Roster>,
+        unauthenticated: UnauthenticatedTotal,
+        fec: Option<Flows>,
+        refusals: Arc<Refusals>,
+    ) -> Self {
+        Self {
+            endpoint,
+            roster,
+            unauthenticated,
+            fec,
+            refusals,
+        }
+    }
+
+    /// Writes one `info` line with the endpoint's live connection counts, unauthenticated receive
+    /// charge, active FEC flow count, and cumulative refusal counters.
+    pub fn log_snapshot(&self) {
+        let open_connections = self.endpoint.open_connections();
+        let (living_slots, total_slots) = self.roster.counts();
+        let closing_slots = total_slots.saturating_sub(living_slots);
+        let unauthenticated_charge = self.unauthenticated.current_bytes();
+        let fec_flows = self.fec.as_ref().map_or(0, Flows::len);
+        let [
+            refused_mask_time,
+            refused_mask_other,
+            refused_gate_ech_required,
+            refused_gate_ech_failed,
+            refused_gate_sni,
+            refused_gate_replay,
+            refused_gate_other,
+            refused_full,
+            refused_handshake_failed,
+            refused_handshake_timeout,
+        ] = self.refusals.snapshot();
+        info!(
+            log_id = "p6n3v8t4",
+            open_connections,
+            living_slots,
+            closing_slots,
+            unauthenticated_charge,
+            fec_flows,
+            refused_mask_time,
+            refused_mask_other,
+            refused_gate_ech_required,
+            refused_gate_ech_failed,
+            refused_gate_sni,
+            refused_gate_replay,
+            refused_gate_other,
+            refused_full,
+            refused_handshake_failed,
+            refused_handshake_timeout,
+            "live server status"
         );
     }
 }

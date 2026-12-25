@@ -339,6 +339,14 @@ impl Received {
 #[derive(Clone, Debug, Default)]
 pub(super) struct UnauthenticatedTotal(Arc<AtomicU64>);
 
+impl UnauthenticatedTotal {
+    /// Current receive charge summed across every live unauthenticated connection on this
+    /// endpoint.
+    pub(crate) fn current_bytes(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// One connection's part of an [`UnauthenticatedTotal`].
 ///
 /// The total is raised before `counted` and `counted` is taken before the total is lowered, so at

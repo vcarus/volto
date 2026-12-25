@@ -1782,8 +1782,8 @@ mod obfuscation_gate_bypass {
 
 /// A pre-handshake gate refusal is summarised once after [`REFUSAL_SUMMARY_PERIOD`] and not before,
 /// and a quiet interval after it writes no further summary line.
-#[tokio::test(start_paused = true)]
-async fn refusal_summary_fires_only_after_the_period_and_only_on_non_zero_deltas() {
+#[test]
+fn refusal_summary_fires_only_after_the_period_and_only_on_non_zero_deltas() {
     use std::io::Write;
     use std::sync::Mutex;
 
@@ -1815,84 +1815,92 @@ async fn refusal_summary_fires_only_after_the_period_and_only_on_non_zero_deltas
         .with_writer(sink.clone())
         .with_ansi(false)
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("current-thread paused runtime");
 
-    let bound = bound_server("[security]\nexpected_sni = [\"localhost\"]\n");
-    let addr = bound.server.local_addr().expect("bound addr");
-    let trigger = bound.server.shutdown_trigger();
-    let server = Arc::new(bound.server);
-    let task = tokio::spawn({
-        let server = server.clone();
-        async move { server.run().await }
+    crate::logfmt::with_subscriber(subscriber, || {
+        runtime.block_on(async {
+            let bound = bound_server("[security]\nexpected_sni = [\"localhost\"]\n");
+            let addr = bound.server.local_addr().expect("bound addr");
+            let trigger = bound.server.shutdown_trigger();
+            let server = Arc::new(bound.server);
+            let task = tokio::spawn({
+                let server = server.clone();
+                async move { server.run().await }
+            });
+            tokio::task::yield_now().await;
+
+            // Send a 1200-byte long-header datagram with an unsupported QUIC version so the SNI
+            // gate refuses it (`Refusal::Version` -> `gate_other`).
+            let mut probe = vec![0u8; 1200];
+            probe[0] = 0xc0;
+            probe[1..5].copy_from_slice(&0x0a0a_0a0au32.to_be_bytes());
+            let sender = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind probe socket");
+            sender.send_to(&probe, addr).await.expect("send probe");
+
+            // Wait until the socket layer has processed the probe before advancing virtual time.
+            for _ in 0..50 {
+                if server.refusals.snapshot().iter().sum::<u64>() >= 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                server.refusals.snapshot().iter().sum::<u64>(),
+                1,
+                "the gate must have recorded the version refusal"
+            );
+
+            let logs = || String::from_utf8_lossy(&sink.0.lock().expect("sink lock")).into_owned();
+
+            // Before the 60 s period elapses, no summary line is written.
+            tokio::time::advance(REFUSAL_SUMMARY_PERIOD - Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(
+                logs().matches("m4r8k2p9").count(),
+                0,
+                "no summary before 60 s: {}",
+                logs()
+            );
+
+            // Crossing 60 s writes exactly one summary with the recorded refusal.
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::task::yield_now().await;
+            let after_first = logs();
+            let summary_lines: Vec<&str> = after_first
+                .lines()
+                .filter(|line| line.contains("m4r8k2p9"))
+                .collect();
+            assert_eq!(
+                summary_lines.len(),
+                1,
+                "expected one summary after 60 s: {after_first}"
+            );
+            assert!(
+                summary_lines[0].contains("total=1")
+                    && summary_lines[0].contains("gate_other=1")
+                    && summary_lines[0].contains("summarised pre-handshake and handshake refusals"),
+                "unexpected summary line: {}",
+                summary_lines[0]
+            );
+
+            // Another 60 s with no new refusals writes no further summary line.
+            tokio::time::advance(REFUSAL_SUMMARY_PERIOD + Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(
+                logs().matches("m4r8k2p9").count(),
+                1,
+                "quiet period must not write a second summary: {}",
+                logs()
+            );
+
+            trigger.fire();
+            assert_eq!(task.await.expect("server task"), Stopped::Shutdown);
+        });
     });
-    tokio::task::yield_now().await;
-
-    // Send a 1200-byte long-header datagram with an unsupported QUIC version so the SNI gate
-    // refuses it (`Refusal::Version` -> `gate_other`).
-    let mut probe = vec![0u8; 1200];
-    probe[0] = 0xc0;
-    probe[1..5].copy_from_slice(&0x0a0a_0a0au32.to_be_bytes());
-    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("bind probe socket");
-    sender.send_to(&probe, addr).await.expect("send probe");
-
-    // Wait until the socket layer has processed the probe before advancing virtual time.
-    for _ in 0..50 {
-        if server.refusals.snapshot().iter().sum::<u64>() >= 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(
-        server.refusals.snapshot().iter().sum::<u64>(),
-        1,
-        "the gate must have recorded the version refusal"
-    );
-
-    let logs = || String::from_utf8_lossy(&sink.0.lock().expect("sink lock")).into_owned();
-
-    // Before the 60 s period elapses, no summary line is written.
-    tokio::time::advance(REFUSAL_SUMMARY_PERIOD - Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
-    assert_eq!(
-        logs().matches("m4r8k2p9").count(),
-        0,
-        "no summary before 60 s: {}",
-        logs()
-    );
-
-    // Crossing 60 s writes exactly one summary with the recorded refusal.
-    tokio::time::advance(Duration::from_secs(2)).await;
-    tokio::task::yield_now().await;
-    let after_first = logs();
-    let summary_lines: Vec<&str> = after_first
-        .lines()
-        .filter(|line| line.contains("m4r8k2p9"))
-        .collect();
-    assert_eq!(
-        summary_lines.len(),
-        1,
-        "expected one summary after 60 s: {after_first}"
-    );
-    assert!(
-        summary_lines[0].contains("total=1")
-            && summary_lines[0].contains("gate_other=1")
-            && summary_lines[0].contains("summarised pre-handshake and handshake refusals"),
-        "unexpected summary line: {}",
-        summary_lines[0]
-    );
-
-    // Another 60 s with no new refusals writes no further summary line.
-    tokio::time::advance(REFUSAL_SUMMARY_PERIOD + Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
-    assert_eq!(
-        logs().matches("m4r8k2p9").count(),
-        1,
-        "quiet period must not write a second summary: {}",
-        logs()
-    );
-
-    trigger.fire();
-    assert_eq!(task.await.expect("server task"), Stopped::Shutdown);
 }

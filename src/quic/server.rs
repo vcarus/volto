@@ -16,7 +16,7 @@ use super::fec::Flows;
 use super::reload::{Built, Live, LiveSlot, server_config};
 use super::roster::Roster;
 use super::socket::{SocketBuffers, warn_if_fd_budget_is_tight};
-use super::status::{REFUSAL_SUMMARY_PERIOD, Refusals};
+use super::status::{REFUSAL_SUMMARY_PERIOD, Refusals, StatusHandle};
 use super::unauthenticated::UnauthenticatedTotal;
 use super::{AuthGate, ReloadHandle, Stopped, cid, obfuscation, unbatch};
 use crate::config::{Config, Limits};
@@ -52,7 +52,7 @@ pub struct Server {
     live: LiveSlot,
     /// The connections being served, in accept order, and what the accept loop decides
     /// `max_connections` against; see [`Roster`].
-    roster: Roster,
+    roster: Arc<Roster>,
     /// The blocking-pool allowance every connection's name lookups draw on.
     ///
     /// Server-wide because the pool is: what one connection may hold at once is bounded here so
@@ -125,12 +125,8 @@ fn layered(
     let (gate, own_cids) = match obfuscation_keys {
         None => (Gate::new(socket, expected).with_refusals(refusals), None),
         Some(keys) => {
-            let (masked, own_cids) = obfuscation::Obfuscated::server_with_refusals(
-                socket,
-                keys.clone(),
-                fec,
-                Some(refusals.clone()),
-            )?;
+            let (masked, own_cids) = obfuscation::Obfuscated::server(socket, keys.clone(), fec)?;
+            let masked = masked.with_refusals(refusals.clone());
             (
                 Gate::with_server_socket(Arc::new(masked), expected).with_refusals(refusals),
                 Some(own_cids),
@@ -220,7 +216,7 @@ impl Server {
             obfuscation_keys,
             fec,
             live: LiveSlot::new(live),
-            roster: Roster::new(),
+            roster: Arc::new(Roster::new()),
             resolver,
             slow_addresses: Arc::default(),
             expected,
@@ -270,6 +266,19 @@ impl Server {
             bound: self.bound.clone(),
             fec: self.fec.clone(),
         }
+    }
+
+    /// A handle that logs a live status snapshot of this endpoint on demand.
+    ///
+    /// The binary hands this to its `SIGUSR1` handler; tests call it directly.
+    pub fn status_handle(&self) -> StatusHandle {
+        StatusHandle::new(
+            self.endpoint.clone(),
+            self.roster.clone(),
+            self.unauthenticated.clone(),
+            self.fec.clone(),
+            self.refusals.clone(),
+        )
     }
 
     /// A snapshot of the generation currently in force.
