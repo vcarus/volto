@@ -203,8 +203,8 @@ use crate::quic::Refusals;
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{AsyncUdpSocket, UdpPoller};
 
-mod hold;
-mod initial;
+pub(crate) mod hold;
+pub(crate) mod initial;
 mod judge;
 mod policy;
 mod replay;

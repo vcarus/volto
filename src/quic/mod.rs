@@ -6,19 +6,19 @@ mod cid;
 mod client;
 pub(crate) mod clocks;
 mod close;
-mod drivers;
+pub(crate) mod drivers;
 pub(crate) mod fec;
 #[cfg(target_os = "macos")]
 mod nw;
 mod obfuscation;
 mod received;
 mod reload;
-mod roster;
+pub(crate) mod roster;
 mod server;
 mod socket;
 mod status;
 mod transport;
-mod unauthenticated;
+pub(crate) mod unauthenticated;
 mod unbatch;
 
 #[cfg(test)]

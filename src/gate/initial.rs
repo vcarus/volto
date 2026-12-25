@@ -272,17 +272,17 @@ impl Packet {
 }
 
 /// Where the interesting parts of a long header are.
-pub(super) struct InitialHeader {
+pub(crate) struct InitialHeader {
     /// The Destination Connection ID, as a range into the datagram.
-    pub(super) dcid: Range<usize>,
+    pub(crate) dcid: Range<usize>,
     /// The Source Connection ID, as a range into the datagram.
-    scid: Range<usize>,
+    pub(crate) scid: Range<usize>,
     /// The Token field, as a range into the datagram: empty in a packet type without one.
-    token: Range<usize>,
+    pub(crate) token: Range<usize>,
     /// Where the Packet Number field starts.
-    packet_number_offset: usize,
+    pub(crate) packet_number_offset: usize,
     /// One past the last byte of this packet, which may be followed by more.
-    packet_end: usize,
+    pub(crate) packet_end: usize,
 }
 
 impl InitialHeader {
@@ -297,7 +297,7 @@ impl InitialHeader {
     /// Reads the long header at the start of `datagram`, with a Token Length and Token after the
     /// connection IDs when `token` is set, which an Initial has and a Handshake or 0-RTT packet
     /// does not (RFC 9000 §17.2).
-    fn parse_long(datagram: &[u8], token: bool) -> Option<Self> {
+    pub(crate) fn parse_long(datagram: &[u8], token: bool) -> Option<Self> {
         let mut at = DCID_LENGTH_OFFSET;
 
         let dcid_length = usize::from(*datagram.get(at)?);
@@ -440,7 +440,7 @@ pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
 /// bitmap is read and set a word at a time, and bytes that have all arrived are compared as one
 /// slice.
 #[derive(Default)]
-pub(super) struct Stream {
+pub(crate) struct Stream {
     data: Vec<u8>,
     /// One bit per byte of `data`: set once the byte has arrived.
     have: Vec<u64>,
@@ -449,7 +449,8 @@ pub(super) struct Stream {
 }
 
 /// A fragment that cannot join the stream.
-pub(super) enum Refused {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
     /// It reaches past [`MAX_INITIAL_FLIGHT`].
     TooLong,
     /// It disagrees with bytes already there.
@@ -463,7 +464,7 @@ impl Stream {
     }
 
     /// What the buffer and the bitmap count: their lengths, not their capacity.
-    pub(super) fn footprint(&self) -> usize {
+    pub(crate) fn footprint(&self) -> usize {
         self.data.len() + self.have.len() * 8
     }
 
@@ -482,7 +483,7 @@ impl Stream {
     /// except that they do not bear a stream identifier". Refusing the difference is what makes the
     /// ClientHello judged by the gate the one quinn hands libssl, whatever order quinn's own
     /// reassembly takes the overlapping fragments in.
-    pub(super) fn insert(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Refused> {
+    pub(crate) fn insert(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Refused> {
         let Range { start, end } = fragment_range(offset, bytes.len())?;
         // An empty fragment carries nothing, and must not grow the buffer to its offset.
         if bytes.is_empty() {
@@ -536,14 +537,14 @@ impl Stream {
     }
 
     /// The bytes from offset 0 that have all arrived.
-    pub(super) fn contiguous(&self) -> &[u8] {
+    pub(crate) fn contiguous(&self) -> &[u8] {
         &self.data[..self.prefix]
     }
 }
 
 /// The bytes of a [`Stream`] that a CRYPTO fragment of `len` bytes at `offset` covers, or
 /// [`Refused::TooLong`] when it reaches past [`MAX_INITIAL_FLIGHT`], an empty fragment included.
-pub(super) fn fragment_range(offset: u64, len: usize) -> Result<Range<usize>, Refused> {
+pub(crate) fn fragment_range(offset: u64, len: usize) -> Result<Range<usize>, Refused> {
     let start = usize::try_from(offset).map_err(|_| Refused::TooLong)?;
     let end = start.checked_add(len).ok_or(Refused::TooLong)?;
     if end > MAX_INITIAL_FLIGHT {
@@ -553,7 +554,7 @@ pub(super) fn fragment_range(offset: u64, len: usize) -> Result<Range<usize>, Re
 }
 
 /// How many zero bytes `bytes` starts with, compared eight at a time.
-fn zero_run(bytes: &[u8]) -> usize {
+pub(crate) fn zero_run(bytes: &[u8]) -> usize {
     let (words, _) = bytes.as_chunks::<8>();
     let whole = words.iter().take_while(|word| **word == [0; 8]).count() * 8;
     whole + bytes[whole..].iter().take_while(|byte| **byte == 0).count()
@@ -563,7 +564,7 @@ fn zero_run(bytes: &[u8]) -> usize {
 ///
 /// Each item is a word's index, the bytes of `start..end` inside that word, and the bits of those
 /// bytes. `start` is below `end`.
-fn words(start: usize, end: usize) -> impl Iterator<Item = (usize, Range<usize>, u64)> {
+pub(crate) fn words(start: usize, end: usize) -> impl Iterator<Item = (usize, Range<usize>, u64)> {
     (start / 64..end.div_ceil(64)).map(move |word| {
         let base = word * 64;
         let bytes = start.max(base)..end.min(base + 64);

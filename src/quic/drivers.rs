@@ -139,16 +139,22 @@ impl quicapi::Runtime for Runtime {
 
 /// The task that drives one accepted connection.
 #[derive(Debug)]
-pub(super) struct Driver(JoinHandle<()>);
+pub(crate) struct Driver(JoinHandle<()>);
 
 impl Driver {
+    /// Wraps a spawned task handle as a connection driver for roster state-machine tests.
+    #[cfg(test)]
+    pub(crate) fn from_task(task: JoinHandle<()>) -> Self {
+        Self(task)
+    }
+
     /// Whether the task has ended.
     pub(super) fn is_finished(&self) -> bool {
         self.0.is_finished()
     }
 
     /// A handle that ends the task, for the roster's closing slot.
-    pub(super) fn abort_handle(&self) -> AbortHandle {
+    pub(crate) fn abort_handle(&self) -> AbortHandle {
         self.0.abort_handle()
     }
 

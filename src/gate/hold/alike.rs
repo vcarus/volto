@@ -14,7 +14,7 @@ use super::{Arrival, Dropped, Flight};
 /// `Connection::handle_packet` discards one that the window says may be a duplicate
 /// (`Dedup::insert`, "discarding possible duplicate packet").
 #[derive(Clone, Default)]
-pub(super) struct Numbers {
+pub(crate) struct Numbers {
     /// The first packet's number, once there is one.
     first: Option<u64>,
     /// The largest number read: quinn's `rx_packet`.
@@ -38,7 +38,7 @@ impl Numbers {
     /// number quinn would read again, because it never recorded that one; the hold refuses it by a
     /// rule of its own. RFC 9000 §12.3: "A QUIC endpoint MUST NOT reuse a packet number within the
     /// same packet number space in one connection."
-    fn read(&mut self, truncated: u64, length: usize) -> bool {
+    pub(crate) fn read(&mut self, truncated: u64, length: usize) -> bool {
         let Some(first) = self.first else {
             self.first = Some(truncated);
             self.largest = truncated;
@@ -87,7 +87,7 @@ impl Numbers {
 ///
 /// `length` is one to four, so the window is at most 2^32 and none of the arithmetic overflows for
 /// an `expected` below 2^32 + 1.
-fn expand(truncated: u64, length: usize, expected: u64) -> u64 {
+pub(crate) fn expand(truncated: u64, length: usize, expected: u64) -> u64 {
     let win = 1u64 << (8 * length);
     let hwin = win / 2;
     let mask = win - 1;

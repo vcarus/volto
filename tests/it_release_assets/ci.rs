@@ -702,19 +702,21 @@ fn the_systemd_check_runs_on_systemd_255_as_well() {
 /// file runs `apt-get` or `brew install` itself.
 #[test]
 fn the_cmake_libclang_action_runs_on_every_ubuntu_build_and_nowhere_else() {
-    const COMPILES: [&str; 6] = [
+    const COMPILES: [&str; 7] = [
         "cargo build",
         "cargo check",
         "cargo clippy",
         "cargo doc",
         "cargo test",
         "cargo fuzz",
+        "cargo kani",
     ];
     for (name, known) in [
         ("ci.yml", "test"),
         (BAUTA_WORKFLOW, BAUTA_JOB),
         ("asan.yml", "asan"),
         ("fuzz.yml", "fuzz"),
+        ("kani.yml", "kani"),
     ] {
         let jobs = job_ids(name);
         assert!(

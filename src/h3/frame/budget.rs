@@ -138,3 +138,80 @@ impl Drop for Charge {
         self.budget.release(self.bytes);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, VecDeque};
+
+    use super::*;
+
+    /// Exhaustively explores all reachable [`BufferBudget`] charge and release combinations across
+    /// boundary frame sizes (D77, D169), proving exact byte conservation and atomic no-op behavior
+    /// on every rejected charge.
+    #[test]
+    fn model_check_buffer_budget_conservation_and_atomicity() {
+        let max_frame = usize::try_from(MAX_BUFFERED_FRAME).expect("64 KiB fits usize");
+        let sizes = [
+            0usize,
+            1,
+            max_frame,
+            HEADERS_BUFFER_BUDGET / 2,
+            HEADERS_BUFFER_BUDGET - max_frame,
+            HEADERS_BUFFER_BUDGET - 1,
+            HEADERS_BUFFER_BUDGET,
+            HEADERS_BUFFER_BUDGET + 1,
+            usize::MAX,
+        ];
+
+        let mut visited: BTreeSet<Vec<usize>> = BTreeSet::new();
+        let mut queue: VecDeque<Vec<usize>> = VecDeque::new();
+        visited.insert(Vec::new());
+        queue.push_back(Vec::new());
+
+        while let Some(active_charges) = queue.pop_front() {
+            let budget = BufferBudget::unshared();
+            let mut guards = Vec::new();
+            for &sz in &active_charges {
+                guards.push(budget.charge(sz).expect("reachable state fits"));
+            }
+            let expected_sum: usize = active_charges.iter().sum();
+            assert_eq!(budget.held(), expected_sum);
+
+            for &candidate in &sizes {
+                let fits = expected_sum
+                    .checked_add(candidate)
+                    .is_some_and(|sum| sum <= HEADERS_BUFFER_BUDGET);
+                match budget.charge(candidate) {
+                    Ok(guard) => {
+                        assert!(fits, "charge({candidate}) succeeded past budget");
+                        assert_eq!(budget.held(), expected_sum + candidate);
+                        drop(guard);
+                        assert_eq!(budget.held(), expected_sum);
+
+                        if active_charges.len() < 3 && candidate > 0 {
+                            let mut next = active_charges.clone();
+                            next.push(candidate);
+                            next.sort_unstable();
+                            if visited.insert(next.clone()) {
+                                queue.push_back(next);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        assert!(!fits, "charge({candidate}) failed within budget");
+                        assert_eq!(
+                            budget.held(),
+                            expected_sum,
+                            "failed charge mutated held counter"
+                        );
+                    }
+                }
+            }
+
+            drop(guards);
+            assert_eq!(budget.held(), 0);
+        }
+
+        assert!(visited.len() >= 15);
+    }
+}

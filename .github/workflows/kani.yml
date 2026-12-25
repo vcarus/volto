@@ -1,0 +1,84 @@
+name: Kani
+
+# Bit-precise symbolic bounded model checking of Volto's parsers, arithmetic bounds, packet-number
+# expansion, pre-authentication receive accounting, and FEC sequence-ring laws (`src/kani.rs`,
+# D169). Tier-1 exhaustive finite-state BFS model checks (`src/formal.rs` and
+# `src/h3/frame/budget.rs`) run inside `cargo test` in `ci.yml`; this workflow runs the Tier-2
+# `#[cfg(kani)]` harnesses under CBMC and Kissat using a SHA-256-pinned Kani release bundle.
+on:
+  push:
+    branches: [main]
+    paths:
+      - src/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/actions/cmake-libclang/**
+      - .github/workflows/kani.yml
+  pull_request:
+    paths:
+      - src/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/actions/cmake-libclang/**
+      - .github/workflows/kani.yml
+  workflow_dispatch:
+
+concurrency:
+  group: kani-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  KANI_VERSION: "0.69.0"
+  KANI_SHA256: "1e1085ea784c153027bc0160b37fc530efbebad31751158f2a8063684de23e35"
+
+jobs:
+  kani:
+    name: kani
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cmake and libclang
+        uses: ./.github/actions/cmake-libclang
+
+      - name: Install pinned Kani bundle and matching Rust toolchain
+        run: |
+          set -euo pipefail
+          kani_home="$RUNNER_TEMP/kani-home"
+          archive="$RUNNER_TEMP/kani-${KANI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL --retry 3 \
+            "https://github.com/model-checking/kani/releases/download/kani-${KANI_VERSION}/kani-${KANI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            -o "$archive"
+          echo "${KANI_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p "$kani_home"
+          tar -xzf "$archive" -C "$kani_home"
+          rm -f "$archive"
+          bundle="$kani_home/kani-${KANI_VERSION}"
+          toolchain="$(tr -d '[:space:]' < "$bundle/rust-toolchain-version")"
+          rustup toolchain install "$toolchain" \
+            --profile minimal \
+            --component cargo \
+            --component rust-src
+          if [ -n "${RUSTUP_HOME:-}" ] && [ ! -e "$HOME/.rustup" ]; then
+            ln -s "$RUSTUP_HOME" "$HOME/.rustup"
+          fi
+          ln -sfn "$(rustc +"$toolchain" --print sysroot)" "$bundle/toolchain"
+          mkdir -p "$HOME/.cargo/bin"
+          ln -sfn "$bundle/bin/kani-driver" "$HOME/.cargo/bin/cargo-kani"
+          ln -sfn "$bundle/bin/kani-driver" "$HOME/.cargo/bin/kani"
+          echo "KANI_HOME=${kani_home}" >> "$GITHUB_ENV"
+          echo "${bundle}/bin" >> "$GITHUB_PATH"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: kani
+
+      - name: Verify all Kani proof harnesses
+        run: |
+          set -euo pipefail
+          cargo kani --lib | tee "$RUNNER_TEMP/kani.log"
+          grep -q 'Complete - 12 successfully verified harnesses, 0 failures, 12 total' "$RUNNER_TEMP/kani.log"

@@ -7,7 +7,7 @@
 //! documentation says what the hold is for and how a held datagram reaches quinn; this module is
 //! the bookkeeping.
 
-mod alike;
+pub(crate) mod alike;
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;

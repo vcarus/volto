@@ -89,7 +89,7 @@ impl AuthGate {
     }
 
     /// A gate nothing has passed yet, whose share counts in `total`.
-    pub(super) fn counted_in(total: &UnauthenticatedTotal) -> Self {
+    pub(crate) fn counted_in(total: &UnauthenticatedTotal) -> Self {
         Self(Arc::new(Cell {
             state: AtomicU8::new(UNKNOWN),
             share: Share {
@@ -108,7 +108,7 @@ impl AuthGate {
     /// here, and the share is released here. A `mark` after it releases what this call added,
     /// because its release follows its own compare-and-swap. Every operation is `SeqCst`, so the
     /// two orders are the only ones.
-    fn count(&self, more: u64) -> Option<u64> {
+    pub(crate) fn count(&self, more: u64) -> Option<u64> {
         if self.is_open() {
             return None;
         }
@@ -126,7 +126,7 @@ impl AuthGate {
     /// it was open, `Evicted` if the accept loop had already taken the slot. A compare-and-swap
     /// names exactly one winner however many race. `SeqCst` because the release of the share that
     /// follows a win is ordered against [`AuthGate::count`], which reads this cell around its add.
-    pub(super) fn mark(&self) -> MarkOutcome {
+    pub(crate) fn mark(&self) -> MarkOutcome {
         match self.0.state.compare_exchange(
             UNKNOWN,
             AUTHENTICATED,
@@ -178,7 +178,7 @@ impl AuthGate {
     ///
     /// Only the accept loop's eviction calls this, through [`crate::quic::roster`]: a slot whose
     /// request authenticated first cannot be taken, and the caller must leave it on the roster.
-    pub(super) fn evict(&self) -> bool {
+    pub(crate) fn evict(&self) -> bool {
         let won = self
             .0
             .state
@@ -296,13 +296,13 @@ fn unauthenticated_count(stats: &quicapi::ConnectionStats) -> u64 {
 /// connection was accepted on is not in `udp_rx`, because quinn processes it inside the accept on
 /// another path (quinn-proto 0.11.19 `Connection::handle_first_packet`); its frames are counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Received {
+pub(crate) struct Received {
     /// The bytes of the UDP datagrams.
-    pub(super) bytes: u64,
+    pub(crate) bytes: u64,
     /// The UDP datagrams.
-    pub(super) datagrams: u64,
+    pub(crate) datagrams: u64,
     /// The STREAM, CRYPTO and DATAGRAM frames among them.
-    pub(super) frames: u64,
+    pub(crate) frames: u64,
 }
 
 impl Received {
@@ -321,7 +321,7 @@ impl Received {
 
     /// The receive count: the bytes, [`UNAUTHENTICATED_DATAGRAM_CHARGE`] for each datagram and
     /// [`UNAUTHENTICATED_FRAME_CHARGE`] for each frame.
-    pub(super) fn count(self) -> u64 {
+    pub(crate) fn count(self) -> u64 {
         self.bytes
             .saturating_add(
                 self.datagrams
@@ -337,7 +337,7 @@ impl Received {
 /// Each connection adds to it through its [`AuthGate`], and only what it added is ever taken off,
 /// so the sum never goes below zero and holds nothing of a connection that has ended.
 #[derive(Clone, Debug, Default)]
-pub(super) struct UnauthenticatedTotal(Arc<AtomicU64>);
+pub(crate) struct UnauthenticatedTotal(Arc<AtomicU64>);
 
 impl UnauthenticatedTotal {
     /// Current receive charge summed across every live unauthenticated connection on this
@@ -794,7 +794,7 @@ const _: () = assert!(UNAUTHENTICATED_RECEIVE_BUDGET < UNAUTHENTICATED_RECEIVE_T
 
 /// Which unauthenticated receive budget was exceeded, if either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BudgetTrip {
+pub(crate) enum BudgetTrip {
     /// This connection alone exceeded [`UNAUTHENTICATED_RECEIVE_BUDGET`].
     Connection,
     /// The server-wide total exceeded [`UNAUTHENTICATED_RECEIVE_TOTAL`] while this connection is
@@ -803,7 +803,7 @@ enum BudgetTrip {
 }
 
 /// Evaluates the per-connection and server-wide unauthenticated receive bounds.
-fn budget_trip(received: u64, total: u64) -> Option<BudgetTrip> {
+pub(crate) fn budget_trip(received: u64, total: u64) -> Option<BudgetTrip> {
     if received > UNAUTHENTICATED_RECEIVE_BUDGET {
         Some(BudgetTrip::Connection)
     } else if total > UNAUTHENTICATED_RECEIVE_TOTAL && received > UNAUTHENTICATED_RECEIVE_FLOOR {

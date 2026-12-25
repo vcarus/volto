@@ -455,6 +455,7 @@ overflow-checks = true
 strip = true
 
 [lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 # The default for every target in the package, tests and examples included: a
 # new file that wants `unsafe` must argue for a file-level `allow` (today there
 # are three in tests). In `src/`, `bin/volto/main.rs` carries `forbid`, which

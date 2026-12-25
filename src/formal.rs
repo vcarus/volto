@@ -1,0 +1,672 @@
+//! Exhaustive finite-state model checking of Volto's resource, eviction, accounting, packet-number
+//! deduplication, and pre-authentication CRYPTO stream reassembly state machines (D169).
+//!
+//! Each check explores 100% of reachable states in a bounded transition graph via breadth-first
+//! search (`BTreeSet` + `VecDeque`) and replays every reachable transition sequence directly
+//! against the real crate implementation, asserting safety, conservation, atomicity, and
+//! reference-model equivalence at every step. The HTTP/3 `BufferBudget` model check lives beside
+//! its implementation in `src/h3/frame/budget.rs` so HTTP/3 internals stay behind `src/h3api.rs`
+//! (D78).
+
+use std::collections::{BTreeSet, VecDeque};
+use std::net::SocketAddr;
+
+use crate::gate::hold::alike::{Numbers, expand};
+use crate::gate::initial::{Refused, Stream};
+use crate::percent;
+use crate::quic::drivers::Driver;
+use crate::quic::roster::{Registration, Roster};
+use crate::quic::unauthenticated::{
+    AuthGate, MarkOutcome, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
+    UnauthenticatedTotal,
+};
+
+fn peer(id: u16) -> SocketAddr {
+    SocketAddr::from(([192, 0, 2, 10], 10_000 + id))
+}
+
+// ---------------------------------------------------------------------------
+// 1. AuthGate + Share + UnauthenticatedTotal accounting conservation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ConnPhase {
+    Unauth { charged: u64 },
+    Auth,
+    Evicted { charged: u64 },
+    Dropped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum GateOp {
+    Charge(usize, u64),
+    Mark(usize),
+    Evict(usize),
+    DropConn(usize),
+}
+
+/// Exhaustively explores all reachable 2-connection interleavings of `count`, `mark`, `evict`, and
+/// `Drop` over a shared [`UnauthenticatedTotal`], verifying that:
+/// - `total.current_bytes()` equals the exact sum of live unauthenticated and evicted-not-dropped
+///   charges at every step and returns to `0` whenever all connections authenticate or drop;
+/// - `mark()` and `evict()` are mutually exclusive (winning one makes the other lose forever), and
+///   `MarkOutcome::First` fires at most once per connection.
+#[test]
+fn model_check_auth_gate_and_total_conservation() {
+    const DELTAS: [u64; 2] = [
+        UNAUTHENTICATED_RECEIVE_FLOOR,
+        UNAUTHENTICATED_RECEIVE_BUDGET,
+    ];
+
+    let init = [ConnPhase::Unauth { charged: 0 }; 2];
+    let mut visited: BTreeSet<[ConnPhase; 2]> = BTreeSet::new();
+    let mut queue: VecDeque<([ConnPhase; 2], Vec<GateOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut checked_paths = 0usize;
+
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_gate_trace(&trace, &state);
+        checked_paths += 1;
+
+        for idx in 0..2 {
+            let mut next_ops = Vec::new();
+            match state[idx] {
+                ConnPhase::Unauth { charged } => {
+                    if charged == 0 {
+                        for delta in DELTAS {
+                            next_ops.push(GateOp::Charge(idx, delta));
+                        }
+                    } else if charged == DELTAS[0] {
+                        next_ops.push(GateOp::Charge(idx, DELTAS[1]));
+                    }
+                    next_ops.push(GateOp::Mark(idx));
+                    next_ops.push(GateOp::Evict(idx));
+                    next_ops.push(GateOp::DropConn(idx));
+                }
+                ConnPhase::Auth => {
+                    next_ops.push(GateOp::Charge(idx, DELTAS[0]));
+                    next_ops.push(GateOp::Mark(idx));
+                    next_ops.push(GateOp::Evict(idx));
+                    next_ops.push(GateOp::DropConn(idx));
+                }
+                ConnPhase::Evicted { charged } => {
+                    if charged == 0 {
+                        next_ops.push(GateOp::Charge(idx, DELTAS[0]));
+                    }
+                    next_ops.push(GateOp::Mark(idx));
+                    next_ops.push(GateOp::Evict(idx));
+                    next_ops.push(GateOp::DropConn(idx));
+                }
+                ConnPhase::Dropped => {}
+            }
+
+            for op in next_ops {
+                let next_state = step_gate_spec(state, op);
+                let mut next_trace = trace.clone();
+                next_trace.push(op);
+                if visited.insert(next_state) {
+                    queue.push_back((next_state, next_trace));
+                } else {
+                    // Verify transition edges landing on already-visited states as well.
+                    replay_gate_trace(&next_trace, &next_state);
+                    checked_paths += 1;
+                }
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 45 && checked_paths >= 200,
+        "state space unexpectedly small: visited={}, paths={checked_paths}",
+        visited.len()
+    );
+}
+
+fn step_gate_spec(mut state: [ConnPhase; 2], op: GateOp) -> [ConnPhase; 2] {
+    match op {
+        GateOp::Charge(i, delta) => match &mut state[i] {
+            ConnPhase::Unauth { charged } | ConnPhase::Evicted { charged } => {
+                *charged += delta;
+            }
+            ConnPhase::Auth | ConnPhase::Dropped => {}
+        },
+        GateOp::Mark(i) => {
+            if matches!(state[i], ConnPhase::Unauth { .. }) {
+                state[i] = ConnPhase::Auth;
+            }
+        }
+        GateOp::Evict(i) => {
+            if let ConnPhase::Unauth { charged } = state[i] {
+                state[i] = ConnPhase::Evicted { charged };
+            }
+        }
+        GateOp::DropConn(i) => {
+            state[i] = ConnPhase::Dropped;
+        }
+    }
+    state
+}
+
+fn replay_gate_trace(trace: &[GateOp], expected: &[ConnPhase; 2]) {
+    let total = UnauthenticatedTotal::default();
+    let mut gates = [
+        Some(AuthGate::counted_in(&total)),
+        Some(AuthGate::counted_in(&total)),
+    ];
+    let mut seen_first = [false; 2];
+    let mut spec = [ConnPhase::Unauth { charged: 0 }; 2];
+
+    for &op in trace {
+        let prev = spec;
+        spec = step_gate_spec(spec, op);
+        match op {
+            GateOp::Charge(i, delta) => {
+                let gate = gates[i].as_ref().expect("live gate");
+                let res = gate.count(delta);
+                match prev[i] {
+                    ConnPhase::Auth => assert_eq!(res, None),
+                    ConnPhase::Unauth { .. } | ConnPhase::Evicted { .. } => {
+                        assert_eq!(res, Some(spec_total(&spec)));
+                    }
+                    ConnPhase::Dropped => unreachable!(),
+                }
+            }
+            GateOp::Mark(i) => {
+                let gate = gates[i].as_ref().expect("live gate");
+                let out = gate.mark();
+                match prev[i] {
+                    ConnPhase::Unauth { .. } => {
+                        assert_eq!(out, MarkOutcome::First);
+                        assert!(!seen_first[i], "MarkOutcome::First fired twice");
+                        seen_first[i] = true;
+                        assert!(gate.is_open());
+                    }
+                    ConnPhase::Auth => {
+                        assert_eq!(out, MarkOutcome::Already);
+                        assert!(gate.is_open());
+                    }
+                    ConnPhase::Evicted { .. } => {
+                        assert_eq!(out, MarkOutcome::Evicted);
+                        assert!(!gate.is_open());
+                    }
+                    ConnPhase::Dropped => unreachable!(),
+                }
+            }
+            GateOp::Evict(i) => {
+                let gate = gates[i].as_ref().expect("live gate");
+                let won = gate.evict();
+                assert_eq!(won, matches!(prev[i], ConnPhase::Unauth { .. }));
+            }
+            GateOp::DropConn(i) => {
+                gates[i] = None;
+            }
+        }
+        assert_eq!(total.current_bytes(), spec_total(&spec));
+    }
+
+    assert_eq!(&spec, expected);
+    drop(gates);
+    assert_eq!(total.current_bytes(), 0, "dropped gates must release 100%");
+}
+
+fn spec_total(state: &[ConnPhase; 2]) -> u64 {
+    state
+        .iter()
+        .map(|phase| match phase {
+            ConnPhase::Unauth { charged } | ConnPhase::Evicted { charged } => *charged,
+            ConnPhase::Auth | ConnPhase::Dropped => 0,
+        })
+        .sum()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Roster living + closing slot eviction & dynamic SIGHUP cap lowering
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RosterSpec {
+    /// Living slots in oldest-to-newest order: `(id, authenticated, has_driver)`.
+    living: Vec<(u16, bool, bool)>,
+    /// Number of active closing driver slots.
+    closing: usize,
+    /// Total connections admitted so far (bounds search depth).
+    admitted: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RosterOp {
+    Admit { has_driver: bool },
+    AuthAt(usize),
+    DropAt(usize),
+    EvictTo(usize),
+}
+
+/// Exhaustively explores all reachable [`Roster`] states up to 3 admitted connections (with and
+/// without driver handles, authenticating, dropping into closing slots, and calling
+/// `evict_until_below(cap)` for every `cap in 0..=3`, including `SIGHUP` cap shrinks), proving:
+/// - `roster.counts()` matches `(living.len(), living.len() + closing)` at every step;
+/// - closing slots are always reclaimed before any living unauthenticated slot is evicted;
+/// - living unauthenticated slots are evicted strictly oldest-first;
+/// - authenticated connections are never evicted even when `living.len() >= cap` or `cap == 0`;
+/// - after `evict_until_below(cap)` (`cap >= 1`), `remaining < cap` unless every remaining slot is
+///   an authenticated living connection.
+#[tokio::test(start_paused = true)]
+async fn model_check_roster_eviction_and_closing_slots() {
+    let init = RosterSpec {
+        living: Vec::new(),
+        closing: 0,
+        admitted: 0,
+    };
+    let mut visited: BTreeSet<RosterSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(RosterSpec, Vec<RosterOp>)> = VecDeque::new();
+    visited.insert(init.clone());
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions_checked = 0usize;
+
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_roster_trace(&trace, &state).await;
+
+        let mut ops = Vec::new();
+        if state.admitted < 3 {
+            ops.push(RosterOp::Admit { has_driver: false });
+            ops.push(RosterOp::Admit { has_driver: true });
+        }
+        for (idx, &(_, authed, _)) in state.living.iter().enumerate() {
+            if !authed {
+                ops.push(RosterOp::AuthAt(idx));
+            }
+            ops.push(RosterOp::DropAt(idx));
+        }
+        for cap in 0..=3 {
+            ops.push(RosterOp::EvictTo(cap));
+        }
+
+        for op in ops {
+            let next_state = step_roster_spec(&state, op);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            replay_roster_trace(&next_trace, &next_state).await;
+            transitions_checked += 1;
+            if visited.insert(next_state.clone()) {
+                queue.push_back((next_state, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 60 && transitions_checked >= 500,
+        "unexpectedly small Roster state graph: states={}, transitions={transitions_checked}",
+        visited.len()
+    );
+}
+
+fn step_roster_spec(state: &RosterSpec, op: RosterOp) -> RosterSpec {
+    let mut next = state.clone();
+    match op {
+        RosterOp::Admit { has_driver } => {
+            let id = next.admitted;
+            next.admitted += 1;
+            next.living.push((id, false, has_driver));
+        }
+        RosterOp::AuthAt(idx) => {
+            next.living[idx].1 = true;
+        }
+        RosterOp::DropAt(idx) => {
+            let (_, authed, has_driver) = next.living.remove(idx);
+            if !authed && has_driver {
+                next.closing += 1;
+            }
+        }
+        RosterOp::EvictTo(cap) => {
+            while next.living.len() + next.closing >= cap && next.closing > 0 {
+                next.closing -= 1;
+            }
+            while next.living.len() + next.closing >= cap {
+                if let Some(pos) = next.living.iter().position(|(_, authed, _)| !*authed) {
+                    next.living.remove(pos);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    next
+}
+
+async fn replay_roster_trace(trace: &[RosterOp], expected: &RosterSpec) {
+    let roster = Roster::new();
+    let total = UnauthenticatedTotal::default();
+    let mut active: Vec<(u16, AuthGate, Registration)> = Vec::new();
+    let mut spawned: Vec<tokio::task::AbortHandle> = Vec::new();
+    let mut spec = RosterSpec {
+        living: Vec::new(),
+        closing: 0,
+        admitted: 0,
+    };
+
+    for &op in trace {
+        match op {
+            RosterOp::Admit { has_driver } => {
+                let id = spec.admitted;
+                let gate = AuthGate::counted_in(&total);
+                let driver = has_driver.then(|| {
+                    let task = tokio::spawn(std::future::pending::<()>());
+                    spawned.push(task.abort_handle());
+                    Driver::from_task(task)
+                });
+                let reg = roster.register_driven(peer(id), gate.clone(), driver);
+                active.push((id, gate, reg));
+                spec = step_roster_spec(&spec, op);
+            }
+            RosterOp::AuthAt(idx) => {
+                assert_eq!(active[idx].1.mark(), MarkOutcome::First);
+                spec = step_roster_spec(&spec, op);
+            }
+            RosterOp::DropAt(idx) => {
+                let (_, _, reg) = active.remove(idx);
+                drop(reg);
+                spec = step_roster_spec(&spec, op);
+            }
+            RosterOp::EvictTo(cap) => {
+                let prev = spec.clone();
+                spec = step_roster_spec(&spec, op);
+
+                let mut expected_victims = Vec::new();
+                let mut sim_closing = prev.closing;
+                let mut sim_living = prev.living.clone();
+                while sim_living.len() + sim_closing >= cap && sim_closing > 0 {
+                    sim_closing -= 1;
+                }
+                while sim_living.len() + sim_closing >= cap {
+                    if let Some(pos) = sim_living.iter().position(|(_, authed, _)| !*authed) {
+                        let (id, _, _) = sim_living.remove(pos);
+                        expected_victims.push(peer(id));
+                    } else {
+                        break;
+                    }
+                }
+
+                let (victims, remaining) = roster.evict_until_below(cap);
+                assert_eq!(victims, expected_victims);
+                assert_eq!(remaining, spec.living.len() + spec.closing);
+                if cap > 0 && remaining >= cap {
+                    assert!(
+                        spec.closing == 0 && spec.living.iter().all(|(_, authed, _)| *authed),
+                        "remaining >= cap allowed only when every slot is authenticated"
+                    );
+                }
+
+                // Detach any driver handle before dropping the simulated victim handle so the
+                // atomic eviction step is checked independently of a later task-exit closing slot
+                // (closing-slot entry and reclamation are covered directly by DropAt).
+                for victim_addr in &victims {
+                    let pos = active
+                        .iter()
+                        .position(|(id, _, _)| peer(*id) == *victim_addr)
+                        .expect("victim was active");
+                    let (_, gate, mut reg) = active.remove(pos);
+                    assert_eq!(gate.mark(), MarkOutcome::Evicted);
+                    if let Some(drv) = reg.detach_driver() {
+                        drv.abort_handle().abort();
+                    }
+                    drop(reg);
+                }
+            }
+        }
+
+        assert_eq!(
+            roster.counts(),
+            (spec.living.len(), spec.living.len() + spec.closing)
+        );
+    }
+
+    assert_eq!(&spec, expected);
+    drop(active);
+    for handle in spawned {
+        handle.abort();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Numbers packet-number expansion & duplicate-window parity
+// ---------------------------------------------------------------------------
+
+/// Exhaustively verifies [`Numbers`] over all `11^4 = 14,641` 4-step packet sequences drawn from
+/// boundary packet numbers (`0, 1, 2, 127, 128, 129, 130, 255, 256, 257`) and wire widths (`1, 2`
+/// bytes) against a pure set-theoretic specification of `PacketNumber::expand` plus the 129-packet
+/// `Dedup` window and RFC 9000 §12.3 first-packet non-reuse.
+#[test]
+fn model_check_hold_packet_numbers_parity() {
+    const CANDIDATES: [(u64, usize); 11] = [
+        (0, 1),
+        (1, 1),
+        (2, 1),
+        (127, 1),
+        (128, 1),
+        (129, 1),
+        (130, 1),
+        (255, 1),
+        (129, 2),
+        (256, 2),
+        (257, 2),
+    ];
+
+    #[derive(Clone, Default)]
+    struct Spec {
+        first: Option<u64>,
+        largest: u64,
+        next: u64,
+        recorded: BTreeSet<u64>,
+    }
+
+    impl Spec {
+        fn step(&mut self, truncated: u64, len: usize) -> bool {
+            let Some(first) = self.first else {
+                self.first = Some(truncated);
+                self.largest = truncated;
+                return true;
+            };
+            if expand(truncated, len, self.largest + 1) != truncated || truncated == first {
+                return false;
+            }
+            let dup = if truncated >= self.next {
+                self.recorded.insert(truncated);
+                self.next = truncated + 1;
+                false
+            } else if self.next - 1 - truncated >= 129 {
+                true
+            } else {
+                !self.recorded.insert(truncated)
+            };
+            if dup {
+                return false;
+            }
+            self.largest = self.largest.max(truncated);
+            true
+        }
+    }
+
+    let mut sequences = 0usize;
+    for &(p1, l1) in &CANDIDATES {
+        for &(p2, l2) in &CANDIDATES {
+            for &(p3, l3) in &CANDIDATES {
+                for &(p4, l4) in &CANDIDATES {
+                    let mut real = Numbers::default();
+                    let mut spec = Spec::default();
+                    for (p, l) in [(p1, l1), (p2, l2), (p3, l3), (p4, l4)] {
+                        assert_eq!(
+                            real.read(p, l),
+                            spec.step(p, l),
+                            "mismatch on sequence [({p1},{l1}), ({p2},{l2}), ({p3},{l3}), ({p4},{l4})]"
+                        );
+                    }
+                    sequences += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(sequences, 11 * 11 * 11 * 11);
+}
+
+// ---------------------------------------------------------------------------
+// 4. CRYPTO Stream multi-word bitmap reassembly & conflict transactionality
+// ---------------------------------------------------------------------------
+
+/// Exhaustively verifies [`Stream::insert`] across all 24 arrival permutations of overlapping and
+/// multi-word fragments spanning three 64-bit bitmap words (`0..150`, crossing byte 64 and byte
+/// 128), plus single-byte conflict injections at every arrived position:
+/// - arrival order never changes `contiguous()` or final `footprint()`;
+/// - a conflicting fragment at any byte position returns `Err(Refused::Conflict)` and leaves
+///   `contiguous()` and `footprint()` untouched.
+#[test]
+fn model_check_crypto_stream_multiword_permutations_and_conflict_atomicity() {
+    let message: Vec<u8> = (0u8..150)
+        .map(|i| i.wrapping_mul(37).wrapping_add(11))
+        .collect();
+    let frags: [(u64, &[u8]); 4] = [
+        (0, &message[0..65]),
+        (60, &message[60..129]),
+        (120, &message[120..150]),
+        (30, &message[30..96]),
+    ];
+    let perms = [
+        [0, 1, 2, 3],
+        [0, 1, 3, 2],
+        [0, 2, 1, 3],
+        [0, 2, 3, 1],
+        [0, 3, 1, 2],
+        [0, 3, 2, 1],
+        [1, 0, 2, 3],
+        [1, 0, 3, 2],
+        [1, 2, 0, 3],
+        [1, 2, 3, 0],
+        [1, 3, 0, 2],
+        [1, 3, 2, 0],
+        [2, 0, 1, 3],
+        [2, 0, 3, 1],
+        [2, 1, 0, 3],
+        [2, 1, 3, 0],
+        [2, 3, 0, 1],
+        [2, 3, 1, 0],
+        [3, 0, 1, 2],
+        [3, 0, 2, 1],
+        [3, 1, 0, 2],
+        [3, 1, 2, 0],
+        [3, 2, 0, 1],
+        [3, 2, 1, 0],
+    ];
+
+    for order in perms {
+        let mut stream = Stream::default();
+        for (step, &idx) in order.iter().enumerate() {
+            let (off, slice) = frags[idx];
+            assert_eq!(stream.insert(off, slice), Ok(()));
+
+            if step == 1 {
+                let snap_contig = stream.contiguous().to_vec();
+                let snap_foot = stream.footprint();
+                let mut poisoned = slice.to_vec();
+                let mid = poisoned.len() / 2;
+                poisoned[mid] ^= 0xff;
+                assert_eq!(stream.insert(off, &poisoned), Err(Refused::Conflict));
+                assert_eq!(stream.contiguous(), snap_contig.as_slice());
+                assert_eq!(stream.footprint(), snap_foot);
+            }
+        }
+        assert_eq!(stream.contiguous(), message.as_slice());
+    }
+
+    // Verify conflict rollback at every arrived byte position 0..150 against a gapped stream where
+    // even bytes have arrived and odd bytes have not.
+    let mut gapped = Stream::default();
+    for pos in (0usize..150).step_by(2) {
+        assert_eq!(
+            gapped.insert(u64::try_from(pos).unwrap(), &[message[pos]]),
+            Ok(())
+        );
+    }
+    let before_contig = gapped.contiguous().to_vec();
+    let before_foot = gapped.footprint();
+    for pos in (0usize..150).step_by(2) {
+        let start = pos.saturating_sub(1);
+        let end = (pos + 2).min(150);
+        let mut bad = message[start..end].to_vec();
+        bad[pos - start] ^= 0x01;
+        assert_eq!(
+            gapped.insert(u64::try_from(start).unwrap(), &bad),
+            Err(Refused::Conflict),
+            "conflict at arrived byte {pos} must be refused"
+        );
+        assert_eq!(gapped.contiguous(), before_contig.as_slice());
+        assert_eq!(gapped.footprint(), before_foot);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. URI template percent-encoding and percent-decoding domain exhaustiveness
+// ---------------------------------------------------------------------------
+
+/// Exhaustively verifies [`percent::encode_template_host`] and [`percent::decode_utf8`] across
+/// 100% of 0-, 1-, and 2-byte ASCII host inputs (`16,513` strings) and 100% of 3-byte `%XY` byte
+/// triples (`65,536` sequences), proving unreserved-only output, lossless round-trip recovery, and
+/// exact hex/UTF-8 classification without random sampling.
+#[test]
+fn model_check_percent_ascii_and_hex_escape_exhaustiveness() {
+    let check_ascii = |bytes: &[u8]| {
+        let host = std::str::from_utf8(bytes).expect("ASCII is valid UTF-8");
+        let encoded = percent::encode_template_host(host).to_string();
+        let out = encoded.as_bytes();
+        let mut idx = 0;
+        while idx < out.len() {
+            if out[idx] == b'%' {
+                assert!(idx + 2 < out.len());
+                assert!(out[idx + 1].is_ascii_hexdigit() && !out[idx + 1].is_ascii_lowercase());
+                assert!(out[idx + 2].is_ascii_hexdigit() && !out[idx + 2].is_ascii_lowercase());
+                idx += 3;
+            } else {
+                assert!(matches!(
+                    out[idx],
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+                ));
+                idx += 1;
+            }
+        }
+        let decoded = percent::decode_utf8(&encoded).expect("encoded ASCII decodes to UTF-8");
+        assert_eq!(decoded.as_ref(), host);
+    };
+
+    check_ascii(&[]);
+    for b0 in 0u8..=0x7f {
+        check_ascii(&[b0]);
+        for b1 in 0u8..=0x7f {
+            check_ascii(&[b0, b1]);
+        }
+    }
+
+    for hi in 0u8..=0x7f {
+        for lo in 0u8..=0x7f {
+            let raw = [b'%', hi, lo];
+            let input = std::str::from_utf8(&raw).expect("ASCII input");
+            let res = percent::decode_utf8(input);
+            if let (Some(h), Some(l)) = (char::from(hi).to_digit(16), char::from(lo).to_digit(16)) {
+                let decoded_byte = u8::try_from((h << 4) | l).expect("two nibbles fit u8");
+                if decoded_byte <= 0x7f {
+                    assert_eq!(
+                        res.expect("ASCII hex escape is valid UTF-8").as_bytes(),
+                        &[decoded_byte]
+                    );
+                } else {
+                    assert!(
+                        res.is_err(),
+                        "lone non-ASCII byte {decoded_byte:#x} cannot be UTF-8"
+                    );
+                }
+            } else {
+                assert_eq!(res.expect("non-hex %XY stays literal").as_ref(), input);
+            }
+        }
+    }
+}

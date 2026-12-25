@@ -80,7 +80,7 @@ pub mod config;
 mod congestion;
 mod conn;
 pub mod datagram;
-mod fec;
+pub(crate) mod fec;
 pub mod gate;
 pub mod h3;
 pub mod h3api;
@@ -98,6 +98,11 @@ pub mod systemd;
 pub mod tls;
 pub mod tunnel;
 pub mod varint;
+
+#[cfg(test)]
+mod formal;
+#[cfg(kani)]
+mod kani;
 
 /// The receiver of `fec`, for the fuzz target `fec`.
 #[doc(hidden)]

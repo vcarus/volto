@@ -36,7 +36,7 @@ pub(crate) use rule::{Fates, MOST, repairs};
 pub(crate) const SEQ_BITS: u32 = 25;
 
 /// The largest sequence number; sequence numbers wrap to 0 after it.
-const SEQ_MASK: u32 = (1 << SEQ_BITS) - 1;
+pub(crate) const SEQ_MASK: u32 = (1 << SEQ_BITS) - 1;
 
 /// The most sources in a burst, and so the most repairs a burst sends.
 pub(crate) const MAX_BURST: usize = 32;
@@ -56,7 +56,7 @@ pub(crate) fn add(seq: u32, n: u32) -> u32 {
 }
 
 /// `seq` minus `n`, modulo the sequence space.
-fn sub(seq: u32, n: u32) -> u32 {
+pub(crate) fn sub(seq: u32, n: u32) -> u32 {
     seq.wrapping_sub(n) & SEQ_MASK
 }
 
@@ -66,6 +66,6 @@ pub(crate) fn distance(earlier: u32, later: u32) -> u32 {
 }
 
 /// Whether `seq` is after `reference`: ahead of it by less than half the sequence space.
-fn is_after(seq: u32, reference: u32) -> bool {
+pub(crate) fn is_after(seq: u32, reference: u32) -> bool {
     (1..1 << (SEQ_BITS - 1)).contains(&distance(reference, seq))
 }

@@ -97,14 +97,14 @@ impl Slots {
 ///
 /// One per server, and never cloned. `slots` is behind an `Arc` because every [`Registration`]
 /// holds it as well; the counter is read only here.
-pub(super) struct Roster {
+pub(crate) struct Roster {
     slots: Arc<Mutex<Slots>>,
     /// The sequence number the next registration takes.
     next: AtomicU64,
 }
 
 impl Roster {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             slots: Arc::default(),
             next: AtomicU64::new(0),
@@ -124,7 +124,7 @@ impl Roster {
     }
 
     /// How many connections are living, and how many slots are held in all, from one read.
-    pub(super) fn counts(&self) -> (usize, usize) {
+    pub(crate) fn counts(&self) -> (usize, usize) {
         let slots = self.slots();
         (slots.living.len(), slots.len())
     }
@@ -139,7 +139,7 @@ impl Roster {
     /// Enters a connection about to be served, returning the guard that takes it off the roster
     /// again, or makes it a closing slot. `driver` is the task quinn drives the connection with,
     /// when `drivers::accepting` found it.
-    pub(super) fn register_driven(
+    pub(crate) fn register_driven(
         &self,
         remote: SocketAddr,
         gate: AuthGate,
@@ -183,7 +183,7 @@ impl Roster {
     ///
     /// One guard for the whole loop, so a connection that ends on another thread mid-loop cannot
     /// make a pass evict one connection too many (D96).
-    pub(super) fn evict_until_below(&self, cap: usize) -> (Vec<SocketAddr>, usize) {
+    pub(crate) fn evict_until_below(&self, cap: usize) -> (Vec<SocketAddr>, usize) {
         let mut victims = Vec::new();
         let mut slots = self.slots();
 
@@ -254,11 +254,20 @@ fn lock(slots: &Mutex<Slots>) -> MutexGuard<'_, Slots> {
 /// task: a bound of the server's, the peer, the idle timeout, a violation, or the failure limit a
 /// request reached. So only the closing period of a closed connection is cut. An eviction cannot
 /// race so, because it and the authentication take the gate by one compare-and-swap.
-pub(super) struct Registration {
+pub(crate) struct Registration {
     slots: Arc<Mutex<Slots>>,
     sequence: u64,
     gate: AuthGate,
     driver: Option<Driver>,
+}
+
+impl Registration {
+    /// Takes any attached driver handle out so an atomic eviction step in state-machine tests can
+    /// drop the victim registration without implicitly adding a closing slot in the same step.
+    #[cfg(test)]
+    pub(crate) fn detach_driver(&mut self) -> Option<Driver> {
+        self.driver.take()
+    }
 }
 
 impl Drop for Registration {
