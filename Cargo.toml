@@ -118,8 +118,6 @@ tokio = { version = "1.50", features = [
     "signal",
     "time",
     "sync",
-    # `bauta` runs `surge-cli` for a server address that is a host name.
-    "process",
 ] }
 
 bytes = "1"
@@ -221,6 +219,9 @@ mimalloc = { version = "0.1", default-features = false }
 nix = { version = "0.32", default-features = false, features = ["net"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Only `bauta` on macOS spawns `surge-cli` (`src/client/surge.rs`), so Linux
+# builds of `volto` do not compile Tokio's subprocess/SIGCHLD driver.
+tokio = { version = "1.50", default-features = false, features = ["process"] }
 # The client's Network.framework datapath: QUIC datagrams through
 # Network.framework flows in place of a UDP socket (`src/quic/nw.rs`), chosen by
 # `[server] datapath` in bauta's file. The crate also holds `sendmsg_x`, with

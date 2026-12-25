@@ -10,16 +10,24 @@
 //! form of `dump summary` names a primary interface for each family. Text that does not read as
 //! expected is an error that says what was expected.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
+#[cfg(any(target_os = "macos", test))]
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Stdio;
+#[cfg(any(target_os = "macos", test))]
 use std::str::FromStr;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::Result;
+#[cfg(any(target_os = "macos", test))]
+use anyhow::{Context as _, ensure};
 
 /// How long to wait for `dns lookup` to fail after `dump summary` fails, so an outage reports the
 /// lookup failure instead of racing between the two commands.
+#[cfg(target_os = "macos")]
 const LOOKUP_FAILURE_GRACE: Duration = Duration::from_millis(250);
 
 /// Where Surge says the server is.
@@ -39,6 +47,7 @@ pub(super) struct Route {
 /// second child. When both commands fail together (for example, when Surge is not running), the
 /// `dns lookup` failure takes precedence within [`LOOKUP_FAILURE_GRACE`] so callers see a stable
 /// error.
+#[cfg(target_os = "macos")]
 pub(super) async fn route(cli: &Path, name: &str) -> Result<Route> {
     let lookup = spawn(cli, &["dns", "lookup", name])?;
     let summary = spawn(cli, &["dump", "summary"])?;
@@ -73,10 +82,16 @@ pub(super) async fn route(cli: &Path, name: &str) -> Result<Route> {
     Ok(Route { address, interface })
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(super) async fn route(_cli: &Path, _name: &str) -> Result<Route> {
+    anyhow::bail!("Surge route lookup is supported on macOS only")
+}
+
 /// Starts `cli` with `args` and piped output.
 ///
 /// `kill_on_drop` terminates the child if the caller drops the future on a sibling failure or when
 /// the attempt's deadline passes.
+#[cfg(target_os = "macos")]
 fn spawn(cli: &Path, args: &[&str]) -> Result<(String, tokio::process::Child)> {
     let command = format!("{} {}", cli.display(), args.join(" "));
     let child = tokio::process::Command::new(cli)
@@ -91,6 +106,7 @@ fn spawn(cli: &Path, args: &[&str]) -> Result<(String, tokio::process::Child)> {
 }
 
 /// Waits for a spawned `cli` child to exit and returns its UTF-8 stdout.
+#[cfg(target_os = "macos")]
 async fn finish(cli: &Path, (command, child): (String, tokio::process::Child)) -> Result<String> {
     let output = child
         .wait_with_output()
@@ -108,6 +124,7 @@ async fn finish(cli: &Path, (command, child): (String, tokio::process::Child)) -
 
 /// The address `bauta` connects to, from what `dns lookup` printed, or `None` when Surge listed no
 /// address. An IPv4-mapped address becomes the IPv4 address it carries, as in `server.address`.
+#[cfg(any(target_os = "macos", test))]
 fn first_address(text: &str) -> Result<Option<IpAddr>> {
     let v4 = addresses::<Ipv4Addr>(text, "A")?;
     let v6 = addresses::<Ipv6Addr>(text, "AAAA")?;
@@ -118,6 +135,7 @@ fn first_address(text: &str) -> Result<Option<IpAddr>> {
 }
 
 /// The addresses on the line `record: `, which lists them separated by `, `, or says `(none)`.
+#[cfg(any(target_os = "macos", test))]
 fn addresses<T: FromStr>(text: &str, record: &str) -> Result<Vec<T>> {
     let label = format!("{record}: ");
     let list = text
@@ -136,6 +154,7 @@ fn addresses<T: FromStr>(text: &str, record: &str) -> Result<Vec<T>> {
 }
 
 /// The primary interface of IPv6 or of IPv4, from what `dump summary` printed.
+#[cfg(any(target_os = "macos", test))]
 fn primary_interface(text: &str, ipv6: bool) -> Result<String> {
     let label = if ipv6 {
         "Primary IPv6 interface: "
@@ -287,10 +306,10 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     struct ScriptDir(std::path::PathBuf);
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     impl ScriptDir {
         fn new(tag: &str) -> Self {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -312,14 +331,14 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     impl Drop for ScriptDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn lookup_and_summary_run_at_once() {
         let dir = ScriptDir::new("parallel");
@@ -357,7 +376,7 @@ esac"#,
         assert_eq!(result.interface, "en0");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn lookup_error_takes_precedence_when_both_commands_fail() {
         let dir = ScriptDir::new("both-fail");
@@ -377,7 +396,7 @@ esac"#,
         assert!(error.contains("Error: Surge is not running"), "{error}");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn failing_lookup_aborts_a_hanging_summary_without_waiting() {
         let dir = ScriptDir::new("hang-summary");
