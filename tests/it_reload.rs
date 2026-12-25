@@ -52,13 +52,17 @@ fn reload_capturing_logs(server: &TestServer) -> (anyhow::Result<()>, String) {
 
 /// Runs `body` with a subscriber of this thread's own, and returns everything `body` logged.
 fn capturing_logs<T>(body: impl FnOnce() -> T) -> (T, String) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     common::keep_two_dispatchers();
     let logs = SharedBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("volto=info")
-        .with_writer(logs.clone())
-        .with_ansi(false)
-        .finish();
+    let subscriber = tracing_subscriber::registry()
+        .with(volto::config::parse_targets("volto=info").expect("volto=info filter"))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(logs.clone())
+                .with_ansi(false),
+        );
 
     let result = tracing::subscriber::with_default(subscriber, body);
     (result, logs.contents())

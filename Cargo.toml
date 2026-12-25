@@ -138,7 +138,6 @@ tracing = "0.1"
 # feature is off, the server compiles no rustls, and `log` is left in the
 # graph only by bindgen at build time.
 tracing-subscriber = { version = "0.3", default-features = false, features = [
-    "env-filter",
     "fmt",
     "ansi",
     "smallvec",

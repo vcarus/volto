@@ -42,13 +42,17 @@ fn capture<E>(format: E) -> String
 where
     E: FormatEvent<Registry, DefaultFields> + Send + Sync + 'static,
 {
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     let buffer = SharedBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("trace")
-        .with_ansi(false)
-        .with_writer(buffer.clone())
-        .event_format(format)
-        .finish();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(buffer.clone())
+            .event_format(format)
+            .with_filter(crate::config::parse_targets("trace").expect("trace filter")),
+    );
 
     // A scoped subscriber rather than the global one: this binary's tests all share a process, and
     // a global default can only be installed once.
@@ -73,21 +77,23 @@ fn an_invalid_rust_log_is_told_apart_from_an_unset_one() {
         FilterSource::RustLog("volto=debug,quinn=info".to_owned())
     );
 
-    match filter_source(Some(OsStr::new("volto=notalevel"))) {
-        FilterSource::InvalidRustLog(error) => {
-            assert!(
-                !error.trim().is_empty(),
-                "the parse error has to be kept for the warning"
-            );
+    for bad in ["volto=notalevel", "[handshake]=info", "volto{field}=debug"] {
+        match filter_source(Some(OsStr::new(bad))) {
+            FilterSource::InvalidRustLog(error) => {
+                assert!(
+                    !error.trim().is_empty(),
+                    "the parse error has to be kept for the warning: {bad:?}"
+                );
+            }
+            other => panic!("a set but unparseable RUST_LOG={bad:?} must be invalid: {other:?}"),
         }
-        other => panic!("a set but unparseable RUST_LOG must be invalid: {other:?}"),
     }
 
-    // `EnvFilter` accepts all of these. An empty value is an empty directive set and enables
-    // nothing. A bare word that is not a level is read as a target name, so `warning` means "the
-    // target named warning, at trace" and enables nothing either. `volto` is a real target, and is
-    // refused because the filter cannot tell it from such a typo. A bare digit is a level to the
-    // filter, and refused because `log.level` refuses it.
+    // An empty value is an empty directive set and enables nothing. A bare word that is not a
+    // level is read as a target name, so `warning` means "the target named warning, at trace" and
+    // enables nothing either. `volto` is a real target, and is refused because the filter cannot
+    // tell it from such a typo. A bare digit is a level to the filter, and refused because
+    // `log.level` refuses it.
     for value in ["", "  ", "warning", "volto", "3", "5"] {
         match filter_source(Some(OsStr::new(value))) {
             FilterSource::InvalidRustLog(error) => assert!(
@@ -158,14 +164,13 @@ fn an_invalid_rust_log_is_told_apart_from_an_unset_one() {
 /// A value the rule accepts is a value whose installed filter lets this crate's INFO lines through,
 /// with spaces around the value or a directive.
 ///
-/// `EnvFilter` does not trim: given `" INFO "` itself it reads the target `" INFO "` at TRACE and
-/// enables none of this server's lines. The filter is asked here, not the rule, for each source:
-/// `RUST_LOG`, and `log.level` when `RUST_LOG` is unset or ignored.
+/// The filter is asked here, not the rule, for each source: `RUST_LOG`, and `log.level` when
+/// `RUST_LOG` is unset or ignored.
 #[test]
 fn an_accepted_filter_with_spaces_enables_this_servers_lines() {
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    let enables_own_info = |filter: tracing_subscriber::EnvFilter| {
+    let enables_own_info = |filter: tracing_subscriber::filter::Targets| {
         let subscriber = tracing_subscriber::registry().with(filter);
         crate::logfmt::with_subscriber(
             subscriber,

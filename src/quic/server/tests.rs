@@ -1004,10 +1004,16 @@ async fn echo(
 /// first connection saw and whether a second connection is served, each on a line of its own, and
 /// the server's log lines at `volto=info`.
 async fn controller_panic_child() {
-    tracing_subscriber::fmt()
-        .with_env_filter("volto=info")
-        .with_ansi(false)
-        .with_writer(std::io::stdout)
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    tracing_subscriber::registry()
+        .with(crate::config::parse_targets("volto=info").expect("volto=info filter"))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(std::io::stdout),
+        )
         .init();
     let target = echo_target().await;
     let bound = bound_server("[security]\nallow_private_networks = true\n");
@@ -1149,10 +1155,16 @@ async fn source_target(bytes: usize, go: Arc<tokio::sync::Notify>) -> SocketAddr
 /// The child writes on stdout how the client's connection ended, on a line of its own, and the
 /// server's log lines at `volto=info`.
 async fn held_close_child() {
-    tracing_subscriber::fmt()
-        .with_env_filter("volto=info")
-        .with_ansi(false)
-        .with_writer(std::io::stdout)
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    tracing_subscriber::registry()
+        .with(crate::config::parse_targets("volto=info").expect("volto=info filter"))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(std::io::stdout),
+        )
         .init();
     let go = Arc::new(tokio::sync::Notify::new());
     let target = source_target(600_000, go.clone()).await;
@@ -1809,12 +1821,16 @@ fn refusal_summary_fires_only_after_the_period_and_only_on_non_zero_deltas() {
         }
     }
 
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     let sink = Sink::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("volto=info")
-        .with_writer(sink.clone())
-        .with_ansi(false)
-        .finish();
+    let subscriber = tracing_subscriber::registry()
+        .with(crate::config::parse_targets("volto=info").expect("volto=info filter"))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(sink.clone())
+                .with_ansi(false),
+        );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)

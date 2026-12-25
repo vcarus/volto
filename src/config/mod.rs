@@ -47,6 +47,8 @@ pub use defaults::{
     DEFAULT_UDP_SESSION_TIMEOUT, EXAMPLE_PLACEHOLDER_PASSWORD,
 };
 pub(crate) use filter::level_filter;
+#[doc(hidden)]
+pub use filter::parse_targets;
 pub(crate) use filter::{
     FilterRefusal, StaticDirective, filter_refusal, normalise_filter, static_directives,
     target_level,

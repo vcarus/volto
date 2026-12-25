@@ -909,10 +909,16 @@ async fn with_no_request_a_wake_closes_the_connection_and_opens_none() {
 /// how the first connection ended at each end, and whether a new connection serves the next
 /// request, each on a line of its own, and the client's log lines at `volto=info`.
 async fn controller_panic_child() {
-    tracing_subscriber::fmt()
-        .with_env_filter("volto=info")
-        .with_ansi(false)
-        .with_writer(std::io::stdout)
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    tracing_subscriber::registry()
+        .with(crate::config::parse_targets("volto=info").expect("volto=info filter"))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(std::io::stdout),
+        )
         .init();
     let (link, mut served) = served_link(TestClocks::new(), false);
     let first = link.connection().await.expect("a connection");

@@ -10,16 +10,17 @@ use std::fmt;
 use std::io::IsTerminal as _;
 use std::sync::Arc;
 
-use crate::config::{FilterRefusal, level_filter};
+use crate::config::{FilterRefusal, level_filter, parse_targets};
 use crate::systemd::{JOURNAL_STREAM, logs_to_journal, syslog_prefix};
 use anyhow::{Context, Result, bail};
 use tracing::{Event, Subscriber, warn};
 #[cfg(unix)]
 use tracing::{error, info};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::{Format, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
+use tracing_subscriber::layer::{Layered, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
@@ -122,6 +123,12 @@ where
 /// connection, so they fail together. The main future would end the process at its next line, and
 /// the signal watcher would end before it fires the shutdown trigger, which leaves a server that
 /// ignores `SIGTERM`.
+/// The subscriber type underneath the fmt layer in [`assembled`].
+type FilteredRegistry = Layered<
+    tracing_subscriber::reload::Layer<Targets, tracing_subscriber::Registry>,
+    tracing_subscriber::Registry,
+>;
+
 fn assembled<E, W>(
     chosen: ChosenFilter,
     level: &str,
@@ -130,7 +137,7 @@ fn assembled<E, W>(
     writer: W,
 ) -> (impl Subscriber + Send + Sync + use<E, W>, LogFilter)
 where
-    E: FormatEvent<tracing_subscriber::Registry, CountedFields> + Send + Sync + 'static,
+    E: FormatEvent<FilteredRegistry, CountedFields> + Send + Sync + 'static,
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
     let in_force = chosen
@@ -140,25 +147,23 @@ where
     let third_party = Arc::new(ThirdPartyLines::new(&in_force));
     let budget = Arc::new(Budget::default());
 
-    // `with_filter_reloading` comes last, because the handle's type names the whole subscriber,
-    // the event format included. The closure is what lets one type leave this function for every
-    // format.
-    let builder = tracing_subscriber::fmt()
+    let (filter_layer, handle) = tracing_subscriber::reload::Layer::new(chosen.filter);
+    let fmt_layer = tracing_subscriber::fmt::layer()
         .fmt_fields(CountedFields::default())
-        .with_env_filter(chosen.filter)
         .log_internal_errors(false)
         .with_ansi(ansi)
         .with_writer(writer)
         .event_format(WithinBudget::new(
             Sampled::new(format, third_party.clone()),
             budget.clone(),
-        ))
-        .with_filter_reloading();
-    let handle = builder.reload_handle();
+        ));
+    let subscriber = tracing_subscriber::registry()
+        .with(filter_layer)
+        .with(fmt_layer);
     let replace: ReplaceFilter = Box::new(move |filter| handle.reload(filter));
 
     (
-        builder.finish(),
+        subscriber,
         LogFilter::new(replace, chosen.rust_log, level, third_party, budget),
     )
 }
@@ -166,11 +171,10 @@ where
 /// Replaces the filter of the subscriber [`init_tracing`] installed.
 ///
 /// tracing-subscriber's `reload::Handle::reload` behind a closure, because the handle's type
-/// differs between the journal format and the terminal format. The replacement rebuilds the
-/// interest cache of every call site, so a line the new filter enables is written from the next
-/// event on.
+/// depends on the layered subscriber. The replacement rebuilds the interest cache of every call
+/// site, so a line the new filter enables is written from the next event on.
 type ReplaceFilter =
-    Box<dyn Fn(EnvFilter) -> Result<(), tracing_subscriber::reload::Error> + Send + Sync>;
+    Box<dyn Fn(Targets) -> Result<(), tracing_subscriber::reload::Error> + Send + Sync>;
 
 /// What a reload needs to apply `log.level` to the installed subscriber.
 ///
@@ -297,7 +301,7 @@ impl LogFilter {
 /// The filter [`chosen_filter`] picked, and what picked it.
 pub struct ChosenFilter {
     /// The filter to install.
-    filter: EnvFilter,
+    filter: Targets,
     /// The normalised `RUST_LOG` text when `RUST_LOG` supplied the filter, and `None` when
     /// `log.level` did.
     rust_log: Option<String>,
@@ -319,7 +323,7 @@ pub fn chosen_filter(rust_log: Option<&OsStr>, level: &str) -> Result<ChosenFilt
             ignored: None,
         }),
         FilterSource::RustLog(text) => Ok(ChosenFilter {
-            filter: EnvFilter::try_new(&text)
+            filter: parse_targets(&text)
                 .context("RUST_LOG is set and parses, but could not be read back")?,
             rust_log: Some(text),
             ignored: None,
@@ -337,9 +341,8 @@ pub fn chosen_filter(rust_log: Option<&OsStr>, level: &str) -> Result<ChosenFilt
 ///
 /// An unset `RUST_LOG` and a set-but-unparseable one are not the same thing: the first says nothing
 /// and `log.level` is the only instruction, while the second is an operator's mistake worth a line
-/// in the journal. [`EnvFilter::try_from_default_env`] alone cannot tell them apart, because it
-/// returns `Err` for both. That is why the variable's presence is read first.
-/// [`FilterSource::Refused`] is the outcome that stops the start.
+/// in the journal. That is why the variable's presence is read first. [`FilterSource::Refused`] is
+/// the outcome that stops the start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FilterSource {
     /// `RUST_LOG` is absent: `log.level` applies.
@@ -376,7 +379,7 @@ fn filter_source(rust_log: Option<&OsStr>) -> FilterSource {
         return FilterSource::InvalidRustLog("RUST_LOG is not valid UTF-8".to_owned());
     };
     let text = crate::config::normalise_filter(text);
-    let parsed = tracing_subscriber::EnvFilter::try_new(&text);
+    let parsed = parse_targets(&text);
     match (crate::config::filter_refusal("RUST_LOG", &text), parsed) {
         (Some(FilterRefusal::NotALevel(reason)), _) => FilterSource::InvalidRustLog(reason),
         (_, Err(error)) => FilterSource::InvalidRustLog(error.to_string()),

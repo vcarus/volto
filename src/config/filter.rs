@@ -1,7 +1,8 @@
 //! The rule a tracing filter is held to, from `log.level` or `RUST_LOG`.
 
-use anyhow::{Context, Result};
-use tracing_subscriber::EnvFilter;
+use anyhow::{Context, Result, bail};
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::filter::Targets;
 
 /// Levels accepted as a bare `log.level` or `RUST_LOG`.
 const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
@@ -17,9 +18,9 @@ pub(crate) enum FilterRefusal {
     /// switched off without an error.
     Silences(String),
     /// Empty, or a single word that is not one of the five level names: a typo such as `warning` is
-    /// read by `EnvFilter` as a target name, and the digits `1` to `5` are left to the directive
-    /// form (`volto=3`). `log.level` refuses it; a `RUST_LOG` of this kind is ignored with a
-    /// warning and `log.level` applies.
+    /// read by the directive parser as a target name, and the digits `1` to `5` are left to the
+    /// directive form (`volto=3`). `log.level` refuses it; a `RUST_LOG` of this kind is ignored
+    /// with a warning and `log.level` applies.
     NotALevel(String),
 }
 
@@ -32,15 +33,11 @@ impl FilterRefusal {
     }
 }
 
-/// A log filter as both [`filter_refusal`] and the installed `EnvFilter` see it: the whole value
-/// and each comma-separated directive trimmed, and empty directives dropped.
+/// A log filter as both [`filter_refusal`] and the installed [`Targets`] filter see it: the whole
+/// value and each comma-separated directive trimmed, and empty directives dropped.
 ///
-/// `EnvFilter` does not trim (tracing-subscriber 0.3.23, `Directive::parse` keeps the spaces around
-/// a directive in its target), so `" info"` is the target `" info"` at TRACE, which matches no
-/// event. Judging a trimmed copy while installing the raw text would accept a value that silences
-/// the server. So both callers normalise once, judge the result, and install the same result.
-/// `EnvFilter` splits on every comma and drops empty pieces as well, so rejoining the trimmed
-/// pieces with commas changes nothing else.
+/// Both callers normalise once, judge the result, and install the same result so whitespace around
+/// a level or directive cannot turn a level name into a target name that matches no event.
 pub(crate) fn normalise_filter(filter: &str) -> String {
     filter
         .split(',')
@@ -50,15 +47,102 @@ pub(crate) fn normalise_filter(filter: &str) -> String {
         .join(",")
 }
 
+/// Parses a single level token: case-insensitive `LevelFilter` names or single digits `0` to `5`.
+fn parse_level(text: &str) -> Option<LevelFilter> {
+    match text {
+        "0" => Some(LevelFilter::OFF),
+        "1" => Some(LevelFilter::ERROR),
+        "2" => Some(LevelFilter::WARN),
+        "3" => Some(LevelFilter::INFO),
+        "4" => Some(LevelFilter::DEBUG),
+        "5" => Some(LevelFilter::TRACE),
+        other => other.parse::<LevelFilter>().ok(),
+    }
+}
+
+/// One static directive of a target/level filter: a target prefix, or `None` for the default level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StaticDirective {
+    pub(crate) target: Option<String>,
+    pub(crate) level: LevelFilter,
+}
+
+/// Parses a normalised filter string into static target/level directives.
+///
+/// Rejects span and field filter syntax (`[...]`, `{...}`), multiple `=` signs, empty targets
+/// (`"=info"`), and unknown level names. An empty level (`"volto="`) means `TRACE`, and a bare
+/// non-level word in a directive list means that target at `TRACE`.
+pub(crate) fn parse_directives(normalised: &str) -> Result<Vec<StaticDirective>> {
+    let mut out = Vec::new();
+    for directive in normalised.split(',').filter(|piece| !piece.is_empty()) {
+        if directive.contains(['[', ']', '{', '}']) {
+            bail!(
+                "span and field filters ({directive:?}) are not supported; log.level and RUST_LOG \
+                 filter by target and level"
+            );
+        }
+        match directive.split_once('=') {
+            Some((_, rest)) if rest.contains('=') => {
+                bail!("invalid filter directive {directive:?}: expected target=level");
+            }
+            Some(("", _)) => {
+                bail!("invalid filter directive {directive:?}: missing target before '='");
+            }
+            Some((target, "")) => out.push(StaticDirective {
+                target: Some(target.to_owned()),
+                level: LevelFilter::TRACE,
+            }),
+            Some((target, level)) => {
+                let level = parse_level(level)
+                    .with_context(|| format!("invalid level in filter directive {directive:?}"))?;
+                out.push(StaticDirective {
+                    target: Some(target.to_owned()),
+                    level,
+                });
+            }
+            None => match parse_level(directive) {
+                Some(level) => out.push(StaticDirective {
+                    target: None,
+                    level,
+                }),
+                None => out.push(StaticDirective {
+                    target: Some(directive.to_owned()),
+                    level: LevelFilter::TRACE,
+                }),
+            },
+        }
+    }
+    Ok(out)
+}
+
+/// Builds a [`Targets`] filter from parsed [`StaticDirective`] entries.
+fn build_targets(directives: &[StaticDirective]) -> Targets {
+    let mut targets = Targets::new();
+    for directive in directives {
+        targets = match &directive.target {
+            Some(target) => targets.with_target(target, directive.level),
+            None => targets.with_default(directive.level),
+        };
+    }
+    targets
+}
+
+/// Parses `filter` (after [`normalise_filter`]) into a static [`Targets`] filter.
+#[doc(hidden)]
+pub fn parse_targets(filter: &str) -> Result<Targets> {
+    let normalised = normalise_filter(filter);
+    let directives = parse_directives(&normalised)?;
+    Ok(build_targets(&directives))
+}
+
 /// The filter `log.level` gives: its text as [`normalise_filter`] returns it, which is the text
 /// [`filter_refusal`] judges.
 ///
 /// Validation, startup and a reload build it here, so the filter installed is the one whose syntax
 /// was judged, and a refusal reads the same from each.
-pub(crate) fn level_filter(level: &str) -> Result<EnvFilter> {
+pub(crate) fn level_filter(level: &str) -> Result<Targets> {
     let level = normalise_filter(level);
-    EnvFilter::try_new(&level)
-        .with_context(|| format!("log.level = {level:?} is not a valid filter"))
+    parse_targets(&level).with_context(|| format!("log.level = {level:?} is not a valid filter"))
 }
 
 /// The rule `log.level` and `RUST_LOG` share, or `None` for a filter it accepts. `source` names the
@@ -70,9 +154,9 @@ pub(crate) fn level_filter(level: &str) -> Result<EnvFilter> {
 /// A single word must be one of the five level names, in any letter case. `off` and `0` are
 /// [`FilterRefusal::Silences`]; any other word is [`FilterRefusal::NotALevel`]. A directive list is
 /// refused when it turns this server's own lines off (`silences_own_lines`). The list's syntax is
-/// not judged here: both callers ask `EnvFilter` first.
+/// judged by [`parse_targets`].
 pub(crate) fn filter_refusal(source: &str, filter: &str) -> Option<FilterRefusal> {
-    let bare = !filter.contains([',', '=', '[', '{']);
+    let bare = !filter.contains([',', '=', '[', ']', '{', '}']);
     if bare && filter.is_empty() {
         return Some(FilterRefusal::NotALevel(format!(
             "{source} is empty, which enables no log line; use one of {LOG_LEVELS:?}"
@@ -102,58 +186,19 @@ pub(crate) fn filter_refusal(source: &str, filter: &str) -> Option<FilterRefusal
     None
 }
 
-/// One static directive of a filter without span or field filters: a target, or none for every
-/// target, and the level it allows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StaticDirective {
-    pub(crate) target: Option<String>,
-    pub(crate) level: tracing::level_filters::LevelFilter,
-}
-
 /// The static directives of `filter`, in the order written.
 ///
-/// Read as `EnvFilter` reads them (tracing-subscriber 0.3.23, `filter/env/directive.rs`): a bare
-/// level applies to every target, `target=level` to targets that start with `target`, a bare word
-/// that is not a level is a target at TRACE, and an empty level is TRACE. A directive with a span
-/// or field filter (`[...]` or `{...}`) is left out. A directive whose level does not parse is left
-/// out too.
+/// Returns an empty list if `filter` is malformed; callers that validate untrusted filter text call
+/// [`parse_targets`] first.
 pub(crate) fn static_directives(filter: &str) -> Vec<StaticDirective> {
-    use tracing::level_filters::LevelFilter;
-
-    filter
-        .split(',')
-        .filter(|directive| !directive.is_empty() && !directive.contains(['[', '{']))
-        .filter_map(|directive| match directive.split_once('=') {
-            Some((target, "")) => Some(StaticDirective {
-                target: Some(target.to_owned()),
-                level: LevelFilter::TRACE,
-            }),
-            Some((target, level)) => level.parse().ok().map(|level| StaticDirective {
-                target: Some(target.to_owned()),
-                level,
-            }),
-            None => Some(match directive.parse() {
-                Ok(level) => StaticDirective {
-                    target: None,
-                    level,
-                },
-                Err(_) => StaticDirective {
-                    target: Some(directive.to_owned()),
-                    level: LevelFilter::TRACE,
-                },
-            }),
-        })
-        .collect()
+    parse_directives(filter).unwrap_or_default()
 }
 
 /// The effective level `directives` grant to `target`, or `None` if no directive matches it.
 ///
-/// The most specific directive that matches decides, as in `EnvFilter`: one with a longer target
-/// over a shorter one over none, and the later of two with the same target.
-pub(crate) fn target_level(
-    directives: &[StaticDirective],
-    target: &str,
-) -> Option<tracing::level_filters::LevelFilter> {
+/// The most specific directive that matches decides: one with a longer target over a shorter one
+/// over none, and the later of two with the same target.
+pub(crate) fn target_level(directives: &[StaticDirective], target: &str) -> Option<LevelFilter> {
     let mut deciding: Option<&StaticDirective> = None;
     for directive in directives {
         let matches = directive
@@ -169,18 +214,13 @@ pub(crate) fn target_level(
     deciding.map(|directive| directive.level)
 }
 
-/// Whether a filter `EnvFilter` accepts disables an ERROR event at [`OWN_TARGET`] or at one of its
-/// modules.
+/// Whether a filter disables an ERROR event at [`OWN_TARGET`] or at one of its modules.
 ///
-/// Follows `EnvFilter`'s static directives (tracing-subscriber 0.3.23, `filter/env/directive.rs`
-/// and `filter/directive.rs`): a directive matches an event whose target starts with the
-/// directive's target, the most specific match decides (a longer target over a shorter one over
-/// none, and the later of two equal ones), and an event that no directive matches is disabled. So a
-/// list that names only other targets, such as a lone `quinn=off`, silences this server as surely
-/// as `volto=off`. A directive with a span or field filter (`[...]` or `{...}`) is not judged.
+/// A directive matches an event whose target starts with the directive's target, the most specific
+/// match decides (a longer target over a shorter one over none, and the later of two equal ones),
+/// and an event that no directive matches is disabled. So a list that names only other targets,
+/// such as a lone `quinn=off`, silences this server as surely as `volto=off`.
 fn silences_own_lines(filter: &str) -> bool {
-    use tracing::level_filters::LevelFilter;
-
     let directives = static_directives(filter);
     if target_level(&directives, OWN_TARGET).is_none_or(|level| level == LevelFilter::OFF) {
         return true;
@@ -197,10 +237,7 @@ fn silences_own_lines(filter: &str) -> bool {
 /// Whether a level, as written in a filter, is `off`: the word in any letter case, or a number
 /// `LevelFilter` reads as 0. An empty level is `trace`.
 fn is_off(level: &str) -> bool {
-    !level.is_empty()
-        && level
-            .parse::<tracing::level_filters::LevelFilter>()
-            .is_ok_and(|parsed| parsed == tracing::level_filters::LevelFilter::OFF)
+    !level.is_empty() && parse_level(level).is_some_and(|parsed| parsed == LevelFilter::OFF)
 }
 
 #[cfg(test)]
@@ -223,7 +260,6 @@ mod tests {
 
     #[test]
     fn a_level_typo_is_rejected_rather_than_silently_disabling_logs() {
-        // EnvFilter would accept these as target names and then log nothing.
         for level in ["warning", "verbose", "definitely not a level"] {
             let err = validate_log_level(level).expect_err("{level} must be rejected");
             assert!(err.to_string().contains("log.level"), "{err}");
@@ -232,8 +268,20 @@ mod tests {
 
     #[test]
     fn a_malformed_filter_directive_is_rejected() {
-        let err = validate_log_level("volto=notalevel").expect_err("must be rejected");
-        assert!(err.to_string().contains("log.level"), "{err}");
+        for bad in [
+            "volto=notalevel",
+            "=info",
+            "volto=info=debug",
+            "[handshake]=info",
+            "info,[handshake]=off",
+            "info,volto::quic{field}=off",
+            "volto{field}",
+        ] {
+            let err = validate_log_level(bad)
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} must be rejected"));
+            assert!(err.to_string().contains("log.level"), "{bad:?}: {err}");
+        }
     }
 
     /// The server's own log cannot be switched off: not as a bare level, not for the `volto` target
@@ -258,7 +306,6 @@ mod tests {
             "off,quinn=info",
             "quinn=off",
             "quinn=debug,rustls=info",
-            "[handshake]=info",
         ] {
             let err = validate_log_level(level)
                 .err()
@@ -285,7 +332,6 @@ mod tests {
             "volto,quinn=off",
             "volto=3",
             "warn,volto::tunnel=error",
-            "info,[handshake]=off",
             "volto_other=off,info",
         ] {
             assert_eq!(filter_refusal("log.level", level), None, "{level}");
@@ -319,14 +365,9 @@ mod tests {
         }
     }
 
-    /// The rule `log.level` and `RUST_LOG` share reads a filter's text, and `EnvFilter` is what
-    /// applies it, so the two have to agree on the question the rule asks: whether an ERROR line of
-    /// this server still gets through, at the crate's own target and at its modules'.
-    ///
-    /// A filter the rule refuses as silencing has to drop one of those lines, and a filter it
-    /// accepts has to let every one through. A filter refused as not a level name is refused either
-    /// way, so only the other two verdicts are held to the real filter here. Each filter is first
-    /// normalised, as both callers do before they judge and install it.
+    /// The rule `log.level` and `RUST_LOG` share reads a filter's text, and [`Targets`] is what
+    /// applies it, so the two have to agree on whether an ERROR line of this server still gets
+    /// through, at the crate's own target and at its modules'.
     #[test]
     fn the_shared_log_rule_agrees_with_the_filter_that_applies_it() {
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -360,15 +401,9 @@ mod tests {
             "volto=info,volto=off",
             "volto=off,volto=info",
             "info,volto::quic=off,volto::quic=info",
-            "info,volto::quic{field}=off",
-            "volto{field}",
             "warn,volto::tunnel=error",
-            "[handshake]=info",
-            "info,[handshake]=off",
             "volto_other=off,info",
             "volto_other=info",
-            // Spaces around the value or a directive: `EnvFilter` keeps them in the target, so each
-            // is judged and installed after normalisation.
             " info",
             "info ",
             " INFO ",
@@ -381,14 +416,11 @@ mod tests {
         ];
 
         for written in filters {
-            // What both callers do: normalise once, judge that text, install it.
             let filter = normalise_filter(written);
             let filter = filter.as_str();
-            let env_filter = tracing_subscriber::EnvFilter::try_new(filter)
+            let targets = parse_targets(filter)
                 .unwrap_or_else(|error| panic!("{filter:?} must parse: {error}"));
-            let subscriber = tracing_subscriber::registry().with(env_filter);
-            // A callsite's target is a literal, so the modules are a fixed few: every module a
-            // filter below names, and one below it.
+            let subscriber = tracing_subscriber::registry().with(targets);
             let through = crate::logfmt::with_subscriber(subscriber, || {
                 [
                     tracing::enabled!(target: "volto", tracing::Level::ERROR),
@@ -407,7 +439,7 @@ mod tests {
                 None => assert!(
                     !silenced,
                     "{written:?} is accepted, but the filter drops a line of this server: \
-                         {through:?} for volto, volto::quic, volto::quic::reload, volto::tunnel"
+                     {through:?} for volto, volto::quic, volto::quic::reload, volto::tunnel"
                 ),
                 Some(FilterRefusal::NotALevel(_)) => {}
             }

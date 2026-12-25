@@ -213,9 +213,9 @@ impl<'writer> FormatFields<'writer> for CountedFields {
 mod tests {
     use super::*;
 
-    /// The reading of a filter agrees with `EnvFilter` on whether a DEBUG line of a target is
-    /// shown, for the targets a test can name: one of ours, one of another crate, and a module of
-    /// it.
+    /// The reading of a filter agrees with [`tracing_subscriber::filter::Targets`] on whether a
+    /// DEBUG line of a target is shown, for the targets a test can name: one of ours, one of
+    /// another crate, and a module of it.
     #[test]
     fn a_debug_line_is_shown_where_the_filter_shows_it() {
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -235,14 +235,12 @@ mod tests {
             "dependency=info,dependency=trace",
             "info,dependency::other=debug",
             "info,dep=debug",
-            "info,dependency[span]=debug",
-            "info,dependency{field}=debug",
             "volto=info,4",
         ] {
             let read = crate::config::static_directives(filter);
-            let env_filter = tracing_subscriber::EnvFilter::try_new(filter)
+            let targets = crate::config::parse_targets(filter)
                 .unwrap_or_else(|error| panic!("{filter:?} must parse: {error}"));
-            let subscriber = tracing_subscriber::registry().with(env_filter);
+            let subscriber = tracing_subscriber::registry().with(targets);
             let shown = crate::logfmt::with_subscriber(subscriber, || {
                 [
                     tracing::enabled!(target: "volto::quic", Level::DEBUG),
@@ -258,6 +256,16 @@ mod tests {
                 ],
                 shown,
                 "{filter:?}, read as {read:?}"
+            );
+        }
+
+        for rejected in [
+            "info,dependency[span]=debug",
+            "info,dependency{field}=debug",
+        ] {
+            assert!(
+                crate::config::parse_targets(rejected).is_err(),
+                "{rejected:?} must be rejected"
             );
         }
     }

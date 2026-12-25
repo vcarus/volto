@@ -17,11 +17,18 @@ impl SharedBuffer {
     pub fn shared(filter: &str) -> Self {
         static SHARED: std::sync::OnceLock<(SharedBuffer, String)> = std::sync::OnceLock::new();
         let (buffer, installed) = SHARED.get_or_init(|| {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            use tracing_subscriber::util::SubscriberInitExt as _;
+
             let buffer = Self::default();
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(buffer.clone())
-                .with_ansi(false)
+            let targets = volto::config::parse_targets(filter).expect("valid test filter");
+            tracing_subscriber::registry()
+                .with(targets)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(buffer.clone())
+                        .with_ansi(false),
+                )
                 .init();
             (buffer, filter.to_owned())
         });

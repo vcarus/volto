@@ -288,10 +288,12 @@ pub(crate) fn with_subscriber<T>(
     tracing::subscriber::with_default(subscriber, body)
 }
 
-/// What `body` logs under a subscriber that `filter` configures as an `EnvFilter` directive, as the
+/// What `body` logs under a subscriber that `filter` configures as a target/level directive, as the
 /// plain text the fmt layer writes, colours off. For the unit tests that read a log line.
 #[cfg(test)]
 pub(crate) fn captured(filter: &str, body: impl FnOnce()) -> String {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     #[derive(Clone, Default)]
     struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -308,11 +310,12 @@ pub(crate) fn captured(filter: &str, body: impl FnOnce()) -> String {
 
     let buffer = Buffer::default();
     let writer = buffer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
+    let targets = crate::config::parse_targets(filter).expect("valid test filter");
+    let subscriber = tracing_subscriber::registry().with(targets).with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || writer.clone()),
+    );
     with_subscriber(subscriber, body);
 
     let bytes = buffer.0.lock().expect("buffer lock").clone();

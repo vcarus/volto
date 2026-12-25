@@ -403,7 +403,7 @@ fn validate_certificate_paths(server: &Server) -> Result<()> {
 /// the normalised value is held to [`filter_refusal`], the rule `RUST_LOG` is held to as well.
 pub(crate) fn validate_log_level(level: &str) -> Result<()> {
     let level = normalise_filter(level);
-    if level.contains([',', '=', '[', '{']) {
+    if level.contains([',', '=', '[', ']', '{', '}']) {
         level_filter(&level)?;
     }
     match filter_refusal("log.level", &level) {
