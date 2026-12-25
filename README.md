@@ -19,7 +19,7 @@
 
 ---
 
-volto terminates TLS and carries a client's TCP and UDP over HTTP/3. It runs unattended on a small Linux host, ships as a static binary, and installs, updates and rolls back with the scripts in `script/`.
+volto terminates TLS 1.3 and multiplexes a client's TCP and UDP traffic over one HTTP/3 connection. It runs unattended on a small Linux host, ships as a static musl binary, and installs, updates and rolls back with the scripts in `script/`.
 
 <p align="center">
   <picture>
@@ -30,99 +30,95 @@ volto terminates TLS and carries a client's TCP and UDP over HTTP/3. It runs una
 
 ## How it works
 
-A client opens one QUIC connection to volto and sends an HTTP/3 request for each tunnel. The `:protocol` pseudo-header picks the tunnel kind:
+A client opens one QUIC connection to volto and sends an HTTP/3 request per tunnel. The `:protocol` pseudo-header selects the tunnel mode:
 
-- **TCP**: a classic CONNECT request names `host:port`. volto connects to the target and relays the request stream's bytes both ways, with the RFC 9114 §4.4 half-close.
-- **UDP**: an extended CONNECT with `:protocol: connect-udp` (RFC 9298) names the target in its path. volto relays each payload as an HTTP Datagram (RFC 9297), in a QUIC DATAGRAM frame, or in a DATAGRAM capsule on the request stream when the client sends it that way.
+- **TCP**: classic CONNECT names `host:port` and relays stream bytes both ways with RFC 9114 §4.4 half-close semantics.
+- **UDP**: extended CONNECT with `:protocol: connect-udp` (RFC 9298) relays UDP payloads as HTTP Datagrams (RFC 9297) in QUIC DATAGRAM frames or in DATAGRAM capsules on the request stream.
 
-Every request carries HTTP Basic credentials, which are checked in constant time before anything is dialled. `Proxy-Authorization` and `Authorization` are both accepted, and a failure is answered with 407.
+Every request carries HTTP Basic credentials in `Proxy-Authorization` or `Authorization`, verified in constant time before any target is resolved or dialled. Failed authentication returns 407.
 
-| Layer | What volto uses |
+| Layer | Implementation |
 |---|---|
-| TLS 1.3 | AWS-LC's libssl. Post-quantum key exchange only: X25519MLKEM768, SecP384r1MLKEM1024, SecP256r1MLKEM768 or ML-KEM-1024. No session tickets and no 0-RTT. Optional Encrypted Client Hello. |
-| QUIC | [quinn](https://github.com/quinn-rs/quinn), with volto's own BBR congestion controller. |
-| HTTP/3 and QPACK | In-tree (`src/h3/`), limited to what a CONNECT proxy needs. |
-| Before the handshake | A packet filter under QUIC drops, with no reply, a handshake that names none of the configured hosts, that carries an ECH extension no key opens, or that carries no ECH when ECH is required. It is off until one of those is configured. |
-| Policy | Private and loopback addresses and port 25 are refused by default, and this host's own addresses always. Tunnels, name lookups and unanswered UDP packets are capped per connection. |
-| Operations | `SIGHUP` reloads the configuration as a whole or not at all. `SIGTERM` drains with GOAWAY. systemd `Type=notify` and a watchdog. |
+| TLS 1.3 | AWS-LC libssl with post-quantum key exchange only (`X25519MLKEM768`, `SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `ML-KEM-1024`), optional Encrypted Client Hello, no session tickets and no 0-RTT. |
+| QUIC | [quinn](https://github.com/quinn-rs/quinn) with volto's own BBR congestion controller. |
+| HTTP/3 and QPACK | In-tree implementation (`src/h3/`) scoped to CONNECT and CONNECT-UDP proxying. |
+| Pre-handshake gate | Optional socket filter under QUIC that silently drops handshakes failing SNI or ECH rules. |
+| Policy | Private networks, loopback and port 25 are refused by default, and this host's own addresses are always refused. Tunnels, DNS lookups and unanswered UDP packets are bounded per connection. |
+| Operations | Atomic `SIGHUP` configuration reload, `SIGTERM` drain with GOAWAY, and systemd `Type=notify` with watchdog monitoring. |
 
-volto does not implement CONNECT-IP (RFC 9484) or a web admin panel. Its one form of traffic obfuscation is a mask on the datagrams between `bauta` and the server, under [Obfuscation](docs/configuration.md#obfuscation). [docs/architecture.md](docs/architecture.md) follows a request through the code.
+volto does not implement CONNECT-IP (RFC 9484) or a web admin panel. Optional datagram masking and forward error correction are available between `bauta` and the server; see [Obfuscation](docs/configuration.md#obfuscation) and [docs/architecture.md](docs/architecture.md).
 
 ## Clients
 
-| Client | How it connects |
+| Client | Configuration |
 |---|---|
-| **Surge** (iOS, macOS) | A `masque` policy. The installer prints the line. Tested with Surge for Mac 6.13.0. |
-| **sing-box** 1.15.0 or newer | An `http` outbound with `"version": 3`. The installer prints the outbound. |
-| [**bauta**](docs/bauta.md) (macOS) | This repository's own client: a SOCKS5 listener that Surge's `external` policy starts. It sends a new tunnel's first bytes without waiting for the server's answer. Released as a universal macOS binary under `bauta-v*` tags, or built from source. |
+| **Surge** (iOS, macOS) | `masque` policy printed by the installer. Tested with Surge for Mac 6.13.0. |
+| **sing-box** 1.15.0 or newer | `http` outbound with `"version": 3`, printed by the installer. |
+| [**bauta**](docs/bauta.md) (macOS) | Companion client in this repository: a local SOCKS5 listener started by Surge's `external` policy that sends early tunnel data without waiting for the proxy response. |
 
-Do not connect: sing-box's `masque-client` and Xray's `masque` (both speak CONNECT-IP), and any client whose TLS has no ML-KEM group (volto accepts post-quantum key exchange only).
-
-[Clients](docs/deployment.md#clients) explains each field.
+sing-box `masque-client`, Xray `masque` (both speak CONNECT-IP), and TLS stacks without ML-KEM key exchange cannot connect; see [Clients](docs/deployment.md#clients).
 
 ### Recommended setup
 
 | Choice | Recommended |
 |---|---|
-| Certificate | EC P-384, signed with SHA-384. The installer makes one. |
-| Trust | The certificate's SHA-256 fingerprint, pinned in each client. A public CA when you own a domain. |
-| Encrypted Client Hello | On, and `require_ech = true` once every client holds the list. |
+| Certificate | EC P-384 signed with SHA-384 (generated by default by the installer). |
+| Trust | SHA-256 certificate fingerprint pinned in each client, or a public CA certificate via ACME DNS-01 when you own a domain. |
+| Encrypted Client Hello | Enabled, with `[security].require_ech = true` once every client holds the ECHConfigList. |
 
-[Recommended setup](docs/deployment.md#recommended-setup) gives the reason for each row.
+See [Recommended setup](docs/deployment.md#recommended-setup) for details.
 
 ## Deploy
 
-The server runs on a Linux host (`x86_64` or `aarch64`) with systemd and needs one open UDP port. It has no TCP listener. The installer needs `apt-get`, so it installs on Debian and Ubuntu; on another distribution, follow the manual steps under [systemd](docs/deployment.md#systemd).
+volto runs on Linux (`x86_64` or `aarch64`) under systemd and requires one open UDP port. `deploy.sh` automates first-time installation on Debian and Ubuntu; for other distributions follow the manual procedure under [systemd](docs/deployment.md#systemd).
 
 ### Install
 
-On a fresh Ubuntu host:
+On a fresh Debian or Ubuntu host:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh |
   sudo bash -s -- --enable-timer --username yourname
 ```
 
-The script downloads the newest release for the host's architecture and verifies its signature and checksum. It then creates the `volto` system user, generates a self-signed certificate and a 144-bit password, writes `/etc/volto/config.toml`, and installs and starts the systemd unit. It ends by printing a Surge policy line and a sing-box outbound:
+The installer verifies the release signature and checksum, creates the `volto` user, generates a 10-year self-signed EC P-384 certificate and a 144-bit password, installs `/etc/volto/config.toml` and the systemd service, and prints ready-to-paste Surge and sing-box configurations:
 
 ```
 volto = masque, 203.0.113.10, 443, sni=volto.internal, server-cert-fingerprint-sha256=AA:BB:…:FF, username=yourname, password=…
 ```
 
-`--sni`, `--port` and `--password` change the defaults, and `--interactive` asks for each choice in turn instead. [Installing](docs/deployment.md#installing) lists every flag, and the routes from a release tarball and from source.
+Pass `--interactive` to be prompted for options, or pass flags such as `--sni` and `--port`; see [Installing](docs/deployment.md#installing).
 
-- **Carry the fingerprint to each client over a channel you trust.** It is the only trust anchor. Never replace it with `skip-cert-verify`. For a certificate from a public CA, see [Certificates](docs/deployment.md#certificates).
-- **Open the UDP port** in any firewall or cloud security group in front of the host.
-- **`--enable-timer`** installs `volto-deploy` and a daily timer. Each run installs a newer release if there is one, and restores the previous binary when the new one does not start. To pin or roll back, run `sudo volto-deploy --tag vX.Y.Z` and disable the timer; see [Updating](docs/deployment.md#updating).
+- **Copy the certificate fingerprint over a trusted channel.** Never use `skip-cert-verify`; see [Certificates](docs/deployment.md#certificates).
+- **Open the UDP port** in host and cloud firewalls; volto has no TCP listener.
+- **Keep automatic updates or pin a version.** `--enable-timer` installs `volto-deploy` and a daily update timer with automatic rollback on failed starts; see [Updating](docs/deployment.md#updating).
 
 ### Enable Encrypted Client Hello
 
-With ECH, the client encrypts the name it connects to, and only a public name of your choice is sent in the clear. On a first install, add one flag to the command above:
+Add `--ech-public-name` on first install so clients encrypt the real target SNI and expose only the chosen public name on the wire:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh |
   sudo bash -s -- --enable-timer --username yourname --ech-public-name public.example
 ```
 
-The policy line then carries `ech-config=`, and the sing-box outbound an `ech` object. Choose a public name that says nothing about this server, and keep the list as private as the password: volto never publishes it. Once every client connects with ECH, `require_ech = true` under `[security]` makes the port silent to everyone else.
-
-[Encrypted Client Hello](docs/deployment.md#encrypted-client-hello) covers a host that is already installed, the order of steps and key rotation.
+Keep the printed `ech-config` list as private as the password. Once every client uses it, set `require_ech = true` under `[security]` so the port ignores probes without ECH; see [Encrypted Client Hello](docs/deployment.md#encrypted-client-hello).
 
 ### Configure
 
-Only `[server]` is required. [script/config.example.toml](script/config.example.toml) is the commented example the installer starts from, and [docs/configuration.md](docs/configuration.md) is the reference for every key. Configuration keys and command-line arguments are stable within a major version, and a file written for 1.x loads on 2.x ([the rules](docs/configuration.md#what-is-stable)).
+Only `[server]` is required. Start from [`script/config.example.toml`](script/config.example.toml) and see [docs/configuration.md](docs/configuration.md) for every setting and [compatibility rules](docs/configuration.md#what-is-stable).
 
 ## Documentation
 
-| Page | What is in it |
+| Page | Contents |
 |---|---|
-| [The manual](https://vcarus.github.io/volto/) | The four pages below as one searchable book, rebuilt from `main` on every push. |
-| [docs/deployment.md](docs/deployment.md) | Installing, clients, certificates, ECH, relays, updating and rollback, systemd, firewall, reloads, resource limits, fail2ban, building from source. |
-| [docs/configuration.md](docs/configuration.md) | Every key, its default, and what it costs to change. Log lines, `--check-config` and `--diagnostics`. |
-| [docs/bauta.md](docs/bauta.md) | The client `bauta`: getting it, setting it up under Surge, its configuration file and its log. |
-| [docs/architecture.md](docs/architecture.md) | How a request becomes a tunnel, the in-tree HTTP/3 layer, and how the code is tested. |
-| [API docs](https://vcarus.github.io/volto/api/) | The crate's rustdoc, rebuilt from `main` on every push. |
-| [SECURITY.md](SECURITY.md) | How to report a vulnerability privately. |
+| [The manual](https://vcarus.github.io/volto/) | Searchable book built from `docs/` on every push to `main`. |
+| [docs/deployment.md](docs/deployment.md) | Installation, clients, certificates, ECH, UDP relays, updates and rollback, systemd, reloads, limits, fail2ban and building. |
+| [docs/configuration.md](docs/configuration.md) | Reference tables and tuning guidance for every configuration key, log lines, `--check-config` and `--diagnostics`. |
+| [docs/bauta.md](docs/bauta.md) | Installing, configuring and operating the macOS companion client `bauta`. |
+| [docs/architecture.md](docs/architecture.md) | Request lifecycle, TLS, gate, obfuscation, FEC, congestion control, memory bounds, HTTP/3 internals, client internals and testing. |
+| [API docs](https://vcarus.github.io/volto/api/) | Crate rustdoc rebuilt from `main`. |
+| [SECURITY.md](SECURITY.md) | Private vulnerability reporting instructions. |
 
 ## License
 

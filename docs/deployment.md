@@ -1,23 +1,23 @@
 # Deployment
 
-volto runs on a Linux host with systemd. The installer, which `deploy.sh` runs on a first install, needs `apt-get` and refuses a host without it, so it installs on Debian and Ubuntu. On another distribution, follow the manual steps under [systemd](#systemd). A stock Ubuntu 24.04 image already carries everything the install path needs: `curl`, `tar`, `sha256sum`, `ssh-keygen`, `openssl` and systemd. `ufw` is optional, and the installer says so when it is absent. Building from source adds requirements, listed under [Building](#building).
+volto runs on a Linux host (`x86_64` or `aarch64`) under systemd. The automated first-install script requires `apt-get` and targets Debian and Ubuntu; on other distributions, follow the manual installation steps under [systemd](#systemd).
+
+A standard Ubuntu 24.04 server image already provides every runtime and installer tool needed: `curl`, `tar`, `sha256sum`, `ssh-keygen`, `openssl` and systemd (`ufw` is used automatically when active). Compiling from source requires additional packages listed under [Building](#building).
 
 ## Installing
 
-Two scripts ship in `script/` and in every release archive. [`script/deploy.sh`](https://github.com/vcarus/volto/blob/main/script/deploy.sh) downloads a release, verifies it, and installs it or updates to it. [`script/install-selfsigned.sh`](https://github.com/vcarus/volto/blob/main/script/install-selfsigned.sh) does the first-time setup with a self-signed certificate, and `deploy.sh` runs it on a host that has no install yet.
+Two deployment scripts ship in `script/` and inside every release tarball: [`script/deploy.sh`](https://github.com/vcarus/volto/blob/main/script/deploy.sh) downloads, verifies, installs and updates releases, while [`script/install-selfsigned.sh`](https://github.com/vcarus/volto/blob/main/script/install-selfsigned.sh) performs first-time setup with a self-signed certificate.
 
 ### With deploy.sh
 
-On a fresh host, pipe `deploy.sh` from the repository and let it do the downloading. It resolves the newest release, downloads the archive for the host's architecture, verifies the release signature and the checksum, and runs the installer that the archive carries. The easy way is to have it ask:
+On a fresh Debian or Ubuntu host, run `deploy.sh` interactively so it prompts for each choice on `/dev/tty` and confirms before writing anything:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh |
   sudo bash -s -- --interactive
 ```
 
-`--interactive` asks for each choice of the table below, with its default in brackets, so Enter on every question installs the defaults. Where the brackets hold a word and not a value, `generated` for the password and `none` for the ECH public name, typing that word is the same as Enter. It reads the answers from the terminal, because stdin is the piped script. The password is not echoed. It then shows the choices and asks before anything is written. A run without a terminal is refused with `--interactive`, and an installed host is asked nothing.
-
-The same install can be given as options, with no questions, which is the form for cloud-init and for scripts:
+Pressing Enter at every prompt accepts the defaults (generating a random password and enabling the daily update timer). For unattended setups or `cloud-init`, pass the choices explicitly as flags:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh |
@@ -25,50 +25,38 @@ curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh 
     --ech-public-name public.example --require-ech --sni-gate --ml-dsa --obfuscation-key --fec
 ```
 
-The two forms mix: `--interactive` asks only for the choices the options and the environment left open. Without `--interactive` a first install asks at most one question, the certificate name, and only when stdin is a terminal and neither `--sni` nor `SNI` was given, as in `sudo bash deploy.sh` run from a file. The piped script never prompts, so each first-install option is either a flag or its default:
-
 | Flag | Default | Meaning |
 |---|---|---|
-| `--sni NAME` | `volto.internal`, and when the run keeps a certificate the first DNS name on it | The name on the certificate, and the SNI clients send. It need not resolve. |
-| `--port PORT` | `443`, and on a host with a config the port that config listens on | The UDP port to listen on. |
-| `--username NAME` | `surge` | The proxy user. |
-| `--password PASS` | generated | The proxy password. Leave it out; see below. |
-| `--ech-public-name NAME` | none | Also set up [Encrypted Client Hello](#encrypted-client-hello), with this public name. |
-| `--require-ech` | off | Drop every handshake without ECH, as under [Requiring ECH](#requiring-ech). Needs `--ech-public-name`. |
-| `--sni-gate` | off | Turn on the [SNI gate](configuration.md#the-sni-gate) for the certificate name. |
-| `--ml-dsa` | off | Also generate [a second chain for ML-DSA](#a-second-chain-for-ml-dsa), for `bauta`. |
-| `--obfuscation-key` | off | Generate an [obfuscation key](configuration.md#obfuscation), and print a `bauta` configuration file with it. |
-| `--fec` | off | Turn on [forward error correction](configuration.md#forward-error-correction) for `bauta`, and put `fec = true` in the printed `bauta` file. Needs `--obfuscation-key`. |
-| `--enable-timer` | off | Install `volto-deploy` and a daily timer that keeps the host on the newest release. With `--interactive` the default is on. |
-| `--interactive` | off | Ask for every choice above that was not given. |
+| `--sni NAME` | `volto.internal` (or first DNS SAN on a kept certificate) | Certificate SAN and TLS SNI name; need not resolve in DNS. |
+| `--port PORT` | `443` (or existing config port) | UDP port to bind. |
+| `--username NAME` | `surge` | HTTP Basic proxy username. |
+| `--password PASS` | generated | HTTP Basic proxy password; omit this flag so a 144-bit random password is generated. |
+| `--ech-public-name NAME` | none | Generate an ECH key with this outer public name ([Encrypted Client Hello](#encrypted-client-hello)). |
+| `--require-ech` | off | Set `[security].require_ech = true` ([Requiring ECH](#requiring-ech)); requires `--ech-public-name`. |
+| `--sni-gate` | off | Set `[security].expected_sni` to the certificate name ([The SNI gate](configuration.md#the-sni-gate)). |
+| `--ml-dsa` | off | Generate a secondary ML-DSA certificate chain for `bauta` ([A second chain for ML-DSA](#a-second-chain-for-ml-dsa)). |
+| `--obfuscation-key` | off | Generate `[server].obfuscation_key` ([Obfuscation](configuration.md#obfuscation)) and print a matching `bauta.toml`. |
+| `--fec` | off | Enable `[server].fec = true` ([Forward error correction](configuration.md#forward-error-correction)); requires `--obfuscation-key`. |
+| `--enable-timer` | off (`on` under `--interactive`) | Install `/usr/local/sbin/volto-deploy` and a daily systemd update timer. |
+| `--interactive` | off | Prompt on `/dev/tty` for any option above not already set. |
 
-The first five can also come from the environment as `SNI`, `PORT`, `USERNAME`, `PASSWORD` and `ECH_PUBLIC_NAME`, and the five yes-or-no choices after them as `REQUIRE_ECH`, `SNI_GATE`, `ML_DSA`, `OBFUSCATION_KEY` and `FEC`, set to `1` for yes or `0` for no. `deploy.sh --help` lists every flag. The installer of a release up to v2.3.1 does not know `--require-ech`, `--sni-gate`, `--ml-dsa`, `--obfuscation-key` or `--interactive`, and that of a release up to v2.7.0 does not know `--fec`. Given one of them with such a release, `deploy.sh` names the flag and stops before it installs anything. It cannot do the same for the environment variables, which such an installer ignores.
+The first five options can also be supplied via `SNI`, `PORT`, `USERNAME`, `PASSWORD` and `ECH_PUBLIC_NAME`, and the next five boolean flags via `REQUIRE_ECH`, `SNI_GATE`, `ML_DSA`, `OBFUSCATION_KEY` and `FEC` (`1` or `0`). `deploy.sh --help` lists all flags; if an older target `--tag` predates a passed installer flag, `deploy.sh` stops before installing.
 
-The run ends with the certificate's SHA-256 fingerprint and expiry date, a Surge policy line, and the same server as a sing-box outbound:
+At the end of the run, the installer prints the certificate SHA-256 fingerprint and expiry date, a ready-to-paste Surge `masque` policy line, a sing-box `http` outbound JSON block, and (when `--obfuscation-key` is active) a ready-to-save [`bauta` configuration file](bauta.md#the-configuration-file):
 
 ```
 volto = masque, 203.0.113.10, 443, sni=volto.internal, server-cert-fingerprint-sha256=AA:BB:…:FF, username=yourname, password=…
 ```
 
-Paste the line into Surge's `[Proxy]` section, or the JSON object into the `outbounds` array of a sing-box configuration. [Clients](#clients) says what each field does.
+- **Omit `--password` on the command line.** Command-line arguments appear in `/proc/<pid>/cmdline` and `sudo` logs. When omitted, the installer generates a 24-character (144-bit) password and prints secrets only when stdout is a terminal; to supply your own password safely, export `PASSWORD` from an interactive root shell (`sudo -i`, then `read -rs PASSWORD && export PASSWORD`).
+- **Carry the SHA-256 fingerprint over a trusted channel.** It is the clients' sole trust anchor; never use `skip-cert-verify` ([Self-signed with fingerprint pinning](#self-signed-with-fingerprint-pinning)).
+- **Open the UDP port** in host and cloud firewalls ([Firewall](#firewall)).
 
-With `--obfuscation-key` the run also prints a [`bauta` configuration file](bauta.md#the-configuration-file) for this server. With `--ml-dsa` that file has the ML-DSA pin as a commented second line. The classical pin is the default. The ML-DSA pin suits a path with little loss, because the server's ML-DSA flight is about twelve datagrams. The obfuscation key in that file is printed only to a terminal, as the password is. With `--fec` that file has `fec = true` and leaves the two keys of the repair ceiling at their defaults, and the report says that FEC is on and what it costs, in a sentence of [Forward error correction](configuration.md#forward-error-correction).
-
-**Leave the password out.** The installer then generates 18 random bytes (144 bits, 24 characters) and prints them in the policy line and the outbound when its output is a terminal. Without a terminal (a log file, the journal) both name `/etc/volto/config.toml` in place of the password. A `--password` on the command line is readable by every local user in `/proc/<pid>/cmdline` while the run lasts, and `sudo` records it in its log. To choose a password without that, set it in the environment of a root shell (`sudo -i`, then `read -rs PASSWORD && export PASSWORD`).
-
-**The fingerprint is the clients' trust anchor.** Carry it to each client over a channel you trust, and never use `skip-cert-verify` in its place. [Self-signed with fingerprint pinning](#self-signed-with-fingerprint-pinning) says why, and [Certificates](#certificates) covers a certificate from a public CA.
-
-**Open the UDP port.** QUIC is UDP and volto has no TCP listener; see [Firewall](#firewall).
-
-`--enable-timer` installs the script as `/usr/local/sbin/volto-deploy` and a systemd timer that runs it daily (`OnCalendar=daily`, randomized by up to an hour, `Persistent=` so that a powered-off day is caught up). A run with nothing new to install leaves the binary, the config and the service's unit as they are. It still writes the timer's two units again, with the same text, and reloads systemd. A run started from a file whose content differs from the installed copy also installs that file as `/usr/local/sbin/volto-deploy`. A run with a newer release updates in place and rolls back on its own when the new version does not start; see [Updating](#updating). `journalctl -u volto-deploy.service` shows what each run did. A run whose release lookup or download failed ends with status 75 before it has changed the binary, the configuration or the units, and the service runs again 10 minutes later, at most 6 runs in 3 hours, so a host whose network is down at the timer's minute does not wait a day. That holds for no answer, for an error from the server and for a file the server says is not there, except a 404 for `SHA256SUMS.sig`: that says the release is unsigned, and the run refuses it with status 1. The ownership of `/etc/volto` is converged before the downloads on every run, and a retried run finds it done. Every other failed update leaves `volto-deploy.service` in a failed state while the timer stays active, which is the signal to go look. After 6 runs that all ended with 75 the service is failed too, and a start by hand inside those 3 hours needs `systemctl reset-failed volto-deploy.service` first. A run that has not ended 15 minutes after it began is stopped, and the service is left failed. The service counts as started once the script runs, so `systemctl start volto-deploy.service` returns once the run has begun and does not say how it ended; `journalctl -u volto-deploy.service` does. A run by hand is `sudo volto-deploy`, which prints what it does and ends with the run's status. Every run that writes the timer's units checks that systemd loads them, and fails with status 1 when it does not; a release that run installed stays installed.
-
-**2.5.0 and 2.6.0 on systemd 255 or older.** Those two releases wrote a timer service that systemd 255 and older refuse, which covers Ubuntu 24.04 and 22.04 and Debian 12 (`systemctl --version` says which you have). The timer reads `active` and installs nothing, and `systemctl status volto-deploy.service` shows `bad-setting`. Run `sudo volto-deploy` twice. The first run is the copy from 2.5.0 or 2.6.0: it installs the latest release and that release's copy of the script, and it writes the refused unit once more, because a run writes the units from its own text. The second run writes the unit systemd loads, and says that it replaced one systemd had refused. A rollback to 2.5.0 or 2.6.0 installs that release's copy of the script, and its next run brings the refused unit back.
-
-The piped copy of `deploy.sh` is trusted as far as the repository is, because it carries the key that verifies the release. [The release signature](#the-release-signature) says what is covered from the second run on.
+With `--enable-timer`, `volto-deploy` runs daily (`OnCalendar=daily` with up to 1 h randomized delay and `Persistent=true`), checks `journalctl -u volto-deploy.service`, and rolls back automatically if a new binary fails to start ([Updating](#updating)). Transient network or download failures exit with status 75 before touching the host and retry every 10 minutes (up to 6 attempts in 3 hours), while missing signatures (`404` on `SHA256SUMS.sig`) or unit verification errors fail immediately with status 1. Run `sudo volto-deploy` at any time for an immediate check; hosts that previously installed v2.5.0 or v2.6.0 on systemd 255 or older (`bad-setting` on `volto-deploy.service`) recover by running `sudo volto-deploy` twice.
 
 ### From a release tarball
 
-Static musl builds for `x86_64` and `aarch64` are on the [releases page](https://github.com/vcarus/volto/releases), named `volto-<version>-<arch>-unknown-linux-musl.tar.gz`, where `<arch>` is what `uname -m` prints. Each archive unpacks to the binary, `LICENSE`, `README.md`, `script/` and `docs/`, so the installer runs from it and the pages the scripts name are on the host:
+Static musl archives for `x86_64` and `aarch64` are published on the [releases page](https://github.com/vcarus/volto/releases) as `volto-<version>-<arch>-unknown-linux-musl.tar.gz`, containing `volto`, `LICENSE`, `README.md`, `script/` and `docs/`:
 
 ```sh
 version=2.9.0                  # whatever the releases page shows
@@ -88,110 +76,83 @@ sudo script/install-selfsigned.sh --binary ./volto   # first install
 sudo script/deploy.sh --enable-timer                 # or: install and keep it updated
 ```
 
-`--verify-signature` checks that `SHA256SUMS.sig` is the release key's signature over `SHA256SUMS` and does nothing else. It needs `ssh-keygen`, and neither root nor the network. The copy of `deploy.sh` fetched here comes from the repository, so this check trusts the repository for the key. A host that already runs volto has the key in its installed script. Releases before 1.4.0 carry no `SHA256SUMS.sig`, so for them only the checksum line applies.
-
-`--ignore-missing` lets the checksum line pass: `SHA256SUMS` lists the archive for both architectures, and without the flag the one not downloaded is reported as `FAILED open or read`. The check still fails when the archive that is present does not match.
+`--verify-signature` validates `SHA256SUMS.sig` against the release key embedded in `deploy.sh` using `ssh-keygen` without requiring root or network access. `--ignore-missing` checks the downloaded architecture archive while skipping the other architecture listed in `SHA256SUMS`.
 
 ### From source
 
-Build as under [Building](#building), then run the installer from the checkout. Its `--binary` default is the path the build writes:
+Compile the release binary as described under [Building](#building) and run the installer from the repository root (`--binary` defaults to `./target/release/volto`):
 
 ```sh
 cargo build --release --locked
 sudo script/install-selfsigned.sh
 ```
 
-To install without the installer, follow the manual steps under [systemd](#systemd).
-
 ### What the installer does
 
-`install-selfsigned.sh` creates the `volto` system user, installs the binary and the systemd unit, generates an EC P-384 certificate valid for ten years, derives `/etc/volto/config.toml` from [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml), opens the port in ufw if ufw is active, and starts the service. It prints the fingerprint, the expiry date, the Surge policy line and the sing-box outbound. It takes the flags of the table above, plus `-b, --binary PATH` for the binary to install (default `./target/release/volto`, or `BINARY` in the environment). Without `--sni` or `SNI`, the certificate name follows the rule under [The certificate name](#the-certificate-name), and a run whose stdin is a terminal is asked for it only where that rule leaves it open. `--interactive` asks for every first-install choice instead, on `/dev/tty`. On an installed host it asks none of them, says so, and the question for the certificate name still comes as above.
+`install-selfsigned.sh` creates the `volto` system user, generates a 10-year EC P-384 self-signed certificate, derives `/etc/volto/config.toml` from [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml), validates the candidate file with `volto --check-config`, installs the binary and systemd unit, opens the UDP port in `ufw` if active, and starts the service. `/etc/volto` is owned by `root:volto` (`0750`), with private keys and `config.toml` at `0640` and certificates at `0644`, so the unprivileged service user has read-only group access.
 
-It refuses input it cannot carry through unchanged:
+The installer rejects invalid host names, usernames containing `:` or exceeding 32 bytes ([`[auth]`](configuration.md#auth)), and usernames or passwords containing `"`, `\`, commas, whitespace or control characters so generated TOML and Surge lines need no escaping.
 
-- A certificate name that is not a host name (letters, digits, hyphens and dots, not ending in a number).
-- A username with a colon (RFC 7617), or one longer than 32 bytes (see [`[auth]`](configuration.md#auth)).
-- A username or password with `"`, `\`, a control character, a comma or whitespace. These would need escaping in the TOML file, or would break the policy line, which carries the pair as `username=..., password=...`. A generated password never contains them.
+Re-running `install-selfsigned.sh` on a configured host is idempotent: it preserves `/etc/volto/config.toml`, existing keys and certificates, and the running service, printing manual commands for any first-install flags such as `--ech-public-name` or `--fec`. Two flags explicitly modify an existing installation:
 
-Before it installs the generated `config.toml`, it asks the binary being installed whether it can load the file (`volto --check-config`). A refusal ends the run with the binary's own message. By then a first install has created the `volto` user and `/etc/volto`, and written the certificate and its key, and the ECH key and the ML-DSA pair when the run was asked for them. It has not written the config, installed the binary or the unit, or started the service. A later run keeps the user, the certificate and the keys.
-
-`/etc/volto` belongs to root, and the service reads it through its group: the directory is `root:volto` 0750, the config and the key are `root:volto` 0640, and the certificate is `root:volto` 0644. The service user can change nothing in it. Releases before v1.6.0 gave the directory to the `volto` user. `deploy.sh` moves such a host to the new layout on the run after the first update to v1.6.0 or later, because the first update still runs the old copy of the script. A host that stays on the old copy keeps the old layout, which still works.
-
-Re-running is safe. On a host that already has `/etc/volto/config.toml`, the config, the certificate, the user, the binary and the unit are kept, and the service is not restarted. Only a missing binary or unit is installed. The port the run opens in ufw and prints is the one the config listens on, unless `--port` names another. The installer reads that port from the `listen` value in double quotes. A run that cannot read it stops before it changes anything and names `--port`, which gets past the stop. The name the run uses and prints follows [the same rule](#the-certificate-name) as a first install. The first-install options from `--ech-public-name` on write nothing there, and the run prints the steps that do the same by hand. `--fec` prints no step when the config sets `fec = true` already. On a host that has a config it needs `--obfuscation-key` only when the config holds no obfuscation key. Its steps restart the service, because a reload does not change `fec`. On every run, the `fec = true` of the printed `bauta` file and the FEC line of the report follow the config. Two flags change what a re-run does:
-
-- `--force` regenerates the certificate under the name of [the rule below](#the-certificate-name) and reloads the service when it runs, or starts it when it has failed, as it has after it refused a file at its start ([exit status 78](#systemd)). A service stopped by hand stays stopped. Without `--sni`, that is a name the kept config's `expected_sni` holds when it sets one, and otherwise the old certificate's name when it has one the installer accepts. It never rewrites `config.toml`, so hand edits survive. The fingerprint changes, and every client has to be given the new one.
-- `--replace-binary` replaces the installed binary. It asks the new binary whether it can load the existing config, keeps the current binary and unit as `.prev`, restarts the service, and puts both back if the service does not stay up. On a host the timer keeps updated, `volto-deploy --tag` is the usual way to change the binary.
+- **`--force`**: regenerates the self-signed certificate without touching `config.toml`, reloads `volto` if active (or starts it if `failed` after exit status 78), and prints the new SHA-256 fingerprint that clients must pin.
+- **`--replace-binary`**: validates the existing `config.toml` against the new binary, backs up the current binary and unit as `.prev`, restarts the service, and automatically restores `.prev` if the service fails to stay active.
 
 #### The certificate name
 
-The name is the one clients send as SNI, and the installer puts it on a certificate it writes. When a kept config sets `expected_sni`, the SNI gate decides which names are answered, and the certificate does not. The client lines the installer prints pin the certificate by its SHA-256 fingerprint. So a kept certificate that does not carry the name still serves those clients.
+When `--sni` (or `SNI`) is not specified, the installer selects the certificate and SNI host name in this order:
 
-Without `--sni` or `SNI`, the installer takes the name as follows:
+- **Gate intersection**: if an existing `config.toml` sets non-empty `expected_sni` containing valid host names, the installer picks the first DNS SAN on `/etc/volto/cert.pem` present in `expected_sni`, or else the first valid host name in `expected_sni`.
+- **Existing certificate**: otherwise, if `/etc/volto/cert.pem` carries a valid DNS SAN, that name is reused even across `--force` regeneration.
+- **Terminal prompt**: if an existing config or certificate yields no usable name, an interactive terminal prompts for one (stopping before any write in non-interactive mode unless neither cert nor config is being written).
+- **First-install default**: `volto.internal` on a fresh host.
 
-1. When a kept config's `expected_sni` holds a name the installer accepts as a host name, the name is one of the gate's names. The installer takes one trailing dot off each name first, as the gate does. The name is the first DNS name of the certificate at `/etc/volto/cert.pem` that the list holds. When the certificate carries none of them, or there is no certificate, it is the first name of the list that the installer accepts. A run that writes a certificate writes it under that name.
-2. When `expected_sni` lists names but none that the installer accepts as a host name, a run that keeps the certificate goes on with the certificate's name. It says that the gate holds no name it could read as a host name. A run that would write a certificate stops before it changes anything. An underscore is one such name: volto takes it, and the installer does not.
-3. Otherwise the name is the first DNS name of the certificate in place that the installer accepts, whether the run keeps it or replaces it, with `--force` or because its key is missing.
-4. When the run keeps a config or a certificate and none of the above gives a name, a run whose stdin is a terminal asks for it, with no default. Without an answer, a run that would write a certificate or a config stops before it changes anything and names `--sni`. A run that writes neither prints `<unknown>` as the name, and each step by hand that needs the name says that the name on the certificate goes there.
-5. On a first install, `volto.internal`. A run whose stdin is a terminal offers it as the default of its question.
-
-A name that the first three give is not asked for. The `name:` line of the report says where the name came from, a name given with `--sni` included.
-
-When the run keeps a certificate that does not carry the name, the report says so after the `name:` line. A client that checks the name against the certificate would refuse that certificate. The installer judges this the way the server's own check does. Case does not count. A wildcard such as `*.a.example` covers exactly one more label, so it covers `b.a.example` and neither `a.example` nor `c.b.a.example`. A wildcard needs two labels after it, so `*.example` covers nothing. When the installer cannot read the kept certificate, the report says that, and not whether it carries the name.
-
-One check comes before the run writes anything. It is for a name given with `--sni` or `SNI`, or typed at a prompt. When the run keeps a config whose `expected_sni` lists names, that name must be one of them, compared the way the SNI gate compares names. Otherwise the run stops and names both, whether it keeps the certificate or writes one. There are two ways on: pass a name the config holds with `--sni`, or add the new name to `expected_sni` and run again. The run never rewrites the kept config itself.
-
-The installer reads `expected_sni` in the form it writes: the key at the start of its line, then an array of names in double quotes, on one line or over several. A comment may end any line of the array. A comment before the closing `]` must not hold a `]`. Other forms are ones it cannot read: names in single quotes, an escape in a name, text other than a comment after the closing `]`, and a dotted, quoted or inline key. A line that has the word `expected_sni` only in a comment or in a value is not the key, and the installer passes over it. A run that would write a certificate stops on a form it cannot read, because it cannot check the new name. Its message names the form the installer reads. A run that keeps the certificate goes on and says that it did not check.
+Before writing anything on a host with an existing non-empty `expected_sni`, the installer verifies that an explicit `--sni` or prompted name matches `expected_sni` (reading standard multi-line double-quoted TOML arrays) and warns in the final report if a kept certificate's SANs do not cover the chosen name.
 
 ## Firewall
 
-QUIC is UDP, and volto has no TCP listener. A closed UDP port is the most common reason a client cannot connect:
+volto listens on UDP only and opens no TCP port. Verify that host firewalls and cloud security groups allow inbound UDP on the configured port:
 
 ```sh
 sudo ufw allow 443/udp       # only if ufw is installed and active
-sudo ss -lunp | grep 443     # confirm volto is actually listening on UDP
+sudo ss -lunp | grep 443     # confirm volto is listening on UDP
 ```
 
-A stock Ubuntu server image has `ufw` installed and inactive. There the first line only records a rule, which takes effect once ufw is enabled, and the installer says that it found no active ufw. A minimal image has no `ufw`, and there the first line prints `command not found`. The installer reads the status of ufw in the C locale, so a host whose system language is not English is judged the same way. Open the port wherever this host filters, if it filters at all. A cloud provider's security group needs the same rule, on UDP.
+On stock Ubuntu images `ufw` is installed but inactive until enabled; the installer checks `ufw status` under the `C` locale so non-English locales do not mask an active firewall.
 
 ## Clients
 
-volto needs no setting for a particular client. Each client sends HTTP Basic credentials on every request, CONNECT for TCP and CONNECT-UDP for UDP.
+Every client authenticates on each CONNECT (TCP) or CONNECT-UDP (UDP) stream using HTTP Basic credentials. No server-side client-type toggle is needed unless enabling private `bauta` extensions.
 
-**A client must offer a post-quantum key exchange group.** The server accepts X25519MLKEM768, SecP384r1MLKEM1024, SecP256r1MLKEM768 and ML-KEM-1024, and no classical group alone. A client whose TLS offers none of them is refused with a `handshake_failure` alert, which the server logs at debug level as `QUIC handshake failed`. Each `connection established` line names the group a client chose in `group=`.
-
-Two kinds of client cannot connect. One speaks CONNECT-IP (RFC 9484): sing-box's `masque-client` endpoint and Xray's `masque` outbound. The other has no ML-KEM group in its TLS. The system TLS of macOS 15 is one: a `URLSession` ClientHello there offers x25519, secp256r1, secp384r1 and secp521r1. So Apple's relay client (`NERelay`) on that system, which releases before 2.0.0 served, does not connect.
+**Post-quantum key exchange is mandatory.** volto accepts `X25519MLKEM768`, `SecP384r1MLKEM1024`, `SecP256r1MLKEM768` and `ML-KEM-1024`, rejecting classical-only TLS handshakes with `handshake_failure` (`group=` on `connection established` logs the negotiated group). Clients speaking CONNECT-IP (sing-box `masque-client`, Xray `masque`) and TLS stacks lacking ML-KEM (such as macOS 15 `URLSession` / `NERelay`) cannot connect.
 
 ### Recommended setup
 
-| Choice | Recommended | Why |
+| Choice | Recommended | Reason |
 |---|---|---|
-| Key exchange | X25519MLKEM768 | It is the one hybrid group that RFC 10024 registers as recommended, and Surge and sing-box offer it first with its key share, so the handshake takes no extra round trip and the client needs no setting. The server follows the client's order. A client under a policy that asks for P-384 with ML-KEM-1024 can offer SecP384r1MLKEM1024 instead. |
-| Certificate key | EC P-384, signed with SHA-384 | The installer and the commands under [Certificates](#certificates) make this pair. An RSA chain can exceed what QUIC lets a server send before the client's address is validated. A post-quantum ML-DSA certificate is not recommended yet: Surge for Mac 6.13.0 refuses one, because it offers no ML-DSA signature algorithm. One can be served beside this pair to a client that asks for it: see [A second chain for ML-DSA](#a-second-chain-for-ml-dsa). |
-| Trust | A pinned fingerprint for your own devices, a public CA when you own a domain | See [Certificates](#certificates). Never `skip-cert-verify`. |
-| Encrypted Client Hello | On, with `require_ech = true` once every client holds the list | The name the client asks for is then encrypted, and the port answers nobody without the list. See [Encrypted Client Hello](#encrypted-client-hello). |
-| Client versions | Surge for Mac 6.13.0, sing-box 1.15.0 or newer | These are the versions tested against this release. |
+| Key exchange | `X25519MLKEM768` | Recommended hybrid group in RFC 10024, offered first by Surge, sing-box and `bauta` with zero extra round trips. |
+| Certificate key | EC P-384 with SHA-384 | Fits comfortably inside QUIC's ~3600-byte pre-validation 3x amplification budget, unlike large RSA chains. Surge 6.13.0 does not offer ML-DSA, so serve ML-DSA as a secondary chain for `bauta` ([A second chain for ML-DSA](#a-second-chain-for-ml-dsa)). |
+| Trust | SHA-256 fingerprint pin or public CA | Pin self-signed certificates on private devices or use ACME DNS-01 when you own a domain ([Certificates](#certificates)). Never enable `skip-cert-verify`. |
+| Encrypted Client Hello | Enabled with `require_ech = true` | Encrypts the inner SNI and drops probes lacking the private ECHConfigList ([Encrypted Client Hello](#encrypted-client-hello)). |
+| Client versions | Surge for Mac 6.13.0+, sing-box 1.15.0+, `bauta` | Tested interop baseline for this release. |
 
 ### Surge
 
-Surge reaches volto through a `masque` policy. The installer prints one for its host:
+Use Surge's `masque` policy in `[Proxy]`:
 
 ```
 volto = masque, 203.0.113.10, 443, sni=volto.internal, server-cert-fingerprint-sha256=AA:BB:…:FF, username=yourname, password=…
 ```
 
-- The address and port are what Surge dials. Behind a [UDP relay](#running-behind-a-udp-relay) they are the relay's.
-- `sni=` is the name Surge sends. When [`expected_sni`](configuration.md#security) is non-empty, the name must be on that list. Add `server-cert-verify-name=` with the name on the certificate when the address is not that name, as behind a relay with a public-CA certificate.
-- `server-cert-fingerprint-sha256=` pins a self-signed certificate. Leave it out for a certificate from a public CA.
-- `ech-config=` carries the ECHConfigList when the server has an ECH key; see [Encrypted Client Hello](#encrypted-client-hello).
-- `username=` and `password=` are the credentials of one `[auth].users` entry.
-
-Surge's UDP relay test sends a DNS query through the tunnel to port 53, so keep UDP/53 out of [`denied_ports`](configuration.md#security).
+- **Address and port**: the server's IP and UDP port, or the relay's behind a [UDP relay](#running-behind-a-udp-relay).
+- **`sni=` and `server-cert-verify-name=`**: `sni=` must match [`expected_sni`](configuration.md#security) when enabled; add `server-cert-verify-name=` with the certificate domain when dialling a relay IP against a public-CA certificate.
+- **`server-cert-fingerprint-sha256=`**: pins a self-signed leaf certificate; omit when using a public CA.
+- **`ech-config=`**: base64 ECHConfigList when ECH is configured ([Encrypted Client Hello](#encrypted-client-hello)).
+- **Keep UDP/53 and UDP/123 open**: Surge's UDP relay test queries DNS over UDP/53 through the tunnel, and client devices sync time over UDP/123 ([`denied_ports`](configuration.md#security)).
 
 ### sing-box
 
-sing-box 1.15.0 or newer reaches volto through its `http` outbound with `"version": 3`, which speaks HTTP/3 with CONNECT for TCP and CONNECT-UDP for UDP. sing-box 1.14 and older have no HTTP/3 in this outbound and cannot connect.
-
-The installer prints the outbound for its host. Written by hand, for a server with a self-signed certificate:
+sing-box 1.15.0 and newer connect via the `http` outbound with `"version": 3` (sing-box 1.14 and older lack HTTP/3 in `http` and cannot connect):
 
 ```json
 {
@@ -211,20 +172,10 @@ The installer prints the outbound for its host. Written by hand, for a server wi
 }
 ```
 
-It goes into the `outbounds` array of a sing-box configuration. The smallest configuration that uses it has one local inbound, such as `socks`, and `"route": {"final": "volto"}`.
-
-- **`"version": 3` is required.** The outbound's default is HTTP/2 over TCP, and volto listens on UDP only. `disable_version_fallback` keeps sing-box from trying HTTP/2 and HTTP/1.1 after an HTTP/3 attempt fails: those attempts go to a TCP port on which nothing listens.
-- **Use the `http` outbound, not the `masque-client` endpoint.** That endpoint is CONNECT-IP (RFC 9484), which volto does not implement. Xray's `masque` outbound is CONNECT-IP too.
-- **`server` is the address the client dials, and `tls.server_name` is the SNI it sends.** Behind a UDP relay, `server` is the relay's address and `server_name` stays the name on the certificate. When [`expected_sni`](configuration.md#security) is non-empty, that name must be in it.
-- **`certificate_sha256` pins a self-signed certificate.** It takes the SHA-256 of the DER-encoded certificate in base64, which is the fingerprint the installer prints, in another encoding:
-
-  ```sh
-  openssl x509 -in /etc/volto/cert.pem -outform der | openssl dgst -sha256 -binary | openssl enc -base64
-  ```
-
-  With a pin, sing-box accepts the certificate with that hash and checks nothing else about it, neither the name nor the expiry date. Carry the pin to the client over a channel you trust, as with Surge's fingerprint, and do not set `"insecure": true` in its place. For a certificate from a public CA, leave the pin out; sing-box then validates the chain against `server_name`.
-- **UDP needs no setting.** A packet from the target that is too large for a QUIC datagram on the connection is dropped, as it is for every client; see [The capsule stream](architecture.md#the-capsule-stream).
-- **Encrypted Client Hello** is the `ech` object inside `tls`. Its `config` is the ECHConfigList that `volto ech-keygen` and `volto ech-config` print, as the lines of a PEM block:
+- **`"version": 3` and `"disable_version_fallback": true`**: required because volto has no TCP listener for HTTP/2 or HTTP/1.1 fallback. Do not use sing-box's `masque-client` endpoint (CONNECT-IP).
+- **`tls.certificate_sha256`**: base64-encoded SHA-256 digest of the DER leaf certificate (`openssl x509 -in /etc/volto/cert.pem -outform der | openssl dgst -sha256 -binary | openssl enc -base64`). Omit this field when using a public-CA certificate so sing-box verifies the chain against `tls.server_name`; never set `"insecure": true`.
+- **UDP datagrams**: work out of the box; target packets exceeding the negotiated QUIC datagram MTU are dropped rather than fragmented onto the stream ([The capsule stream](architecture.md#the-capsule-stream)).
+- **Encrypted Client Hello**: pass the base64 output of `volto ech-config` inside a PEM block under `tls.ech`:
 
   ```json
   "ech": {
@@ -233,33 +184,29 @@ It goes into the `outbounds` array of a sing-box configuration. The smallest con
   }
   ```
 
-  With it, sing-box passes a server that runs with `require_ech = true`.
-
-The `interop` CI job drives volto with the sing-box release that `tests/interop/singbox/go.mod` pins, through an outbound of this shape; [Testing](architecture.md#testing) lists what it checks. sing-box's mobile applications and its `tun` inbound were not tested.
+CI tests this outbound shape against a pinned sing-box release ([Testing](architecture.md#testing)).
 
 ### bauta
 
-`bauta` is the client this repository builds, for Surge on a Mac. [bauta](bauta.md) covers getting it, setting it up and its configuration file.
+`bauta` is this repository's macOS companion client for Surge; see [bauta](bauta.md) for installation, configuration and operations.
 
 ## Certificates
 
-The server needs a certificate chain and its key in PEM. There are two ways to get them.
+volto loads a PEM certificate chain (`server.cert`, leaf first) and private key (`server.key`), issued either by a public CA or as a self-signed certificate pinned by fingerprint.
 
 ### ACME with DNS-01
 
-The right choice when you own a domain and want clients to need no extra configuration. When the domain's A record points at a UDP relay rather than at the server, HTTP-01 and TLS-ALPN-01 cannot validate, because they are answered at the address the record names. DNS-01 is the only usable challenge:
+Use ACME DNS-01 when you own a domain, especially behind a UDP relay where the domain's DNS record points at the relay IP and HTTP-01 or TLS-ALPN-01 cannot reach volto:
 
 ```sh
-sudo apt install -y certbot python3-certbot-dns-cloudflare   # or your provider's plugin
+sudo apt install -y certbot python3-certbot-dns-cloudflare   # or your DNS provider's plugin
 sudo certbot certonly \
   --dns-cloudflare --dns-cloudflare-credentials /root/.secrets/cloudflare.ini \
   --key-type ecdsa --elliptic-curve secp384r1 \
   -d example.com
 ```
 
-`--key-type ecdsa` is not only a performance preference. Until a client's address is validated, QUIC lets a server send at most three times the bytes it received (RFC 9000 §8.1, roughly a 3600-byte budget). An RSA chain can exceed that and cost the handshake an extra round trip; an ECDSA chain fits comfortably. `--elliptic-curve secp384r1` asks for a P-384 key where certbot's default is P-256.
-
-The symlinks under `/etc/letsencrypt/live/` are readable by root only, so rather than pointing volto at them, have the renewal hook copy the files into `/etc/volto` and reload:
+Always request ECDSA (`--key-type ecdsa --elliptic-curve secp384r1`) rather than RSA so the server certificate flight stays within QUIC's 3x pre-validation amplification limit (RFC 9000 §8.1). Because `/etc/letsencrypt/live/` is root-only, install a deploy hook that copies renewed files into `/etc/volto` with group `volto` permissions and reloads the service:
 
 ```sh
 sudo tee /etc/letsencrypt/renewal-hooks/deploy/volto.sh >/dev/null <<'EOF'
@@ -270,14 +217,12 @@ install -o root -g volto -m 0640 /etc/letsencrypt/live/example.com/privkey.pem  
 systemctl reload volto
 EOF
 sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/volto.sh
-sudo /etc/letsencrypt/renewal-hooks/deploy/volto.sh   # run it once by hand
+sudo /etc/letsencrypt/renewal-hooks/deploy/volto.sh
 ```
 
 ### Self-signed with fingerprint pinning
 
-The right choice for a handful of your own devices when maintaining a domain and DNS-01 credentials is not worth it. The client verifies one specific certificate by its SHA-256 fingerprint instead of a chain.
-
-The installer generates this certificate; see [Installing](#installing). Generating the certificate by hand instead:
+For personal devices without a public domain, pin a self-signed EC P-384 leaf certificate by its SHA-256 fingerprint. `install-selfsigned.sh` generates this automatically, or create it manually:
 
 ```sh
 sudo openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -sha384 \
@@ -293,60 +238,38 @@ sudo chown root:volto /etc/volto/cert.pem /etc/volto/key.pem
 sudo chmod 0644 /etc/volto/cert.pem
 sudo chmod 0640 /etc/volto/key.pem
 
-openssl x509 -in /etc/volto/cert.pem -noout -fingerprint -sha256   # for the client
-openssl x509 -in /etc/volto/cert.pem -noout -enddate               # note the expiry
+openssl x509 -in /etc/volto/cert.pem -noout -fingerprint -sha256
+openssl x509 -in /etc/volto/cert.pem -noout -enddate
 ```
 
-Clients match the name against the SAN, not the CN, so the SAN must be present even though the name is fictional. The name need not resolve: the client connects to an address and uses this only as the SNI and the name to match.
+Include `subjectAltName` even for fictional internal names because TLS clients ignore `CN`. Keep five operational rules in mind when pinning:
 
-What pinning changes, and why each point matters:
-
-- **The fingerprint is the trust anchor.** Generate it on the server, and carry it to each client yourself. If it arrives over a channel someone else can rewrite, an attacker can supply their own fingerprint, and pinning protects nothing.
-- **The private key never leaves the machine.** Not into backups, not into chat.
-- **There is no revocation.** If the key may have leaked, the only remedy is regenerating (`--force`) and updating the fingerprint on every client by hand.
-- **Track the expiry date yourself.** A pinning client usually skips validity and hostname checks, so an expired certificate may fail silently and only surface after a client update. The installer prints the date; put it in a calendar.
-- **Never use `skip-cert-verify` instead of pinning.** It disables the server's identity check, and Basic credentials are sent on *every* request, so a man in the middle collects the username and password on first use.
+- **Transfer the fingerprint over a trusted channel**, because an attacker who substitutes their own fingerprint defeats pinning completely.
+- **Keep `/etc/volto/key.pem` on the server alone**, never in chat logs or unencrypted backups.
+- **Rotate manually on compromise** (`install-selfsigned.sh --force`) and update every client pin, as self-signed certificates have no revocation mechanism.
+- **Calendar the expiry date**, since pinning clients skip validity checks until a stack update or re-enrollment surfaces expiration.
+- **Never substitute `skip-cert-verify`**, which exposes every request's HTTP Basic credentials to an active man-in-the-middle on first use.
 
 ### A second chain for ML-DSA
 
-The server can hold a second chain, whose leaf has an ML-DSA key, beside the one in `server.cert`. A third-party client is served as before: it offers a signature algorithm the key in `server.key` signs with, so it gets the chain in `server.cert`, byte for byte the same. Only a client that offers ML-DSA and nothing else gets the second chain. `volto ml-dsa-keygen` generates a self-signed ML-DSA pair on the host, defaulting to ML-DSA-87. It uses the AWS-LC that is built into the binary, so the version of the host's OpenSSL does not matter:
+`server.ml_dsa_cert` and `server.ml_dsa_key` configure an optional post-quantum ML-DSA certificate chain alongside `server.cert`. Clients offering classical signature algorithms (Surge, sing-box) continue receiving `server.cert` unchanged; only a client offering ML-DSA exclusively (`bauta` with `server.ml_dsa_certificate_sha256`) receives the ML-DSA chain.
+
+Generate a 10-year self-signed ML-DSA pair using volto's built-in AWS-LC generator (`--algorithm` accepts `ml-dsa-87` by default, `ml-dsa-65` or `ml-dsa-44`; `--ml-dsa` runs this automatically on first install):
 
 ```sh
 sudo volto ml-dsa-keygen --name volto.internal \
   --cert /etc/volto/ml-dsa-cert.pem --key /etc/volto/ml-dsa-key.pem
 ```
 
-Pass `--algorithm` to choose another FIPS 204 parameter set: `ml-dsa-87` (the default), `ml-dsa-65` or `ml-dsa-44`. The server loads all three with `server.ml_dsa_cert` and `server.ml_dsa_key` without any extra server setting. On a lossy path, `ml-dsa-44` cuts the server's handshake flight from twelve datagrams to seven, and when `bauta` sets `server.ml_dsa_algorithm = "ml-dsa-44"` it also cuts its ClientHello from four datagrams to three.
+On lossy paths, `--algorithm ml-dsa-44` shrinks the server's handshake flight from twelve datagrams to seven (and `bauta`'s padded ClientHello from four datagrams to three when `bauta` sets `server.ml_dsa_algorithm = "ml-dsa-44"`). Run as root inside `/etc/volto`, `ml-dsa-keygen` sets `root:volto` (`0640` key, `0644` certificate), refuses to overwrite existing files, and prints the SHA-256 fingerprint on stdout and expiry date on stderr (re-readable anytime via `openssl x509 -in /etc/volto/ml-dsa-cert.pem -noout -fingerprint -sha256 -enddate`).
 
-The certificate has the profile of the `openssl req` command under [Self-signed with fingerprint pinning](#self-signed-with-fingerprint-pinning): the name in `--name` as its CN and its one DNS subjectAltName, `CA:FALSE`, `digitalSignature` and `serverAuth`. It is valid for 3650 days, or for the number of days `--days` gives. The key file is PEM PKCS#8. Run as root in `/etc/volto`, the command creates the key file `root:volto` 0640 and the certificate 0644, so no `chown` or `chmod` is needed. It never replaces an existing file, and when either file exists it writes nothing.
-
-On a first install, `--ml-dsa` runs this command with the certificate name and writes `ml_dsa_cert` and `ml_dsa_key`, and the report prints the ML-DSA pin beside the classical one.
-
-The command prints the certificate's SHA-256 fingerprint on stdout, the value for the client, and the expiry date on stderr. Put the date in a calendar, as for the classical certificate.
-
-To read the two values again later, `openssl x509` of any version in use will do, because it reads the certificate without using its key:
-
-```sh
-openssl x509 -in /etc/volto/ml-dsa-cert.pem -noout -fingerprint -sha256   # for the client
-openssl x509 -in /etc/volto/ml-dsa-cert.pem -noout -enddate               # the expiry
-```
-
-Then set `ml_dsa_cert = "/etc/volto/ml-dsa-cert.pem"` and `ml_dsa_key = "/etc/volto/ml-dsa-key.pem"` under `[server]` and reload. Check that the journal says `configuration reloaded` with `ml_dsa_cert=/etc/volto/ml-dsa-cert.pem` right after `cert=`. The field is `ml_dsa_cert=-` when no pair is set, so a reload that removes the pair shows the dash. A pair the service cannot load is refused by the reload, which keeps the chains in force and logs `configuration reload failed`. The startup line `accepting QUIC connections` carries the same two fields, so a restart shows it too. The points under [Self-signed with fingerprint pinning](#self-signed-with-fingerprint-pinning) hold for this pair too.
+Uncomment `ml_dsa_cert` and `ml_dsa_key` under `[server]` and run `systemctl reload volto`; `configuration reloaded` confirms `ml_dsa_cert=/etc/volto/ml-dsa-cert.pem` (or `ml_dsa_cert=-` when removed).
 
 ## Encrypted Client Hello
 
-ECH is optional. Without a key the server runs plain TLS 1.3; with one, a client that holds the server's ECHConfigList sends its real server name encrypted, and only the key's public name travels in the clear.
+With `server.ech_key` configured, clients holding the server's ECHConfigList encrypt their inner ClientHello (including the real SNI), exposing only the ECH key's outer public name on the wire.
 
-**On a first install the installer does it in the same run.** Give `--ech-public-name <name>` to `install-selfsigned.sh`, or to `deploy.sh`, which passes it on:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh |
-  sudo bash -s -- --enable-timer --username yourname --ech-public-name public.example
-```
-
-It generates `/etc/volto/ech.pem` with that public name, writes `ech_key` into the new `config.toml`, and prints the Surge policy line with `ech-config` in it and the sing-box outbound with an `ech` object. The list is printed only to a terminal, as the password is; a run without one prints the command that shows it. On a host that already has a `config.toml` the option writes nothing and the run prints the steps below, because that file is never rewritten. Once the config names an ECH key, by either route, every run of the installer prints the policy line and the outbound with the current key's list, which is also how to get them again after a key rotation.
-
-**By hand, on a host that is already installed.** Generate the key on the host, so the private key never leaves it. `/etc/volto` belongs to root, so the key is written as root and given to the service's group, as the other files there are. `ech-keygen` run as root in that directory creates the file `root:volto` 0640 itself; the last two lines make sure of it with a release that does not:
+On a fresh install, pass `--ech-public-name public.example` to `deploy.sh` or `install-selfsigned.sh` to generate `/etc/volto/ech.pem`, wire `ech_key` into `config.toml`, and print `ech-config=` in the client outputs. On an existing host, generate the key directly on the server and reload:
 
 ```sh
 sudo volto ech-keygen --public-name public.example --out /etc/volto/ech.pem
@@ -354,25 +277,15 @@ sudo chgrp volto /etc/volto/ech.pem
 sudo chmod 0640 /etc/volto/ech.pem
 ```
 
-It prints the ECHConfigList as one base64 line; `volto ech-config /etc/volto/ech.pem` prints it again later. Point `server.ech_key` at the file and reload. The reload line `configuration reloaded` then carries `ech=true` with the key's `ech_config_id` and `ech_public_name`, and `ech_previous_config_id=-`, because no previous key is configured. The startup line `accepting QUIC connections` carries the same fields after a restart.
+`ech-keygen` prints the base64 ECHConfigList (`volto ech-config /etc/volto/ech.pem` prints it again later). Set `ech_key = "/etc/volto/ech.pem"` under `[server]` and run `systemctl reload volto`; the reload log reports `ech=true`, `ech_config_id` and `ech_public_name`.
 
-The public name is what an observer sees, so choose a name that says nothing about this server. It does not go into `[security].expected_sni`, and the real name stays there. What `ech-keygen` accepts as a public name, why it stays off that list and what each ClientHello gets are under [Encrypted Client Hello](configuration.md#encrypted-client-hello).
-
-Keep the ECHConfigList as private as a password. The server never publishes it, and that is what lets the gate treat it as a credential.
-
-In Surge, the list goes into the policy's `ech-config`. `sni` then names the real server and travels inside the encryption, while the public name is what goes on the wire:
-
-```
-volto = masque, 203.0.113.10, 443, sni=example.com, server-cert-verify-name=example.com, ech-config=AEX+DQBB…, username=user1, password=…
-```
-
-In sing-box, the list goes into `tls.ech.config` as the lines of a PEM block, shown under [sing-box](#sing-box).
+Choose an unremarkable `public_name` unrelated to the server, keep it **out** of `[security].expected_sni` (which checks only the decrypted inner SNI; see [Encrypted Client Hello](configuration.md#encrypted-client-hello)), and treat the ECHConfigList as a secret credential. In Surge, add `ech-config=AEX+DQBB…` to the `masque` policy line; in sing-box, populate `tls.ech.config` ([sing-box](#sing-box)).
 
 ### Rotating the ECH key
 
-The server accepts a previous key beside the current one, [`[server].ech_previous_key`](configuration.md#rotating-the-key), so a rotation changes the server first and the clients after it, and no client is cut off in between:
+`[server].ech_previous_key` lets you rotate ECH keys on the server before updating clients so zero connections drop during migration:
 
-1. Generate the new key with `--replaces` naming the current key file. The server picks the key by the config_id a ClientHello names, so two keys with one config_id are refused, and `--replaces` gives the new key a config_id other than the current key's. It also gives it the current key's public name and `maximum_name_length`. Add `--public-name` only when the name is meant to change: the public name is sent in the clear, and with two names an observer sees both during the rotation. `--replaces` names the file `ech_key` points at now and `--out` a file that does not exist yet, so the second rotation needs other file names than this example; a date in the name keeps them apart.
+1. Generate a replacement key with `--replaces` pointing at the active key so `ech-keygen` assigns a distinct `config_id` while preserving `public_name` and `maximum_name_length` (avoid changing `--public-name` mid-rotation so observers do not see two outer names):
 
    ```sh
    sudo volto ech-keygen --replaces /etc/volto/ech.pem --out /etc/volto/ech-new.pem
@@ -380,117 +293,70 @@ The server accepts a previous key beside the current one, [`[server].ech_previou
    sudo chmod 0640 /etc/volto/ech-new.pem
    ```
 
-2. In `[server]`, set `ech_key` to the new file and `ech_previous_key` to the old one, and run `systemctl reload volto`. Check that the journal says `configuration reloaded` with the new key's `ech_config_id` and the old key's `ech_previous_config_id`. A key the service cannot read, or a config_id used twice, is refused by the reload, which keeps the keys in force and logs `configuration reload failed`.
-3. Give every client the new list, the line `ech-keygen` printed or `volto ech-config /etc/volto/ech-new.pem`. A client with the old list still connects until step 4.
-4. When no client with the old list connects any more, or at a deadline of your own, remove `ech_previous_key` and reload. The reload line then reports `ech_previous_config_id=-`. The `connection established` line does not say which key a handshake used; at debug level the line `TLS handshake complete` carries the `ech_config_id` the client named.
-
-A client whose list matches neither key gets no reply at all and times out, with or without `require_ech`, so a client still holding the old list after step 4 is cut off from that reload on.
+2. Point `ech_key` at `/etc/volto/ech-new.pem` and `ech_previous_key` at `/etc/volto/ech.pem`, then run `systemctl reload volto` and verify both `ech_config_id` and `ech_previous_config_id` in the journal.
+3. Distribute the new base64 ECHConfigList (`volto ech-config /etc/volto/ech-new.pem`) to every client while old clients continue connecting under `ech_previous_key`.
+4. Once all clients use the new list (`TLS handshake complete` at `debug` logs each handshake's `ech_config_id`), remove `ech_previous_key` and reload (`ech_previous_config_id=-`). Handshakes using the retired list are silently dropped from that point on.
 
 ### Requiring ECH
 
-With `[security].require_ech = true`, a handshake that carries no ECH extension is dropped too, so the port answers nobody who does not hold the list. Turn it on in this order:
+Setting `[security].require_ech = true` silently drops every ClientHello without an ECH extension so the UDP port appears closed to anyone lacking the ECHConfigList. Enable it in two steps on an existing server (or from the start with `--ech-public-name ... --require-ech`):
 
-1. Configure every client with `ech-config` and check that each one connects. The startup and reload lines report `ech=true` once the key is loaded, and each `connection established` line reports `ech=true` for a client that used the list and `ech=false` for one that did not. Wait until no `ech=false` line is left.
-2. Set `require_ech = true` and reload. The reload line then reports `require_ech=true`.
+1. Configure every client with `ech-config` and watch `connection established` lines until every active client logs `ech=true` and none log `ech=false`.
+2. Set `require_ech = true` under `[security]` and run `systemctl reload volto` (`require_ech=true` appears in `configuration reloaded`).
 
-On a first install, `--require-ech` with `--ech-public-name` sets it from the start, which suits a host whose clients all get the list with the rest of their configuration.
-
-A client without `ech-config` then times out without an error message on either side, except this server's debug log, which names the reason for each dropped handshake. That includes every client that cannot be given the list at all: leave `require_ech` off while one of those uses the server. `require_ech` without `server.ech_key` is refused at startup, by `--check-config` and on reload, and so is a reload that removes the key while it is on. A rotation under `require_ech` follows the same steps, and a client holding either key's list connects throughout it.
+Clients without `ech-config` will time out silently without an error message. `require_ech = true` without `server.ech_key` is rejected at startup, by `--check-config`, and on reload.
 
 ## Running behind a UDP relay
 
-volto needs no special configuration to sit behind a plain layer-4 UDP forwarder, because TLS terminates only at volto itself. The relay moves opaque UDP packets and holds no key material. Three things are worth knowing:
+volto sits behind a plain layer-4 UDP forwarder (DNAT) with zero special server settings because TLS terminates exclusively on volto and the relay holds no keys:
 
-- **Keep the relay's UDP conntrack timeout above the keep-alive interval.** On Linux `nf_conntrack_udp_timeout` defaults to 30 seconds. volto sends keep-alives every 20 seconds by default, which refreshes the mapping in time; if your relay expires entries faster, lower `keep_alive_interval` well under that value and lower `max_idle_timeout` with it (the keep-alive must stay below half the idle timeout, and volto refuses to start otherwise).
-- **Issue certificates with DNS-01** when the domain's A record points at the relay. The other challenge types validate against that address and cannot reach volto; see [ACME with DNS-01](#acme-with-dns-01) above.
-- **Point the client at the relay's address, and the certificate name at the domain.** In Surge that is `sni=` plus `server-cert-verify-name=`:
+- **Keep relay UDP conntrack timeouts above `keep_alive_interval`.** Linux `nf_conntrack_udp_timeout` defaults to 30 s and volto sends keep-alives every 20 s; if your relay expires UDP mappings faster, lower `keep_alive_interval` well below the relay timeout and lower `max_idle_timeout` proportionally (`keep_alive_interval` must stay strictly below `max_idle_timeout / 2`).
+- **Use ACME DNS-01** for public-CA certificates when DNS points at the relay ([ACME with DNS-01](#acme-with-dns-01)).
+- **Dial the relay IP while verifying the certificate domain**: set the relay IP as the server address alongside `sni=example.com, server-cert-verify-name=example.com` in Surge (or `server` + `tls.server_name` in sing-box).
 
-  ```
-  volto = masque, 203.0.113.10, 443, sni=example.com, server-cert-verify-name=example.com, username=user1, password=…
-  ```
-
-  In sing-box, `server` is the relay's address and `tls.server_name` the domain; see [sing-box](#sing-box).
-
-One consequence to plan for: every client then reaches volto from the relay's address, so per-IP banning at the server cannot distinguish them; see [fail2ban](#fail2ban).
-
-A second one: the rule that refuses a tunnel to one of this host's own addresses cannot see the relay's, because no interface here carries it, so a target that names the relay is judged like any other public address. See [`[security]`](configuration.md#security).
+Note two operational consequences of L4 UDP forwarding: every client arrives from the relay's source IP so server-side per-IP `fail2ban` cannot distinguish clients ([fail2ban](#fail2ban)), and volto's own-address filter does not know the relay's external IP because no local interface binds it ([`[security]`](configuration.md#security)).
 
 ## Updating
 
-`volto-deploy`, the copy of `deploy.sh` that `--enable-timer` installs, resolves the newest release (or the one given with `--tag`), downloads the archive for the host's architecture, verifies the release signature and the archive's checksum, and then does whichever of three things the host needs:
+`volto-deploy` (installed by `deploy.sh --enable-timer` and locked via `/run/volto-deploy.lock`) resolves the latest release or `--tag vX.Y.Z`, verifies its signature and SHA-256 digest, and converges the host:
 
-- **No install yet** (`/etc/volto/config.toml` absent): it runs the bundled `install-selfsigned.sh`; see [Installing](#installing).
-- **Older version installed**: it asks the release it is about to install whether it can load this host's `/etc/volto/config.toml`, and stops if it cannot (see [Before the swap](#before-the-swap)). Otherwise it keeps the current binary at `/usr/local/bin/volto.prev` and the current unit at `/etc/systemd/system/volto.service.prev`, installs the new ones and restarts. If a step of the swap or the restart fails, which under `Type=notify` includes a server that never reports ready, both are restored, systemd is reloaded, the service is started, and the run fails. If the service is not running a few seconds later, both are restored and systemd is reloaded the same way, the service is restarted, and the run fails. A signal in that window (a Ctrl-C, a dropped SSH session, a stop of the timer's service) restores both as well, and the service is started, or restarted once the restart has begun. The unit is covered because it is refreshed on every update and carries the hardening directives an older host is most likely to reject.
-- **Already on that version**, with the config and the unit in place: it exits and changes nothing. The decision compares version strings only, so a binary that reports the wanted version is left in place whatever its bytes are.
+- **Fresh host** (`/etc/volto/config.toml` absent): runs the bundled `install-selfsigned.sh` ([Installing](#installing)).
+- **Version change** (or `--force --tag vX.Y.Z`): validates the host's `/etc/volto/config.toml` with the new binary first ([Before the swap](#before-the-swap)), saves `/usr/local/bin/volto.prev` and `/etc/systemd/system/volto.service.prev`, installs the new binary and unit, and restarts `volto`. If the restart fails, `READY=1` times out, the service dies within the post-start check, or the script is interrupted by a signal, `volto-deploy` automatically restores both `.prev` files, reloads systemd and restarts the previous version.
+- **Already on target version**: exits cleanly without restarting (`--dry-run --tag vX.Y.Z` previews the decision without changing anything).
 
-Deleting `/etc/volto/config.toml` and running again is the supported way to regenerate the config. The certificate and the system user are kept, so the fingerprint does not change. The new config, and an ML-DSA certificate the run makes, take the first DNS name of the kept certificate that the installer accepts, or the name typed on a terminal when there is none. Without either, the run stops before it changes anything and asks for the certificate's name with `--sni`. That run has to be made from a terminal or with `PASSWORD` set, because the new config gets a new password and a run without a terminal, such as the timer's, refuses to generate one that nobody would see.
-
-`--dry-run` prints which of the three a run would pick and stops. It needs `--tag`, since resolving the newest release is a network call.
-
-`--force` takes the download, verify, install and restart path even when the installed version already matches. It needs `--tag`, keeps the rollback guard, and rewrites neither the config nor the certificate. It is for a binary that reports the wanted version with other bytes than the release's: the version check reads the version string alone, so such a binary stays until a run is forced.
-
-Every run except `--dry-run` and `--verify-signature` holds a lock on `/run/volto-deploy.lock`, so a run started by hand while the timer's run is going fails at once and changes nothing.
+To regenerate `/etc/volto/config.toml` from scratch while keeping the existing certificate and SHA-256 fingerprint, delete `/etc/volto/config.toml` and re-run the installer from a terminal (or with `PASSWORD` exported).
 
 ### The release signature
 
-Every release from 1.4.0 on carries `SHA256SUMS.sig`, a signature over `SHA256SUMS` made with the release key. `deploy.sh` carries the public half of that key in its `RELEASE_SIGNER` line and verifies the signature with `ssh-keygen -Y verify` before it reads a checksum. The private half is not stored on GitHub. The release workflow builds the tarballs, attests their provenance and leaves a draft; the maintainer verifies the attestation, signs and publishes. Control of the repository or of the release page is therefore not enough to produce a release that a host installs: the release also needs the maintainer's signature.
+Every release since v1.4.0 ships `SHA256SUMS.sig`, signed offline by the maintainer's release key after verifying GitHub Actions build provenance attestations (`Cargo.lock` checksums, pinned commit-SHA actions, digest-pinned `cross` binary and images, and zero restored Actions caches). `deploy.sh` embeds the public key in `RELEASE_SIGNER` and verifies `SHA256SUMS.sig` via `ssh-keygen -Y verify` before parsing `SHA256SUMS` strictly line by line.
 
-The maintainer checks the attestation before signing, and not the build's inputs. The attestation says that the release workflow built the tarballs from the tagged commit, and it says nothing about what that build fetched. A host's install therefore rests on the release key, on the tagged commit, on GitHub's runner and the stable Rust compiler and cargo its image carries (rustup replaces them in the run only when a newer stable has been released), and on what the build fetched while it ran: the crates that `Cargo.lock` names, which cargo checks against the lockfile's checksums; the target's standard library, and the standard library's source that `cross` adds, which rustup checks against its channel manifest; the `cross` program, checked against a digest in the release build action; the `cross` build images, named by digest; and the actions the workflow runs, each pinned to a commit. The build restores no Actions cache, so nothing that another workflow run wrote enters a release.
+Release-key rotations span two releases via `RELEASE_SIGNER_NEXT`: the transition release is signed by the old key while advertising the new key in `RELEASE_SIGNER_NEXT`, and the next release switches to the new key (for example, v2.0.1 bridged the Ed25519 key of v1.4.0..v2.0.1 to the ECDSA P-384 key used from v2.1.0 onward). Rolling back across a key rotation requires piping that older tag's `deploy.sh` with `--tag` (and `--allow-unsigned --tag` only for pre-v1.4.0 unsigned releases, which never overwrite `/usr/local/sbin/volto-deploy`).
 
-**A change of release key takes two releases.** `deploy.sh` has a second line, `RELEASE_SIGNER_NEXT`, which is empty unless a change is under way, and a signature by the key it names is accepted as one by `RELEASE_SIGNER` is. The first release of a change is signed with the current key and names the new one in `RELEASE_SIGNER_NEXT`, so a host that installs it trusts both. The second is signed with the new key and names it as `RELEASE_SIGNER`. A host still on a release from before the first cannot verify the second, and its run says so and changes nothing; install the first by `--tag`, then update. The key is ECDSA P-384 from 2.1.0. Releases 1.4.0 to 2.0.1 were signed with an Ed25519 key. Release 2.0.1 named the P-384 key as the next one, so a host on a release before 2.0.1 installs 2.0.1 by `--tag` first.
-
-**A rollback across the change runs the older script.** The script of 2.1.0 trusts the P-384 key alone, so it refuses the signature of every release from 1.4.0 to 2.0.1. On a host that runs 2.1.0, `volto-deploy --tag` with one of those tags therefore stops before it installs anything. To go back to one of them, run that release's own copy of the script, which is at its tag, with `--tag`. For 2.0.1:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/vcarus/volto/v2.0.1/script/deploy.sh |
-  sudo bash -s -- --tag v2.0.1
-```
-
-That run verifies the release with the keys of the copy that runs, which for 2.0.1 are the Ed25519 key and the P-384 key. It then installs the binary as any update does, after the check in [Before the swap](#before-the-swap). It installs the release's copy of the script as `/usr/local/sbin/volto-deploy` only when the timer's unit file is present or `--enable-timer` is given. Otherwise the installed copy stays the one from 2.1.0. The run does not enable a disabled timer unless `--enable-timer` is given. A host with the timer enabled installs the latest release again at its next run, so for a rollback that should last, run `sudo systemctl disable --now volto-deploy.timer` first.
-
-A release whose signature is missing or wrong is refused, and the running service is left alone. The daily timer has no way around that. The script reads `SHA256SUMS` itself and does not hand it to `sha256sum --check`: every line must be exactly a digest, two spaces and an archive name, and exactly one line must name the archive being installed.
-
-Releases before 1.4.0 have no `SHA256SUMS.sig`. `--allow-unsigned` installs one of them, and needs `--tag`, so it applies to one named release:
-
-```sh
-sudo volto-deploy --tag v1.3.7 --allow-unsigned
-```
-
-With the flag nothing but the release page vouches for that release: the checksum list comes from the same page as the archive. The flag is refused for 1.4.0 and every later release, so removing a signature from the release page does not make a signed release installable. A signature that is present and does not verify is refused with or without the flag. After such an install the copy at `/usr/local/sbin/volto-deploy` is left as it was: the script a release from before signing carries verifies nothing, and installing it would end the check for every later release. For the same reason a run with `--enable-timer` enables no timer when there is no copy to install, which is the case for a piped run that installs an unsigned release. That run installs the release first, and then ends with status 1.
-
-What the signature does not cover is the first run. The one-line bootstrap pipes `deploy.sh` from the repository, so on a bare host the key is whatever that copy says, and the timer units it writes come from its own text. From then on the installed copy at `/usr/local/sbin/volto-deploy` is owned by root. A run replaces it from a release whose signature it has verified, which is also how a new key would reach a host, or from the file the run itself was started from; a piped run has no such file and replaces nothing.
+The initial `curl | sudo bash` bootstrap trusts GitHub to deliver `deploy.sh`; every subsequent update verifies releases against the root-owned key already installed in `/usr/local/sbin/volto-deploy`.
 
 ### Before the swap
 
-On every update, and on a rollback above all, the script asks the binary it is about to install whether it can load the configuration this host already has:
+Before replacing a binary on an update or rollback, `deploy.sh` tests the candidate binary against the host's live configuration using the service unit's `RUST_LOG` environment ([Logs](#logs)):
 
 ```sh
 volto --check-config --config /etc/volto/config.toml
 ```
 
-The check runs with the `RUST_LOG` the service unit sets, or without one when the unit sets none (see [Logs](#logs)). If the answer is no, nothing is installed, the running service is not touched, and the run fails with the candidate's own message, with file, line and column, on stderr. Asking before the swap is the only time the answer is worth having: afterwards the service is already down, and the guard below has restored the release you were trying to leave.
-
-Whether the candidate can be asked at all is decided by looking for the flag in its own `--help`, not by running it and reading how it fails, so a release from before the flag existed is never mistaken for a bad configuration. Such a release goes unchecked, so a rollback *past* the release that introduced `--check-config` has only the advice below. A candidate this host cannot execute at all, such as a binary built for another architecture, has no `--help` to read and is refused before the swap.
+If `--check-config` fails, `deploy.sh` aborts before touching the running service and prints the candidate binary's exact file, line and column error. Candidate binaries too old to list `--check-config` in `--help` skip the pre-check, while binaries for the wrong CPU architecture fail immediately before any swap.
 
 ### Rolling back
 
-Rolling back is the same flow pinned to an older release:
+Pin an older release with `--tag` and disable the daily update timer so the next timer tick does not upgrade the host back to `latest` (`volto-deploy` without `--tag` also refuses to downgrade if GitHub's `latest` pointer ever moves backwards):
 
 ```sh
-sudo volto-deploy --tag v1.4.0
+sudo systemctl disable --now volto-deploy.timer
+sudo volto-deploy --tag v2.8.0
 ```
 
-A release before 1.4.0 is not signed and needs `--allow-unsigned` beside `--tag` (see [the release signature](#the-release-signature)).
+Keep two rollback rules in mind:
 
-Add `--force` when the host already reports the version being pinned to. The convergence check compares version strings, so without it that run is a no-op and the binary on the host stays where it is.
-
-It is also the one flow nobody rehearses, so the script states the two things that go wrong on the way back before it does anything about them.
-
-**The config file goes back with nothing.** The script never rewrites `/etc/volto/config.toml` or the certificate, which belong to `install-selfsigned.sh`'s first run and to you afterwards. An older volto refuses a key added after it, refusing the *whole* file rather than the key, so the service does not start at all. Before pinning, comment out every key introduced after the target release; for anything older than v0.4.5 that includes `mtu_upper_bound`, which every install carries. On a rollback the check above catches this first, when the target release is new enough to be asked. [Version compatibility](configuration.md#version-compatibility) says which key arrived when, why every install carries `mtu_upper_bound`, and what the startup error looks like and how to act on it.
-
-The script's own guardrail does not help here, and reads backwards if you are not expecting it: when the newly installed binary is not running a few seconds later, the previous binary and the previous unit are both restored, which on a rollback is the release you were trying to leave.
-
-**The unit goes back with the binary.** A release from before `Type=notify` never reports ready, and under the current unit its start fails after `TimeoutStartSec=`. `volto-deploy` installs the unit of the release it installs, so a rollback through it is safe. A rollback by hand has to restore `/etc/systemd/system/volto.service.prev` together with `/usr/local/bin/volto.prev` and run `systemctl daemon-reload` before the restart:
+- **Comment out newer config keys first.** `deploy.sh` never edits `/etc/volto/config.toml`, and `volto` rejects unknown TOML keys by refusing the entire file; check [Version compatibility](configuration.md#version-compatibility) (and let `--check-config` catch incompatible keys before the swap).
+- **Roll back the unit file alongside the binary.** `volto-deploy` swaps both together; if restoring manually from `.prev` backups, restore both files and reload systemd before restarting:
 
 ```sh
 sudo install -m 0755 /usr/local/bin/volto.prev /usr/local/bin/volto
@@ -499,17 +365,9 @@ sudo systemctl daemon-reload
 sudo systemctl restart volto
 ```
 
-**`--tag` is not a pin.** The script carries no version pin of its own; a run without `--tag` moves the host forward to the newest *published* release. So a rollback left alone is undone by the next timer tick, within a day. Hold it with
-
-```sh
-sudo systemctl disable --now volto-deploy.timer
-```
-
-**A run without `--tag` never goes back.** When the release marked latest is older than the installed one, the run refuses and fails, and the timer's unit shows it. "Latest" is a mark on the release page that can be moved to any older release, and an older release still carries a valid signature, so without the refusal a host could be walked back to a release with a known defect. Deleting a bad release from the releases page therefore rolls no host back: it stops hosts that have not yet taken it from taking it, and each host that has is rolled back by hand with `--tag`.
-
 ## systemd
 
-The shipped unit is [`script/masque.service`](https://github.com/vcarus/volto/blob/main/script/masque.service). Manual installation:
+The shipped unit is [`script/masque.service`](https://github.com/vcarus/volto/blob/main/script/masque.service). For manual installation without `install-selfsigned.sh`:
 
 ```sh
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin volto
@@ -521,42 +379,30 @@ sudo systemctl daemon-reload
 sudo systemctl enable volto
 ```
 
-`enable` without `--now` on purpose: the service is not started yet. Then edit `/etc/volto/config.toml`: set the `cert`/`key` paths and **set `[auth].users`**. An empty user list means no authentication at all, and the password the example ships is a placeholder published in this repository and in every release tarball, so a server started before this edit accepts a credential anybody can read. The server warns about both at startup and refuses neither, so the order of these two steps is what keeps the port shut until the file is right.
+Notice `enable` is run **without** `--now`. Edit `/etc/volto/config.toml` first to set `cert`, `key` and a strong password in `[auth].users` (the example file ships a public placeholder password, and an empty `users` list creates an open proxy). Verify that `/etc/volto/config.toml` and all private key files (`key`, `ml_dsa_key`, `ech_key`, `ech_previous_key`) have no world-read or world-write bits (`chmod o= <file>`; `0640` under `root:volto` is expected and triggers no startup warning).
 
-The file holds the passwords in clear text, and `obfuscation_key` when one is set. The server warns at startup, on every reload and in `--check-config` when the file is readable by every user on the host (a mode with the `o+r` bit, such as 0644 from a copy made under umask 022); `chmod o-r /etc/volto/config.toml` clears it. The group-readable 0640 installed above draws no warning.
-
-The private key files get the same check at the same three times: `server.key`, `server.ml_dsa_key`, `server.ech_key` and `server.ech_previous_key`. A key file whose mode lets every user read or write it (the `o+r` or `o+w` bit) draws one warning that names the configuration key, the path and the mode. The check reads the mode alone, never what the file holds. `chmod o= <file>` clears it. It is a warning and never a refusal, so a host that starts today still starts. Access for the group draws nothing: the installer gives each key mode 0640 under the group `volto`, through which the service reads it, and `volto ech-keygen` and `volto ml-dsa-keygen` write 0600, or 0640 into a directory such as `/etc/volto`.
-
-Start it once that edit is made:
+Once `/etc/volto/config.toml` is ready, start the service:
 
 ```sh
 sudo systemctl start volto
 ```
 
-The unit runs as a fixed system user rather than with `DynamicUser=yes`: the files in `/etc/volto` are granted to its group (`root:volto`, key mode 0640), and a reload reads them again from the paths the config names. A dynamic user has no stable group to grant them to; each file would have to be passed with `LoadCredential=` instead. `AmbientCapabilities=CAP_NET_BIND_SERVICE` allows binding a low port without root. The rest of the unit is standard systemd hardening: `ProtectSystem=strict` with no writable path, `UMask=0077`, `ProcSubset=pid`, a `@system-service` syscall filter without `@resources`, and no new privileges.
+The unit runs under the dedicated `volto` user and group rather than `DynamicUser=yes` so `SIGHUP` reloads can re-read `root:volto` files in `/etc/volto`. `AmbientCapabilities=CAP_NET_BIND_SERVICE` allows binding UDP/443 unprivileged alongside `ProtectSystem=strict`, `UMask=0077`, `ProcSubset=pid`, no new privileges, and a `@system-service` seccomp filter excluding `@resources`, `@privileged` and `@keyring`.
 
-The unit is `Type=notify`. volto sends `READY=1` to the socket systemd names in `NOTIFY_SOCKET` once its UDP listener is bound, and systemd counts the start as done from that message on. So when `systemctl start` or `restart` returns 0, the port is bound and the accept loop is about to run. A binary that cannot be executed still fails the start at once, and so does a server that exits during startup. A start that has sent nothing after `TimeoutStartSec=15` fails, and systemd stops the process: startup reads a few files and binds one socket, so a start that takes that long will not finish. Outside systemd, with no `NOTIFY_SOCKET`, nothing is sent and nothing is logged. When the variable is set and the socket cannot be used, the server logs one warning (`log_id=wkj009dk`, `log_id=h6ro04gv` or `log_id=kyd7134y`) and serves without notifications. While systemd's queue for that socket is full, which is most likely at boot, `READY=1` is tried again for up to 5 s before `log_id=kyd7134y` is written, and the accept loop starts after it.
+Under `Type=notify`, volto sends `READY=1` to `NOTIFY_SOCKET` as soon as the UDP socket binds, and systemd aborts any start that has not reported ready within `TimeoutStartSec=15`. If `NOTIFY_SOCKET` is set but unusable, volto logs one warning (`log_id=wkj009dk`, `log_id=h6ro04gv` or `log_id=kyd7134y`, retrying a full boot socket queue for up to 5 s before `log_id=kyd7134y`) and continues serving.
 
-Rolling back to a release from before `Type=notify` needs its unit too; see [rolling back](#rolling-back).
+An unrecoverable UDP socket receive error logs `log_id=9lq1eh39` at `err` and exits with status 1 so `Restart=on-failure` restarts the process, whereas panics inside per-connection congestion, HTTP/3 or TLS handshake callbacks isolate and close only the affected connection or handshake; see [Panic boundaries](architecture.md#panic-boundaries) for the full `log_id` catalog.
 
-The QUIC endpoint can stop while no shutdown was asked for: quinn ends it when the socket's receive call fails with an error other than a connection reset. Nothing can be served after that, so the server logs `log_id=9lq1eh39` at `err` and exits with status 1, and `Restart=on-failure` starts it again after `RestartSec=`. A panic in the server's own code on the receive path ends the endpoint the same way, after one line with `log_id=5oyrlnag` and `side="receive"`: the state that path keeps belongs to every connection, so the server does not go on with it. A panic that belongs to one connection ends that connection and not the process: in the congestion controller (`log_id=pwvkbp0x`, written as the count doubles with `panics=`) or in a task that serves the connection's HTTP/3 streams (`log_id=7dbwuq34`, written as the count doubles with `panics=`), the connection is closed with `H3_INTERNAL_ERROR`. After a controller panic the close and its line follow unless quinn had already replaced the connection's path, and with it the controller, for a migration; the connection then goes on under the new controller with no line. A panic while sending drops that datagram (`log_id=8vd0bqqa`, written as the count doubles). A panic in the TLS code that AWS-LC calls during a handshake ends that handshake: the peer is told `internal_error`, the server logs `log_id=q3v8ktd2` at `err` with the peer's address, written as the count doubles, and the next handshake is served as usual. The seventeenth panic while sending in one process ends the endpoint as a panic while receiving does, with `log_id=5oyrlnag` and `side="send"`, so the process exits in order and is restarted. Each panic, every caught one included, also leaves the panic's own message on standard error, a line that contains `panicked at`.
+Startup failures use two distinct exit codes so systemd restarts transient faults without looping on broken configuration files:
 
-A start that fails exits with one of two statuses, and the unit treats them differently:
-
-| Why the start failed | Status | What systemd does |
+| Startup failure cause | Exit status | systemd action |
 |---|---|---|
-| A file was read and refused, and refused again when it was read a second time 2 s later: the configuration does not parse or validate, a certificate or a key does not parse, a key does not match its certificate, an ECH key file is refused | 78 (`EX_CONFIG`) | Does not restart. `RestartPreventExitStatus=78` leaves the unit `failed` |
-| Anything else: a refused file that was not refused at the second reading, a file that cannot be read at all (not found, a permission, an I/O error), an address that is not configured or is in use | 1 | Restarts after `RestartSec=5s` |
-
-A file can be refused because a writer is in the middle of it: a renewal hook that copies the certificate and then the key leaves a new certificate beside the old key for a moment, and a file rewritten in place can be read short. So a start that refuses a file writes the error, waits 2 s and reads the configuration and every file it names again, by the same code and binding nothing. When that second reading is not refused, the files changed between the two readings: one more line says so, the exit status is 1, and the unit starts the server again on the files as they are now. A file refused at both readings cannot load on any later start until it is edited, so restarting every 5 s would only repeat the same error, and the unit would read `activating (auto-restart)` for good. With 78 it reads `failed`, `systemctl --failed` lists it, and `journalctl -u volto -p err` has the reason once. After the edit, start it again with `systemctl restart volto`; `systemctl reload volto` does not start a service that is not running. A failure with status 1 can clear without an edit: a file system that is mounted later, an address that is configured late at boot, a port another process lets go of. So the unit keeps restarting it. `volto --check-config` keeps its own statuses: 0 when the file loads, 1 when it does not, and 2 for a command line it does not accept.
-
-`volto-deploy` reads none of these statuses. A restart that fails, with either status, fails its `systemctl restart`, and the run restores the previous binary and unit and runs `systemctl start`, which starts a `failed` unit at once.
+| Configuration, certificate, key mismatch or ECH file rejected twice in a row, 2 s apart | `78` (`EX_CONFIG`) | Stops without restarting (`RestartPreventExitStatus=78` marks the unit `failed`; run `systemctl restart volto` after fixing the file) |
+| File rejected once during an in-flight renewal write and valid 2 s later, missing file/mount, or unavailable bind address | `1` | Restarts automatically after `RestartSec=5s` |
 
 ### Logs
 
-To change what the server writes while it runs, change `[log] level` in the configuration file and reload. The reload replaces the filter and closes no connection. [`[log]`](configuration.md#log) gives the values `level` accepts, and [Lines for an investigation](configuration.md#lines-for-an-investigation) the debug targets worth turning on for a while.
-
-`RUST_LOG` in the unit overrides `level` without editing the config:
+Adjust log verbosity live without dropping connections by editing `[log].level` in `/etc/volto/config.toml` and running `systemctl reload volto` (see [`[log]`](configuration.md#log) and [Lines for an investigation](configuration.md#lines-for-an-investigation)). Setting `RUST_LOG` in a systemd drop-in overrides `log.level` for the lifetime of the process until the next restart (and is validated by `volto-deploy` before updates):
 
 ```ini
 # /etc/systemd/system/volto.service.d/debug.conf
@@ -564,100 +410,70 @@ To change what the server writes while it runs, change `[log] level` in the conf
 Environment=RUST_LOG=volto=debug,quinn=info
 ```
 
-The server reads `RUST_LOG` once, at startup, and it wins over `log.level` until the next restart. A reload then leaves the filter alone and warns that `RUST_LOG` overrides a changed `log.level`. So a level that is to change while the server runs belongs in the file. `RUST_LOG` is held to the rule `level` is held to: a value that turns this server's own lines off, such as `off` or a lone `quinn=debug`, stops the start with an error. Write `info,quinn=debug` to raise another crate and keep this server's lines.
-
-The update check covers the unit's value. `volto-deploy` and `install-selfsigned.sh --replace-binary` read the `RUST_LOG` the unit sets (from `Environment=` and from the files `EnvironmentFile=` names) and run `volto --check-config` with it, so a value the new release refuses stops the update before the swap, with the old binary still running. A value that systemd prints quoted, or that holds a quote or a backslash, is not read: the check then runs without it and the run says so.
-
-Log lines carry a syslog priority when systemd is reading them, so journald's own severity filter works rather than needing a text search. The reason a start failed is filed at `err` the same way, and so is a panic's message, every line of it, which keeps the standard library's `thread '…' panicked at` text so that a search for `panicked` still finds it:
+When running under systemd (`JOURNAL_STREAM` set), volto prefixes stdout and stderr lines with kernel syslog priorities so `journalctl -p` filters by severity, and every `info` or higher event carries a stable 8-character `log_id` for alerting and runbook queries:
 
 ```sh
 journalctl -u volto -p warning --since -24h
-```
-
-A runbook or an alert matches on a line's `log_id` rather than on its words. This selects the warning a connection that ended badly writes, and nothing else:
-
-```sh
 journalctl -u volto --since -24h | grep log_id=9pds6tk6
 ```
 
-A connection that has not authenticated can write five lines of its own: `connection established` (`log_id=7l4svyo3`), `authentication failed` (`log_id=3gmzhaq7`), `closing the connection after repeated authentication failures` (`log_id=4fmkbtxl`), and its closing line, `connection closed` (`log_id=8ro19wv6`) or `connection closed with error` (`log_id=9pds6tk6`). Each is bounded per connection. A flood of handshakes would still write more of them than journald's default allowance of 10,000 lines in 30 s for a service, and journald would then drop the server's other lines with them. So while their connection has not authenticated, these lines share one budget for the whole process: 50 lines a second, with a burst of 300. Past the budget a line is counted and not written. A line of a connection that has authenticated is always written. So is every line at `err`, every start, reload and shutdown line, every other line of the server, and every line of another crate, which has its own rule (see [`[log]`](configuration.md#log)). The level does not change this: at `debug` the same lines are withheld, and the lines written only at `debug` are not. The rate, the burst and the period below are constants in the code, with no configuration key.
-
-At most once every 10 s, and only when a line was withheld, the server writes one summary at `warning` (`log_id=q2piagmb`). It carries `withheld=`, the number of lines withheld since the last summary, and then the same count for each of the five lines: `withheld_7l4svyo3=`, `withheld_3gmzhaq7=`, `withheld_4fmkbtxl=`, `withheld_8ro19wv6=` and `withheld_9pds6tk6=`. Each field is written, zero included:
+To prevent handshake floods from exhausting journald's per-service rate limit, the five log lines an unauthenticated connection can emit (`log_id=7l4svyo3`, `log_id=3gmzhaq7`, `log_id=4fmkbtxl`, `log_id=8ro19wv6` and `log_id=9pds6tk6`) share a process-wide token bucket of 50 lines/s with a burst of 300 (authenticated connections and `err` lines are never throttled). Whenever lines are withheld, the server emits at most one summary every 10 s at `warning` (`log_id=q2piagmb`) reporting `withheld=` and the per-event `withheld_<id>=` counts:
 
 ```sh
 journalctl -u volto --since -24h | grep log_id=q2piagmb
 ```
 
-Pre-handshake refusals (obfuscation clock skew or invalid tags, SNI or ECH gate drops, and connection-cap refusals) and failed or timed-out QUIC handshakes are logged individually at `debug`. Every 60 s, and only when at least one refusal occurred during that interval, the server writes one summary at `info` (`log_id=m4r8k2p9`) carrying `total=` and the per-class delta counts (`mask_time`, `mask_other`, `gate_ech_required`, `gate_ech_failed`, `gate_sni`, `gate_replay`, `gate_other`, `full_refused`, `handshake_failed`, `handshake_timeout`).
+Individual pre-handshake drops and failed QUIC handshakes log only at `debug`. Every 60 s, when at least one refusal occurred, volto writes one summary at `info` (`log_id=m4r8k2p9`) with `total=` and the per-class delta counts (`mask_time`, `mask_other`, `gate_ech_required`, `gate_ech_failed`, `gate_sni`, `gate_replay`, `gate_other`, `full_refused`, `handshake_failed`, `handshake_timeout`).
 
-To inspect live endpoint counts on demand without restarting or disturbing open tunnels, send `SIGUSR1` (`systemctl kill -s USR1 volto`). The server writes one snapshot at `info` (`log_id=p6n3v8t4`) with `open_connections`, `living_slots`, `closing_slots`, `unauthenticated_charge`, `fec_flows`, and the cumulative refusal counters since startup. A burst of `SIGUSR1` signals is rate-limited to at most one snapshot per second:
+Send `SIGUSR1` (`systemctl kill -s USR1 volto`) to inspect live endpoint state without disturbing tunnels; volto writes one snapshot at `info` (`log_id=p6n3v8t4`, rate-limited to 1/s) carrying `open_connections`, `living_slots`, `closing_slots`, `unauthenticated_charge`, `fec_flows`, and cumulative refusal totals since startup:
 
 ```sh
 journalctl -u volto --since -1m | grep log_id=p6n3v8t4
 ```
 
-See [`[log]`](configuration.md#log) for the rest of the line format.
-
-`volto --diagnostics --config /etc/volto/config.toml` prints a support bundle with the passwords redacted; see [collecting a support bundle](configuration.md#collecting-a-support-bundle).
+For a redacted configuration and host limit snapshot, run `volto --diagnostics --config /etc/volto/config.toml` ([Collecting a support bundle](configuration.md#collecting-a-support-bundle)).
 
 ### The watchdog
 
-The unit sets `WatchdogSec=60`, and systemd passes it to volto as `WATCHDOG_USEC`. volto sends `WATCHDOG=1` once right after `READY=1` and then every half of that, 30 s. When 60 s pass without one, systemd counts the service as failed, sends it `SIGABRT`, and `Restart=on-failure` starts it again after `RestartSec=`. So a server that has stopped is detected between 30 and 60 s after it stopped, and every connection it still held is cut.
-
-The keep-alive is sent from the same future as the accept loop, on the thread that runs it, and its timer is turned by the runtime's worker threads. Before each one it takes the lock of the QUIC endpoint once, which quinn's endpoint driver holds for each of its polls, and every packet goes through that driver. It therefore stops when the accept loop's thread is stuck, when every worker is stuck, and when the endpoint driver is stuck inside a poll. A driver that runs holds the lock for one poll, which quinn keeps short, so a busy endpoint does not delay the keep-alive by anything near the 30 s period. What it does not cover, on purpose: a blocking pool whose every thread waits on a name lookup, and one connection whose own tasks wait on each other. Both are partial failures that leave the other connections working, and a restart would cut all of them.
-
-Why 60 s: RFC 9000, section 10.1, closes a connection silently once it has been idle for longer than the smaller of the two endpoints' `max_idle_timeout` values, raised to three probe timeouts when those are longer. Surge advertises 30 s. A server that stopped is detected no sooner than 30 s after its last packet. By then such a client has discarded its connections, unless three of its probe timeouts add up to more than 30 s, so the restart ends nothing that was still usable. A shorter value would cut connections that a brief stall of the host would have left alive.
-
-A watchdog timeout shows in the journal as systemd's own lines for the unit, a `Watchdog timeout` line and then the kill with `SIGABRT`:
+`script/masque.service` sets `WatchdogSec=60`. volto sends `WATCHDOG=1` from its accept-loop future every 30 s after acquiring the QUIC endpoint lock for one poll, so a wedged accept thread, worker pool or endpoint driver stops heartbeats and triggers `SIGABRT` plus `Restart=on-failure` within 30 to 60 s (partial stalls such as slow DNS threads or a single connection task intentionally do not trip a process-wide restart). A 60 s window avoids false restarts on brief host stalls while matching Surge's 30 s QUIC idle timeout (RFC 9000 §10.1):
 
 ```sh
 journalctl -u volto --since -24h | grep -i watchdog
 ```
 
-`SIGABRT` asks the kernel for a core dump. Whether a core file is written, and where, is the host's core-dump setting (`systemd-coredump`, `apport` or `kernel.core_pattern`), not the unit's. To change the interval, or to switch the watchdog off, use a drop-in, then `systemctl daemon-reload` and `systemctl restart volto`:
+Override or disable the watchdog with a systemd drop-in followed by `systemctl daemon-reload && systemctl restart volto`:
 
 ```ini
 # /etc/systemd/system/volto.service.d/watchdog.conf
 [Service]
-# 0 switches the watchdog off; volto then sends no keep-alive.
 WatchdogSec=0
 ```
 
 ## Reloading
 
-`systemctl reload volto` sends SIGHUP. volto re-reads the configuration file and applies it to connections accepted from then on: a renewed certificate, a new or previous ECH key file, a changed user list, a raised or lowered `limits.max_connections`, changed transport parameters. A changed `log.level` applies to the whole process at once, since it decides only which lines are written. Established connections keep the configuration they were accepted with, because a tunnel's rules must not change mid-transfer and QUIC cannot renegotiate transport parameters.
+`systemctl reload volto` sends `SIGHUP`, atomically re-parsing and validating `/etc/volto/config.toml`, certificates and ECH keys before swapping them in (`RestartForceExitStatus=SIGHUP` protects the brief startup window before the signal handler is installed). If any file is invalid, volto logs the error and keeps running on the previous configuration untouched.
 
-A SIGHUP that arrives while volto is still starting is taken as a reload once the listener is bound. Only in the first milliseconds of the process, before the handler exists, does the signal end it; the shipped unit sets `RestartForceExitStatus=SIGHUP`, so systemd starts it again.
+Reloaded certificates, credentials, security rules and QUIC transport parameters apply to **newly accepted connections**, while `log.level` updates immediately process-wide. Because existing QUIC connections keep the credentials and policy they authenticated under across keep-alives, run `systemctl restart volto` rather than `reload` whenever revoking a user credential or tightening `[security]` rules immediately.
 
-That matters when the change is meant to revoke access: a client that still holds an established connection keeps working on the old credentials, and keep-alives routinely hold one open across long idle periods. Use `systemctl restart volto` rather than `reload` when the old credentials must stop working. A restart closes those connections after the shutdown grace period (see [Graceful shutdown](#graceful-shutdown)) instead of leaving them running.
-
-Some keys are startup-only: `server.listen`, `server.obfuscation_key`, `server.fec`, `limits.socket_recv_buffer` and `limits.socket_send_buffer`. A reload accepts a new value for one of them and applies the rest of the file, but the key itself needs a restart, and the reload warns saying so. `limits.max_connections` is reloadable for its cap on connections, but the size of the blocking thread pool and the reserved name-lookup slots that it sets are fixed at startup, and only a restart changes them ([`max_connections`](configuration.md#limits)).
-
-A reload is all-or-nothing. Parsing, validation, certificate loading and ECH key loading all happen before anything is swapped in, so there is no state where a new certificate is paired with an old user list. If the file is broken, volto logs the error and **keeps running on the previous configuration**; it never exits. That property is the point: the process sending this signal is usually a renewal hook running unattended, and a typo must not become an outage.
+Five keys are bound at startup and require a restart to change: `server.listen`, `server.obfuscation_key`, `server.fec`, `limits.socket_recv_buffer` and `limits.socket_send_buffer` (and raising `limits.max_connections` on reload updates the connection cap immediately while keeping the startup blocking-pool thread count).
 
 ## Graceful shutdown
 
-SIGTERM stops the endpoint from accepting new connections, sends GOAWAY on the established ones and waits for their tunnels to finish, up to `server.shutdown_grace` (default 5 s). A tunnel has finished once the client has acknowledged the end of what the server sent on it, so closing a drained connection does not cut the last bytes of its last tunnel. The default is short on purpose: a client that keeps using a connection after GOAWAY instead of opening a new one, as Surge does, has every new request fail until the drain ends, so a long grace period trades a longer outage for every new request against finishing the transfers already in flight. Raise it if long transfers matter more to you than a few seconds of failed requests at each restart.
+`SIGTERM` closes the listener to new Initial packets, sends HTTP/3 `GOAWAY` on established connections (bounded by `limits.max_idle_timeout`), and lets in-flight tunnels finish and be acknowledged for up to `server.shutdown_grace` (default `5` s, range `0..3600`). Requests below the `GOAWAY` stream ID finish normally while requests at or above it receive `H3_REQUEST_REJECTED` for clean retry on a new connection; connections still open when grace expires close with `reason="grace_expired"`. Keep `shutdown_grace` short for Surge clients, which continue sending new requests onto a connection after `GOAWAY` until it closes.
 
-The tunnels get one grace period. After it, the endpoint gets `CLOSE_FLUSH_TIMEOUT` = 1 s to flush its CLOSE, and then a name lookup still running on the blocking pool gets `EXIT_SLACK` = 1 s more, because `getaddrinfo` cannot be cancelled. Past that the process exits with the lookup still running; nothing is left to read its answer. So the exit takes at most `shutdown_grace + CLOSE_FLUSH_TIMEOUT + EXIT_SLACK`, which is `shutdown_grace + 2` seconds at the shipped constants. Set systemd's `TimeoutStopSec` above that bound, not above the grace period alone: the shipped unit uses 45, which covers the 7 seconds the default grace of 5 can take. An hour is the most that can be configured, because a drain longer than that has outlived any service manager's patience and would only replace the graceful ending with a SIGKILL. At that ceiling the bound is 3602 seconds, so `TimeoutStopSec` has to be raised past 45 as well, or systemd sends SIGKILL mid-drain. `shutdown_grace = 0` closes every tunnel at once. Each connection still open when the grace period ends is closed then, and logged once, at INFO, on its `connection closed` line with `reason="grace_expired"`.
-
-The GOAWAY carries an identifier, and it is a promise in both directions. Requests below it were already accepted and are still served during the drain, tunnel and all, even if the client only finishes sending them after the signal. Requests at or past it are rejected with `H3_REQUEST_REJECTED`, which tells the client they were not processed and may be retried on another connection.
-
-Sending the GOAWAY is itself bounded by `limits.max_idle_timeout`, because a peer decides when a write to it completes: one that grants no flow-control window on the control stream would otherwise hold that connection's drain open for the whole grace period, and with it the process. A connection whose peer will not take the frame within that bound drains without one and is closed when its tunnels end, exactly as it would have been otherwise.
-
-A SIGHUP that arrives once the drain has begun is refused and logged: the listener has been closed by then, and reopening it to accept handshakes that are seconds from being closed again would be worse than doing nothing. Reload before you stop, not during.
+After `shutdown_grace`, the endpoint takes at most `CLOSE_FLUSH_TIMEOUT` = 1 s to flush `CONNECTION_CLOSE` frames and `EXIT_SLACK` = 1 s for uncancellable `getaddrinfo` worker threads, bounding total exit time at `shutdown_grace + 2` seconds. Set systemd's `TimeoutStopSec` above that bound, not above the grace period alone: the shipped unit uses 45, which covers the 7 seconds the default grace of 5 can take. `SIGHUP` reloads arriving during shutdown drain are ignored.
 
 ## File-descriptor budget
 
-Each tunnel, TCP or UDP, costs one descriptor, and one client multiplexes many onto a single QUIC connection. The quota is per connection, so `max_targets_per_conn` and systemd's `LimitNOFILE` are two halves of one budget: the number the process has to have descriptors for is the **product**, plus `FD_HEADROOM` = 64 descriptors for the listening socket, stdio and the certificate a `SIGHUP` re-reads. A TCP tunnel that is still connecting may have more than one attempt in flight to the target's addresses; each attempt beyond the first holds a slot of the same quota, and none is started when the quota has no slot free, so the product still bounds the descriptors. With `max_connections = 0`, which removes the connection cap, the check counts one connection's quota. A QUIC stream holds no descriptor of its own. Not counted are the resolver sockets of lookups whose request has already given up: such a lookup keeps its socket to the nameserver open until `getaddrinfo` returns, and the lookup budget allows up to 384 of them at the defaults, so the process can need that many more:
+Every active TCP or UDP tunnel (plus up to three extra concurrent Happy Eyeballs dial attempts per connecting TCP request) consumes one file descriptor within the connection's quota, alongside `FD_HEADROOM` = 64 descriptors reserved for the UDP listener, stdio and reload file reads:
 
 ```
 limits.max_connections × limits.max_targets_per_conn + 64
 ```
 
-The shipped defaults make that 256 × 256 + 64 = 65600, and the shipped unit sets `LimitNOFILE=131072`, so a stock install has room over. The drop-in below is for operators who raise either limit past that point: at `max_connections = 512` the number needed is 512 × 256 + 64 = 131136, past what the unit grants, and clients at their quotas can then consume every descriptor the process has, leaving none for the listening socket, for the certificate a `SIGHUP` re-reads, or for anything else. Fd exhaustion is not a crash here. A tunnel whose `socket()` fails is refused with a 500 and `Proxy-Status: volto; error=proxy_internal_error`, one request at a time, and the tunnels already running are untouched. It still affects every connection at once. That error type is what distinguishes it from an unreachable destination: it is RFC 9209's "internal error unrelated to the origin", so a burst of them in a client's logs points at this host's descriptor budget rather than at the targets, and it carries no `next-hop` because nothing was contacted. The same answer covers the other ways a host can run out, such as no kernel buffer or no ephemeral port left to bind.
+At the defaults (`256 × 256 + 64 = 65600`), the shipped unit's `LimitNOFILE=131072` leaves comfortable headroom, including up to 384 lingering `getaddrinfo` resolver sockets from timed-out lookups. volto checks this formula against `RLIMIT_NOFILE` at startup and on every reload, warning if the limit is too small; when descriptors or ephemeral ports run out at runtime, individual new tunnels return `500` (`Proxy-Status: volto; error=proxy_internal_error`) without crashing existing tunnels.
 
-volto compares that number against `RLIMIT_NOFILE` at startup and on every reload, and warns when it does not fit, which is worth heeding rather than silencing. Take the headroom in whichever direction suits the host: raise `LimitNOFILE`, or lower `limits.max_connections`, which is also the knob that bounds memory.
+If you raise `max_connections` or `max_targets_per_conn` past `131072`, raise `LimitNOFILE` with a drop-in:
 
 ```ini
 # /etc/systemd/system/volto.service.d/nofile.conf
@@ -667,31 +483,26 @@ LimitNOFILE=262144
 
 ## UDP socket buffers
 
-On a high-bandwidth path the kernel's UDP socket buffers are where packets are dropped first, and two different sysctls decide how big they are. Only one of them is a ceiling:
+Linux assigns `net.core.rmem_default` / `wmem_default` (~208 KiB) unless an application explicitly calls `setsockopt`, and caps explicit requests at `net.core.rmem_max` / `wmem_max` (`kern.ipc.maxsockbuf` on macOS). volto requests `DEFAULT_SOCKET_RECV_BUFFER` = 2 MiB and `DEFAULT_SOCKET_SEND_BUFFER` = 2 MiB at startup via `limits.socket_recv_buffer` and `limits.socket_send_buffer`, logging a startup warning if the kernel clamps either buffer.
 
-* `net.core.rmem_default` / `wmem_default` is what a socket gets when the application never asks, about 208 KiB on a stock Linux.
-* `net.core.rmem_max` / `wmem_max` is the most an application may *request*. Raising it does nothing at all for a program that does not ask.
-
-quinn never calls `setsockopt` itself, so volto asks. `limits.socket_recv_buffer` and `limits.socket_send_buffer` are requested when the socket is created, `DEFAULT_SOCKET_RECV_BUFFER` = 2 MiB and `DEFAULT_SOCKET_SEND_BUFFER` = 2 MiB by default, so on this server the ceiling is the sysctl that matters:
+Raise the host ceilings (and persist them under `/etc/sysctl.d/`) so 2 MiB requests succeed in full:
 
 ```sh
 sudo sysctl -w net.core.rmem_max=4194304
 sudo sysctl -w net.core.wmem_max=4194304
 ```
 
-Sized so the default request fits with room to spare; put the same lines in `/etc/sysctl.d/` to survive a reboot. On macOS the ceiling is `kern.ipc.maxsockbuf`. A host either caps the request at its ceiling or fails it outright. Either way volto warns at startup, names the sysctl to raise, and comes up on the operating system's default, so a host that never had these touched says so in its own log rather than dropping packets quietly.
-
-Two readings that look wrong and are not. Linux reports a granted buffer as double the size, because the accounting includes per-packet overhead, so a satisfied 2 MiB request shows as `rb 4194304` in `ss -uanpm`, and that same number is what the startup line prints as `so_rcvbuf`. And both keys take effect only when the socket is created: a reload does not rebind it, so changing them needs a restart. `0` hands the size back to the operating system.
+Linux doubles granted socket buffer sizes in kernel accounting, so a satisfied 2 MiB request reports `so_rcvbuf=4194304` at startup and `rb 4194304` in `ss -uanpm`. Changing either buffer setting requires a service restart.
 
 ## fail2ban
 
-A failed authentication logs one stable `WARN` line carrying the source address:
+Failed credential checks emit a `WARN` line naming `remote=<ip>:<port>`:
 
 ```
 WARN ... authentication failed ... remote=203.0.113.7:5678 username="user1" reason="credentials rejected"
 ```
 
-`/etc/fail2ban/filter.d/volto.conf`:
+Create `/etc/fail2ban/filter.d/volto.conf`:
 
 ```ini
 [Definition]
@@ -699,7 +510,7 @@ failregex = ^.*authentication failed.*remote=<HOST>:\d+.*$
 ignoreregex =
 ```
 
-`/etc/fail2ban/jail.d/volto.conf`:
+And `/etc/fail2ban/jail.d/volto.conf` (banning **UDP**, not TCP):
 
 ```ini
 [volto]
@@ -710,32 +521,25 @@ filter   = volto
 maxretry = 10
 findtime = 10m
 bantime  = 1h
-# QUIC is UDP: the action has to ban the UDP port.
 action   = iptables[name=volto, port=443, protocol=udp]
 ```
 
-**Check first that the logged address actually distinguishes clients.** Any NAT in the path rewrites it: behind a UDP relay every client appears with the relay's address, and a server behind carrier-grade NAT can see all inbound traffic rewritten to one gateway address. Verify by connecting yourself and comparing `remote=` against your own public address. If they do not match, or if every connection shares one address, banning by IP bans everyone. Then drop fail2ban and rely on the connection-level limit instead, or run the ban on the machine closest to the internet that still sees real client addresses.
-
-That connection-level limit needs no configuration and is unaffected by topology: after `security.max_auth_failures` failures (default 5) the whole QUIC connection is closed, so an attacker pays for a full QUIC and TLS handshake every N guesses. What counts as one failure, and what clears the count, is under [`[security]`](configuration.md#security).
-
-fail2ban reads only the lines that are written. A failure on a connection that has not authenticated draws on the budget [Logs](#logs) describes, so during a flood of handshakes most of those failures are counted in the summary line `log_id=q2piagmb` and not written one by one. A failure on a connection that has authenticated is always written.
+**Verify that `remote=` reflects real client IPs before enabling `fail2ban`.** Behind an L4 UDP relay or carrier-grade NAT, every client shares one source address and an IP ban locks out everyone; rely instead on `[security].max_auth_failures` (default `5`, forcing a fresh post-quantum QUIC/TLS handshake every five bad guesses regardless of topology) or run `fail2ban` on the outermost edge host. Note that unauthenticated handshake floods may also be rate-limited into `log_id=q2piagmb` summaries ([Logs](#logs)).
 
 ## Building
 
-Rust 1.100 or newer. `Cargo.lock` is committed, so build with the lockfile to get the dependency graph the releases are built from:
+Rust 1.100 or newer. Build against the committed `Cargo.lock` so dependencies match release builds:
 
 ```sh
 cargo build --release --locked      # target/release/volto
 ```
 
-On Debian or Ubuntu that needs `build-essential`, `pkg-config`, `cmake` and `libclang-dev`. Compiling on the server itself is the simplest route. The dependency stack is pure Rust apart from AWS-LC, the C and C++ library behind the server's TLS (and, on musl, mimalloc). AWS-LC is the only TLS implementation in the binary; `cargo test` also compiles rustls, the TLS of the test clients, as [Testing](architecture.md#testing) describes. The static musl binaries are built with [`cross`](https://github.com/cross-rs/cross), whose images carry a musl C and C++ toolchain, cmake and libclang:
+Debian and Ubuntu builds require `build-essential`, `pkg-config`, `cmake` and `libclang-dev` to compile AWS-LC's C/C++ `libssl` and generate bindings (`rustls` is compiled only as a dev-dependency under `cargo test`; see [Testing](architecture.md#testing)).
+
+Static Linux musl binaries (which also compile `mimalloc` in place of musl's default allocator) are built with [`cross`](https://github.com/cross-rs/cross) rather than `musl-tools` because AWS-LC requires a musl C++ toolchain and target headers for `bindgen`:
 
 ```sh
 cross build --release --locked --target x86_64-unknown-linux-musl
 ```
 
-A plain `cargo build --target x86_64-unknown-linux-musl` with Debian's `musl-tools` does not work: AWS-LC's libssl is C++, `musl-tools` has no musl C++ compiler, and bindgen, which generates the bindings at build time through libclang, finds no C headers for a musl target there. Go is not needed.
-
-A musl build also compiles mimalloc with the same C compiler and uses it as the global allocator in place of musl's `malloc`. Every other target keeps the platform allocator. The comment above the `mimalloc` dependency in `Cargo.toml` says why.
-
-The release workflow builds both targets this way and attaches the archives and `SHA256SUMS` to a draft of each tagged release. The maintainer adds `SHA256SUMS.sig`, the release key's signature over `SHA256SUMS`, before the release is published ([The release signature](#the-release-signature)).
+Tagged releases build `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` via `cross`, attach provenance attestations and `SHA256SUMS` to a draft release, and publish only after `SHA256SUMS.sig` is attached ([The release signature](#the-release-signature)).
