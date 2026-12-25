@@ -134,10 +134,25 @@ pub(super) async fn watch_for_status(
     watch_for_status_with(status, move || handle.log_snapshot()).await;
 }
 
-/// Inner loop of [`watch_for_status`], parameterised over the snapshot action for tests.
+/// Source of signal notifications for [`watch_for_status_with`].
 #[cfg(unix)]
-async fn watch_for_status_with(
-    status: std::io::Result<tokio::signal::unix::Signal>,
+trait SignalStream {
+    /// Waits for the next notification, returning `None` if the stream has closed.
+    async fn recv(&mut self) -> Option<()>;
+}
+
+#[cfg(unix)]
+impl SignalStream for tokio::signal::unix::Signal {
+    async fn recv(&mut self) -> Option<()> {
+        Self::recv(self).await
+    }
+}
+
+/// Inner loop of [`watch_for_status`], parameterised over the signal stream and snapshot action for
+/// deterministic testing.
+#[cfg(unix)]
+async fn watch_for_status_with<S: SignalStream>(
+    status: std::io::Result<S>,
     mut report: impl FnMut(),
 ) {
     let mut status = match status {
@@ -278,6 +293,13 @@ mod tests {
         assert_eq!(first_termination(None, None).await, None);
     }
 
+    #[cfg(unix)]
+    impl SignalStream for tokio::sync::mpsc::UnboundedReceiver<()> {
+        async fn recv(&mut self) -> Option<()> {
+            Self::recv(self).await
+        }
+    }
+
     /// A broken `SIGUSR1` stream returns immediately without panicking or reporting a snapshot.
     #[cfg(unix)]
     #[tokio::test]
@@ -287,7 +309,9 @@ mod tests {
 
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = calls.clone();
-        watch_for_status_with(Err(std::io::Error::other("simulated")), move || {
+        let broken: std::io::Result<tokio::signal::unix::Signal> =
+            Err(std::io::Error::other("simulated"));
+        watch_for_status_with(broken, move || {
             calls_ref.fetch_add(1, Ordering::Relaxed);
         })
         .await;
@@ -295,61 +319,74 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
-    /// A burst of `SIGUSR1` signals within [`STATUS_COOLDOWN`] writes one snapshot, and another
-    /// signal after the cooldown writes the next.
+    /// A real `SIGUSR1` delivered by the kernel wakes [`watch_for_status_with`] and reports once.
+    ///
+    /// Runs on an unpaused runtime with a real wall-clock timeout so the reactor parks in OS I/O
+    /// until whichever test thread catches `SIGUSR1` writes to tokio's signal self-pipe.
     #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn sigusr1_enforces_one_second_cooldown() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    #[tokio::test]
+    async fn sigusr1_delivers_through_unix_signal_stream() {
         use rustix::process::{Signal, getpid, kill_process};
         use tokio::signal::unix::{SignalKind, signal};
 
         let stream = signal(SignalKind::user_defined1()).expect("a SIGUSR1 stream");
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_ref = calls.clone();
+        let (reported_tx, mut reported_rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(watch_for_status_with(Ok(stream), move || {
-            calls_ref.fetch_add(1, Ordering::Relaxed);
+            let _ = reported_tx.send(());
         }));
-        tokio::task::yield_now().await;
 
-        kill_process(getpid(), Signal::USR1).expect("first SIGUSR1");
-        for _ in 0..20 {
-            if calls.load(Ordering::Relaxed) == 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(calls.load(Ordering::Relaxed), 1, "first signal must report");
+        kill_process(getpid(), Signal::USR1).expect("SIGUSR1 must be deliverable");
 
-        // A second signal inside the 1 s cooldown is dropped.
-        tokio::time::advance(Duration::from_millis(500)).await;
-        kill_process(getpid(), Signal::USR1).expect("second SIGUSR1 within cooldown");
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            calls.load(Ordering::Relaxed),
-            1,
-            "signal inside cooldown must not report"
-        );
-
-        // Once the cooldown has elapsed, the next signal reports again.
-        tokio::time::advance(Duration::from_millis(600)).await;
-        kill_process(getpid(), Signal::USR1).expect("third SIGUSR1 after cooldown");
-        for _ in 0..20 {
-            if calls.load(Ordering::Relaxed) == 2 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            calls.load(Ordering::Relaxed),
-            2,
-            "signal after cooldown must report"
-        );
+        tokio::time::timeout(Duration::from_secs(5), reported_rx.recv())
+            .await
+            .expect("SIGUSR1 must reach watch_for_status_with within 5 s")
+            .expect("watcher task must still be running");
 
         task.abort();
+    }
+
+    /// A burst of notifications within [`STATUS_COOLDOWN`] writes one snapshot, and another
+    /// notification after the cooldown writes the next.
+    ///
+    /// Uses an in-memory channel under `start_paused = true` so cooldown boundaries are tested
+    /// without racing OS thread signal routing against cooperative `yield_now` polls.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn sigusr1_enforces_one_second_cooldown() {
+        let (sig_tx, sig_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (rep_tx, mut rep_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(watch_for_status_with(Ok(sig_rx), move || {
+            let _ = rep_tx.send(tokio::time::Instant::now());
+        }));
+
+        let start = tokio::time::Instant::now();
+        sig_tx.send(()).expect("first signal");
+        let first = rep_rx.recv().await.expect("first signal must report");
+        assert_eq!(first, start);
+
+        // Notifications inside the 1 s cooldown are dropped.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        sig_tx.send(()).expect("second signal within cooldown");
+        tokio::time::advance(Duration::from_millis(499)).await;
+        sig_tx
+            .send(())
+            .expect("third signal at 999 ms within cooldown");
+
+        // Once the full 1 s cooldown has elapsed, the next notification reports again, and the two
+        // intermediate notifications produced no extra report.
+        tokio::time::advance(Duration::from_millis(2)).await;
+        sig_tx.send(()).expect("fourth signal after cooldown");
+        let second = rep_rx
+            .recv()
+            .await
+            .expect("signal after cooldown must report");
+        assert_eq!(second.duration_since(first), Duration::from_millis(1001));
+        assert!(
+            rep_rx.try_recv().is_err(),
+            "no extra snapshot may be queued"
+        );
+
+        drop(sig_tx);
+        task.await.expect("watcher exits cleanly when stream ends");
     }
 }
