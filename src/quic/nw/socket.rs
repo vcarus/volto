@@ -8,7 +8,8 @@ use std::io::{self, IoSliceMut};
 use std::mem;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use tracing::debug;
@@ -37,6 +38,11 @@ const RECV_RING: usize = 1024;
 /// Receives kept posted. On loopback 16 and 32 cost the same CPU per datagram and 64 cost 4 % more.
 const RECEIVES: u32 = 32;
 
+/// Maximum datagrams moved out of [`RecvState`] per lock acquisition in [`NwSocket::poll_recv`],
+/// matching quinn's receive batch so a normal poll takes the receive lock once and copies payload
+/// bytes after releasing it.
+const RECV_POP_BATCH: usize = 32;
+
 // The two numbers below were chosen from what the first trials saw of the framework. They are not
 // measured optima.
 
@@ -51,6 +57,11 @@ const _: () = assert!(FAILED_RECEIVES <= RECEIVES);
 /// lost datagram, and eight with no success between them are a path that no longer sends.
 const FAILED_DRAINS: u32 = 8;
 
+/// Places `T` on its own 128-byte cache sector so send and receive locks do not share a coherence
+/// unit between Tokio workers and the flow's dispatch queue.
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
 /// A QUIC socket over one Network.framework flow to a target. Dropping it closes the flow.
 pub(crate) struct NwSocket {
     pub(super) shared: Arc<Shared>,
@@ -59,24 +70,19 @@ pub(crate) struct NwSocket {
 
 impl NwSocket {
     pub(super) fn open(target: Target, id: FlowId, reports: Reports) -> io::Result<Arc<Self>> {
-        let shared = Arc::new(Shared {
-            id,
-            target,
-            state: Mutex::new(State::new()),
-            reports,
-        });
+        let shared = Arc::new(Shared::new(id, target, reports));
         let flow = Flow::open(target.remote, target.interface, RECEIVES, shared.clone())?;
         Ok(Arc::new(Self { shared, flow }))
     }
 
     /// Reports the flow's next datagram, as it reported its first.
     pub(super) fn watch(&self) {
-        self.shared.lock().carried = false;
+        self.shared.watch();
     }
 
     /// Stops sending on a flow the supervisor counts as failed.
     pub(super) fn fail(&self) {
-        let writers = self.shared.lock().fail();
+        let writers = self.shared.with_send(SendState::fail);
         writers.into_iter().for_each(Waker::wake);
     }
 }
@@ -92,17 +98,16 @@ impl fmt::Debug for NwSocket {
 
 impl Drop for NwSocket {
     fn drop(&mut self) {
-        let (in_flight, queued, counts) = {
-            let state = self.shared.lock();
-            (state.in_flight, state.outbound.len(), state.counts)
-        };
-        let Counts {
+        let (in_flight, queued, counts) = self
+            .shared
+            .with_send(|send| (send.in_flight, send.outbound.len(), send.counts));
+        let ring_full = self.shared.with_recv(|recv| recv.ring_full);
+        let receive_errors = self.shared.receive_errors.load(Ordering::Relaxed);
+        let SendCounts {
             no_path,
             other_address,
-            ring_full,
             send_errors,
             too_big,
-            receive_errors,
         } = counts;
         debug!(
             flow = self.shared.id,
@@ -125,11 +130,7 @@ impl AsyncUdpSocket for NwSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        if self
-            .shared
-            .lock()
-            .queue(self.shared.target.remote, transmit)?
-        {
+        if self.shared.queue(transmit)? {
             self.flow.drain_soon();
         }
         Ok(())
@@ -141,12 +142,8 @@ impl AsyncUdpSocket for NwSocket {
         bufs: &mut [IoSliceMut<'_>],
         metas: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let mut state = self.shared.lock();
-        match state.read(self.shared.target.remote, bufs, metas) {
-            0 => {
-                state.reader = Some(cx.waker().clone());
-                Poll::Pending
-            }
+        match self.shared.read(bufs, metas, Some(cx.waker())) {
+            0 => Poll::Pending,
             count => Poll::Ready(Ok(count)),
         }
     }
@@ -155,8 +152,7 @@ impl AsyncUdpSocket for NwSocket {
         let remote = self.shared.target.remote;
         Ok(self
             .shared
-            .lock()
-            .local
+            .with_send(|send| send.local)
             .unwrap_or_else(|| SocketAddr::new(unspecified(remote), 0)))
     }
 
@@ -185,7 +181,7 @@ impl fmt::Debug for Writable {
 
 impl UdpPoller for Writable {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        if self.0.lock().writable(cx.waker()) {
+        if self.0.writable(cx.waker()) {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
@@ -193,19 +189,114 @@ impl UdpPoller for Writable {
     }
 }
 
+/// Outbound queue, flow link state, and relaxed pre-allocation hints on one cache sector.
+struct SendSlot {
+    state: Mutex<SendState>,
+    outbound_len: AtomicUsize,
+    dropping: AtomicBool,
+}
+
+impl SendSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SendState::new()),
+            outbound_len: AtomicUsize::new(0),
+            dropping: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Inbound datagram ring, reader waker, and relaxed ring-occupancy hint on one cache sector.
+struct RecvSlot {
+    state: Mutex<RecvState>,
+    inbound_len: AtomicUsize,
+}
+
+impl RecvSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RecvState::new()),
+            inbound_len: AtomicUsize::new(0),
+        }
+    }
+}
+
 /// What the socket and its flow's callbacks share.
+///
+/// Send and receive state sit behind separate cache-padded locks and are never locked together:
+/// every critical section is a leaf lock that moves `Vec<u8>` handles or updates counters, while
+/// payload copies, heap allocations, deallocations, channel sends, and `Waker::wake` calls run
+/// outside both locks.
 pub(super) struct Shared {
     pub(super) id: FlowId,
     pub(super) target: Target,
-    state: Mutex<State>,
+    send: CachePadded<SendSlot>,
+    recv: CachePadded<RecvSlot>,
+    carried: AtomicBool,
+    failed: AtomicBool,
+    receive_failures: AtomicU32,
+    receive_errors: AtomicU64,
     reports: Reports,
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn new(id: FlowId, target: Target, reports: Reports) -> Self {
+        Self {
+            id,
+            target,
+            send: CachePadded(SendSlot::new()),
+            recv: CachePadded(RecvSlot::new()),
+            carried: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            receive_failures: AtomicU32::new(0),
+            receive_errors: AtomicU64::new(0),
+            reports,
+        }
+    }
+
+    /// Runs `f` under the send lock and refreshes the send hints and `failed` flag before unlock.
+    fn with_send<R>(&self, f: impl FnOnce(&mut SendState) -> R) -> R {
         // A panic in a callback aborts the process, so a poisoned lock is taken as it is: every
         // update behind it leaves the state consistent.
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut send = self
+            .send
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let out = f(&mut send);
+        self.send
+            .0
+            .outbound_len
+            .store(send.outbound.len(), Ordering::Relaxed);
+        self.send
+            .0
+            .dropping
+            .store(send.mode() == Mode::Drop, Ordering::Relaxed);
+        if matches!(send.link, Link::Failed) && !self.failed.load(Ordering::Relaxed) {
+            self.failed.store(true, Ordering::Release);
+        }
+        out
+    }
+
+    /// Runs `f` under the receive lock and refreshes `inbound_len` before unlock.
+    fn with_recv<R>(&self, f: impl FnOnce(&mut RecvState) -> R) -> R {
+        let mut recv = self
+            .recv
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let out = f(&mut recv);
+        self.recv
+            .0
+            .inbound_len
+            .store(recv.inbound.len(), Ordering::Relaxed);
+        out
+    }
+
+    fn watch(&self) {
+        self.carried.store(false, Ordering::Release);
     }
 
     fn report(&self, report: Option<Report>) {
@@ -214,29 +305,117 @@ impl Shared {
         }
     }
 
-    /// Settles the state after a callback changed it: reports, wakes the writers, and returns
-    /// whether to drain.
-    fn settle(&self, change: impl FnOnce(&mut State) -> Option<Report>) -> bool {
-        let (report, drain, writers) = {
-            let mut state = self.lock();
-            let report = change(&mut state);
-            let (drain, writers) = state.settle();
+    /// Settles send state after a callback changed it: reports, wakes writers, and returns whether
+    /// to schedule a drain.
+    fn settle(&self, change: impl FnOnce(&mut SendState) -> Option<Report>) -> bool {
+        let (report, drain, writers) = self.with_send(|send| {
+            let report = change(send);
+            let (drain, writers) = send.settle();
             (report, drain, writers)
-        };
+        });
         self.report(report);
         writers.into_iter().for_each(Waker::wake);
         drain
+    }
+
+    /// Queues one transmit for `self.target.remote` and returns whether to ask for a drain. Copies
+    /// the payload before locking when the relaxed hints show an active path with queue room, and
+    /// drops any unused buffer after releasing the send lock.
+    fn queue(&self, transmit: &Transmit) -> io::Result<bool> {
+        let remote = self.target.remote;
+        if transmit.destination != remote {
+            self.with_send(|send| send.counts.other_address += 1);
+            return Ok(false);
+        }
+        let can_prepare = !self.send.0.dropping.load(Ordering::Relaxed)
+            && self.send.0.outbound_len.load(Ordering::Relaxed) < SEND_QUEUE;
+        let mut prepared = can_prepare.then(|| transmit.contents.to_vec());
+        let result = self.with_send(|send| send.queue(transmit.contents, &mut prepared));
+        drop(prepared);
+        result
+    }
+
+    /// Whether the send queue has room, registering `waker` for room if not.
+    fn writable(&self, waker: &Waker) -> bool {
+        self.with_send(|send| send.writable(waker))
+    }
+
+    /// Moves up to `bufs.len().min(metas.len())` received datagrams into `bufs`, copying payload
+    /// bytes and freeing datagram buffers outside the receive lock. Registers `park_on_empty` when
+    /// no datagram is available.
+    fn read(
+        &self,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+        park_on_empty: Option<&Waker>,
+    ) -> usize {
+        let limit = bufs.len().min(metas.len());
+        let from = self.target.remote;
+        let mut total = 0;
+        while total < limit {
+            let want = (limit - total).min(RECV_POP_BATCH);
+            let mut taken: [Vec<u8>; RECV_POP_BATCH] = [const { Vec::new() }; RECV_POP_BATCH];
+            let got = self.with_recv(|recv| {
+                let got = recv.pop_batch(&mut taken[..want]);
+                if got == 0
+                    && total == 0
+                    && let Some(waker) = park_on_empty
+                {
+                    recv.park(waker);
+                }
+                got
+            });
+            if got == 0 {
+                return total;
+            }
+            for ((buf, meta), datagram) in bufs[total..total + got]
+                .iter_mut()
+                .zip(metas[total..total + got].iter_mut())
+                .zip(taken.into_iter().take(got))
+            {
+                let len = datagram.len().min(buf.len());
+                buf[..len].copy_from_slice(&datagram[..len]);
+                *meta = RecvMeta {
+                    addr: from,
+                    len,
+                    stride: len,
+                    ecn: None,
+                    dst_ip: None,
+                };
+            }
+            total += got;
+            if got < want {
+                break;
+            }
+        }
+        if total == 0
+            && let Some(waker) = park_on_empty
+        {
+            self.with_recv(|recv| recv.park(waker));
+        }
+        total
     }
 }
 
 impl Handler for Shared {
     fn received(&self, datagram: &[u8]) {
-        let report = self.lock().received(datagram);
+        if self.receive_failures.load(Ordering::Relaxed) != 0 {
+            self.receive_failures.store(0, Ordering::Relaxed);
+        }
+        let mut prepared = (self.recv.0.inbound_len.load(Ordering::Relaxed) < RECV_RING)
+            .then(|| datagram.to_vec());
+        self.with_recv(|recv| recv.push(datagram, &mut prepared));
+        drop(prepared);
+        let report = (!self.carried.load(Ordering::Acquire)
+            && !self.failed.load(Ordering::Acquire)
+            && !self.carried.swap(true, Ordering::AcqRel)
+            && !self.failed.load(Ordering::Acquire))
+        .then_some(Report::Carried);
         self.report(report);
     }
 
     fn received_all(&self) {
-        let reader = self.lock().reader.take();
+        let reader = self.with_recv(|recv| recv.reader.take());
         if let Some(reader) = reader {
             reader.wake();
         }
@@ -244,22 +423,27 @@ impl Handler for Shared {
 
     /// Logs what reaches the supervisor, and the flow's first failed receive.
     fn event(&self, event: Event) -> bool {
-        self.settle(|state| {
-            if let Event::ReceiveError(error) = &event
-                && state.counts.receive_errors == 0
-            {
+        if let Event::ReceiveError(error) = &event {
+            if self.receive_errors.fetch_add(1, Ordering::Relaxed) == 0 {
                 debug!(
                     flow = self.id,
                     ?error,
                     "a receive of a Network.framework flow failed; later failures are only counted"
                 );
             }
-            let report = state.event(event);
+            let failures = self.receive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+            if failures < FAILED_RECEIVES {
+                return false;
+            }
+            return self.settle(|send| send.give_up("32 receives in a row failed"));
+        }
+        self.settle(|send| {
+            let report = send.event(event);
             if let Some(Report::Event(event)) = &report {
                 debug!(
                     flow = self.id,
                     ?event,
-                    in_flight = state.in_flight,
+                    in_flight = send.in_flight,
                     "a Network.framework flow reported an event"
                 );
             }
@@ -268,15 +452,24 @@ impl Handler for Shared {
     }
 
     fn drain(&self, out: &mut Sender<'_>) {
-        let (batch, writers) = self.lock().take();
+        let hint = self
+            .send
+            .0
+            .outbound_len
+            .load(Ordering::Relaxed)
+            .saturating_add(32)
+            .min(SEND_QUEUE);
+        let mut batch = Vec::with_capacity(hint);
+        let writers = self.with_send(|send| send.take_into(&mut batch));
         for datagram in &batch {
             out.send(datagram);
         }
+        drop(batch);
         writers.into_iter().for_each(Waker::wake);
     }
 
     fn sent(&self, count: usize, error: Option<Error>) -> bool {
-        self.settle(|state| state.sent(count, error))
+        self.settle(|send| send.sent(count, error))
     }
 }
 
@@ -292,13 +485,11 @@ enum Mode {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Counts {
+struct SendCounts {
     no_path: u64,
     other_address: u64,
-    ring_full: u64,
     send_errors: u64,
     too_big: u64,
-    receive_errors: u64,
 }
 
 /// The flow's link state: active with a phase and viability flag, or permanently failed.
@@ -307,8 +498,8 @@ enum Link {
     Failed,
 }
 
-/// The socket's queues and its flow's state, behind [`Shared`]'s lock.
-struct State {
+/// The socket's outbound queue and flow link state, behind [`Shared`]'s send lock.
+struct SendState {
     link: Link,
     local: Option<SocketAddr>,
     outbound: VecDeque<Vec<u8>>,
@@ -316,15 +507,11 @@ struct State {
     /// Datagrams handed to the flow whose completion has not come.
     in_flight: usize,
     writers: Vec<Waker>,
-    inbound: VecDeque<Vec<u8>>,
-    reader: Option<Waker>,
-    carried: bool,
-    receive_failures: u32,
     drain_failures: u32,
-    counts: Counts,
+    counts: SendCounts,
 }
 
-impl State {
+impl SendState {
     fn new() -> Self {
         Self {
             link: Link::Active {
@@ -336,12 +523,8 @@ impl State {
             drain_scheduled: false,
             in_flight: 0,
             writers: Vec::new(),
-            inbound: VecDeque::new(),
-            reader: None,
-            carried: false,
-            receive_failures: 0,
             drain_failures: 0,
-            counts: Counts::default(),
+            counts: SendCounts::default(),
         }
     }
 
@@ -359,14 +542,9 @@ impl State {
         }
     }
 
-    /// Takes one transmit for `remote` and returns whether to drain. A transmit for another
-    /// address, or one the flow cannot carry, is dropped and counted. `WouldBlock` when the queue
-    /// is full.
-    fn queue(&mut self, remote: SocketAddr, transmit: &Transmit) -> io::Result<bool> {
-        if transmit.destination != remote {
-            self.counts.other_address += 1;
-            return Ok(false);
-        }
+    /// Queues `contents` (taking `prepared` when already copied outside the lock) and returns
+    /// whether to drain. `WouldBlock` when the queue is full.
+    fn queue(&mut self, contents: &[u8], prepared: &mut Option<Vec<u8>>) -> io::Result<bool> {
         if self.mode() == Mode::Drop {
             self.counts.no_path += 1;
             return Ok(false);
@@ -374,7 +552,8 @@ impl State {
         if self.outbound.len() >= SEND_QUEUE {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.outbound.push_back(transmit.contents.to_vec());
+        let datagram = prepared.take().unwrap_or_else(|| contents.to_vec());
+        self.outbound.push_back(datagram);
         Ok(self.ask_drain())
     }
 
@@ -389,25 +568,24 @@ impl State {
         false
     }
 
-    /// One drain: the queued datagrams [`IN_FLIGHT`] leaves room for, and the writers to wake if
-    /// the queue now has room.
-    fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Waker>) {
+    /// Moves the queued datagrams [`IN_FLIGHT`] leaves room for into `batch` and returns the
+    /// writers to wake if the queue now has room.
+    fn take_into(&mut self, batch: &mut Vec<Vec<u8>>) -> Vec<Waker> {
         self.drain_scheduled = false;
         if self.mode() != Mode::Send {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
         let count = self
             .outbound
             .len()
             .min(IN_FLIGHT.saturating_sub(self.in_flight));
         self.in_flight += count;
-        let batch = self.outbound.drain(..count).collect();
-        let writers = if self.outbound.len() < SEND_QUEUE {
+        batch.extend(self.outbound.drain(..count));
+        if self.outbound.len() < SEND_QUEUE {
             mem::take(&mut self.writers)
         } else {
             Vec::new()
-        };
-        (batch, writers)
+        }
     }
 
     /// `count` datagrams of one drain completed. An error is counted, and is never taken as the
@@ -431,56 +609,9 @@ impl State {
         None
     }
 
-    fn received(&mut self, datagram: &[u8]) -> Option<Report> {
-        self.receive_failures = 0;
-        if self.inbound.len() >= RECV_RING {
-            self.counts.ring_full += 1;
-        } else {
-            self.inbound.push_back(datagram.to_vec());
-        }
-        (!matches!(self.link, Link::Failed) && !mem::replace(&mut self.carried, true))
-            .then_some(Report::Carried)
-    }
-
-    /// Moves received datagrams into `bufs`, one each, and returns how many. A datagram longer than
-    /// its buffer is cut, and quinn drops it.
-    fn read(
-        &mut self,
-        from: SocketAddr,
-        bufs: &mut [IoSliceMut<'_>],
-        metas: &mut [RecvMeta],
-    ) -> usize {
-        let mut count = 0;
-        for (buf, meta) in bufs.iter_mut().zip(metas.iter_mut()) {
-            let Some(datagram) = self.inbound.pop_front() else {
-                break;
-            };
-            let len = datagram.len().min(buf.len());
-            buf[..len].copy_from_slice(&datagram[..len]);
-            *meta = RecvMeta {
-                addr: from,
-                len,
-                stride: len,
-                ecn: None,
-                dst_ip: None,
-            };
-            count += 1;
-        }
-        count
-    }
-
-    /// What the flow reported, and what the supervisor is to hear of it. Takes one event of the
-    /// flow, and returns what to report. A failed flow reports nothing more.
+    /// Applies one non-`ReceiveError` flow event and returns what to report. A failed flow reports
+    /// nothing more.
     fn event(&mut self, event: Event) -> Option<Report> {
-        if let Event::ReceiveError(_) = event {
-            self.counts.receive_errors += 1;
-            self.receive_failures += 1;
-            return if self.receive_failures >= FAILED_RECEIVES {
-                self.give_up("32 receives in a row failed")
-            } else {
-                None
-            };
-        }
         let Link::Active { phase, viable } = &mut self.link else {
             return None;
         };
@@ -492,8 +623,7 @@ impl State {
             Event::Waiting(_) => *phase = Phase::Waiting,
             Event::Failed(_) => self.link = Link::Failed,
             Event::Viable(is_viable) => *viable = *is_viable,
-            Event::BetterPath(_) => {}
-            Event::ReceiveError(_) => unreachable!("handled above"),
+            Event::BetterPath(_) | Event::ReceiveError(_) => {}
         }
         Some(Report::Event(event))
     }
@@ -532,6 +662,50 @@ impl State {
             && !self.outbound.is_empty();
         self.drain_scheduled |= ask;
         ask
+    }
+}
+
+/// The socket's inbound ring and reader waker, behind [`Shared`]'s receive lock.
+struct RecvState {
+    inbound: VecDeque<Vec<u8>>,
+    reader: Option<Waker>,
+    ring_full: u64,
+}
+
+impl RecvState {
+    fn new() -> Self {
+        Self {
+            inbound: VecDeque::new(),
+            reader: None,
+            ring_full: 0,
+        }
+    }
+
+    fn push(&mut self, datagram: &[u8], prepared: &mut Option<Vec<u8>>) {
+        if self.inbound.len() >= RECV_RING {
+            self.ring_full += 1;
+        } else {
+            let copy = prepared.take().unwrap_or_else(|| datagram.to_vec());
+            self.inbound.push_back(copy);
+        }
+    }
+
+    fn pop_batch(&mut self, out: &mut [Vec<u8>]) -> usize {
+        let mut count = 0;
+        for slot in out {
+            let Some(datagram) = self.inbound.pop_front() else {
+                break;
+            };
+            *slot = datagram;
+            count += 1;
+        }
+        count
+    }
+
+    fn park(&mut self, waker: &Waker) {
+        if !self.reader.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.reader = Some(waker.clone());
+        }
     }
 }
 

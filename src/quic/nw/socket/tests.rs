@@ -4,11 +4,11 @@ use std::task::Wake;
 use std::time::Duration;
 
 use nix::net::if_::InterfaceFlags;
+use tokio::sync::mpsc;
 use volto_nwflow::Path;
 
 use super::*;
 use crate::quic::nw::decide::FIRST_FLOW;
-use tokio::sync::mpsc;
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);
 
@@ -45,122 +45,155 @@ fn counter() -> (Arc<Counter>, Waker) {
     (counter, waker)
 }
 
-/// A socket state whose flow is ready.
-fn ready() -> State {
-    let mut state = State::new();
-    state.event(Event::Ready(path("lo0", "127.0.0.1:5000")));
-    state
+fn opening_with_inbox() -> (Arc<Shared>, mpsc::UnboundedReceiver<(FlowId, Report)>) {
+    let (reports, inbox) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared::new(
+        FIRST_FLOW,
+        Target {
+            remote: SERVER,
+            interface: None,
+        },
+        reports,
+    ));
+    (shared, inbox)
+}
+
+/// A shared socket state whose flow is opening.
+fn opening() -> Arc<Shared> {
+    opening_with_inbox().0
+}
+
+/// A shared socket state whose flow is ready.
+fn ready_with_inbox() -> (Arc<Shared>, mpsc::UnboundedReceiver<(FlowId, Report)>) {
+    let (shared, mut inbox) = opening_with_inbox();
+    shared.event(Event::Ready(path("lo0", "127.0.0.1:5000")));
+    let _ = inbox.try_recv();
+    (shared, inbox)
+}
+
+fn ready() -> Arc<Shared> {
+    ready_with_inbox().0
+}
+
+fn drain_batch(shared: &Shared) -> (Vec<Vec<u8>>, Vec<Waker>) {
+    let mut batch = Vec::new();
+    let writers = shared.with_send(|send| send.take_into(&mut batch));
+    (batch, writers)
 }
 
 #[test]
 fn only_the_first_datagram_before_a_drain_asks_for_one() {
-    let mut state = ready();
-    assert!(state.queue(SERVER, &transmit(b"a")).unwrap());
-    assert!(!state.queue(SERVER, &transmit(b"b")).unwrap());
-    assert_eq!(state.take().0, [b"a".to_vec(), b"b".to_vec()]);
-    assert!(state.queue(SERVER, &transmit(b"c")).unwrap());
+    let shared = ready();
+    assert!(shared.queue(&transmit(b"a")).unwrap());
+    assert!(!shared.queue(&transmit(b"b")).unwrap());
+    assert_eq!(drain_batch(&shared).0, [b"a".to_vec(), b"b".to_vec()]);
+    assert!(shared.queue(&transmit(b"c")).unwrap());
 }
 
 #[test]
 fn a_full_queue_blocks_and_a_drain_wakes_the_writer() {
-    let mut state = ready();
+    let shared = ready();
     for _ in 0..SEND_QUEUE {
-        state.queue(SERVER, &transmit(b"x")).unwrap();
+        shared.queue(&transmit(b"x")).unwrap();
     }
-    let error = state.queue(SERVER, &transmit(b"x")).unwrap_err();
+    let error = shared.queue(&transmit(b"x")).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     let (counter, waker) = counter();
-    assert!(!state.writable(&waker));
-    assert!(!state.writable(&waker), "registered once");
-    let (batch, writers) = state.take();
+    assert!(!shared.writable(&waker));
+    assert!(!shared.writable(&waker), "registered once");
+    let (batch, writers) = drain_batch(&shared);
     assert_eq!(batch.len(), SEND_QUEUE);
     writers.into_iter().for_each(Waker::wake);
     assert_eq!(counter.0.load(Ordering::Relaxed), 1);
-    assert!(state.writable(&waker));
+    assert!(shared.writable(&waker));
 }
 
 /// The framework queues sends without a bound, so no drain is asked for while [`IN_FLIGHT`]
 /// datagrams are in it, and a completion makes room.
 #[test]
 fn no_drain_is_asked_for_while_the_in_flight_bound_holds() {
-    let mut state = ready();
-    state.in_flight = IN_FLIGHT;
-    assert!(!state.queue(SERVER, &transmit(b"a")).unwrap());
-    assert!(!state.queue(SERVER, &transmit(b"b")).unwrap());
-    assert!(state.take().0.is_empty());
-    state.sent(1, None);
-    assert!(state.settle().0, "a completion makes room");
-    assert_eq!(state.take().0, [b"a".to_vec()]);
+    let shared = ready();
+    shared.with_send(|send| send.in_flight = IN_FLIGHT);
+    assert!(!shared.queue(&transmit(b"a")).unwrap());
+    assert!(!shared.queue(&transmit(b"b")).unwrap());
+    assert!(drain_batch(&shared).0.is_empty());
+    assert!(shared.sent(1, None), "a completion makes room");
+    assert_eq!(drain_batch(&shared).0, [b"a".to_vec()]);
 }
 
 #[test]
 fn datagrams_before_the_first_ready_are_held_and_then_drained() {
-    let mut state = State::new();
-    assert!(!state.queue(SERVER, &transmit(b"initial")).unwrap());
-    assert!(state.take().0.is_empty());
-    state.event(Event::Ready(path("en0", "192.0.2.1:5000")));
-    assert!(state.settle().0);
-    assert_eq!(state.take().0, [b"initial".to_vec()]);
-    assert_eq!(state.counts.no_path, 0);
+    let shared = opening();
+    assert!(!shared.queue(&transmit(b"initial")).unwrap());
+    assert!(drain_batch(&shared).0.is_empty());
+    assert!(shared.event(Event::Ready(path("en0", "192.0.2.1:5000"))));
+    assert_eq!(drain_batch(&shared).0, [b"initial".to_vec()]);
+    assert_eq!(shared.with_send(|send| send.counts.no_path), 0);
 }
 
 /// A held queue cannot block for longer than the flow stays silent (D141 rule 3).
 #[test]
 fn a_waiting_or_failed_flow_drops_its_held_queue_and_wakes_the_writer() {
-    fn waiting(state: &mut State) -> Vec<Waker> {
-        state.event(Event::Waiting(None));
-        state.settle().1
+    fn waiting(shared: &Shared) {
+        shared.event(Event::Waiting(None));
     }
-    let stops: [fn(&mut State) -> Vec<Waker>; 2] = [waiting, State::fail];
+    fn failing(shared: &Shared) {
+        let writers = shared.with_send(SendState::fail);
+        writers.into_iter().for_each(Waker::wake);
+    }
+    let stops: [fn(&Shared); 2] = [waiting, failing];
     for stop in stops {
-        let mut state = State::new();
+        let shared = opening();
         for _ in 0..SEND_QUEUE {
-            state.queue(SERVER, &transmit(b"x")).unwrap();
+            shared.queue(&transmit(b"x")).unwrap();
         }
         let (counter, waker) = counter();
-        assert!(!state.writable(&waker));
-        stop(&mut state).into_iter().for_each(Waker::wake);
+        assert!(!shared.writable(&waker));
+        stop(&shared);
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
-        assert!(state.writable(&waker));
-        assert!(!state.queue(SERVER, &transmit(b"x")).unwrap());
-        assert_eq!(state.counts.no_path, u64::try_from(SEND_QUEUE).unwrap() + 1);
+        assert!(shared.writable(&waker));
+        assert!(!shared.queue(&transmit(b"x")).unwrap());
+        assert_eq!(
+            shared.with_send(|send| send.counts.no_path),
+            u64::try_from(SEND_QUEUE).unwrap() + 1
+        );
     }
 }
 
 #[test]
 fn a_flow_that_is_not_viable_drops_and_counts() {
-    let mut state = ready();
-    state.event(Event::Viable(false));
-    assert!(!state.queue(SERVER, &transmit(b"a")).unwrap());
-    state.event(Event::Viable(true));
-    assert!(state.queue(SERVER, &transmit(b"b")).unwrap());
-    assert_eq!(state.take().0, [b"b".to_vec()]);
-    assert_eq!(state.counts.no_path, 1);
+    let shared = ready();
+    shared.event(Event::Viable(false));
+    assert!(!shared.queue(&transmit(b"a")).unwrap());
+    shared.event(Event::Viable(true));
+    assert!(shared.queue(&transmit(b"b")).unwrap());
+    assert_eq!(drain_batch(&shared).0, [b"b".to_vec()]);
+    assert_eq!(shared.with_send(|send| send.counts.no_path), 1);
 }
 
 #[test]
 fn a_transmit_to_another_address_is_dropped() {
-    let mut state = ready();
+    let shared = ready();
     let mut other = transmit(b"a");
     other.destination = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 4444);
-    assert!(!state.queue(SERVER, &other).unwrap());
-    assert!(state.take().0.is_empty());
-    assert_eq!(state.counts.other_address, 1);
+    assert!(!shared.queue(&other).unwrap());
+    assert!(drain_batch(&shared).0.is_empty());
+    assert_eq!(shared.with_send(|send| send.counts.other_address), 1);
 }
 
 #[test]
 fn a_full_ring_drops_the_new_datagram_and_reads_keep_order() {
-    let mut state = State::new();
+    let shared = opening();
     for index in 0..=RECV_RING {
-        state.received(&index.to_be_bytes());
+        shared.received(&index.to_be_bytes());
     }
-    assert_eq!(state.counts.ring_full, 1);
+    assert_eq!(shared.with_recv(|recv| recv.ring_full), 1);
 
     let mut store = [[0; 16]; 2];
     let [first, second] = &mut store;
     let mut bufs = [IoSliceMut::new(first), IoSliceMut::new(second)];
     let mut metas = [RecvMeta::default(); 2];
-    assert_eq!(state.read(SERVER, &mut bufs, &mut metas), 2);
+    assert_eq!(shared.read(&mut bufs, &mut metas, None), 2);
     assert_eq!(metas[1].addr, SERVER);
     assert_eq!(metas[1].len, 8);
     assert_eq!(bufs[1][..8], 1usize.to_be_bytes());
@@ -169,12 +202,15 @@ fn a_full_ring_drops_the_new_datagram_and_reads_keep_order() {
 /// The socket's half of D141 rule 5: a flow reports its first datagram, and its next after a watch.
 #[test]
 fn a_flow_reports_its_first_datagram_and_the_next_after_a_watch() {
-    let mut state = ready();
-    assert!(matches!(state.received(b"a"), Some(Report::Carried)));
-    assert!(state.received(b"b").is_none());
-    state.carried = false;
+    let (shared, mut inbox) = ready_with_inbox();
+    shared.received(b"a");
+    assert!(matches!(inbox.try_recv(), Ok((_, Report::Carried))));
+    shared.received(b"b");
+    assert!(inbox.try_recv().is_err());
+    shared.watch();
+    shared.received(b"c");
     assert!(
-        matches!(state.received(b"c"), Some(Report::Carried)),
+        matches!(inbox.try_recv(), Ok((_, Report::Carried))),
         "after a watch"
     );
 }
@@ -183,7 +219,7 @@ fn a_flow_reports_its_first_datagram_and_the_next_after_a_watch() {
 /// the path fails alone, and is counted apart.
 #[test]
 fn eight_failed_drains_fail_the_flow_and_a_datagram_too_big_is_counted_apart() {
-    let mut state = ready();
+    let (shared, mut inbox) = ready_with_inbox();
     let error = Some(Error {
         domain: 1,
         code: 65,
@@ -193,36 +229,45 @@ fn eight_failed_drains_fail_the_flow_and_a_datagram_too_big_is_counted_apart() {
         code: rustix::io::Errno::MSGSIZE.raw_os_error(),
     });
     for _ in 1..FAILED_DRAINS {
-        assert!(state.sent(1, error).is_none());
+        shared.sent(1, error);
+        assert!(inbox.try_recv().is_err());
     }
-    assert!(state.sent(1, too_big).is_none(), "not in the run");
-    state.sent(1, None);
+    shared.sent(1, too_big);
+    assert!(inbox.try_recv().is_err(), "not in the run");
+    shared.sent(1, None);
     for _ in 1..FAILED_DRAINS {
-        assert!(state.sent(1, error).is_none());
+        shared.sent(1, error);
+        assert!(inbox.try_recv().is_err());
     }
-    assert!(matches!(state.sent(1, error), Some(Report::Broken(_))));
-    assert!(state.sent(1, error).is_none(), "reported once");
-    assert_eq!(state.mode(), Mode::Drop);
-    assert_eq!(state.counts.too_big, 1);
-    assert_eq!(state.counts.send_errors, u64::from(2 * FAILED_DRAINS));
+    shared.sent(1, error);
+    assert!(matches!(inbox.try_recv(), Ok((_, Report::Broken(_)))));
+    shared.sent(1, error);
+    assert!(inbox.try_recv().is_err(), "reported once");
+    assert_eq!(shared.with_send(|send| send.mode()), Mode::Drop);
+    assert_eq!(shared.with_send(|send| send.counts.too_big), 1);
+    assert_eq!(
+        shared.with_send(|send| send.counts.send_errors),
+        u64::from(2 * FAILED_DRAINS)
+    );
 }
 
 /// A run of 32 failed receives counts as the flow failing, and a datagram ends the run.
 #[test]
 fn a_run_of_failed_receives_fails_the_flow_and_a_datagram_ends_the_run() {
-    let mut state = ready();
+    let (shared, mut inbox) = ready_with_inbox();
     for _ in 1..FAILED_RECEIVES {
-        assert!(state.event(Event::ReceiveError(None)).is_none());
+        shared.event(Event::ReceiveError(None));
+        assert!(inbox.try_recv().is_err());
     }
-    state.received(b"a");
+    shared.received(b"a");
+    assert!(matches!(inbox.try_recv(), Ok((_, Report::Carried))));
     for _ in 1..FAILED_RECEIVES {
-        assert!(state.event(Event::ReceiveError(None)).is_none());
+        shared.event(Event::ReceiveError(None));
+        assert!(inbox.try_recv().is_err());
     }
-    assert!(matches!(
-        state.event(Event::ReceiveError(None)),
-        Some(Report::Broken(_))
-    ));
-    assert_eq!(state.mode(), Mode::Drop);
+    shared.event(Event::ReceiveError(None));
+    assert!(matches!(inbox.try_recv(), Ok((_, Report::Broken(_)))));
+    assert_eq!(shared.with_send(|send| send.mode()), Mode::Drop);
 }
 
 /// A flow that fails reports it once, and then nothing: no event, no receive error and no first
@@ -230,21 +275,11 @@ fn a_run_of_failed_receives_fails_the_flow_and_a_datagram_ends_the_run() {
 /// framework's failed state and a run of failed receives, go through the handler's entry points.
 #[test]
 fn a_failed_flow_reports_its_failure_once_and_then_nothing() {
-    let (reports, mut inbox) = mpsc::unbounded_channel();
-    let shared = Shared {
-        id: FIRST_FLOW,
-        target: Target {
-            remote: SERVER,
-            interface: None,
-        },
-        state: Mutex::new(State::new()),
-        reports,
-    };
     let posix_57 = Some(Error {
         domain: 1,
         code: 57,
     });
-    let later = || {
+    let later = |shared: &Shared| {
         for _ in 0..1000 {
             shared.event(Event::ReceiveError(posix_57));
         }
@@ -254,9 +289,10 @@ fn a_failed_flow_reports_its_failure_once_and_then_nothing() {
         shared.received(b"late");
     };
 
+    let (shared, mut inbox) = opening_with_inbox();
     shared.event(Event::Ready(path("en0", "192.0.2.1:5000")));
     shared.event(Event::Failed(posix_57));
-    later();
+    later(&shared);
     let mut got = Vec::new();
     while let Ok((_, report)) = inbox.try_recv() {
         got.push(report);
@@ -272,12 +308,12 @@ fn a_failed_flow_reports_its_failure_once_and_then_nothing() {
         "{got:?}"
     );
 
-    *shared.lock() = State::new();
+    let (shared, mut inbox) = opening_with_inbox();
     shared.event(Event::Ready(path("en0", "192.0.2.1:5000")));
     for _ in 0..FAILED_RECEIVES {
         shared.event(Event::ReceiveError(posix_57));
     }
-    later();
+    later(&shared);
     got.clear();
     while let Ok((_, report)) = inbox.try_recv() {
         got.push(report);
@@ -360,4 +396,78 @@ async fn a_flow_with_no_interface_to_a_mapped_loopback_address_becomes_ready() {
     })
     .await;
     assert!(matches!(first, Event::Ready(_)), "{first:?}");
+}
+
+#[test]
+fn receive_progresses_while_send_lock_is_held() {
+    let shared = ready();
+    let locked = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let writer_shared = shared.clone();
+    let writer_locked = locked.clone();
+    let writer_release = release.clone();
+    let writer = std::thread::spawn(move || {
+        writer_shared.with_send(|_| {
+            writer_locked.wait();
+            writer_release.wait();
+        });
+    });
+    locked.wait();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let reader_shared = shared.clone();
+    let reader = std::thread::spawn(move || {
+        reader_shared.received(b"inbound-while-sending");
+        reader_shared.received_all();
+        let mut raw = [0_u8; 32];
+        let mut bufs = [IoSliceMut::new(&mut raw)];
+        let mut metas = [RecvMeta::default(); 1];
+        let count = reader_shared.read(&mut bufs, &mut metas, None);
+        let _ = done_tx.send((count, metas[0].len));
+    });
+    let outcome = done_rx.recv_timeout(Duration::from_millis(250));
+    release.wait();
+    writer.join().unwrap();
+    reader.join().unwrap();
+    assert_eq!(
+        outcome.expect("inbound receive callback blocked behind held send lock"),
+        (1, b"inbound-while-sending".len())
+    );
+}
+
+#[test]
+fn send_progresses_while_recv_lock_is_held() {
+    let shared = ready();
+    let locked = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let reader_shared = shared.clone();
+    let reader_locked = locked.clone();
+    let reader_release = release.clone();
+    let reader = std::thread::spawn(move || {
+        reader_shared.with_recv(|_| {
+            reader_locked.wait();
+            reader_release.wait();
+        });
+    });
+    locked.wait();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let writer_shared = shared.clone();
+    let writer = std::thread::spawn(move || {
+        let ask_drain = writer_shared
+            .queue(&transmit(b"outbound-while-receiving"))
+            .unwrap();
+        let (_, waker) = counter();
+        let room = writer_shared.writable(&waker);
+        let (batch, _) = drain_batch(&writer_shared);
+        let _ = done_tx.send((ask_drain, room, batch));
+    });
+    let outcome = done_rx.recv_timeout(Duration::from_millis(250));
+    release.wait();
+    reader.join().unwrap();
+    writer.join().unwrap();
+    assert_eq!(
+        outcome.expect("outbound send path blocked behind held receive lock"),
+        (true, true, vec![b"outbound-while-receiving".to_vec()])
+    );
 }
