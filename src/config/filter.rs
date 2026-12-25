@@ -463,4 +463,56 @@ mod tests {
             );
         }
     }
+
+    fn structured_filter() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let piece = (
+            prop::sample::select(vec![
+                "",
+                "volto",
+                "vol",
+                "volto:",
+                "volto::quic",
+                "volto::tunnel",
+                "volto_other",
+                "quinn",
+            ]),
+            prop::sample::select(vec!["", "=", "=="]),
+            prop::sample::select(vec![
+                "", "off", "OFF", "0", "error", "1", "warn", "info", "3", "debug", "trace", "bad",
+                "[span]", "{field}",
+            ]),
+        )
+            .prop_map(|(t, sep, lvl)| format!(" {t}{sep}{lvl} "));
+        prop::collection::vec(piece, 0..=5).prop_map(|parts| parts.join(","))
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn arbitrary_and_structured_filters_never_panic_and_agree_with_targets(
+            written in proptest::prop_oneof!["\\PC{0,64}", structured_filter()]
+        ) {
+            let filter = normalise_filter(&written);
+            let refusal = filter_refusal("RUST_LOG", &filter);
+            if let Ok(targets) = parse_targets(&filter) {
+                let mut check = vec!["volto", "volto::quic", "volto::quic::reload", "volto::tunnel"];
+                let parsed = static_directives(&filter);
+                for dir in &parsed {
+                    if let Some(t) = dir.target.as_deref().filter(|t| t.starts_with("volto:")) {
+                        check.push(t);
+                    }
+                }
+                let silenced = check
+                    .iter()
+                    .any(|target| !targets.would_enable(target, &tracing::Level::ERROR));
+                match refusal {
+                    None => proptest::prop_assert!(!silenced, "{written:?} accepted yet silenced"),
+                    Some(FilterRefusal::Silences(_)) => {
+                        proptest::prop_assert!(silenced, "{written:?} refused as silencing yet enabled")
+                    }
+                    Some(FilterRefusal::NotALevel(_)) => {}
+                }
+            }
+        }
+    }
 }

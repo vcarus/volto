@@ -124,4 +124,37 @@ mod tests {
         assert_eq!(encode_template_host("AZaz09-._~").to_string(), "AZaz09-._~");
         assert_eq!(encode_template_host("a/b c%d").to_string(), "a%2Fb%20c%25d");
     }
+
+    proptest::proptest! {
+        #[test]
+        fn encode_then_decode_roundtrips_without_uri_delimiters(host in "\\PC{0,128}") {
+            let encoded = encode_template_host(&host).to_string();
+            let bytes = encoded.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    proptest::prop_assert!(i + 2 < bytes.len());
+                    proptest::prop_assert!(bytes[i + 1].is_ascii_hexdigit() && !bytes[i + 1].is_ascii_lowercase());
+                    proptest::prop_assert!(bytes[i + 2].is_ascii_hexdigit() && !bytes[i + 2].is_ascii_lowercase());
+                    i += 3;
+                } else {
+                    proptest::prop_assert!(matches!(
+                        bytes[i],
+                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+                    ));
+                    i += 1;
+                }
+            }
+            let decoded = decode_utf8(&encoded).expect("encoded UTF-8 decodes back to UTF-8");
+            proptest::prop_assert_eq!(decoded.as_ref(), host.as_str());
+        }
+
+        #[test]
+        fn decode_never_panics_on_arbitrary_ascii(raw in "[\\x00-\\x7f]{0,128}") {
+            let res = decode_utf8(&raw);
+            if !raw.as_bytes().contains(&b'%') {
+                proptest::prop_assert!(matches!(res, Ok(Cow::Borrowed(_))));
+            }
+        }
+    }
 }
