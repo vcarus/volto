@@ -25,8 +25,7 @@
 //! bytes. Every key is derived from the obfuscation key by HKDF, with labels of their own. The
 //! fields key is one for every flow, since the receiver reads the flow number before it knows the
 //! flow. The check key and the body key below are the flow's own, for each end: they are expanded
-//! with a salt the server draws for the flow and sends with its number
-//! ([`trailer::Direction`]).
+//! with a salt the server draws for the flow and sends with its number ([`trailer::Direction`]).
 //!
 //! A source on the wire is the datagram the layer above sent, then its trailer. A repair is its
 //! symbol without the length field (as long as the longest source of its window), masked under the
@@ -221,6 +220,9 @@ use crate::fec::MAX_DATAGRAM;
 use crate::quicapi::AsyncUdpSocket;
 use crate::quicapi::udp::{BATCH_SIZE, RecvMeta, Transmit};
 pub(crate) use ceiling::{DEPTH, MOST_DEPTH, MOST_RATE, RATE};
+#[cfg(any(test, kani))]
+#[allow(unused_imports)]
+pub(crate) use control::dormant_path_stats_step;
 pub(crate) use control::{PROTOCOL, protect, serve};
 #[cfg(doc)]
 use flows::Flow;
@@ -233,6 +235,9 @@ use queue::Queue;
 #[doc(hidden)]
 pub use seam::{FecFlow, FecReceiving, FecRoom};
 use sender::RouteRef;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use sender::note_ceiling_over;
 pub(crate) use trailer::TRAILER_LEN;
 use trailer::{Kind, NONCE_LEN, read, verify};
 

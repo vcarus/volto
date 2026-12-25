@@ -4,7 +4,7 @@
 //! A message is one capsule, framed as RFC 9297 §3.2 frames every capsule, whose value is a run of
 //! varints read in order. The rules for the value are ours: a receiver ignores whatever follows the
 //! fields it knows, so a later field does not break a deployed peer, and a value too short for the
-//! fields it must have is ignored whole. Neither type is of the reserved form 0x29 * N + 0x17.
+//! fields it must have is ignored whole. No capsule type is of the reserved form 0x29 * N + 0x17.
 
 use bytes::{Bytes, BytesMut};
 
@@ -393,9 +393,9 @@ mod tests {
         );
     }
 
-    /// Neither type is of the form RFC 9297 §5.4 reserves for greasing.
+    /// No capsule type is of the form RFC 9297 §5.4 reserves for greasing.
     #[test]
-    fn neither_type_is_reserved() {
+    fn no_type_is_reserved() {
         for capsule_type in TYPES {
             assert_ne!((capsule_type - 0x17) % 0x29, 0, "{capsule_type:#x}");
         }

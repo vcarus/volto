@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
+use super::state::settling;
 use super::*;
 use crate::h3api::{Connection, Status};
 use crate::quic::SEND_WINDOW;
@@ -1146,4 +1147,562 @@ async fn the_server_reports_a_settled_zero_again_after_a_wake() {
     task.abort();
     drop(connection);
     drop(server);
+}
+
+/// While a flow is in `SendMode::Dormant`, its 1 s `PERIOD` tick must not call `quic.stats()` when
+/// a D158 silence ticket is open, because `stats()` invokes `Controller::window()` and steals the
+/// ticket from quinn's transmit driver (FM-B1).
+#[tokio::test]
+async fn dormant_tick_does_not_consume_open_silence_ticket() {
+    let mut client_transport = quicapi::TransportConfig::default();
+    client_transport.congestion_controller_factory(Arc::new(crate::congestion::BbrConfig));
+    let (server_config, mut client_config) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    client_config.transport_config(Arc::new(client_transport));
+    let server_ep = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+        .expect("bind server");
+    let addr = server_ep.local_addr().expect("server addr");
+    let accept = tokio::spawn(async move {
+        server_ep
+            .accept()
+            .await
+            .expect("incoming")
+            .await
+            .expect("server handshake")
+    });
+    let mut client_ep =
+        quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("bind client");
+    client_ep.set_default_client_config(client_config);
+    let client_quic = client_ep
+        .connect(addr, "localhost")
+        .expect("connect")
+        .await
+        .expect("client handshake");
+    let server_quic = accept.await.expect("accept task");
+
+    let watch = crate::congestion::watch_of(&client_quic).expect("bbr watch");
+    let (connection, quic, mut server) = halves(client_quic, server_quic, true).await;
+    let ((mut client_writer, mut client_reader), (mut server_writer, mut server_reader)) =
+        tokio::time::timeout(TIMEOUT, async {
+            tokio::join!(requested(&connection), answered(&mut server))
+        })
+        .await
+        .expect("request in time");
+    let flows = Flows::for_tests();
+    let flow = Arc::new(flows.join(5, 6).expect("free number"));
+    arrive(&flow, 0..700, 10_000);
+
+    tokio::time::pause();
+    let task = tokio::spawn({
+        let flow = flow.clone();
+        async move {
+            let mut stream = Control::new(&mut client_writer, &mut client_reader, &quic);
+            stream.run(End::Client(CEILING), &flow, true).await
+        }
+    });
+    let mut decoder = CapsuleDecoder::keeping(TYPES);
+    let _ = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
+        .await
+        .expect("initial REPORT");
+    let _ = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
+        .await
+        .expect("settled zero REPORT");
+
+    // Server reports R = 0 so the client enters SendMode::Dormant.
+    server_writer
+        .send_data_in_place(
+            Message::Report {
+                repairs: 0,
+                ceiling: None,
+                dormant: false,
+            }
+            .encode(),
+        )
+        .await
+        .expect("REPORT 0");
+    let paused = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
+        .await
+        .expect("Paused");
+    assert_eq!(paused, Message::Framing(Framing::Paused));
+    assert!(!flow.shared().is_sending_framed());
+
+    // Let the QUIC ACK for `Paused` settle before opening the test silence ticket so quinn's own
+    // transmit driver is idle when the dormant 1 s PERIOD tick fires.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    watch.open_ticket_for_test();
+    assert!(watch.has_open_ticket());
+    tokio::time::sleep(PERIOD).await;
+    assert!(
+        watch.has_open_ticket(),
+        "dormant PERIOD tick must not consume an open D158 silence ticket via quic.stats()"
+    );
+
+    task.abort();
+    drop(connection);
+    drop(server);
+}
+
+/// Once incoming framing is disabled (`RecvMode::Unframed`), `Control::run` must not keep calling
+/// `flow.reading()`. Otherwise pre-dormancy clean fates age out after 60 s `MAX_AGE`, leaving a
+/// stale lossy tail that emits a spurious non-zero `Report` and wakes the dormant peer (Q2-B1).
+#[tokio::test]
+async fn unframed_dormant_receiver_does_not_poll_stale_fates() {
+    let flows = Flows::for_tests();
+    let mut server_transport = quicapi::TransportConfig::default();
+    server_transport.max_idle_timeout(Some(Duration::from_secs(120).try_into().expect("timeout")));
+    let mut client_transport = quicapi::TransportConfig::default();
+    client_transport.max_idle_timeout(Some(Duration::from_secs(120).try_into().expect("timeout")));
+    let (server_config, mut client_config) = crate::quic::tests::loopback_configs(server_transport);
+    client_config.transport_config(Arc::new(client_transport));
+    let server_ep = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+        .expect("bind server");
+    let addr = server_ep.local_addr().expect("server addr");
+    let accept = tokio::spawn(async move {
+        server_ep
+            .accept()
+            .await
+            .expect("incoming")
+            .await
+            .expect("server handshake")
+    });
+    let mut client_ep =
+        quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("bind client");
+    client_ep.set_default_client_config(client_config);
+    let client = client_ep
+        .connect(addr, "localhost")
+        .expect("connect")
+        .await
+        .expect("client handshake");
+    let server_quic = accept.await.expect("accept task");
+    let (connection, quic, mut server) = halves(client, server_quic, true).await;
+    let ((mut client_writer, mut client_reader), (mut server_writer, mut server_reader)) =
+        tokio::time::timeout(TIMEOUT, async {
+            tokio::join!(requested(&connection), answered(&mut server))
+        })
+        .await
+        .expect("request in time");
+    let flow = Arc::new(flows.join(5, 6).expect("free number"));
+
+    tokio::time::pause();
+    // Seed 1400 clean fates at t = 0, then 648 fates with ~3% loss at t = 40 s. Combined loss over
+    // the 2048-fate window is ~0.9%, so the rule answers Some(0), while the 648-fate tail alone
+    // answers Some(4) once the t = 0 fates expire after 60 s MAX_AGE.
+    arrive(&flow, 1..1401, 10_000);
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    arrive(&flow, 1401..2049, 32);
+    assert_eq!(flow.reading().repairs, Some(0));
+
+    let task = tokio::spawn({
+        let flow = flow.clone();
+        async move {
+            let mut stream = Control::new(&mut client_writer, &mut client_reader, &quic);
+            stream.run(End::Client(CEILING), &flow, true).await
+        }
+    });
+    let mut decoder = CapsuleDecoder::keeping(TYPES);
+    let _ = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
+        .await
+        .expect("initial REPORT");
+    let settled = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
+        .await
+        .expect("settled zero REPORT");
+    assert_eq!(
+        settled,
+        Message::Report {
+            repairs: 0,
+            ceiling: Some(CEILING),
+            dormant: true,
+        }
+    );
+
+    // Server sends Paused; after 2 PERIOD ticks the client disables incoming framing.
+    server_writer
+        .send_data_in_place(Message::Framing(Framing::Paused).encode())
+        .await
+        .expect("server Paused");
+    tokio::time::sleep(PERIOD * 2 + Duration::from_millis(100)).await;
+    assert!(
+        !flow.shared().is_receiving_framed(),
+        "receiver should be unframed after 2 drain ticks"
+    );
+    let readings_at_unframed = readings(&flow);
+
+    // Advance 25 s past the 60 s MAX_AGE of the t = 0 clean fates. Only the 648 lossy fates from
+    // t = 40 s remain in `Fates`, which would return Some(4) if polled.
+    let spurious = tokio::time::timeout(
+        Duration::from_secs(25),
+        next(&mut server_reader, &mut decoder),
+    )
+    .await;
+    assert!(
+        spurious.is_err(),
+        "unframed dormant receiver must not emit a spurious REPORT: {spurious:?}"
+    );
+    assert_eq!(
+        readings(&flow),
+        readings_at_unframed,
+        "flow.reading() must not be polled while RecvMode::Unframed"
+    );
+
+    task.abort();
+    drop(connection);
+    drop(server);
+}
+
+mod formal_tests {
+    use std::collections::{BTreeSet, VecDeque};
+
+    use super::super::Framing;
+    use super::super::state::{
+        Dormancy, Epoch, FramingAction, LoopState, RecvMode, ReportAction, SendMode,
+        dormant_path_stats_step,
+    };
+
+    const MAX_CHAN: usize = 3;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum S2R {
+        Paused,
+        Wake,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum R2S {
+        Report(u8),
+        Ready,
+    }
+
+    /// Canonical snapshot of one coupled sender/receiver pair driven by the real [`LoopState`]
+    /// transition helpers (D166, D169).
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct PairState {
+        send_mode: SendMode,
+        sending_framed: bool,
+        recv_mode: RecvMode,
+        receiving_framed: bool,
+        asked: Option<u8>,
+        settled_zero_reported: bool,
+        /// In-flight FIFO capsules from sender to receiver.
+        s_to_r: Vec<S2R>,
+        /// In-flight FIFO capsules from receiver to sender.
+        r_to_s: Vec<R2S>,
+    }
+
+    impl PairState {
+        fn to_loops(&self) -> (LoopState, LoopState) {
+            let sender = LoopState::from_parts(
+                Dormancy::Enabled {
+                    send: self.send_mode,
+                    recv: RecvMode::Framed,
+                },
+                Epoch::Settled {
+                    zero_reported: false,
+                },
+                None,
+            );
+            let receiver = LoopState::from_parts(
+                Dormancy::Enabled {
+                    send: SendMode::Active,
+                    recv: self.recv_mode,
+                },
+                Epoch::Settled {
+                    zero_reported: self.settled_zero_reported,
+                },
+                self.asked,
+            );
+            (sender, receiver)
+        }
+
+        fn from_loops(
+            sender: &LoopState,
+            receiver: &LoopState,
+            sending_framed: bool,
+            receiving_framed: bool,
+            s_to_r: Vec<S2R>,
+            r_to_s: Vec<R2S>,
+        ) -> Self {
+            let Dormancy::Enabled {
+                send: send_mode, ..
+            } = sender.dormancy()
+            else {
+                panic!("sender dormancy disabled");
+            };
+            let Dormancy::Enabled {
+                recv: recv_mode, ..
+            } = receiver.dormancy()
+            else {
+                panic!("receiver dormancy disabled");
+            };
+            let settled_zero_reported = matches!(
+                receiver.epoch(),
+                Epoch::Settled {
+                    zero_reported: true
+                }
+            );
+            Self {
+                send_mode,
+                sending_framed,
+                recv_mode,
+                receiving_framed,
+                asked: receiver.asked,
+                settled_zero_reported,
+                s_to_r,
+                r_to_s,
+            }
+        }
+
+        fn assert_invariants(&self) {
+            assert_eq!(self.sending_framed, self.send_mode == SendMode::Active);
+            assert_eq!(self.receiving_framed, self.recv_mode != RecvMode::Unframed);
+            // A Paused capsule at the head of `s_to_r` (not preceded by a Wake from a Waking ->
+            // Dormant abort) means the sender may have just left Active; together with Active and
+            // an active 2-tick pause drain, the receiver must still be inspecting trailers.
+            let active_paused_in_flight = matches!(self.s_to_r.first(), Some(S2R::Paused));
+            if self.send_mode == SendMode::Active
+                || active_paused_in_flight
+                || matches!(self.recv_mode, RecvMode::Draining(_))
+            {
+                assert!(
+                    self.receiving_framed,
+                    "framing safety violation: receiver disabled trailers while sender is active, \
+                     Paused is in flight, or drain ticks remain: {self:?}"
+                );
+            }
+        }
+    }
+
+    fn bfs_direction(sender_is_server: bool) -> (usize, usize) {
+        let init = PairState {
+            send_mode: SendMode::Active,
+            sending_framed: true,
+            recv_mode: RecvMode::Framed,
+            receiving_framed: true,
+            asked: Some(0),
+            settled_zero_reported: false,
+            s_to_r: Vec::new(),
+            r_to_s: Vec::new(),
+        };
+
+        let mut visited: BTreeSet<PairState> = BTreeSet::new();
+        let mut queue: VecDeque<PairState> = VecDeque::new();
+        visited.insert(init.clone());
+        queue.push_back(init);
+
+        let mut transitions = 0usize;
+
+        while let Some(state) = queue.pop_front() {
+            state.assert_invariants();
+
+            let mut push_next = |next: PairState| {
+                next.assert_invariants();
+                transitions += 1;
+                if visited.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            };
+
+            // 1. Deliver front sender -> receiver framing capsule.
+            if !state.s_to_r.is_empty() {
+                let (sender, mut receiver) = state.to_loops();
+                let mut s_to_r = state.s_to_r.clone();
+                let mut r_to_s = state.r_to_s.clone();
+                let mut receiving_framed = state.receiving_framed;
+                match s_to_r.remove(0) {
+                    S2R::Paused => {
+                        assert_eq!(receiver.on_framing(Framing::Paused), FramingAction::None);
+                    }
+                    S2R::Wake => {
+                        let action = receiver.on_framing(Framing::Wake);
+                        assert_eq!(action, FramingAction::ResumeAndReady);
+                        receiving_framed = true;
+                        assert!(receiver.is_receiving_framed());
+                        // D166 post-wake re-pause invariant: Wake resets Epoch::Settling so a
+                        // settled R = 0 reading always emits Report(0) even when asked == Some(0).
+                        assert!(matches!(receiver.epoch(), Epoch::Settling { last: None }));
+                        assert_eq!(receiver.report_to_send(Some(0)), Some(0));
+                        r_to_s.push(R2S::Ready);
+                    }
+                }
+                push_next(PairState::from_loops(
+                    &sender,
+                    &receiver,
+                    state.sending_framed,
+                    receiving_framed,
+                    s_to_r,
+                    r_to_s,
+                ));
+            }
+
+            // 2. Deliver front receiver -> sender message.
+            if !state.r_to_s.is_empty() {
+                let (mut sender, receiver) = state.to_loops();
+                let mut s_to_r = state.s_to_r.clone();
+                let mut r_to_s = state.r_to_s.clone();
+                let mut sending_framed = state.sending_framed;
+                match r_to_s.remove(0) {
+                    R2S::Report(repairs) => {
+                        let was_waking = sender.dormancy()
+                            == Dormancy::Enabled {
+                                send: SendMode::Waking,
+                                recv: RecvMode::Framed,
+                            };
+                        let action = sender.on_report(repairs, !sender_is_server, || (0, 0));
+                        if was_waking {
+                            assert_ne!(
+                                sender.dormancy(),
+                                Dormancy::Enabled {
+                                    send: SendMode::Active,
+                                    recv: RecvMode::Framed,
+                                },
+                                "Waking may never transition to Active on a Report"
+                            );
+                        }
+                        match action {
+                            ReportAction::PauseSending => {
+                                sending_framed = false;
+                                s_to_r.push(S2R::Paused);
+                            }
+                            ReportAction::SendWake => {
+                                s_to_r.push(S2R::Wake);
+                            }
+                            ReportAction::None => {}
+                        }
+                    }
+                    R2S::Ready => {
+                        let action = sender.on_framing(Framing::Ready);
+                        if action == FramingAction::EnableSending {
+                            assert!(
+                                state.receiving_framed,
+                                "sender became Active on Ready while receiver was not framed"
+                            );
+                            sending_framed = true;
+                        }
+                    }
+                }
+                push_next(PairState::from_loops(
+                    &sender,
+                    &receiver,
+                    sending_framed,
+                    state.receiving_framed,
+                    s_to_r,
+                    r_to_s,
+                ));
+            }
+
+            // 3. Receiver rule tick producing a settled Report(0) or Report(4). Bounding total
+            // in-flight capsules across both directions to `MAX_CHAN` keeps the state graph finite
+            // because delivery steps pop one capsule and push at most one in response.
+            if state.receiving_framed && state.s_to_r.len() + state.r_to_s.len() < MAX_CHAN {
+                for reading in [0u8, 4u8] {
+                    let (sender, mut receiver) = state.to_loops();
+                    if let Some(repairs) = receiver.report_to_send(Some(reading)) {
+                        receiver.asked = Some(repairs);
+                        receiver.note_settled_report(repairs);
+                        let mut r_to_s = state.r_to_s.clone();
+                        r_to_s.push(R2S::Report(repairs));
+                        push_next(PairState::from_loops(
+                            &sender,
+                            &receiver,
+                            state.sending_framed,
+                            state.receiving_framed,
+                            state.s_to_r.clone(),
+                            r_to_s,
+                        ));
+                    }
+                }
+            }
+
+            // 4. Sender dormant QUIC path-loss wake event (runs on a 1 s PERIOD tick, once prior
+            // control capsules have settled within 1 RTT < PERIOD).
+            if matches!(state.send_mode, SendMode::Dormant { .. })
+                && state.s_to_r.is_empty()
+                && state.r_to_s.is_empty()
+            {
+                let (mut sender, receiver) = state.to_loops();
+                assert!(sender.on_dormant_path_stats(100, 2));
+                assert_eq!(
+                    sender.dormancy(),
+                    Dormancy::Enabled {
+                        send: SendMode::Waking,
+                        recv: RecvMode::Framed,
+                    }
+                );
+                push_next(PairState::from_loops(
+                    &sender,
+                    &receiver,
+                    state.sending_framed,
+                    state.receiving_framed,
+                    vec![S2R::Wake],
+                    Vec::new(),
+                ));
+            }
+
+            // 5. Receiver 1 s PERIOD tick (control-stream delivery latency < PERIOD = 1 s is the
+            // timing assumption under which D166's 2-tick pause drain operates; in-flight `Report`
+            // capsules in `r_to_s` are still allowed to interleave with pause-drain ticks).
+            if state.s_to_r.is_empty() && !state.r_to_s.contains(&R2S::Ready) {
+                let (sender, mut receiver) = state.to_loops();
+                let mut receiving_framed = state.receiving_framed;
+                if receiver.on_period_pause_drain() {
+                    receiving_framed = false;
+                }
+                push_next(PairState::from_loops(
+                    &sender,
+                    &receiver,
+                    state.sending_framed,
+                    receiving_framed,
+                    Vec::new(),
+                    state.r_to_s.clone(),
+                ));
+            }
+        }
+
+        (visited.len(), transitions)
+    }
+
+    /// Exhaustively model-checks the coupled Client/Server `LoopState` dormant framing protocol
+    /// across both directions (`Client -> Server` and `Server -> Client`), verifying framing
+    /// safety, `Waking -> Active` ordering, initial server setup non-pausing, and the `D166`
+    /// post-wake re-pause invariant (D166, D169).
+    #[test]
+    fn model_check_dormant_framing_protocol() {
+        // Initial server setup REPORT must negotiate dormant mode without pausing on R = 0.
+        for initial_repairs in [0u8, 4u8] {
+            let mut server = LoopState::server();
+            assert_eq!(
+                server.on_report(initial_repairs, true, || (0, 0)),
+                ReportAction::None
+            );
+            assert_eq!(
+                server.dormancy(),
+                Dormancy::Enabled {
+                    send: SendMode::Active,
+                    recv: RecvMode::Framed,
+                }
+            );
+        }
+
+        // Direct unit check on the pure Kani-exposed dormant threshold step.
+        let (mut base_sent, mut base_lost) = (100, 1);
+        assert!(!dormant_path_stats_step(
+            &mut base_sent,
+            &mut base_lost,
+            150,
+            2
+        ));
+        assert!(dormant_path_stats_step(
+            &mut base_sent,
+            &mut base_lost,
+            300,
+            3
+        ));
+
+        let (c2s_states, c2s_edges) = bfs_direction(false);
+        let (s2c_states, s2c_edges) = bfs_direction(true);
+        assert!(
+            c2s_states >= 90 && c2s_edges >= 180 && s2c_states >= 90 && s2c_edges >= 180,
+            "unexpectedly small dormant protocol graph: c2s=({c2s_states},{c2s_edges}) \
+             s2c=({s2c_states},{s2c_edges})"
+        );
+    }
 }

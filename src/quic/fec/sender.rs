@@ -168,7 +168,6 @@ impl Sender {
             {
                 let _ = self.encoder.close(super::now(), self.age);
             }
-            self.pending = None;
             self.protected_under_ceiling = false;
         } else if !self.framing {
             self.next = add(self.next, 1);
@@ -375,7 +374,8 @@ impl Sender {
     }
 }
 
-fn note_ceiling_over(
+#[cfg_attr(test, allow(unreachable_pub))]
+pub(crate) fn note_ceiling_over(
     protected_under_ceiling: &mut bool,
     watch: &Option<Arc<crate::congestion::Watch>>,
 ) {
