@@ -173,6 +173,20 @@ pub(crate) fn watch_of(quic: &crate::quicapi::Connection) -> Option<Arc<Watch>> 
     Some(controller.watch())
 }
 
+/// Returns `quic.stats()` when no D158 silence ticket is open on `quic`'s current `bbr` path, or
+/// `None` when an unconsumed silence ticket is waiting for quinn's transmit driver (D158, D170).
+///
+/// `quinn::Connection::stats` calls `Controller::window()`, which consumes an open silence ticket
+/// without transmitting a packet; periodic callers use this helper so probes are never stolen.
+pub(crate) fn stats_if_no_open_ticket(
+    quic: &crate::quicapi::Connection,
+) -> Option<crate::quicapi::ConnectionStats> {
+    if watch_of(quic).is_some_and(|watch| watch.has_open_ticket()) {
+        return None;
+    }
+    Some(quic.stats())
+}
+
 /// The task of `silence.rs` for `quic`, which looks at the controller of the connection's current
 /// path each time. With `tickets` it runs the silence rule, and `wake` wakes quinn's driver. It
 /// returns [`Ended::Failed`] once a panic has failed the controller (`guard.rs`), at once when the
