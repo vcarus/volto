@@ -30,7 +30,7 @@ import shape_extract  # noqa: E402
 # error correction, so its close line carries the counts of that flow.
 FIXTURE = """\
 2026-12-05T10:00:00.000000Z  INFO volto::quic::server: accepting QUIC connections log_id="77jqt7xj" version="2.1.0" listen=0.0.0.0:443 alpn=["h3"] expected_sni=[] grace_secs=5 so_rcvbuf=7340032 so_sndbuf=7340032 cert=/etc/volto/cert.pem ml_dsa_cert=- ech=true ech_config_id=7 ech_previous_config_id=- ech_public_name=public.example require_ech=true obfuscation=false fec=false
-2026-12-05T10:00:01.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.10:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T10:00:01.000000Z  INFO volto::quic::server::serve: connection established log_id="7l4svyo3" remote=192.0.2.10:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
 2026-12-05T10:00:01.100000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" remote=192.0.2.10:40000 stream_id=0 authority="www.example:443" target=198.51.100.7:443 resolve_ms=3 connect_ms=12 attempts=1 setup_ms=16
 2026-12-05T10:00:01.200000Z  INFO volto::tunnel::udp::setup: udp session established log_id="uemzs420" remote=192.0.2.10:40000 stream_id=4 quarter_stream_id=1 host="dns.example" port=853 target=198.51.100.8:853 datagrams_at_setup=true resolve_ms=2 setup_ms=3
 2026-12-05T10:00:01.300000Z  INFO volto::tunnel::admit: every address of the target is a DNS blackhole log_id="t9hu0cd2" remote=192.0.2.10:40000 stream_id=8 host="ads.example" port=443 addresses=[0.0.0.0:443]
@@ -38,9 +38,9 @@ FIXTURE = """\
 2026-12-05T10:00:01.500000Z  INFO volto::tunnel::udp::path: target packet too large for a QUIC datagram, dropping; further drops on this session are logged at debug level until the count doubles log_id="ybux2nd9" remote=192.0.2.10:40000 quarter_stream_id=1 encoded_len=1400 limit=1180 mtu=1252 drops=1
 2026-12-05T10:00:01.600000Z  INFO volto::tunnel::udp::path: QUIC datagram send buffer full, older datagrams evicted; further evictions on this session are logged at debug level until the count doubles log_id="zh8bm6bi" remote=192.0.2.10:40000 stream_id=4 quarter_stream_id=1 space=100 len=1200 evictions=1
 2026-12-05T10:00:02.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.10:40000 remote_now=192.0.2.10:40000 reason="peer_close" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=4 dropped_datagrams=0 dropped_early=0 dropped_unclaimed=0 dropped_ended=0 dropped_queue_full=0 dropped_other=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0 fec_sent=900 fec_protected=640 fec_over=0 fec_bursts=40 fec_repairs_sent=160 fec_repairs_extra=4 fec_repairs_refused=0 fec_covered=3200 fec_arrived=1180 fec_lost=20 fec_recovered=18 fec_repairs_received=150 fec_asked=8 fec_asked_most=8
-2026-12-05T10:00:03.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.11:50001 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=90
+2026-12-05T10:00:03.000000Z  INFO volto::quic::server::serve: connection established log_id="7l4svyo3" remote=192.0.2.11:50001 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=90
 2026-12-05T10:00:04.000000Z  WARN volto::quic::close: connection closed with error log_id="9pds6tk6" remote=192.0.2.11:50001 remote_now=192.0.2.11:50001 error=closed by this server: H3_FRAME_UNEXPECTED: a frame a request stream may not carry rtt_ms=90 mtu=1350 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 dropped_early=0 dropped_unclaimed=0 dropped_ended=0 dropped_queue_full=0 dropped_other=0 tx_bytes=4000 rx_bytes=3000 sent_packets=9 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
-2026-12-05T10:00:05.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.12:50002 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=85
+2026-12-05T10:00:05.000000Z  INFO volto::quic::server::serve: connection established log_id="7l4svyo3" remote=192.0.2.12:50002 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=85
 2026-12-05T10:00:06.000000Z  INFO volto::conn: sent GOAWAY, draining tunnels log_id="2rquy1sk" remote=192.0.2.12:50002 live_tunnels=0
 2026-12-05T10:00:07.000000Z  WARN volto::quic::close: connection closed with error log_id="9pds6tk6" remote=192.0.2.12:50002 remote_now=192.0.2.12:50002 error=ApplicationClose: H3_GENERAL_PROTOCOL_ERROR rtt_ms=85 mtu=1350 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 dropped_early=0 dropped_unclaimed=0 dropped_ended=0 dropped_queue_full=0 dropped_other=0 tx_bytes=4000 rx_bytes=3000 sent_packets=9 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 """
@@ -51,8 +51,8 @@ FIXTURE = """\
 # `closed`; later ones write the INFO line with `reason="grace_expired"`. A
 # capture across the deploy that changes it holds both.
 GRACE_CUT = """\
-2026-12-05T10:00:00.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.20:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
-2026-12-05T10:00:01.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.21:51001 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T10:00:00.000000Z  INFO volto::quic::server::serve: connection established log_id="7l4svyo3" remote=192.0.2.20:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T10:00:01.000000Z  INFO volto::quic::server::serve: connection established log_id="7l4svyo3" remote=192.0.2.21:51001 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
 2026-12-05T10:00:02.000000Z  WARN volto::quic::close: connection closed with error log_id="9pds6tk6" remote=192.0.2.20:40000 remote_now=192.0.2.20:40000 error=closed rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=2 dropped_datagrams=0 dropped_early=0 dropped_unclaimed=0 dropped_ended=0 dropped_queue_full=0 dropped_other=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 2026-12-05T10:00:03.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.21:51001 remote_now=192.0.2.21:51001 reason="grace_expired" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=3 dropped_datagrams=0 dropped_early=0 dropped_unclaimed=0 dropped_ended=0 dropped_queue_full=0 dropped_other=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 """
@@ -63,7 +63,7 @@ GRACE_CUT = """\
 # others are at DEBUG and not in an INFO capture. Here one connection has had
 # 4 refusals, 4 oversize drops and 2 evictions, of which 3, 3 and 2 lines show.
 SAMPLED = """\
-2026-12-05T11:00:00.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.30:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T11:00:00.000000Z  INFO volto::quic::server::serve: connection established log_id="7l4svyo3" remote=192.0.2.30:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
 2026-12-05T11:00:01.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.30:40000 stream_id=0 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=1
 2026-12-05T11:00:02.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.30:40000 stream_id=4 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=2
 2026-12-05T11:00:04.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.30:40000 stream_id=12 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=4
@@ -79,8 +79,8 @@ SAMPLED = """\
 # Two connections open at once, each with two tunnels. Every tunnel line names
 # its connection's `remote`, as the server's have since D127.
 OVERLAPPING = """\
-2026-12-05T12:00:00.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.40:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
-2026-12-05T12:00:01.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.41:51001 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T12:00:00.000000Z  INFO volto::quic::server::serve: connection established log_id="7l4svyo3" remote=192.0.2.40:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T12:00:01.000000Z  INFO volto::quic::server::serve: connection established log_id="7l4svyo3" remote=192.0.2.41:51001 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
 2026-12-05T12:00:02.000000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" remote=192.0.2.40:40000 stream_id=0 authority="www.example:443" target=198.51.100.7:443 resolve_ms=3 connect_ms=12 attempts=1 setup_ms=16
 2026-12-05T12:00:03.000000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" remote=192.0.2.41:51001 stream_id=0 authority="www.example:443" target=198.51.100.7:443 resolve_ms=3 connect_ms=12 attempts=1 setup_ms=16
 2026-12-05T12:00:05.000000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" remote=192.0.2.40:40000 stream_id=4 authority="mail.example:443" target=198.51.100.9:443 resolve_ms=3 connect_ms=12 attempts=1 setup_ms=16
@@ -109,7 +109,7 @@ BEFORE_REMOTE = """\
 # the last INFO line). Not in `FIXTURES`: a DEBUG line has no `log_id` to find
 # its statement by.
 DEBUG_CAPTURE = """\
-2026-12-05T13:00:00.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.60:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T13:00:00.000000Z  INFO volto::quic::server::serve: connection established log_id="7l4svyo3" remote=192.0.2.60:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
 2026-12-05T13:00:01.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.60:40000 stream_id=0 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=1
 2026-12-05T13:00:02.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.60:40000 stream_id=4 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=2
 2026-12-05T13:00:03.000000Z DEBUG volto::tunnel::admit: every address of the target is prohibited by policy remote=192.0.2.60:40000 stream_id=8 host="mail.example" port=25 addresses=[198.51.100.9:25]

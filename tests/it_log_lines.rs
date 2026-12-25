@@ -590,7 +590,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "7l4svyo3",
-        file: "quic/server.rs",
+        file: "quic/server/serve.rs",
         level: Level::Info,
         message: "connection established",
         fields: &[
@@ -739,7 +739,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "q3v8ktd2",
-        file: "quic/server.rs",
+        file: "quic/server/serve.rs",
         level: Level::Error,
         message: "a TLS callback stopped on a panic; the handshake failed, the server goes on, \
                   further ones are logged as the count doubles",
