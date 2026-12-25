@@ -19,7 +19,9 @@
 mod host;
 mod resolve;
 
-pub(crate) use host::{connected_udp_socket, holds_address};
+#[cfg(test)]
+pub(crate) use host::holds_address;
+pub(crate) use host::{AddressProber, connected_udp_socket};
 pub use host::{fd_limits, max_open_files};
 #[cfg(test)]
 pub(crate) use resolve::StandIn;

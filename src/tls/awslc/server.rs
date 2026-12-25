@@ -546,7 +546,7 @@ impl crypto::ServerConfig for ServerConfig {
         params: &TransportParameters,
     ) -> Box<dyn crypto::Session> {
         let version = Version::from_wire(version).unwrap_or(Version::V1);
-        let mut encoded = Vec::new();
+        let mut encoded = Vec::with_capacity(128);
         params.write(&mut encoded);
         match Session::new(self, version, &encoded) {
             Ok(session) => Box::new(session),

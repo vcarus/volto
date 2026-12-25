@@ -48,7 +48,7 @@ pub(crate) struct Admitted {
 /// such requests." Four of those five classes are [`Policy`]'s two buckets. This is the fifth, and
 /// it is the one no address range describes: which addresses are the proxy's own is a fact about
 /// the host rather than about the address, so it is asked of the kernel
-/// ([`crate::net::holds_address`]) rather than matched against a list.
+/// ([`crate::net::AddressProber::holds`]) rather than matched against a list.
 ///
 /// The class is not lifted by `allow_private_networks`, because the reason is a different one. That
 /// switch is the operator saying which *address space* this proxy may reach; this rule is about the
@@ -70,14 +70,14 @@ pub(crate) struct Admitted {
 /// most two forms. That is per request and never per packet, and it is paid only by addresses the
 /// policy has already let through.
 ///
-/// `holds` asks the kernel ([`crate::net::holds_address`]). A form it holds makes the address the
+/// `holds` asks the kernel ([`crate::net::AddressProber::holds`]). A form it holds makes the address the
 /// proxy's own. Otherwise a form it has no answer for makes the answer unknown, and only when every
 /// form is shown not to be held is the address someone else's.
 ///
 /// [`Policy`]: crate::policy::Policy
 fn is_the_proxys_own(
     address: std::net::SocketAddr,
-    holds: impl Fn(std::net::SocketAddr) -> std::io::Result<bool>,
+    mut holds: impl FnMut(std::net::SocketAddr) -> std::io::Result<bool>,
 ) -> std::io::Result<bool> {
     let mut unknown = None;
     for probe in own_address_probes(address) {
@@ -296,11 +296,11 @@ pub(crate) struct Usable {
 pub(super) fn sift(
     policy: &policy::Policy,
     addresses: &[std::net::SocketAddr],
-    holds: impl Fn(std::net::SocketAddr) -> std::io::Result<bool>,
+    mut holds: impl FnMut(std::net::SocketAddr) -> std::io::Result<bool>,
 ) -> Usable {
     let mut usable = Usable::default();
     for address in policy.allowed_addresses(addresses) {
-        match is_the_proxys_own(address, &holds) {
+        match is_the_proxys_own(address, &mut holds) {
             Ok(false) => usable
                 .addresses
                 .push(match policy::canonical(address.ip()) {
@@ -327,7 +327,10 @@ pub(crate) fn usable_addresses(
     port: u16,
     addresses: &[std::net::SocketAddr],
 ) -> Usable {
-    let usable = sift(&ctx.generation.policy, addresses, crate::net::holds_address);
+    let mut prober = crate::net::AddressProber::new();
+    let usable = sift(&ctx.generation.policy, addresses, |address| {
+        prober.holds(address)
+    });
     if usable.own > 0 {
         debug!(
             stream_id,
