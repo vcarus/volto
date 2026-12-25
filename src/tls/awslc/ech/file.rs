@@ -226,6 +226,66 @@ impl ConfigFields {
     }
 }
 
+/// One entry read from an `ECHConfigList` for diagnostic output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EchConfigEntry {
+    /// An RFC 9849 `0xfe0d` `ECHConfig`.
+    Supported {
+        /// The configuration's 8-bit identifier.
+        config_id: u8,
+        /// The HPKE KEM identifier (`0x0020` for DHKEM(X25519, HKDF-SHA256)).
+        kem: u16,
+        /// The outer public name.
+        public_name: String,
+        /// The maximum name length used for padding.
+        max_name_length: u8,
+    },
+    /// An entry with another version, which AWS-LC ignores when a supported entry is present.
+    Unknown {
+        /// The wire version code point.
+        version: u16,
+    },
+}
+
+/// Parses an `ECHConfigList` wire encoding into its entries for diagnostic display.
+pub fn summarize_ech_config_list(list: &[u8]) -> Result<Vec<EchConfigEntry>> {
+    let mut outer = Reader::new(list);
+    let body = outer.vec16().context("the ECHConfigList ends early")?;
+    ensure!(outer.is_empty(), "bytes follow the ECHConfigList");
+    let mut entries = Vec::new();
+    let mut r = Reader::new(body);
+    while !r.is_empty() {
+        let version = r.u16().context(ENDS_EARLY)?;
+        let contents = r.vec16().context(ENDS_EARLY)?;
+        if version != ECH_VERSION {
+            entries.push(EchConfigEntry::Unknown { version });
+            continue;
+        }
+        let mut cr = Reader::new(contents);
+        let config_id = cr.u8().context(ENDS_EARLY)?;
+        let kem = cr.u16().context(ENDS_EARLY)?;
+        cr.vec16().context(ENDS_EARLY)?; // public_key
+        let mut suites = Reader::new(cr.vec16().context(ENDS_EARLY)?);
+        while !suites.is_empty() {
+            suites.u16().context(ENDS_EARLY)?;
+            suites.u16().context(ENDS_EARLY)?;
+        }
+        let max_name_length = cr.u8().context(ENDS_EARLY)?;
+        let name = cr.vec8().context(ENDS_EARLY)?;
+        cr.vec16().context(ENDS_EARLY)?; // extensions
+        ensure!(cr.is_empty(), "bytes follow the ECHConfig's extensions");
+        let public_name =
+            String::from_utf8(name.to_vec()).context("the ECHConfig's public name is not text")?;
+        entries.push(EchConfigEntry::Supported {
+            config_id,
+            kem,
+            public_name,
+            max_name_length,
+        });
+    }
+    Ok(entries)
+}
+
 /// What a read off the end of an ECHConfig is reported as.
 const ENDS_EARLY: &str = "the ECHConfig ends early";
 

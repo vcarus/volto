@@ -1,0 +1,146 @@
+//! Operational CLI and signal tests for `bauta`: `--diagnostics` and `SIGHUP`.
+
+use super::*;
+
+/// `--diagnostics` prints effective settings, ECH summary, ML-DSA pin, derived MTU limits, and
+/// file-permission warnings, while never leaking `auth.password`, its HTTP Basic token, or
+/// `server.obfuscation_key`.
+#[cfg(unix)]
+#[test]
+fn diagnostics_prints_redacted_effective_settings_and_derived_mtu() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const CANARY_PASSWORD: &str = "canary-pw-secret-8841";
+    // base64("user1:canary-pw-secret-8841")
+    const CANARY_BASIC_TOKEN: &str = "dXNlcjE6Y2FuYXJ5LXB3LXNlY3JldC04ODQx";
+    const CANARY_OBF_KEY: &str = "Y2FuYXJ5LW9iZnVzY2F0aW9uLWtleS0zMmJ5dGVzISE=";
+
+    let ech = volto::tls::EchKey::generate("cover.example", 42, 12)
+        .expect("generate ECH key")
+        .config_list_base64();
+    let fp = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:\
+              aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99";
+    let dir = TempDir::new("bauta-diag");
+    let rich = write_config(
+        &dir,
+        &format!(
+            "[server]\n\
+             address = \"127.0.0.1:9\"\n\
+             socks5_proxy = \"127.0.0.1:1089\"\n\
+             sni = \"proxy.example.com\"\n\
+             ml_dsa_certificate_sha256 = \"{fp}\"\n\
+             ml_dsa_algorithm = \"ml-dsa-44\"\n\
+             ech_config = \"{ech}\"\n\
+             obfuscation_key = \"{CANARY_OBF_KEY}\"\n\
+             fec = true\n\
+             fec_burst_mb = 6\n\
+             fec_rate_mbps = 12\n\
+             initial_rtt_ms = 180\n\
+             [auth]\n\
+             username = \"user1\"\n\
+             password = \"{CANARY_PASSWORD}\"\n\
+             [socks5]\n\
+             listen = \"127.0.0.1:0\"\n\
+             [log]\n\
+             level = \"info\"\n"
+        ),
+    );
+    std::fs::set_permissions(&rich, std::fs::Permissions::from_mode(0o644))
+        .expect("open the file to others");
+
+    let output = run_bauta(&["--config", path(&rich), "--diagnostics"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    for expected in [
+        &format!("bauta {VERSION} diagnostics"),
+        "address_mode = socks5_proxy",
+        "socks5_proxy = 127.0.0.1:1089",
+        "ml-dsa-44",
+        "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+        "config_id=42",
+        "public_name=cover.example",
+        "max_name_length=12",
+        "obfuscation_key = set",
+        "fec = on (burst_mb = 6, rate_mbps = 12)",
+        "proxy_overhead=80",
+        "initial_mtu=1200",
+        "mtu_upper_bound=1342",
+        "max_udp_payload_size=1342",
+        "username = user1",
+        "password = \"<redacted>\"",
+        "RLIMIT_NOFILE",
+        "the [auth] password and server.obfuscation_key in clear text",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected:?} in stdout:\n{stdout}"
+        );
+    }
+
+    for secret in [CANARY_PASSWORD, CANARY_BASIC_TOKEN, CANARY_OBF_KEY] {
+        assert!(
+            !stdout.contains(secret),
+            "secret {secret:?} leaked to stdout:\n{stdout}"
+        );
+        assert!(
+            !stderr.contains(secret),
+            "secret {secret:?} leaked to stderr:\n{stderr}"
+        );
+    }
+
+    // Plain config without FEC or socks5_proxy reports the default 1436 / 1472 bounds.
+    let plain_dir = TempDir::new("bauta-diag-plain");
+    let plain = write_config(&plain_dir, &serverless_config_text());
+    let output = run_bauta(&["--config", path(&plain), "--diagnostics"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "address_mode = direct_ip",
+        "socks5_proxy = none",
+        "ech = none",
+        "obfuscation_key = none",
+        "fec = off",
+        "proxy_overhead=0",
+        "initial_mtu=1200",
+        "mtu_upper_bound=1436",
+        "max_udp_payload_size=1472",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected:?} in plain stdout:\n{stdout}"
+        );
+    }
+}
+
+/// `--diagnostics` conflicts with `--check-config`, refuses invalid configuration files, and exits
+/// `0` without panicking when its stdout pipe is already closed.
+#[cfg(unix)]
+#[test]
+fn diagnostics_conflicts_with_check_config_refuses_bad_files_and_tolerates_closed_pipes() {
+    let dir = TempDir::new("bauta-diag-edge");
+    let good = write_config(&dir, &serverless_config_text());
+
+    let conflict = run_bauta(&["--config", path(&good), "--diagnostics", "--check-config"]);
+    assert!(!conflict.status.success(), "{conflict:?}");
+
+    let bad_dir = TempDir::new("bauta-diag-edge-bad");
+    let bad = write_config(
+        &bad_dir,
+        &serverless_config_text().replace("127.0.0.1:0", "0.0.0.0:1080"),
+    );
+    let refused = run_bauta(&["--config", path(&bad), "--diagnostics"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("not a loopback address"),
+        "{refused:?}"
+    );
+
+    let closed = run_bauta_with_a_closed("stdout", &["--config", path(&good), "--diagnostics"]);
+    assert_eq!(closed.status.code(), Some(0), "{closed:?}");
+    assert!(
+        !String::from_utf8_lossy(&closed.stderr).contains("panicked"),
+        "{closed:?}"
+    );
+}

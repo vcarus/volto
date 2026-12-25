@@ -64,7 +64,7 @@ pub(crate) use boundary::ended_on_panic;
 #[cfg(test)]
 pub(crate) use boundary::panic_error;
 pub use client::{ClientConfig, ClientSettings, client_config};
-pub use ech::{EchKey, EchKeySet};
+pub use ech::{EchConfigEntry, EchKey, EchKeySet, summarize_ech_config_list};
 pub(crate) use keys::ClientInitialKeys;
 use keys::Version;
 pub use ml_dsa::{MlDsaAlgorithm, MlDsaIdentity};

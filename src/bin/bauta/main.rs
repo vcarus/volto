@@ -5,15 +5,18 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod diagnostics;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use volto::client::config::Config;
+use volto::client::config::{Config, Loaded};
 use volto::client::{Client, QuietStop, VERSION};
-use volto::logfmt::{to_stderr, to_stdout};
+
+use crate::diagnostics::{RustLogStatus, report_config_check, report_diagnostics};
 
 /// How long every tunnel and association must have relayed nothing before a SIGUSR1 stops `bauta`.
 ///
@@ -44,42 +47,41 @@ struct Cli {
     /// Load and check the configuration, then exit without opening a socket.
     #[arg(long)]
     check_config: bool,
+
+    /// Print a redacted support bundle to stdout, then exit without opening a socket.
+    #[arg(long, conflicts_with = "check_config")]
+    diagnostics: bool,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = Config::load(&cli.config)?;
+    let loaded = Loaded::load(&cli.config)?;
 
     if cli.check_config {
         let chosen = volto::subscriber::chosen_filter(
             std::env::var_os("RUST_LOG").as_deref(),
-            &config.log_level,
+            &loaded.config.log_level,
         )?;
-        to_stderr(|err| {
-            for warning in &config.warnings {
-                writeln!(err, "warning: {warning}")?;
-            }
-            if let Some(reason) = chosen.ignored.as_deref() {
-                writeln!(
-                    err,
-                    "warning: RUST_LOG would be ignored at startup and log.level used: {reason}"
-                )?;
-            }
-            Ok(())
-        });
-        to_stdout(|out| {
-            writeln!(
-                out,
-                "{}: loads and validates on bauta {VERSION}",
-                cli.config.display()
-            )
-        });
+        report_config_check(&cli.config, &loaded.config, chosen.ignored.as_deref());
+        return Ok(());
+    }
+
+    if cli.diagnostics {
+        let rust_log_env = std::env::var_os("RUST_LOG");
+        let chosen =
+            volto::subscriber::chosen_filter(rust_log_env.as_deref(), &loaded.config.log_level)?;
+        let rust_log = match (rust_log_env.is_some(), chosen.ignored.as_deref()) {
+            (false, _) => RustLogStatus::Unset,
+            (true, Some(reason)) => RustLogStatus::Ignored(reason),
+            (true, None) => RustLogStatus::Overrides,
+        };
+        report_diagnostics(&cli.config, &loaded.diagnostics, rust_log);
         return Ok(());
     }
 
     tokio::runtime::Runtime::new()
         .context("failed to build the async runtime")?
-        .block_on(run(config))
+        .block_on(run(loaded.config))
 }
 
 /// Everything that needs a runtime.

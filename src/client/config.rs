@@ -47,13 +47,14 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use crate::config::{
-    Bound, DEFAULT_INITIAL_RTT_MS, DEFAULT_LOG_LEVEL, INITIAL_RTT_RANGE_MS, ObfuscationKey,
+    Bound, DEFAULT_INITIAL_MTU, DEFAULT_INITIAL_RTT_MS, DEFAULT_LOG_LEVEL, DEFAULT_MTU_UPPER_BOUND,
+    INITIAL_RTT_RANGE_MS, MAX_MTU_UPPER_BOUND, MIN_INITIAL_MTU, ObfuscationKey,
 };
 use crate::h3api::{FieldValue, Fields};
 use crate::quic::Datapath;
-use crate::quic::fec::{Ceiling, DEPTH, MOST_DEPTH, MOST_RATE, RATE};
+use crate::quic::fec::{Ceiling, DEPTH, MOST_DEPTH, MOST_RATE, RATE, TRAILER_LEN};
 use crate::quicapi;
-use crate::tls::ClientSettings;
+use crate::tls::{ClientSettings, EchConfigEntry, MlDsaAlgorithm};
 
 /// The bytes in a megabyte of `server.fec_burst_mb`.
 const MEGABYTE: u32 = 1_000_000;
@@ -257,8 +258,155 @@ pub struct Config {
     pub warnings: Vec<String>,
 }
 
-impl Config {
-    /// Reads and checks the configuration at `path`.
+/// The certificate pin configured in `[server]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertificatePin {
+    /// A classical certificate pinned by its SHA-256 fingerprint (`server.certificate_sha256`).
+    Sha256([u8; 32]),
+    /// An ML-DSA certificate pinned by its SHA-256 fingerprint
+    /// (`server.ml_dsa_certificate_sha256`), optionally restricted to one parameter set
+    /// (`server.ml_dsa_algorithm`).
+    MlDsa {
+        /// The configured ML-DSA parameter set, or `None` when all three are offered.
+        algorithm: Option<MlDsaAlgorithm>,
+        /// The SHA-256 fingerprint of the server's leaf certificate.
+        fingerprint: [u8; 32],
+    },
+}
+
+impl fmt::Display for CertificatePin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sha256(fingerprint) => {
+                f.write_str("sha256 (")?;
+                write_fingerprint(f, fingerprint)?;
+                f.write_str(")")
+            }
+            Self::MlDsa {
+                algorithm,
+                fingerprint,
+            } => {
+                let alg = match algorithm {
+                    Some(MlDsaAlgorithm::MlDsa44) => "ml-dsa-44",
+                    Some(MlDsaAlgorithm::MlDsa65) => "ml-dsa-65",
+                    Some(MlDsaAlgorithm::MlDsa87) => "ml-dsa-87",
+                    None => "any",
+                };
+                write!(f, "ml-dsa ({alg}: ")?;
+                write_fingerprint(f, fingerprint)?;
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+/// Formats a 32-byte SHA-256 fingerprint as uppercase colon-separated hexadecimal pairs.
+fn write_fingerprint(f: &mut fmt::Formatter<'_>, bytes: &[u8; 32]) -> fmt::Result {
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            f.write_str(":")?;
+        }
+        write!(f, "{byte:02X}")?;
+    }
+    Ok(())
+}
+
+/// Derived QUIC MTU limits for the client endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportLimits {
+    /// Bytes reserved for the upstream SOCKS5 proxy tunnel, or `0` without `server.socks5_proxy`.
+    pub proxy_overhead: u16,
+    /// Initial QUIC UDP payload size, in bytes.
+    pub initial_mtu: u16,
+    /// Path MTU discovery upper bound, in bytes.
+    pub mtu_upper_bound: u16,
+    /// `max_udp_payload_size` advertised by the client endpoint, in bytes.
+    pub max_udp_payload_size: u16,
+}
+
+impl TransportLimits {
+    /// Computes the client's effective MTU limits using the same rules as
+    /// `crate::quic::transport::client_limits` and `crate::quic::client::endpoint_config`.
+    fn derive(fec: bool, proxy_overhead: u16) -> Self {
+        let trailer = if fec {
+            u16::try_from(TRAILER_LEN).expect("the trailer is a few bytes")
+        } else {
+            0
+        };
+        let less = trailer.saturating_add(proxy_overhead);
+        let initial_mtu = DEFAULT_INITIAL_MTU
+            .saturating_sub(less)
+            .max(MIN_INITIAL_MTU);
+        let mtu_upper_bound = DEFAULT_MTU_UPPER_BOUND
+            .saturating_sub(less)
+            .max(MIN_INITIAL_MTU);
+        let max_udp_payload_size = if fec || proxy_overhead > 0 {
+            mtu_upper_bound
+        } else {
+            MAX_MTU_UPPER_BOUND
+        };
+        Self {
+            proxy_overhead,
+            initial_mtu,
+            mtu_upper_bound,
+            max_udp_payload_size,
+        }
+    }
+}
+
+/// Redacted, secret-free diagnostic summary of a loaded `bauta` configuration.
+///
+/// Passwords and obfuscation keys are never stored here.
+#[derive(Debug, Clone)]
+pub struct Diagnostics {
+    /// `server.address` as configured, with an IPv4-mapped address in its IPv4 form.
+    pub address: String,
+    /// How `server.address` is reached (`"direct_ip"`, `"hostname_via_surge"`, or
+    /// `"socks5_proxy"`).
+    pub address_mode: &'static str,
+    /// `server.socks5_proxy`, if set.
+    pub socks5_proxy: Option<SocketAddr>,
+    /// `server.sni`.
+    pub sni: String,
+    /// The configured certificate pin.
+    pub certificate_pin: CertificatePin,
+    /// Decoded `ECHConfigList` entries, or `None` when `server.ech_config` is unset.
+    pub ech: Option<Vec<EchConfigEntry>>,
+    /// Effective datapath (`"network-framework"` or `"socket"`).
+    pub datapath: String,
+    /// Whether `server.obfuscation_key` is set.
+    pub obfuscation_key_set: bool,
+    /// Effective FEC ceiling `(burst_mb, rate_mbps)`, or `None` when FEC is off.
+    pub fec: Option<(u32, u32)>,
+    /// `server.initial_rtt_ms`.
+    pub initial_rtt_ms: u64,
+    /// Derived QUIC MTU limits.
+    pub transport: TransportLimits,
+    /// `auth.username` (never the password).
+    pub username: String,
+    /// `socks5.listen`.
+    pub listen: SocketAddr,
+    /// `surge.cli` when `server.address` is a host name without `socks5_proxy`, or `None`.
+    pub surge_cli: Option<PathBuf>,
+    /// `log.level`.
+    pub log_level: String,
+    /// Warnings produced while loading the file.
+    pub warnings: Vec<String>,
+}
+
+/// A loaded and checked configuration paired with its redacted diagnostic summary.
+///
+/// Not `Debug`: `config` holds the encoded credentials.
+pub struct Loaded {
+    /// The runtime configuration.
+    pub config: Config,
+    /// The redacted, secret-free diagnostic summary.
+    pub diagnostics: Diagnostics,
+}
+
+impl Loaded {
+    /// Reads and checks the configuration at `path`, returning both the runtime [`Config`] and its
+    /// redacted [`Diagnostics`] view.
     pub fn load(path: &Path) -> Result<Self> {
         let raw = zeroize::Zeroizing::new(
             std::fs::read(path)
@@ -266,7 +414,7 @@ impl Config {
         );
         let text = std::str::from_utf8(&raw)
             .with_context(|| format!("config file {} is not valid UTF-8", path.display()))?;
-        let mut config = Self::parse(path, text)
+        let mut loaded = Self::parse(path, text)
             .with_context(|| format!("invalid config file {}", path.display()))?;
         #[cfg(unix)]
         {
@@ -274,16 +422,17 @@ impl Config {
             let mode = std::fs::metadata(path)
                 .map(|metadata| metadata.permissions().mode())
                 .unwrap_or(0);
-            let secrets = if config.obfuscation_key.is_some() {
+            let secrets = if loaded.config.obfuscation_key.is_some() {
                 "the [auth] password and server.obfuscation_key"
             } else {
                 "the [auth] password"
             };
-            config
-                .warnings
-                .extend(crate::config::readable_by_others(path, mode, secrets));
+            if let Some(warning) = crate::config::readable_by_others(path, mode, secrets) {
+                loaded.config.warnings.push(warning.clone());
+                loaded.diagnostics.warnings.push(warning);
+            }
         }
-        Ok(config)
+        Ok(loaded)
     }
 
     /// Parses and checks `text`, the contents of the file at `path`.
@@ -345,17 +494,27 @@ impl Config {
             server.ml_dsa_algorithm.is_none() || server.ml_dsa_certificate_sha256.is_some(),
             "server.ml_dsa_algorithm needs server.ml_dsa_certificate_sha256"
         );
-        let mut settings = match (
+        let (mut settings, certificate_pin) = match (
             &server.certificate_sha256,
             &server.ml_dsa_certificate_sha256,
         ) {
-            (Some(text), None) => ClientSettings::new(fingerprint("certificate_sha256", text)?),
+            (Some(text), None) => {
+                let fp = fingerprint("certificate_sha256", text)?;
+                (ClientSettings::new(fp), CertificatePin::Sha256(fp))
+            }
             (None, Some(text)) => {
                 let fp = fingerprint("ml_dsa_certificate_sha256", text)?;
-                match server.ml_dsa_algorithm {
+                let settings = match server.ml_dsa_algorithm {
                     Some(algorithm) => ClientSettings::ml_dsa_with(algorithm, fp),
                     None => ClientSettings::ml_dsa(fp),
-                }
+                };
+                (
+                    settings,
+                    CertificatePin::MlDsa {
+                        algorithm: server.ml_dsa_algorithm,
+                        fingerprint: fp,
+                    },
+                )
             }
             (Some(_), Some(_)) => bail!(
                 "server.certificate_sha256 and server.ml_dsa_certificate_sha256 are both set: give \
@@ -366,15 +525,24 @@ impl Config {
                  the server's ML-DSA certificate"
             ),
         };
-        if let Some(text) = &server.ech_config {
-            let list = crate::base64::decode(text.as_bytes())
-                .context("server.ech_config is not base64")?;
-            settings.ech_config_list = Some(list.to_vec());
-        }
+        let ech_bytes = match &server.ech_config {
+            Some(text) => {
+                let list = crate::base64::decode(text.as_bytes())
+                    .context("server.ech_config is not base64")?;
+                settings.ech_config_list = Some(list.to_vec());
+                Some(list)
+            }
+            None => None,
+        };
         // The error of `client_config` names the part that failed, such as the ECHConfigList, so
         // the context names only the table.
         let tls = crate::tls::client_config(settings)
             .context("the TLS configuration cannot be built from [server]")?;
+        let ech = ech_bytes
+            .as_ref()
+            .map(|bytes| crate::tls::summarize_ech_config_list(bytes))
+            .transpose()
+            .context("server.ech_config could not be summarized")?;
         let datapath = match (server.datapath, socks5_proxy) {
             (Some(Datapath::NetworkFramework), Some(_)) => bail!(
                 "server.datapath = \"network-framework\" cannot be used with server.socks5_proxy: \
@@ -408,19 +576,64 @@ impl Config {
 
         crate::config::validate_log_level(&file.log.level)?;
 
-        Ok(Self {
-            server: address,
-            sni: server.sni,
-            tls,
-            datapath,
-            obfuscation_key: server.obfuscation_key,
-            fec,
-            initial_rtt: Duration::from_millis(server.initial_rtt_ms),
-            credentials,
+        let (address_mode, proxy_overhead, surge_cli) = match &address {
+            Address::Ip(_) => ("direct_ip", 0, None),
+            Address::Name { cli, .. } => ("hostname_via_surge", 0, Some(cli.clone())),
+            Address::Proxied { target, .. } => {
+                ("socks5_proxy", super::proxy::mtu_overhead(target), None)
+            }
+        };
+        let transport = TransportLimits::derive(fec.is_some(), proxy_overhead);
+        let fec_summary =
+            fec.map(|ceiling| (ceiling.depth / MEGABYTE, ceiling.rate / MEGABIT_PER_SECOND));
+        let diagnostics = Diagnostics {
+            address: address.to_string(),
+            address_mode,
+            socks5_proxy,
+            sni: server.sni.clone(),
+            certificate_pin,
+            ech,
+            datapath: datapath.to_string(),
+            obfuscation_key_set: server.obfuscation_key.is_some(),
+            fec: fec_summary,
+            initial_rtt_ms: server.initial_rtt_ms,
+            transport,
+            username: file.auth.username.clone(),
             listen,
-            log_level: file.log.level,
+            surge_cli,
+            log_level: file.log.level.clone(),
             warnings: Vec::new(),
+        };
+
+        Ok(Self {
+            config: Config {
+                server: address,
+                sni: server.sni,
+                tls,
+                datapath,
+                obfuscation_key: server.obfuscation_key,
+                fec,
+                initial_rtt: Duration::from_millis(server.initial_rtt_ms),
+                credentials,
+                listen,
+                log_level: file.log.level,
+                warnings: Vec::new(),
+            },
+            diagnostics,
         })
+    }
+}
+
+impl Config {
+    /// Reads and checks the configuration at `path`.
+    pub fn load(path: &Path) -> Result<Self> {
+        Ok(Loaded::load(path)?.config)
+    }
+
+    /// Parses and checks `text`, the contents of the file at `path`.
+    #[cfg(test)]
+    fn parse(path: &Path, text: &str) -> Result<Self> {
+        Ok(Loaded::parse(path, text)?.config)
     }
 }
 

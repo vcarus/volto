@@ -578,3 +578,38 @@ fn socks5_proxy_refuses_port_zero_unspecified_self_loop_and_network_framework() 
         "{nw_conflict}"
     );
 }
+
+#[test]
+fn diagnostics_summarizes_multi_entry_ech_config_list_and_unknown_versions() {
+    let key = crate::tls::EchKey::generate("cover.example", 42, 12).expect("generate ECH key");
+    let single = key.config_list();
+    let config_body = &single[2..];
+    // Prepend an unknown ECHConfig version entry (0xfe0c, 4-byte payload) before the real 0xfe0d
+    // entry so AWS-LC accepts the list and the summary renders both entries cleanly.
+    let unknown: [u8; 8] = [0xfe, 0x0c, 0x00, 0x04, 1, 2, 3, 4];
+    let total_len = u16::try_from(unknown.len() + config_body.len()).expect("fits in u16");
+    let mut combined = Vec::with_capacity(2 + usize::from(total_len));
+    combined.extend_from_slice(&total_len.to_be_bytes());
+    combined.extend_from_slice(&unknown);
+    combined.extend_from_slice(config_body);
+    let ech_b64 = crate::base64::encode(&combined);
+
+    let loaded = Loaded::parse(
+        Path::new("bauta.toml"),
+        &file(&format!("ech_config = \"{ech_b64}\""), ""),
+    )
+    .expect("AWS-LC accepts a list containing an unknown version plus a valid 0xfe0d entry");
+    let entries = loaded.diagnostics.ech.expect("ech summary present");
+    assert_eq!(
+        entries,
+        vec![
+            EchConfigEntry::Unknown { version: 0xfe0c },
+            EchConfigEntry::Supported {
+                config_id: 42,
+                kem: 0x0020,
+                public_name: "cover.example".to_owned(),
+                max_name_length: 12,
+            },
+        ]
+    );
+}

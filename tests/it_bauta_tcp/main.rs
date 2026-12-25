@@ -8,6 +8,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod ops;
 mod recover;
 mod session_auth;
 
