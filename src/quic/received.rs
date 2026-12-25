@@ -1,7 +1,10 @@
 //! The outermost layer over each socket of the client's endpoint: it records what quinn receives,
-//! and changes nothing. It counts the datagrams in QUIC's long header form, keeps a reading of the
-//! clocks from the last receive call that brought a datagram in the short header form, and records
-//! the last silence of the whole endpoint that had a sleep in it.
+//! catches panics in every client socket layer before they can unwind into quinn's locks (D161),
+//! and notifies the client when a panic or fatal receive error stops the endpoint.
+//!
+//! It counts the datagrams in QUIC's long header form, keeps a reading of the clocks from the last
+//! receive call that brought a datagram in the short header form, and records the last silence of
+//! the whole endpoint that had a sleep in it.
 //!
 //! RFC 9000 §17.2: "Long headers are used for packets that are sent prior to the establishment of
 //! 1-RTT keys." So a datagram in that form comes from a connection's handshake, and an attempt
@@ -29,23 +32,54 @@
 //! uncontended mutex. quinn reads one datagram per receive call there on macOS. A call that brings
 //! only long headers, or none, reads no clock.
 //!
-//! The layer sits over the mask and the protection, so it reads each datagram as quinn does. The
-//! client's mask unmasks every datagram it receives.
+//! The layer sits over `unbatch`, `fec::Protected`, `obfuscation::Obfuscated`, `client::proxy`,
+//! and `nw`, so it reads each datagram as quinn does and isolates panics from all of them
+//! identically to [`crate::gate::Gate`] on the server (D161). Every socket the client endpoint
+//! opens or rebinds shares one [`Received`], so panic counts and endpoint failure apply across
+//! rebinds.
 
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
+use tokio::sync::watch;
+use tracing::error;
+
 use super::CLIENT_IDLE_TIMEOUT;
 use super::clocks::{Clocks, Reading, SLEEP_IN_A_SILENCE};
+use crate::logfmt::Sampler;
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{AsyncUdpSocket, UdpPoller};
 
-/// What every socket's layer records, shared by all of them.
+/// What the doubling schedule of the client send path's panic line counts (D97, D161).
+static CLIENT_SEND_PANICS: Sampler = Sampler::new();
+
+/// How many panics in the client send path the endpoint survives before failing as it does on a
+/// panic while receiving, mirroring `crate::gate::SEND_PANIC_LIMIT` (D161).
+const SEND_PANIC_LIMIT: u64 = 16;
+
+/// Which path of [`Recorded`] a panic stopped the client endpoint in, for its error line.
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    Send,
+    Receive,
+}
+
+impl Side {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Receive => "receive",
+        }
+    }
+}
+
+/// What every socket's layer records, shared by all of them across rebinds.
 #[derive(Clone)]
 pub(crate) struct Received(Arc<Shared>);
 
@@ -54,6 +88,14 @@ struct Shared {
     long: AtomicU64,
     stamps: Mutex<Stamps>,
     clocks: Arc<dyn Clocks>,
+    /// Set by a panic in the receive path, or by the send panic past [`SEND_PANIC_LIMIT`], after
+    /// which every receive on every socket sharing this record fails.
+    failed: AtomicBool,
+    /// The panics [`Recorded::try_send`] has caught across all sockets of the endpoint.
+    send_panics: AtomicU64,
+    /// Set to `true` once a socket panic or fatal non-`ConnectionReset` receive error stops the
+    /// endpoint, waking [`Received::stopped`].
+    stopped: watch::Sender<bool>,
 }
 
 /// A silence of the whole endpoint, with a sleep in it, from one receive call that brought a short
@@ -105,6 +147,9 @@ impl Received {
             long: AtomicU64::new(0),
             stamps: Mutex::default(),
             clocks,
+            failed: AtomicBool::new(false),
+            send_panics: AtomicU64::new(0),
+            stopped: watch::Sender::new(false),
         }))
     }
 
@@ -135,9 +180,35 @@ impl Received {
     pub(crate) fn now(&self) -> Reading {
         self.0.clocks.read()
     }
+
+    /// Completes once a client socket panic or fatal non-`ConnectionReset` receive error has
+    /// stopped the endpoint. Cancel safe.
+    pub(crate) async fn stopped(&self) {
+        let mut rx = self.0.stopped.subscribe();
+        let _ = rx.wait_for(|&stopped| stopped).await;
+    }
+
+    /// Fails every receive on every socket sharing this record, writes the one error line naming
+    /// `side`, and signals [`Received::stopped`].
+    fn fail_endpoint(&self, side: Side) {
+        if !self.0.failed.swap(true, Ordering::Relaxed) {
+            error!(
+                log_id = "t4r9w2m7",
+                side = side.name(),
+                "a client socket layer stopped on a panic; the endpoint stops"
+            );
+            self.0.stopped.send_replace(true);
+        }
+    }
+
+    /// Triggers receive-side endpoint failure for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn fail_receive_for_test(&self) {
+        self.fail_endpoint(Side::Receive);
+    }
 }
 
-/// `inner` under the layer that records into `received`.
+/// `inner` under the layer that records into `received` and isolates socket panics.
 pub(super) fn recorded(
     inner: Arc<dyn AsyncUdpSocket>,
     received: Received,
@@ -145,7 +216,8 @@ pub(super) fn recorded(
     Arc::new(Recorded { inner, received })
 }
 
-/// A socket whose received datagrams are recorded. Everything else is the inner socket's.
+/// A socket whose received datagrams are recorded and whose send and receive paths catch panics
+/// before they can unwind into quinn's driver locks (D161).
 struct Recorded {
     inner: Arc<dyn AsyncUdpSocket>,
     received: Received,
@@ -172,22 +244,51 @@ fn forms(buf: &[u8], meta: &RecvMeta) -> (u64, u64) {
     (long, short)
 }
 
-impl AsyncUdpSocket for Recorded {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.inner.clone().create_io_poller()
+/// The error every receive returns once a panic has failed the client endpoint.
+fn receive_failed() -> io::Error {
+    io::Error::other("a client socket layer stopped on a panic")
+}
+
+impl Recorded {
+    /// Sends through `self.inner`, catching panics and sampling error reports through `sampler`.
+    fn try_send_with(&self, transmit: &Transmit, sampler: &Sampler) -> io::Result<()> {
+        catch_unwind(AssertUnwindSafe(|| self.inner.try_send(transmit))).unwrap_or_else(|_| {
+            let caught = self.received.0.send_panics.fetch_add(1, Ordering::Relaxed) + 1;
+            if caught > SEND_PANIC_LIMIT {
+                self.received.fail_endpoint(Side::Send);
+            }
+            if let Some(panics) = sampler.record() {
+                error!(
+                    log_id = "v8k3n6p2",
+                    destination = %transmit.destination,
+                    panics,
+                    "a client socket layer stopped on a panic while sending; the datagram is \
+                     dropped, further ones are logged as the count doubles"
+                );
+            }
+            Ok(())
+        })
     }
 
-    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        self.inner.try_send(transmit)
-    }
-
-    fn poll_recv(
+    /// The receive path of [`AsyncUdpSocket::poll_recv`], inside its panic boundary.
+    fn receive(
         &self,
         cx: &mut Context,
         bufs: &mut [IoSliceMut<'_>],
         metas: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let entries = std::task::ready!(self.inner.poll_recv(cx, bufs, metas))?;
+        let entries = match std::task::ready!(self.inner.poll_recv(cx, bufs, metas)) {
+            Ok(entries) => entries,
+            Err(err) => {
+                // quinn's `EndpointDriver` ignores `ConnectionReset` and terminates on any other
+                // receive error (`State::drive_recv`), so wake `Client::run` instead of leaving a
+                // zombie SOCKS5 listener behind.
+                if err.kind() != io::ErrorKind::ConnectionReset {
+                    self.received.0.stopped.send_replace(true);
+                }
+                return Poll::Ready(Err(err));
+            }
+        };
         let (long, short) = bufs
             .iter()
             .zip(metas.iter())
@@ -208,6 +309,35 @@ impl AsyncUdpSocket for Recorded {
         }
         Poll::Ready(Ok(entries))
     }
+}
+
+impl AsyncUdpSocket for Recorded {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    /// Sends through the client socket layers, dropping the datagram on a panic up to
+    /// [`SEND_PANIC_LIMIT`] times and failing the endpoint on the seventeenth (D161).
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        self.try_send_with(transmit, &CLIENT_SEND_PANICS)
+    }
+
+    /// Receives through the client socket layers; a panic fails every receive across all sockets
+    /// sharing this [`Received`] and wakes `Client::run` to exit with status 1 (D161).
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        if self.received.0.failed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(receive_failed()));
+        }
+        catch_unwind(AssertUnwindSafe(|| self.receive(cx, bufs, metas))).unwrap_or_else(|_| {
+            self.received.fail_endpoint(Side::Receive);
+            Poll::Ready(Err(receive_failed()))
+        })
+    }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
@@ -227,83 +357,4 @@ impl AsyncUdpSocket for Recorded {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn meta(len: usize, stride: usize) -> RecvMeta {
-        RecvMeta {
-            len,
-            stride,
-            ..RecvMeta::default()
-        }
-    }
-
-    /// A datagram is in the long header form when its first bit is set and in the short header
-    /// form otherwise, and each datagram of a joined entry counts on its own.
-    #[test]
-    fn each_datagram_counts_by_its_form() {
-        assert_eq!(forms(&[0xc0, 1, 2], &meta(3, 3)), (1, 0));
-        assert_eq!(forms(&[0x40, 1, 2], &meta(3, 3)), (0, 1));
-        assert_eq!(forms(&[0xc0, 1, 0x40, 1, 0xe0], &meta(5, 2)), (2, 1));
-        assert_eq!(forms(&[0xc0, 1, 2, 3], &meta(0, 0)), (0, 0));
-    }
-
-    /// A silence of the idle timeout or more with 10 s of sleep or more in it is recorded as a gap,
-    /// and kept until a later one; a long awake silence, a short silence with a sleep, and a long
-    /// silence with less sleep are not.
-    #[test]
-    fn a_silence_with_a_sleep_in_it_is_recorded() {
-        use std::time::Duration;
-
-        use crate::quic::clocks::tests::at;
-        let origin = tokio::time::Instant::now();
-        let mut stamps = Stamps::default();
-        stamps.stamp(at(origin, 0, 0));
-        // 35 s awake.
-        stamps.stamp(at(origin, 35, 0));
-        // 20 s, of which 15 s slept.
-        stamps.stamp(at(origin, 40, 15));
-        assert!(stamps.gap.is_none());
-        // 30 s, of which 25 s slept.
-        stamps.stamp(at(origin, 45, 40));
-        let gap = stamps.gap.expect("a gap");
-        assert_eq!(gap.began.awake(), origin + Duration::from_secs(40));
-        assert_eq!(gap.ended.awake(), origin + Duration::from_secs(45));
-        // Received at once after the wake, as datagrams held through the sleep are: the gap stays.
-        stamps.stamp(at(origin, 45, 40));
-        assert_eq!(
-            stamps.gap.expect("the gap").began.awake(),
-            gap.began.awake()
-        );
-        // An hour slept replaces it.
-        stamps.stamp(at(origin, 46, 3640));
-        assert_eq!(
-            stamps.gap.expect("a later gap").began.awake(),
-            origin + Duration::from_secs(45)
-        );
-        // 40 s with half a second slept.
-        let mut stamps = Stamps::default();
-        stamps.stamp(at(origin, 0, 0));
-        let half = Reading::new(
-            origin + Duration::from_millis(39_500),
-            Some(Duration::from_secs(40)),
-        );
-        stamps.stamp(half);
-        assert!(stamps.gap.is_none());
-    }
-
-    /// The least sleep in a recorded gap is the keep-alive interval: a silence of 35 s with 9 s
-    /// slept is not recorded, and one with 10 s slept is.
-    #[test]
-    fn a_gap_needs_ten_seconds_of_sleep() {
-        use crate::quic::clocks::tests::at;
-        let origin = tokio::time::Instant::now();
-        let mut stamps = Stamps::default();
-        stamps.stamp(at(origin, 0, 0));
-        stamps.stamp(at(origin, 26, 9));
-        assert!(stamps.gap.is_none(), "9 s slept");
-        stamps.stamp(at(origin, 51, 19));
-        let gap = stamps.gap.expect("10 s slept");
-        assert_eq!(gap.began.slept_until(gap.ended).as_secs(), 10);
-    }
-}
+mod tests;

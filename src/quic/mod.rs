@@ -56,20 +56,20 @@ use client::Binding;
 #[cfg(target_os = "macos")]
 use client::Under;
 
-/// How [`Server::run`] ended.
+/// How [`Server::run`] or [`crate::client::Client::run`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "an endpoint that stopped on its own is a failure the caller has to report"]
 pub enum Stopped {
-    /// The shutdown trigger fired, and the drain ran.
+    /// The shutdown trigger (or quiet stop) fired, and the drain ran.
     Shutdown,
-    /// `quinn::Endpoint::accept` returned `None` while the trigger had not fired.
+    /// The QUIC endpoint stopped while the shutdown trigger had not fired.
     ///
     /// quinn's endpoint driver ends when the socket's receive call returns any error but
-    /// `ConnectionReset`, and from then on `accept` returns `None` (quinn 0.11 `src/endpoint.rs`:
-    /// `State::drive_recv`, `Drop for EndpointDriver`, `Accept::poll`). No connection can be
-    /// accepted or served after that, and the tasks of the ones still open have been dropped
-    /// without a drain. The caller has to end the process with an error, so that the service
-    /// manager starts it again (D124).
+    /// `ConnectionReset` (quinn 0.11 `src/endpoint.rs`: `State::drive_recv`,
+    /// `Drop for EndpointDriver`, `Accept::poll`). On the server `quinn::Endpoint::accept` returns
+    /// `None` from then on; on `bauta` the client socket boundary signals endpoint loss. No
+    /// connection can be accepted or served after that, and the caller has to end the process with
+    /// an error so the service manager or Surge starts it again (D124, D161).
     EndpointLost,
 }
 

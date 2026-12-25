@@ -82,10 +82,17 @@ async fn run(config_path: PathBuf, config: Config, startup: StartupStamp) -> Res
     let log_filter = volto::subscriber::init_tracing(&config.log_level)?;
     let client = Client::bind(config).await?;
     let reload = tokio::spawn(watch_for_reload(hangup, config_path, log_filter, startup));
-    client
+    let stopped = client
         .run(termination(terminate, interrupt), quiet_stop(quiet))
         .await;
     reload.abort();
     let _ = reload.await;
-    Ok(())
+    match stopped {
+        volto::quic::Stopped::Shutdown => Ok(()),
+        volto::quic::Stopped::EndpointLost => {
+            anyhow::bail!(
+                "the QUIC endpoint stopped without a shutdown, so no connection can be served"
+            )
+        }
+    }
 }

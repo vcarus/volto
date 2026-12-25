@@ -871,6 +871,18 @@ impl Link {
         )
         .await;
     }
+
+    /// Completes once the QUIC endpoint has stopped on a socket panic or fatal non-`ConnectionReset`
+    /// receive error.
+    pub(super) async fn endpoint_stopped(&self) {
+        self.endpoint.stopped().await;
+    }
+
+    /// The shared receive/boundary record of the endpoint, for tests that inject endpoint loss.
+    #[cfg(test)]
+    pub(super) fn received(&self) -> &crate::quic::Received {
+        self.endpoint.received()
+    }
 }
 
 /// Whether the server reset a request with H3_REQUEST_REJECTED, which RFC 9114 §8.1 defines as:

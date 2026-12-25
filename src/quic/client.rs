@@ -354,6 +354,12 @@ impl ClientEndpoint {
         &self.under.sockets.received
     }
 
+    /// Completes once a socket panic or fatal non-`ConnectionReset` receive error has stopped the
+    /// endpoint (`received`).
+    pub(crate) async fn stopped(&self) {
+        self.under.sockets.received.stopped().await;
+    }
+
     /// Handle for `client::proxy` to open UDP sockets on the endpoint's runtime and move the
     /// endpoint onto a new `AsyncUdpSocket` when a SOCKS5 `UDP ASSOCIATE` opens or renews.
     pub(crate) fn proxy_rebinder(&self) -> ProxyRebinder {

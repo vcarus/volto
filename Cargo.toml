@@ -418,25 +418,26 @@ strip = true
 # across the call and unwraps it, so a panic that left our code would poison
 # that mutex, and a later lock in a destructor during an unwind would abort the
 # process (quinn 0.11.12 `src/mutex.rs`, `src/endpoint.rs`). So the congestion
-# controller, at the server and in `bauta`, and the server's socket layers
-# catch the panic before it leaves. The controller fails and its connection is
-# closed (`src/congestion/guard.rs`; the server's connection task and
-# `bauta`'s link close it). A send through the server's socket layers drops
-# its datagram and the endpoint goes on, up to sixteen times. A receive, or
-# the seventeenth send, fails the endpoint, and the process exits through its
-# shutdown path for the service manager to restart (`Gate::try_send` and
-# `Gate::poll_recv` in `src/gate.rs`). The TLS provider's callbacks from AWS-LC
-# are `extern "C"` functions, which a panic cannot leave without aborting, so
-# their boundary sits inside each callback: the callback returns its failure
-# value to AWS-LC, and that one handshake fails (`src/tls/awslc/boundary.rs`).
-# None of these aborts the process. The other code of ours that quinn calls
-# under its locks has no such boundary, and a panic there still aborts: the
-# rest of the TLS provider, which quinn calls itself (the `crypto` trait methods
-# in `src/tls/awslc` and the packet keys of `keys.rs`), the connection ID
-# generator (`src/quic/cid.rs`), the runtime (`src/quic/drivers.rs`), `bauta`'s
-# socket layers, and the tracing subscriber (`src/subscriber.rs`,
-# `src/subscriber/third_party.rs`), which runs for every line quinn writes under
-# its locks.
+# controller and the socket layers, at both the server and `bauta`, catch the
+# panic before it leaves. The controller fails and its connection is closed
+# (`src/congestion/guard.rs`; the server's connection task and `bauta`'s link
+# close it). A send through the server's or `bauta`'s socket layers drops its
+# datagram and the endpoint goes on, up to sixteen times. A receive, or the
+# seventeenth send, fails the endpoint, and the process exits through its
+# shutdown path with status 1 for the service manager or Surge to restart
+# (`Gate::try_send` and `Gate::poll_recv` in `src/gate.rs`, and
+# `Recorded::try_send` and `Recorded::poll_recv` in `src/quic/received.rs`).
+# The TLS provider's callbacks from AWS-LC are `extern "C"` functions, which a
+# panic cannot leave without aborting, so their boundary sits inside each
+# callback: the callback returns its failure value to AWS-LC, and that one
+# handshake fails (`src/tls/awslc/boundary.rs`). None of these aborts the
+# process. The other code of ours that quinn calls under its locks has no such
+# boundary, and a panic there still aborts: the rest of the TLS provider, which
+# quinn calls itself (the `crypto` trait methods in `src/tls/awslc` and the
+# packet keys of `keys.rs`), the connection ID generator (`src/quic/cid.rs`),
+# the runtime (`src/quic/drivers.rs`), and the tracing subscriber
+# (`src/subscriber.rs`, `src/subscriber/third_party.rs`), which runs for every
+# line quinn writes under its locks.
 #
 # Scoped to this package. The dependencies keep the profile default (off):
 # their hot paths (quinn-proto, aws-lc-rs) are not ours to slow, and aws-lc is C,

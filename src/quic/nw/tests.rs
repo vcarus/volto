@@ -463,6 +463,6 @@ async fn bauta_opens_the_socket_a_failed_fallback_left_out_at_its_next_attempt()
     );
 
     drop(stop);
-    running.await.unwrap();
+    assert_eq!(running.await.unwrap(), crate::quic::Stopped::Shutdown);
     serving.abort();
 }

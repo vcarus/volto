@@ -38,7 +38,7 @@ use anyhow::{Context as _, Result};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use config::Config;
 use link::Link;
@@ -156,11 +156,17 @@ impl Client {
     /// request then finds the connection open, or waits for that attempt as a request waits for any
     /// attempt in progress.
     ///
-    /// It stops when `stop` completes. Once `quiet` has completed, it also stops at the first
-    /// moment when no SOCKS5 connection is open, or when nothing has been relayed in either
-    /// direction for the stop's silence, and at the latest at the stop's limit. An accepted SOCKS5
-    /// connection counts as a relay at its accept.
-    pub async fn run(self, stop: impl Future<Output = ()>, quiet: impl Future<Output = QuietStop>) {
+    /// It stops with [`crate::quic::Stopped::Shutdown`] when `stop` completes, or once `quiet` has
+    /// completed at the first moment when no SOCKS5 connection is open, when nothing has been
+    /// relayed in either direction for the stop's silence, or at the stop's limit. An accepted
+    /// SOCKS5 connection counts as a relay at its accept. It stops with
+    /// [`crate::quic::Stopped::EndpointLost`] if a socket panic or fatal receive error stops the
+    /// QUIC endpoint.
+    pub async fn run(
+        self,
+        stop: impl Future<Output = ()>,
+        quiet: impl Future<Output = QuietStop>,
+    ) -> crate::quic::Stopped {
         let mut tunnels = JoinSet::new();
         let activity = Arc::new(Activity::new());
         // Once a quiet stop is asked for: its silence, and the moment its limit ends the wait.
@@ -169,7 +175,7 @@ impl Client {
         let link = self.link.clone();
         let opening = tokio::spawn(async move { link.open_at_start().await });
         tokio::pin!(stop, quiet);
-        loop {
+        let stopped = loop {
             // The arms that wait on these are polled only once asked, so the defaults are never
             // waited for.
             let (silence, deadline) = asked.unwrap_or((Duration::ZERO, started));
@@ -180,7 +186,8 @@ impl Client {
                 // finished tunnels unreaped, and the finished tunnels are finite, so it cannot
                 // starve the accept.
                 biased;
-                () = &mut stop => break,
+                () = &mut stop => break crate::quic::Stopped::Shutdown,
+                () = self.link.endpoint_stopped() => break crate::quic::Stopped::EndpointLost,
                 Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
                 accepted = accept(&self.listener) => match accepted {
                     Ok(local) => {
@@ -202,18 +209,22 @@ impl Client {
                     activity.watch();
                     asked = Some((requested.silence, Instant::now() + requested.limit));
                 }
-                () = std::future::ready(()), if asked.is_some() && tunnels.is_empty() => break,
-                () = activity.quiet_for(silence), if asked.is_some() => break,
+                () = std::future::ready(()), if asked.is_some() && tunnels.is_empty() => {
+                    break crate::quic::Stopped::Shutdown;
+                }
+                () = activity.quiet_for(silence), if asked.is_some() => {
+                    break crate::quic::Stopped::Shutdown;
+                }
                 () = tokio::time::sleep_until(deadline), if asked.is_some() => {
                     info!(
                         log_id = "k3v8pq2d",
                         connections = tunnels.len(),
                         "the limit of the quiet stop has passed, so bauta stops with tunnels open"
                     );
-                    break;
+                    break crate::quic::Stopped::Shutdown;
                 }
             }
-        }
+        };
         // The listener closes first, so that a SOCKS5 client that connects during the stop is
         // refused at once, and not reset after a wait in the backlog.
         drop(self.listener);
@@ -232,10 +243,24 @@ impl Client {
         let failed_attempts = outage.map(|outage| outage.attempts);
         let refused_requests = outage.map(|outage| outage.refused);
         let failing_for_s = outage.map(|outage| outage.seconds());
-        info!(
-            log_id = "9fl3u4f6",
-            failed_attempts, refused_requests, failing_for_s, "bauta stopped"
-        );
+        match stopped {
+            crate::quic::Stopped::Shutdown => {
+                info!(
+                    log_id = "9fl3u4f6",
+                    failed_attempts, refused_requests, failing_for_s, "bauta stopped"
+                );
+            }
+            crate::quic::Stopped::EndpointLost => {
+                error!(
+                    log_id = "c4m9x2p7",
+                    failed_attempts,
+                    refused_requests,
+                    failing_for_s,
+                    "the QUIC endpoint stopped without a shutdown; bauta stops with an error"
+                );
+            }
+        }
+        stopped
     }
 }
 
@@ -326,7 +351,10 @@ mod tests {
             limit: LIMIT,
         })
         .expect("the client runs");
-        run.await.expect("the run ends");
+        assert_eq!(
+            run.await.expect("the run ends"),
+            crate::quic::Stopped::Shutdown
+        );
         // tokio's timer rounds a deadline up to its next millisecond.
         let waited = start.elapsed();
         assert!(
@@ -345,6 +373,53 @@ mod tests {
             .expect("a connection");
         let local = accept(&listener).await.expect("an accepted connection");
         assert!(local.nodelay().expect("the option reads back"));
+    }
+
+    /// When the endpoint's `Received` fails on a socket panic, `Client::run` exits promptly with
+    /// `Stopped::EndpointLost`, drops the SOCKS5 listener, and logs `c4m9x2p7`.
+    #[test]
+    fn endpoint_loss_stops_client_and_closes_listener() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime");
+        let logged = crate::logfmt::captured("volto=error", || {
+            rt.block_on(async {
+                let (_, tls) =
+                    crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+                let config = Config {
+                    server: config::Address::Ip((Ipv4Addr::LOCALHOST, 9).into()),
+                    sni: "localhost".to_owned(),
+                    tls,
+                    datapath: Datapath::Socket,
+                    obfuscation_key: None,
+                    fec: None,
+                    initial_rtt: crate::config::Limits::default().initial_rtt(),
+                    credentials: Fields::new(),
+                    listen: (Ipv4Addr::LOCALHOST, 0).into(),
+                    log_level: "info".to_owned(),
+                    warnings: Vec::new(),
+                };
+                let client = Client::bind(config).await.expect("bind the client");
+                let listen = client.local_addr().expect("the listener's address");
+                let received = client.link.received().clone();
+                let run = tokio::spawn(client.run(std::future::pending(), std::future::pending()));
+                // Let `Client::run` enter its select loop before triggering endpoint loss.
+                tokio::task::yield_now().await;
+                received.fail_receive_for_test();
+                let stopped = tokio::time::timeout(Duration::from_secs(5), run)
+                    .await
+                    .expect("Client::run exits promptly")
+                    .expect("Client::run does not panic");
+                assert_eq!(stopped, crate::quic::Stopped::EndpointLost);
+                assert!(
+                    TcpStream::connect(listen).await.is_err(),
+                    "SOCKS5 listener was closed on endpoint loss"
+                );
+            });
+        });
+        assert!(logged.contains("t4r9w2m7"), "{logged}");
+        assert!(logged.contains("c4m9x2p7"), "{logged}");
     }
 
     #[test]

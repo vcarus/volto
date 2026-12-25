@@ -1331,6 +1331,47 @@ const ACCOUNTED: &[Accounted] = &[
         reason: "Sampled across connections by `H3_PANICS` on powers of two, and \
                  written only by the call that stored the connection's close record.",
     },
+    Accounted {
+        id: "v8k3n6p2",
+        file: "quic/received.rs",
+        level: Level::Error,
+        message: "a client socket layer stopped on a panic while sending; the datagram is \
+                  dropped, further ones are logged as the count doubles",
+        fields: &["log_id", "destination", "panics"],
+        bound: Bound::Sampled,
+        reason: "A send that panics drops its datagram and the client endpoint goes on, \
+                 up to sixteen times; `CLIENT_SEND_PANICS` samples it on powers of two \
+                 and each report carries the total. The seventeenth fails the endpoint \
+                 (`t4r9w2m7`).",
+    },
+    Accounted {
+        id: "t4r9w2m7",
+        file: "quic/received.rs",
+        level: Level::Error,
+        message: "a client socket layer stopped on a panic; the endpoint stops",
+        fields: &["log_id", "side"],
+        bound: Bound::UnsampledOnPurpose,
+        reason: "Once per client endpoint: written only by the call that sets the \
+                 shared `failed` flag, after a panic while receiving or the seventeenth \
+                 while sending. The flag fails every later receive across all sockets of \
+                 the endpoint and wakes `Client::run` to exit with `Stopped::EndpointLost`.",
+    },
+    Accounted {
+        id: "c4m9x2p7",
+        file: "client/mod.rs",
+        level: Level::Error,
+        message: "the QUIC endpoint stopped without a shutdown; bauta stops with an error",
+        fields: &[
+            "log_id",
+            "failed_attempts",
+            "refused_requests",
+            "failing_for_s",
+        ],
+        bound: Bound::UnsampledOnPurpose,
+        reason: "Once per process: written when `Client::run` exits on \
+                 `Stopped::EndpointLost` after a client socket panic or fatal receive \
+                 error, right before `bauta` returns status 1 for Surge to respawn.",
+    },
 ];
 
 /// The macros a production log line is written with, named up to the `!`.

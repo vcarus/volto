@@ -211,7 +211,7 @@ Surge automatically respawns the updated binary on the first request after `baut
 | `warn` | `cannot connect to the server` | `server=`, `flights=`, `step=`, error `reason`, plus `rx_datagrams=` and `rx_bytes=` when `step=h3` |
 | `info` | `fec flow ended` | `flow=`, `ended=`, and the same per-flow `fec_*` counters logged by the server ([Forward error correction](configuration.md#forward-error-correction)) |
 | `info` | `bauta stopped` | includes `failed_attempts=`, `refused_requests=`, `failing_for_s=` if stopped during an outage |
-| `error` | congestion or TLS callback panic | `the congestion controller stopped on a panic; ...` closes only that QUIC connection with `H3_INTERNAL_ERROR`; a TLS callback panic fails only that handshake (`TLS: an internal error`), writing the raw `panicked at` line to stderr |
+| `error` | congestion, TLS callback, or client socket panic; endpoint loss | `the congestion controller stopped on a panic; ...` closes only that QUIC connection with `H3_INTERNAL_ERROR`; a TLS callback panic fails only that handshake (`TLS: an internal error`); client socket send panics (`log_id=v8k3n6p2`, sampled on powers of two) drop the offending datagram up to 16 times, while any receive panic or the 17th send panic (`log_id=t4r9w2m7`) or a fatal OS receive error stops the endpoint, logs `log_id=c4m9x2p7`, closes the SOCKS5 listener, and exits with status `1` so Surge respawns `bauta` (every panic also writes its raw `panicked at` line to stderr) |
 | `debug` | `tunnel ended` / `udp association ended` | per-tunnel byte counts and per-association datagram and drop counters |
 
 Values of `reason=` on `the connection to the server ended` and `step=` on `cannot connect to the server`:

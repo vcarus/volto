@@ -305,17 +305,21 @@ pub async fn start_bauta_in(runtime: &tokio::runtime::Handle, dir: TempDir, text
     let addr = client.local_addr().expect("the listener's address");
     let (stop, stopped) = oneshot::channel();
     let (quiet, asked) = oneshot::channel();
-    let task = runtime.spawn(client.run(
-        async move {
-            let _ = stopped.await;
-        },
-        async move {
-            match asked.await {
-                Ok(requested) => requested,
-                Err(_) => std::future::pending().await,
-            }
-        },
-    ));
+    let task = runtime.spawn(async move {
+        let _ = client
+            .run(
+                async move {
+                    let _ = stopped.await;
+                },
+                async move {
+                    match asked.await {
+                        Ok(requested) => requested,
+                        Err(_) => std::future::pending().await,
+                    }
+                },
+            )
+            .await;
+    });
     Bauta {
         addr,
         stop: Some(stop),
