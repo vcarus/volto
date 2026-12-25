@@ -69,11 +69,6 @@ pub(crate) fn between(min: Duration, max: Duration) -> Duration {
     Duration::from_micros(range_u64(lo, hi)).clamp(min, max)
 }
 
-/// Sleeps for a duration drawn uniformly from `min..=max`.
-pub(crate) async fn sleep_between(min: Duration, max: Duration) {
-    tokio::time::sleep(between(min, max)).await;
-}
-
 #[cfg(kani)]
 mod kani_proofs {
     use super::sample_u64;

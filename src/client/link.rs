@@ -53,6 +53,7 @@ use tracing::{debug, error, info};
 use super::as_client::AsClient;
 use super::config::Address;
 use super::sleep::{Silence, SleepRule};
+use super::stall::{STALL_CHECK_INTERVAL, StallRule};
 use super::{surge, udp};
 use crate::h3api::{self, ClientConnection, Code, Fields, StreamError};
 use crate::logfmt::or_dash;
@@ -229,11 +230,12 @@ impl State {
     }
 }
 
-/// The connection new tunnels go to, and the sleep rule that may close it, stored and cleared
-/// together.
+/// The connection new tunnels go to, the sleep rule that may close it, and the stall rule that may
+/// hand new requests to a replacement connection, stored and cleared together.
 struct Current {
     connection: Arc<ClientConnection>,
     rule: Arc<SleepRule>,
+    stall: Arc<StallRule>,
 }
 
 /// The wait after a failed attempt. It holds only while the endpoint's count of path events has
@@ -459,20 +461,22 @@ impl Link {
         let failures = self.failures.load(Ordering::Relaxed);
         let mut state = self.state.lock().await;
         let mut heal_failed = None;
+        let mut stalled_previous = None;
         if let State::Connected(current) = &*state {
             // A connection the machine slept through is closed here, and the request goes on to an
-            // attempt. When an upstream SOCKS5 proxy closed its UDP association, `heal` opens a
+            // attempt. A stalled connection is detached for new requests while open tunnels keep
+            // it alive. When an upstream SOCKS5 proxy closed its UDP association, `heal` opens a
             // replacement association and moves the connection onto it if the proxy answers now;
             // otherwise the dead connection is closed and the proxy error is reported at once.
             if current.connection.takes_requests() && !current.rule.check() {
-                match &self.proxy_carrier {
-                    None => return Some(current.connection.clone()),
-                    Some(carrier) if carrier.is_alive() => return Some(current.connection.clone()),
+                let carrier_ok = match &self.proxy_carrier {
+                    None => true,
+                    Some(carrier) if carrier.is_alive() => true,
                     Some(carrier) => {
                         let before_heal =
                             (self.endpoint.path_events(), self.endpoint.received().now());
                         match carrier.heal().await {
-                            Ok(()) => return Some(current.connection.clone()),
+                            Ok(()) => true,
                             Err(error) => {
                                 current.connection.quic().close(
                                     h3api::varint(Code::H3_NO_ERROR),
@@ -487,8 +491,16 @@ impl Link {
                                         received: None,
                                     },
                                 ));
+                                false
                             }
                         }
+                    }
+                };
+                if carrier_ok {
+                    if current.stall.is_stalled() {
+                        stalled_previous = Some(Arc::downgrade(&current.connection));
+                    } else {
+                        return Some(current.connection.clone());
                     }
                 }
             }
@@ -517,14 +529,26 @@ impl Link {
                     self.endpoint.received().clone(),
                     connection.quic().clone(),
                 ));
+                let stall = Arc::new(StallRule::new(connection.quic().clone()));
                 let connection = Arc::new(connection);
-                self.log_end(&connection, rule.clone());
+                self.log_end(&connection, rule.clone(), stall.clone());
                 self.release_after_goaway(&connection);
                 self.protect(&connection);
                 *state = State::Connected(Current {
                     connection: connection.clone(),
                     rule,
+                    stall,
                 });
+                drop(state);
+                if let Some(old) = stalled_previous.and_then(|weak| weak.upgrade())
+                    && old.takes_requests()
+                {
+                    // The replacement handshake proved the path is back. Queueing a two-byte
+                    // control-stream frame wakes the surviving stalled connection to transmit at
+                    // once and trigger RACK recovery on its open tunnels without waiting for its
+                    // backed-off PTO.
+                    let _ = old.send_keep_alive().await;
+                }
                 Some(connection)
             }
             Err(failed) => {
@@ -624,7 +648,12 @@ impl Link {
     /// The task holds a handle of the QUIC connection and a [`std::sync::Weak`] reference to
     /// `connection`, so it keeps nothing open: the drop of `connection` closes the QUIC connection
     /// whatever handles remain.
-    fn log_end(&self, connection: &Arc<ClientConnection>, rule: Arc<SleepRule>) {
+    fn log_end(
+        &self,
+        connection: &Arc<ClientConnection>,
+        rule: Arc<SleepRule>,
+        stall: Arc<StallRule>,
+    ) {
         let quic = connection.quic().clone();
         let weak = Arc::downgrade(connection);
         let closer = connection.closer();
@@ -644,6 +673,16 @@ impl Link {
                 f.stream.saturating_add(f.datagram)
             };
             let mut last_tx_work = tx_work(&quic);
+            let mut next_keep_alive = Instant::now()
+                + crate::jitter::between(
+                    crate::quic::CLIENT_KEEP_ALIVE_MIN,
+                    crate::quic::CLIENT_KEEP_ALIVE_MAX,
+                );
+            let mut stall_tick = tokio::time::interval_at(
+                Instant::now() + STALL_CHECK_INTERVAL,
+                STALL_CHECK_INTERVAL,
+            );
+            stall_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut watching = true;
             let error = loop {
                 tokio::select! {
@@ -663,10 +702,15 @@ impl Link {
                             closer.wake_driver();
                         }
                     }
-                    () = crate::jitter::sleep_between(
-                        crate::quic::CLIENT_KEEP_ALIVE_MIN,
-                        crate::quic::CLIENT_KEEP_ALIVE_MAX,
-                    ) => {
+                    _ = stall_tick.tick() => {
+                        stall.poll(&weak, &server).await;
+                    }
+                    () = tokio::time::sleep_until(next_keep_alive) => {
+                        next_keep_alive = Instant::now()
+                            + crate::jitter::between(
+                                crate::quic::CLIENT_KEEP_ALIVE_MIN,
+                                crate::quic::CLIENT_KEEP_ALIVE_MAX,
+                            );
                         rule.check();
                         if rule.closed().is_none() {
                             let current_work = tx_work(&quic);

@@ -11,6 +11,8 @@
 //! * `quiet`: when the tunnels last relayed anything, for the stop at a quiet moment.
 //! * `sleep`: the rule that closes a connection the machine slept through, on the readings of
 //!   `crate::quic::clocks`.
+//! * `stall`: the rule that detects an unanswered connection after sending so new requests open a
+//!   replacement connection.
 //! * `surge`: what the client asks Surge when the server's address is a name.
 //! * `tcp`: one tunnel.
 //! * `udp`: one UDP association.
@@ -24,6 +26,7 @@ mod quiet;
 mod sleep;
 #[doc(hidden)]
 pub mod socks5;
+mod stall;
 mod surge;
 mod tcp;
 mod udp;

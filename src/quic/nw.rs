@@ -356,6 +356,8 @@ impl Supervisor {
                 };
                 let local =
                     |path: &Option<volto_nwflow::Path>| path.as_ref().and_then(|path| path.local);
+                let max_datagram =
+                    |path: &Option<volto_nwflow::Path>| path.as_ref().map(|path| path.max_datagram);
                 // The rebind fails only when the new socket's `local_addr` fails, which cannot
                 // happen: `NwSocket::local_addr` always returns an address, and the mask's wrapper
                 // returns its socket's.
@@ -367,8 +369,10 @@ impl Supervisor {
                     flow = id,
                     old_interface = %or_dash(interface(&old)),
                     old_local = %or_dash(local(&old)),
+                    old_max_datagram = %or_dash(max_datagram(&old)),
                     new_interface = %or_dash(interface(&new)),
                     new_local = %or_dash(local(&new)),
+                    new_max_datagram = %or_dash(max_datagram(&new)),
                     "the endpoint moved to a new Network.framework flow"
                 );
                 self.current = next;

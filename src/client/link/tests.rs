@@ -777,10 +777,10 @@ async fn an_awake_silence_closes_nothing_by_the_rule() {
     assert_eq!(rule.closed(), None);
 }
 
-/// A sleep of 2 s, then up to 40 s awake on a dead path: the rule closes nothing, a request 29 s of
-/// awake time after the last receive, a silence of 31 s with 2 s slept, still gets the connection,
-/// and quinn's idle timer ends it, 30 to 40 s of awake time after the last receive, which the end
-/// line writes as `reason=idle`.
+/// A sleep of 2 s, then up to 40 s awake on a dead path: the sleep rule closes nothing, the stall
+/// rule detaches the unanswered connection so a request at 29 s attempts a replacement instead of
+/// taking the dead connection, and quinn's idle timer ends `first` 30 to 40 s of awake time after
+/// the last receive, which the end line writes as `reason=idle`.
 ///
 /// Tokio's clock is paused once the connection is open, so the 40 s pass at once: quinn's timers,
 /// the check timer of the task that writes the end, and the awake part of the test clocks all run
@@ -796,8 +796,13 @@ async fn a_short_sleep_in_a_dead_silence_is_left_to_the_idle_timer() {
     clocks.sleep(Duration::from_secs(2));
     tokio::time::pause();
     tokio::time::sleep(Duration::from_secs(29)).await;
-    let again = link.connection().await.expect("the connection");
-    assert!(Arc::ptr_eq(&first, &again), "the rule closed nothing");
+    assert!(!rule.check(), "the sleep rule closed nothing");
+    assert!(first.takes_requests(), "the sleep rule left first open");
+    assert!(
+        link.connection().await.is_none(),
+        "the stall rule detaches the unanswered connection and the replacement fails on the dead \
+         path"
+    );
     let ended = tokio::time::timeout(Duration::from_secs(30), first.quic().closed())
         .await
         .expect("quinn's idle timer ends the connection");

@@ -329,6 +329,13 @@ impl Watch {
         true
     }
 
+    /// Whether a silence ticket has been issued and not yet taken by a reading of the window.
+    /// `Connection::stats` reads the controller's window, so callers polling `stats()` skip the
+    /// read while a ticket is open and waiting for quinn's driver.
+    pub(crate) fn has_open_ticket(&self) -> bool {
+        self.tickets.load(Ordering::Relaxed) != self.taken.load(Ordering::Relaxed)
+    }
+
     /// When the silence is due, or `None` while it is not. For the line simulator and formal model
     /// checks (D169).
     #[cfg(test)]
@@ -344,6 +351,13 @@ impl Watch {
             self.tickets.load(Ordering::Relaxed),
             self.taken.load(Ordering::Relaxed),
         )
+    }
+
+    /// Opens a silence ticket directly, for unit tests verifying that `stats()` callers skip the
+    /// read while a ticket is open.
+    #[cfg(test)]
+    pub(crate) fn open_ticket_for_test(&self) {
+        self.tickets.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Sets the silence due a limit after `now`, or clears it with `None`.

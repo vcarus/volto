@@ -14,6 +14,7 @@ use std::time::Duration;
 use common::bauta::{Bauta, config_text_on, start_bauta_in, start_bauta_with, tcp_connect};
 use common::forwarder::{Direction, Forwarder, Loss, Recorded};
 use common::{TempDir, TestServer, spawn_echo_target, until};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::Instant;
 
 /// The Destination and Source Connection IDs of `datagram`, when it starts with a long header.
@@ -226,4 +227,135 @@ async fn the_losing_flight_is_closed_and_holds_no_task() {
     for runtime in runtimes {
         runtime.shutdown_background();
     }
+}
+
+/// After a silent server restart (no GOAWAY or matching Stateless Reset reaches the client), a
+/// connection that sends into silence is marked stalled at 4 s, and the next request opens a
+/// replacement connection promptly instead of waiting 30 s for `CLIENT_IDLE_TIMEOUT`.
+#[tokio::test]
+async fn a_stalled_connection_recovers_after_silent_server_restart() {
+    let mut server = TestServer::start().await;
+    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+    let bauta = bauta_via(&server, &forwarder, None).await;
+    let target = spawn_echo_target().await;
+
+    let mut before = tcp_connect(&bauta, target).await;
+    before.write_all(b"before").await.expect("write before");
+    let mut buf = [0u8; 6];
+    before.read_exact(&mut buf).await.expect("read before");
+    assert_eq!(&buf, b"before");
+    // Let one StallRule poll (500 ms) latch the rx count from `before` before cutting the path.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // Cut the path both ways so the client receives neither GOAWAY nor CONNECTION_CLOSE, then
+    // write into the open tunnel to start unanswered silence while the server restarts cleanly on
+    // the same address with the same certificate.
+    forwarder.cut_to_server(true);
+    forwarder.cut_to_client(true);
+    let cut_at = Instant::now();
+    before
+        .write_all(b"into-silence")
+        .await
+        .expect("write into silence");
+    drop(before);
+
+    server.restart().await;
+    // StallRule polls every 500 ms and starts unanswered_since on the first tick after sending, so
+    // STALL_AFTER (4 s) can take up to 5 s plus timer slack to latch.
+    let wait_until = cut_at + Duration::from_millis(5500);
+    tokio::time::sleep_until(wait_until).await;
+
+    forwarder.cut_to_server(false);
+    forwarder.cut_to_client(false);
+
+    let reconnect_at = Instant::now();
+    let mut after = tcp_connect(&bauta, target).await;
+    after.write_all(b"after").await.expect("write after");
+    let mut reply = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(5), after.read_exact(&mut reply))
+        .await
+        .expect("replacement tunnel echoes promptly")
+        .expect("read after");
+    assert_eq!(&reply, b"after");
+    assert!(
+        reconnect_at.elapsed() < Duration::from_secs(5),
+        "replacement request took {:?}, expected well under idle timeout",
+        reconnect_at.elapsed()
+    );
+    assert!(
+        server.open_connections() >= 1,
+        "restarted server holds the replacement connection"
+    );
+}
+
+/// During a transient cut longer than `STALL_AFTER`, a new request opens a replacement connection
+/// while a tunnel already open on the first connection stays intact and delivers its bytes once
+/// the path returns.
+#[tokio::test]
+async fn a_stalled_connection_opens_a_replacement_while_surviving_tunnels_finish() {
+    let server = TestServer::start().await;
+    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+    let bauta = bauta_via(&server, &forwarder, None).await;
+    let target = spawn_echo_target().await;
+
+    let mut tunnel_1 = tcp_connect(&bauta, target).await;
+    tunnel_1.write_all(b"hello").await.expect("write hello");
+    let mut hello = [0u8; 5];
+    tunnel_1.read_exact(&mut hello).await.expect("read hello");
+    assert_eq!(&hello, b"hello");
+    assert_eq!(server.open_connections(), 1);
+    // Let one StallRule poll (500 ms) latch the rx count from `hello` before cutting the path.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // Cut both ways and send bytes on tunnel_1 so StallRule marks the first connection stalled.
+    forwarder.cut_to_server(true);
+    forwarder.cut_to_client(true);
+    tunnel_1
+        .write_all(b"across-stall")
+        .await
+        .expect("write across stall");
+    // StallRule polls every 500 ms and starts unanswered_since on the first tick after sending, so
+    // STALL_AFTER (4 s) can take up to 5 s plus timer slack to latch.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+
+    // Restore the path and open tunnel_2, which should land on a replacement connection and wake
+    // the surviving first connection.
+    forwarder.cut_to_server(false);
+    forwarder.cut_to_client(false);
+
+    let mut tunnel_2 = tcp_connect(&bauta, target).await;
+    tunnel_2
+        .write_all(b"on-replacement")
+        .await
+        .expect("write on replacement");
+    let mut repl = [0u8; 14];
+    tokio::time::timeout(Duration::from_secs(5), tunnel_2.read_exact(&mut repl))
+        .await
+        .expect("tunnel_2 echoes")
+        .expect("read on replacement");
+    assert_eq!(&repl, b"on-replacement");
+    assert!(
+        server.open_connections() >= 2,
+        "expected both original and replacement connections open, got {}",
+        server.open_connections()
+    );
+
+    // tunnel_1 must still deliver its queued bytes and accept further traffic without reset.
+    let mut across = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(5), tunnel_1.read_exact(&mut across))
+        .await
+        .expect("tunnel_1 delivers bytes sent during stall")
+        .expect("read across stall");
+    assert_eq!(&across, b"across-stall");
+
+    tunnel_1
+        .write_all(b"after-stall")
+        .await
+        .expect("write after stall");
+    let mut tail = [0u8; 11];
+    tokio::time::timeout(Duration::from_secs(5), tunnel_1.read_exact(&mut tail))
+        .await
+        .expect("tunnel_1 remains usable after stall")
+        .expect("read after stall");
+    assert_eq!(&tail, b"after-stall");
 }
