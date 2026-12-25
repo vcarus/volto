@@ -387,6 +387,10 @@ impl Server {
 
                 () = shutdown.fired() => break,
 
+                // Ahead of `accept` so a sustained arrival flood cannot starve periodic refusal
+                // summaries.
+                _ = summary_ticks.tick() => self.refusals.summarise_interval(),
+
                 incoming = self.endpoint.accept() => {
                     let Some(incoming) = incoming else {
                         // The endpoint stopped without the trigger; see `Stopped::EndpointLost` for
@@ -404,8 +408,6 @@ impl Server {
                 // Cancel-safe, so losing this race costs nothing; the eager drain above is what
                 // actually keeps the set trimmed.
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
-
-                _ = summary_ticks.tick() => self.refusals.summarise_interval(),
             }
         }
 

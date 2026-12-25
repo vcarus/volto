@@ -114,6 +114,12 @@ where
     Ok(assembled(chosen, level, Format::default(), false, writer))
 }
 
+/// The subscriber type underneath the fmt layer in [`assembled`].
+type FilteredRegistry = Layered<
+    tracing_subscriber::reload::Layer<Targets, tracing_subscriber::Registry>,
+    tracing_subscriber::Registry,
+>;
+
 /// The subscriber over `chosen`, with `format` writing each line to `writer`, and the
 /// [`LogFilter`] that replaces its filter.
 ///
@@ -123,12 +129,6 @@ where
 /// connection, so they fail together. The main future would end the process at its next line, and
 /// the signal watcher would end before it fires the shutdown trigger, which leaves a server that
 /// ignores `SIGTERM`.
-/// The subscriber type underneath the fmt layer in [`assembled`].
-type FilteredRegistry = Layered<
-    tracing_subscriber::reload::Layer<Targets, tracing_subscriber::Registry>,
-    tracing_subscriber::Registry,
->;
-
 fn assembled<E, W>(
     chosen: ChosenFilter,
     level: &str,
