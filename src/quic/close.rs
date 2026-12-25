@@ -154,8 +154,8 @@ impl CloseReason {
 /// The line one connection ends on: INFO with the reason it stopped, WARN with the error that
 /// stopped it.
 ///
-/// The two lines share 14 fields: 11 transport and count fields and 3 failed-setup counts
-/// ([`tunnel::FailedSetups`]). Two groups of fields follow them only when they have a value: the
+/// The two lines share 19 fields: `remote`, `remote_now`, 14 transport and count fields, and 3
+/// failed-setup counts ([`tunnel::FailedSetups`]). Two groups of fields follow them only when they
 /// receive count at the first authentication, and the counts of forward error correction. They
 /// differ in the value of `log_id` and in `reason` against `error`, so an operator can grep one
 /// journal for both. Under `bbr` the controller's readings come first, on a DEBUG line of their own

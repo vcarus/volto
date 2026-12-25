@@ -1921,40 +1921,6 @@ fn refusal_summary_fires_only_after_the_period_and_only_on_non_zero_deltas() {
     });
 }
 
-/// Writes on a single unread stream until the peer's connection window (`DATA_BLOCKED`) or stream
-/// window (`STREAM_DATA_BLOCKED`) is exhausted, returning `(bytes_written, hit_data_blocked)`.
-async fn fill_single_unread_stream(
-    client: &quicapi::Connection,
-    send: &mut quicapi::SendStream,
-) -> (u64, bool) {
-    let chunk = vec![0u8; 64 * 1024];
-    let spent_data = client.stats().frame_tx.data_blocked;
-    let spent_stream = client.stats().frame_tx.stream_data_blocked;
-    let fill = async {
-        let mut written_total = 0u64;
-        loop {
-            tokio::select! {
-                written = send.write(&chunk) => {
-                    let written = written.expect("peer must accept stream data");
-                    written_total += u64::try_from(written).expect("fits in u64");
-                }
-                () = tokio::time::sleep(Duration::from_millis(10)) => {
-                    let frames = client.stats().frame_tx;
-                    if frames.data_blocked > spent_data {
-                        return (written_total, true);
-                    }
-                    if frames.stream_data_blocked > spent_stream {
-                        return (written_total, false);
-                    }
-                }
-            }
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), fill)
-        .await
-        .expect("single-stream fill must hit flow control within timeout")
-}
-
 /// Connects one client (masked when `obf_key` is `Some`, plain QUIC when `None`) to `bound`,
 /// accepts it via [`Server::admit`] and [`Server::quic_config_for`], and verifies that:
 /// (1) before authentication it is capped at 1 MiB (`INITIAL_CONNECTION_RECEIVE_WINDOW`), and
@@ -1992,7 +1958,9 @@ async fn assert_single_stream_windows(
     .expect("handshake succeeds");
 
     let (mut send, _recv) = client_conn.open_bi().await.expect("open bidi stream");
-    let (pre_auth, hit_data_blocked) = fill_single_unread_stream(&client_conn, &mut send).await;
+    let (pre_auth, hit_data_blocked) =
+        crate::quic::tests::fill_unread_stream(&client_conn, &mut send, Duration::from_secs(10))
+            .await;
     assert!(
         hit_data_blocked,
         "pre-auth single stream must hit DATA_BLOCKED at 1 MiB"
@@ -2008,7 +1976,8 @@ async fn assert_single_stream_windows(
         bound.server.config().limits.max_streams_bidi,
     );
     let (post_auth_more, hit_data_blocked) =
-        fill_single_unread_stream(&client_conn, &mut send).await;
+        crate::quic::tests::fill_unread_stream(&client_conn, &mut send, Duration::from_secs(10))
+            .await;
     assert!(
         !hit_data_blocked,
         "authenticated single stream must hit STREAM_DATA_BLOCKED, not DATA_BLOCKED"

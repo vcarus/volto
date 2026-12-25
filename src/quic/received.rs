@@ -233,8 +233,13 @@ impl fmt::Debug for Recorded {
 /// in the short header form. An entry holds one datagram per `stride` bytes.
 fn forms(buf: &[u8], meta: &RecvMeta) -> (u64, u64) {
     let entry = buf.get(..meta.len).unwrap_or(buf);
+    let stride = if meta.stride == 0 {
+        entry.len().max(1)
+    } else {
+        meta.stride
+    };
     let (mut long, mut short) = (0, 0);
-    for datagram in entry.chunks(meta.stride.max(1)) {
+    for datagram in entry.chunks(stride) {
         match datagram.first() {
             Some(byte) if byte & crate::gate::LONG_HEADER_FORM != 0 => long += 1,
             Some(_) => short += 1,

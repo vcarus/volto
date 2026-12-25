@@ -23,7 +23,7 @@ use crate::quicapi;
 pub const REFUSAL_SUMMARY_PERIOD: Duration = Duration::from_secs(60);
 
 /// Number of refusal classes tracked in [`Refusals`].
-pub(super) const CLASS_COUNT: usize = 12;
+const CLASS_COUNT: usize = 12;
 
 const MASK_TIME: usize = 0;
 const MASK_OTHER: usize = 1;
@@ -61,13 +61,13 @@ impl Refusals {
     }
 
     /// Records a masked first Initial refused because its timestamp was outside the clock window.
-    pub(crate) fn record_mask_time(&self) {
+    pub(super) fn record_mask_time(&self) {
         self.inc(MASK_TIME);
     }
 
     /// Records a masked first Initial refused for any reason other than clock skew (bad length,
     /// invalid HMAC tag, replayed tail, or full tail table).
-    pub(crate) fn record_mask_other(&self) {
+    pub(super) fn record_mask_other(&self) {
         self.inc(MASK_OTHER);
     }
 
@@ -108,14 +108,14 @@ impl Refusals {
     }
 
     /// Records a connection refused at `limits.max_connections`.
-    pub(crate) fn record_full_refused(&self) {
+    pub(super) fn record_full_refused(&self) {
         self.inc(FULL_REFUSED);
     }
 
     /// Records a QUIC or TLS handshake that ended with an error, split into peer-sent non-TLS
     /// closes, TLS cryptographic alerts (`CRYPTO_ERROR`), and all other transport or local errors
     /// (D168).
-    pub(crate) fn record_handshake_failed(&self, error: &quicapi::ConnectionError) {
+    pub(super) fn record_handshake_failed(&self, error: &quicapi::ConnectionError) {
         let class = match error {
             quicapi::ConnectionError::ApplicationClosed(_) => HANDSHAKE_PEER,
             quicapi::ConnectionError::ConnectionClosed(close) => {
@@ -139,7 +139,7 @@ impl Refusals {
     }
 
     /// Records a QUIC handshake that did not complete within the handshake deadline.
-    pub(crate) fn record_handshake_timeout(&self) {
+    pub(super) fn record_handshake_timeout(&self) {
         self.inc(HANDSHAKE_TIMEOUT);
     }
 
@@ -150,7 +150,7 @@ impl Refusals {
 
     /// Logs one `info` summary of the refusals recorded since the last call, or nothing when every
     /// delta is zero.
-    pub(crate) fn summarise_interval(&self) {
+    pub(super) fn summarise_interval(&self) {
         let current = self.snapshot();
         let deltas = {
             let mut last = self

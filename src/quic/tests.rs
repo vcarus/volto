@@ -91,3 +91,39 @@ pub(crate) fn loopback_configs_named(
     ));
     (server_config, client_config)
 }
+
+/// Writes 64 KiB chunks on one unread stream until the peer's connection window (`DATA_BLOCKED`)
+/// or stream window (`STREAM_DATA_BLOCKED`) is exhausted, returning `(bytes_written,
+/// hit_data_blocked)`.
+pub(super) async fn fill_unread_stream(
+    client: &quicapi::Connection,
+    send: &mut quicapi::SendStream,
+    timeout: std::time::Duration,
+) -> (u64, bool) {
+    let chunk = vec![0u8; 64 * 1024];
+    let spent_data = client.stats().frame_tx.data_blocked;
+    let spent_stream = client.stats().frame_tx.stream_data_blocked;
+    let fill = async {
+        let mut written_total = 0u64;
+        loop {
+            tokio::select! {
+                written = send.write(&chunk) => {
+                    let written = written.expect("peer must accept stream data");
+                    written_total += u64::try_from(written).expect("fits in u64");
+                }
+                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                    let frames = client.stats().frame_tx;
+                    if frames.data_blocked > spent_data {
+                        return (written_total, true);
+                    }
+                    if frames.stream_data_blocked > spent_stream {
+                        return (written_total, false);
+                    }
+                }
+            }
+        }
+    };
+    tokio::time::timeout(timeout, fill)
+        .await
+        .expect("unread stream fill must hit flow control within timeout")
+}

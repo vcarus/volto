@@ -26,6 +26,14 @@ use crate::quicapi;
 use crate::tls::HandshakeData;
 use crate::tunnel;
 
+/// Snapshot and admission metadata carried from [`Server::admit`] to [`Server::serve`].
+pub(super) struct Admitted {
+    live: Arc<Live>,
+    /// `Some(true)` when [`Server::admit`] already verified `admitted_by_obfuscation` on this
+    /// `Incoming`, avoiding a second HMAC-SHA256 in [`Server::quic_config_for`].
+    obfuscated: Option<bool>,
+}
+
 impl Server {
     /// Decides whether an arriving connection may have a slot, and answers it itself when it may
     /// not.
@@ -65,7 +73,7 @@ impl Server {
     pub(super) fn admit(
         &self,
         incoming: quicapi::Incoming,
-    ) -> Option<(quicapi::Incoming, Arc<Live>)> {
+    ) -> Option<(quicapi::Incoming, Admitted)> {
         // Read per accepted connection rather than snapshotted before the loop:
         // `docs/deployment.md#reloading` promises a reload applies to connections accepted from
         // then on, and lowering this cap during an incident is exactly the sort of thing that
@@ -80,7 +88,13 @@ impl Server {
         if max_connections == 0 {
             let live = Arc::clone(&live_guard);
             drop(live_guard);
-            return Some((incoming, live));
+            return Some((
+                incoming,
+                Admitted {
+                    live,
+                    obfuscated: None,
+                },
+            ));
         }
         // The roster counts in `usize`. A `u32` always fits on the supported targets, so the
         // saturation is never reached.
@@ -92,7 +106,13 @@ impl Server {
         if live < ceiling {
             let live = Arc::clone(&live_guard);
             drop(live_guard);
-            return Some((incoming, live));
+            return Some((
+                incoming,
+                Admitted {
+                    live,
+                    obfuscated: None,
+                },
+            ));
         }
 
         // Closing slots alone are over the cap, so taking them makes room; "Closing slots first"
@@ -102,25 +122,35 @@ impl Server {
             self.roster.evict_until_below(ceiling);
             let live = Arc::clone(&live_guard);
             drop(live_guard);
-            return Some((incoming, live));
+            return Some((
+                incoming,
+                Admitted {
+                    live,
+                    obfuscated: None,
+                },
+            ));
         }
 
         // Taking somebody else's slot is a privilege, and a source address that has proved nothing
         // does not have it; [`retry_or_refuse`] says why. A first datagram the obfuscation layer
         // admitted has proved what a Retry would; [`Self::admitted_by_obfuscation`] says why.
-        if !incoming.remote_address_validated() && !self.admitted_by_obfuscation(&incoming) {
+        let obfuscated = if incoming.remote_address_validated() {
+            None
+        } else if self.admitted_by_obfuscation(&incoming) {
+            Some(true)
+        } else {
             drop(live_guard);
             retry_or_refuse(incoming, live, max_connections, &self.refusals);
             return None;
-        }
+        };
 
         // Read before `refuse()` consumes the `Incoming`, so the lines below can still name the
         // peer.
         let remote = incoming.remote_address();
 
-        // Take every closing slot, then evict the oldest connections that have never
-        // authenticated; [`Roster::evict_until_below`] says why it loops, and "Why the eviction
-        // comes before the accept" above why it is here.
+        // Take every closing slot, then evict the oldest connections that have never authenticated;
+        // [`Roster::evict_until_below`] says why it loops, and "Why the eviction comes before the
+        // accept" above why it is here.
         let (victims, remaining) = self.roster.evict_until_below(ceiling);
         for victim in victims {
             // DEBUG: once per arrival during a flood. The victim's own closing line is INFO.
@@ -151,7 +181,7 @@ impl Server {
         }
         let live = Arc::clone(&live_guard);
         drop(live_guard);
-        Some((incoming, live))
+        Some((incoming, Admitted { live, obfuscated }))
     }
 
     /// Whether `incoming` starts with a first datagram of `bauta`, which a full server treats as
@@ -175,12 +205,20 @@ impl Server {
     pub(super) fn quic_config_for(
         &self,
         incoming: &quicapi::Incoming,
-        live: &Live,
+        admitted: &Admitted,
     ) -> Arc<quicapi::ServerConfig> {
-        if self.admitted_by_obfuscation(incoming) {
-            live.quic_masked.as_ref().unwrap_or(&live.quic).clone()
+        let obfuscated = admitted
+            .obfuscated
+            .unwrap_or_else(|| self.admitted_by_obfuscation(incoming));
+        if obfuscated {
+            admitted
+                .live
+                .quic_masked
+                .as_ref()
+                .unwrap_or(&admitted.live.quic)
+                .clone()
         } else {
-            live.quic.clone()
+            admitted.live.quic.clone()
         }
     }
 
@@ -259,14 +297,14 @@ impl Server {
     pub(super) fn serve(
         &self,
         incoming: quicapi::Incoming,
-        live: Arc<Live>,
+        admitted: Admitted,
     ) -> impl std::future::Future<Output = ()> + use<> {
         let remote = incoming.remote_address();
 
         // Snapshotted per connection in [`Self::admit`] from one read of `Live` (D22), and
         // accepted here, before the task exists; "The configuration snapshot" above says why.
-        let generation = live.generation.clone();
-        let quic_config = self.quic_config_for(&incoming, &live);
+        let generation = admitted.live.generation.clone();
+        let quic_config = self.quic_config_for(&incoming, &admitted);
         let (accepted, driver) = drivers::accepting(|| incoming.accept_with(quic_config));
 
         let shutdown = self.shutdown.clone();

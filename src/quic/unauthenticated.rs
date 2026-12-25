@@ -112,6 +112,9 @@ impl AuthGate {
         if self.is_open() {
             return None;
         }
+        if more == 0 {
+            return Some(self.0.share.total.0.load(Ordering::SeqCst));
+        }
         let total = self.0.share.add(more);
         if self.is_open() {
             self.0.share.release();
@@ -453,9 +456,9 @@ pub const UNAUTHENTICATED_RECEIVE_BUDGET: u64 = 9 * 1024 * 1024;
 /// the share off on both. While the sum is at or under this total, each connection has its
 /// [`UNAUTHENTICATED_RECEIVE_BUDGET`]. A connection that has not authenticated and whose count is
 /// past the floor is closed at a check of its own that reads the sum over this total, the close the
-/// budget makes. Each connection's check reads the sum in its own interval, and every
-/// close takes a share off, so the sum passing the total closes only those whose checks fall
-/// while it is still over.
+/// budget makes. Each connection's check reads the sum in its own interval, and every close takes
+/// a share off, so the sum passing the total closes only those whose checks fall while it is still
+/// over.
 ///
 /// A connection at or under the floor is never closed by the total, so while every connection that
 /// has not authenticated is at or under the floor, nothing is closed however far the sum is over
