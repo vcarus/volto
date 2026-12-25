@@ -259,29 +259,29 @@ impl Reading {
 }
 
 impl BaseLoss {
-    /// The highest base loss the window covers: [`BOUND_PPM`].
-    #[cfg(not(test))]
+    /// The highest base loss the window covers: [`BOUND_PPM`] (unless overridden by a unit test).
     pub(super) fn bound_ppm(&self) -> u64 {
-        BOUND_PPM
+        #[cfg(not(test))]
+        {
+            BOUND_PPM
+        }
+        #[cfg(test)]
+        {
+            self.bound
+        }
     }
 
-    /// The highest base loss the window covers: [`BOUND_PPM`] unless a test has set another value.
-    #[cfg(test)]
-    pub(super) fn bound_ppm(&self) -> u64 {
-        self.bound
-    }
-
-    /// The startup loss from which the first probe starts early: [`EARLY_PROBE_PPM`].
-    #[cfg(not(test))]
+    /// The startup loss from which the first probe starts early: [`EARLY_PROBE_PPM`] (unless
+    /// overridden by a unit test).
     pub(super) fn early_probe_ppm(&self) -> u64 {
-        EARLY_PROBE_PPM
-    }
-
-    /// The startup loss from which the first probe starts early: [`EARLY_PROBE_PPM`] unless a test
-    /// has set another value.
-    #[cfg(test)]
-    pub(super) fn early_probe_ppm(&self) -> u64 {
-        self.early
+        #[cfg(not(test))]
+        {
+            EARLY_PROBE_PPM
+        }
+        #[cfg(test)]
+        {
+            self.early
+        }
     }
 
     /// Whether a reading is kept.
@@ -306,15 +306,20 @@ impl BaseLoss {
             .min(self.bound_ppm())
     }
 
+    /// Resets the stored reading ring, empty-probe streak, and carried bytes.
+    fn clear_readings(&mut self) {
+        self.len = 0;
+        self.next = 0;
+        self.empty = 0;
+        self.carry = (0, 0);
+    }
+
     /// Discards FEC-masked readings, any open reading, and carried bytes when an active FEC sender
     /// crosses its bulk ceiling into unprotected sending (D150).
     pub(super) fn clear_unprotected(&mut self) {
-        self.len = 0;
-        self.next = 0;
+        self.clear_readings();
         self.reading = None;
         self.before = None;
-        self.empty = 0;
-        self.carry = (0, 0);
     }
 
     /// Keeps a reading, in place of the oldest when there are [`READINGS`] already.
@@ -447,10 +452,7 @@ impl BaseLoss {
             if let (Some(ratio_ppm), Some(sent_ppm)) = (ratio_ppm, sent_ppm)
                 && sent_ppm <= VERIFY_PPM
             {
-                self.len = 0;
-                self.next = 0;
-                self.empty = 0;
-                self.carry = (0, 0);
+                self.clear_readings();
                 return Closed::Cleared {
                     ratio_ppm,
                     sent_ppm,
@@ -488,10 +490,7 @@ impl BaseLoss {
         self.empty = self.empty.saturating_add(1);
         let cleared = self.empty >= EMPTY_PROBES;
         if cleared {
-            self.empty = 0;
-            self.len = 0;
-            self.next = 0;
-            self.carry = (0, 0);
+            self.clear_readings();
         }
         match short {
             Some(lost_ppm) => Closed::Short {

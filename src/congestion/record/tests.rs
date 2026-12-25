@@ -356,3 +356,21 @@ fn the_record_leaves_out_a_startup_and_a_probe() {
     interval(&mut c, t, 2_000_000, false);
     assert_eq!(c.record(), before);
 }
+
+#[test]
+fn record_count_saturates_on_extreme_flight_and_window_products() {
+    let mut record = Record::default();
+    record.count(super::Counted {
+        length: Duration::MAX,
+        rate: u64::MAX,
+        at_floor: false,
+        lossless: true,
+        window: u64::MAX,
+        flight: (1, u128::MAX),
+        min_rtt: Duration::from_micros(1),
+        base_loss_ppm: 400_000,
+        gain_permille: 1_250,
+    });
+    assert_eq!(record.peak, u64::MAX);
+    assert!(record.flight.0 >= 1);
+}

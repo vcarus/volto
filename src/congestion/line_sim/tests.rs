@@ -603,11 +603,11 @@ fn an_outage_that_lets_an_early_probe_timeout_pair_through_does_not_hold_the_sen
 /// after the outage starts at the second batch after it, and quinn's smoothed RTT then holds an
 /// eighth of the outage. A probe timed by it held the window at half for 1.7 s after 15 s and 3.3 s
 /// after 30 s, and the full rate came back only when it ended. Ended by its round trip, the probe
-/// lasts 200 ms or more as the ACKs come, and with the task of `silence` the full rate came back 0.3
-/// to 0.8 s after the outage. These cells are where the probe's length was most of the wait for the full rate, about
-/// 70 percent, and no recovery after a loss held the sender. What is left is quinn's pacer, which
-/// paces at the inflated smoothed RTT. A probe of a fixed 200 ms passes this test too; the unit
-/// tests of `min_rtt` hold the round trip.
+/// lasts 200 ms or more as the ACKs come, and with the task of `silence` the full rate came back
+/// 0.3 to 0.8 s after the outage. These cells are where the probe's length was most of the wait
+/// for the full rate, about 70 percent, and no recovery after a loss held the sender. What is left
+/// is quinn's pacer, which paces at the inflated smoothed RTT. A probe of a fixed 200 ms passes
+/// this test too; the unit tests of `min_rtt` hold the round trip.
 #[test]
 fn a_probe_after_an_outage_does_not_last_the_smoothed_rtt() {
     for rtt in [30, 60] {
@@ -668,9 +668,9 @@ fn span_after(r: &Report, from: u64, enough: impl Fn(u32) -> bool) -> Option<f64
 /// depends on where the outage's end falls between two expiries: half the rate came back 0.2 to
 /// 14.9 s after the end over these runs. With the task, one packet goes past the full window a
 /// second after the last ACK and then one per 1.5 s, the task's longest wait, which the simulator
-/// takes every time. The first packet after the outage went out within 1.0 s of its end and half the
-/// rate came back within 1.4 s, in every run. The sends past the window are one per second of the
-/// outage at most.
+/// takes every time. The first packet after the outage went out within 1.0 s of its end and half
+/// the rate came back within 1.4 s, in every run. The sends past the window are one per second of
+/// the outage at most.
 #[test]
 fn a_full_window_sends_within_the_longest_wait_of_the_end_of_an_outage() {
     let mut worst_without: f64 = 0.0;
@@ -769,7 +769,8 @@ fn a_peer_gone_without_a_close_gets_twenty_packets_and_then_quinns_probes() {
 /// the task's shortest wait, 1.0 s, so that the 20th send comes soonest, about 20 s into the
 /// silence. quinn's probe timeout, whose expiries the sends had held off, takes over. An outage of
 /// 24 s from 12 s: the 20th send at 32.1 s, quinn's expiries at 33.9 to 34.0 s and 37.7 s, the
-/// first packet after the outage 1.6 to 1.7 s after its end and half the rate 1.9 to 2.0 s after it.
+/// first packet after the outage 1.6 to 1.7 s after its end and half the rate 1.9 to 2.0 s after
+/// it.
 #[test]
 fn an_outage_that_outlasts_the_sends_past_the_window_ends_at_quinns_next_expiry() {
     for seed in SEEDS {

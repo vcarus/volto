@@ -59,6 +59,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::quicapi::congestion::{Controller, ControllerFactory, RttEstimator};
@@ -93,8 +94,15 @@ use gain::WINDOW_PACKETS;
 pub(crate) use gain::{CWND_GAIN_PERMILLE, GAIN_FLOOR_PERMILLE};
 pub(crate) use guard::Guarded;
 use min_rtt::Probe;
+#[cfg(kani)]
 pub(crate) use min_rtt::{Arrivals, LowSamples};
-use rate::{DeliveryRate, Sample};
+#[cfg(not(kani))]
+use min_rtt::{Arrivals, LowSamples};
+#[cfg(kani)]
+pub(crate) use rate::DeliveryRate;
+#[cfg(not(kani))]
+use rate::DeliveryRate;
+use rate::Sample;
 use record::Counted;
 pub(crate) use record::Record;
 use recovery::Recovery;
@@ -161,9 +169,14 @@ const _: () = assert!(
     "a threshold over two round trips is not what the window covers"
 );
 
-/// What the `bbr` controller of `quic`'s current path shares with the task of [`watch_controller`];
-/// `None` under another controller. quinn hands out a copy of the controller, and the copy holds the
-/// same [`Watch`].
+/// Monotonic count of [`BbrConfig::build`] calls across the process, allowing [`watch_controller`]
+/// to skip `quic.congestion_state()` (`Guarded::clone_box`) when no new path controller has been
+/// constructed since the last tick.
+static BBR_BUILDS: AtomicU64 = AtomicU64::new(0);
+
+/// What the `bbr` controller of `quic`'s current path shares with [`watch_controller`]; `None`
+/// under another controller. quinn hands out a copy of the controller, and the copy holds the same
+/// [`Watch`].
 pub(crate) fn watch_of(quic: &crate::quicapi::Connection) -> Option<Arc<Watch>> {
     let controller = quic
         .congestion_state()
@@ -187,18 +200,39 @@ pub(crate) fn stats_if_no_open_ticket(
     Some(quic.stats())
 }
 
-/// The task of `silence.rs` for `quic`, which looks at the controller of the connection's current
-/// path each time. With `tickets` it runs the silence rule, and `wake` wakes quinn's driver. It
-/// returns [`Ended::Failed`] once a panic has failed the controller (`guard.rs`), at once when the
-/// controller it watches fails, and otherwise runs until it is dropped. Under a controller other
-/// than `bbr` it returns [`Ended::Other`] at its first look. `src/conn.rs` runs it for each
-/// connection of the server under `bbr`, and `src/client/link.rs` for each of `bauta`'s.
+/// The task of `silence.rs` for `quic`, which tracks the controller of the connection's current
+/// path without cloning [`Guarded`] on ticks where no path migration occurred. With `tickets` it
+/// runs the silence rule, and `wake` wakes quinn's driver. It returns [`Ended::Failed`] once a
+/// panic has failed the controller (`guard.rs`), at once when the controller it watches fails, and
+/// otherwise runs until it is dropped. Under a controller other than `bbr` it returns
+/// [`Ended::Other`] at its first look. `src/conn.rs` runs it for each connection of the server
+/// under `bbr`, and `src/client/link.rs` for each of `bauta`'s.
 pub(crate) async fn watch_controller(
     quic: crate::quicapi::Connection,
     tickets: bool,
     wake: impl Fn(),
 ) -> Ended {
-    silence::run(|| watch_of(&quic), tickets, wake).await
+    let mut builds = BBR_BUILDS.load(Ordering::Acquire);
+    let mut remote = quic.remote_address();
+    let mut watch = watch_of(&quic);
+    let mut migrated = false;
+    silence::run(
+        move || {
+            let now_builds = BBR_BUILDS.load(Ordering::Acquire);
+            let delta = now_builds.wrapping_sub(builds);
+            builds = now_builds;
+            let addr_changed = (migrated || delta == 1) && quic.remote_address() != remote;
+            if delta >= 2 || addr_changed {
+                migrated = true;
+                remote = quic.remote_address();
+                watch = watch_of(&quic);
+            }
+            watch.clone()
+        },
+        tickets,
+        wake,
+    )
+    .await
 }
 
 /// Builds [`Bbr`] controllers.
@@ -207,6 +241,7 @@ pub(crate) struct BbrConfig;
 
 impl ControllerFactory for BbrConfig {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        BBR_BUILDS.fetch_add(1, Ordering::Release);
         Box::new(Guarded::new(Bbr::built(now, current_mtu)))
     }
 }
@@ -214,7 +249,7 @@ impl ControllerFactory for BbrConfig {
 /// A controller whose window is at most 1.25 times the measured bandwidth-delay product, plus what
 /// the path's own loss takes out of it. See the [module documentation](self).
 #[derive(Debug, Clone)]
-pub(crate) struct Bbr {
+pub(super) struct Bbr {
     rate: DeliveryRate,
     startup: Startup,
     /// The minimum RTT and when it was taken or last renewed; `None` before the first ACK.
@@ -248,7 +283,8 @@ pub(crate) struct Bbr {
     /// `repeat`, and when `confirm` runs out. The rules of these three fields are in the [`probes`]
     /// documentation (D117).
     probe_due: bool,
-    /// When the latest ACK batches arrived, for the rule on a sample after a silence (`min_rtt.rs`).
+    /// When the latest ACK batches arrived, for the rule on a sample after a silence
+    /// (`min_rtt.rs`).
     acks: Arrivals,
     /// Whether the early probe repeats: set with `probe_due` at the end of a startup. Cleared once
     /// a reading is kept, when a probe closes short having counted under a quarter of
@@ -369,17 +405,16 @@ impl Bbr {
     }
 
     /// The packets of the current MTU a startup counts before one interval can end it:
-    /// [`READING_PACKETS`].
-    #[cfg(not(test))]
+    /// [`READING_PACKETS`] (unless overridden by a unit test).
     fn exit_packets(&self) -> u64 {
-        READING_PACKETS
-    }
-
-    /// The packets of the current MTU a startup counts before one interval can end it:
-    /// [`READING_PACKETS`] unless a test has set another value.
-    #[cfg(test)]
-    fn exit_packets(&self) -> u64 {
-        self.exit_packets
+        #[cfg(not(test))]
+        {
+            READING_PACKETS
+        }
+        #[cfg(test)]
+        {
+            self.exit_packets
+        }
     }
 
     /// Runs the controller as it was before it read the base loss: the bound of [`BaseLoss`] at
@@ -525,19 +560,23 @@ pub(crate) fn cap_for(
     probing: bool,
 ) -> u64 {
     let (gain_permille, floor) = if probing {
-        (PROBE_GAIN_PERMILLE, MIN_WINDOW_PACKETS * mtu)
+        (PROBE_GAIN_PERMILLE, MIN_WINDOW_PACKETS.saturating_mul(mtu))
     } else if startup_ended {
         (u128::from(gain_permille), INITIAL_WINDOW)
     } else {
         (STARTUP_GAIN_PERMILLE, INITIAL_WINDOW)
     };
     // Bytes per second times microseconds times per mille.
-    let mut bytes = u128::from(bandwidth) * min_rtt.as_micros() * gain_permille / 1_000_000_000;
+    let mut bytes = u128::from(bandwidth)
+        .saturating_mul(min_rtt.as_micros())
+        .saturating_mul(gain_permille)
+        / 1_000_000_000;
     if !probing && startup_ended {
         // Parts per million times per mille.
         let base = u128::from(base_ppm);
-        bytes = bytes * (1_000_000_000 + LOSS_DELAY_EXTRA_PERMILLE * base)
-            / (1_000_000u128.saturating_sub(base).max(1) * 1_000);
+        let factor =
+            1_000_000_000u128.saturating_add(LOSS_DELAY_EXTRA_PERMILLE.saturating_mul(base));
+        bytes = bytes.saturating_mul(factor) / (1_000_000u128.saturating_sub(base).max(1) * 1_000);
     }
     u64::try_from(bytes).unwrap_or(u64::MAX).max(floor)
 }
@@ -578,7 +617,10 @@ impl Controller for Bbr {
         // After the acknowledged packets and before the lost ones, which `on_congestion_event`
         // takes off.
         self.unsent = Some(in_flight);
-        let sample = self.rate.on_end_acks(now, app_limited, self.srtt);
+        let probing_interval = self.probe.is_some() && self.before_probe.is_none();
+        let sample = self
+            .rate
+            .on_end_acks(now, app_limited || probing_interval, self.srtt);
         if let Some(sample) = &sample {
             self.on_interval(sample);
             // `update_probe` reads the cap this interval set.

@@ -24,7 +24,7 @@ pub(crate) fn sample_u64(min: u64, max: u64, rand: u64) -> u64 {
 }
 
 /// Draws a `u64` uniformly in `min..=max`, returning `max` when `min >= max` or the RNG fails.
-pub(crate) fn range_u64(min: u64, max: u64) -> u64 {
+fn range_u64(min: u64, max: u64) -> u64 {
     if min >= max {
         return max;
     }

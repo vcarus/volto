@@ -41,13 +41,13 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Record {
     /// The time in counted intervals: the window, and nothing before it, held the sender.
-    pub(crate) window_limited: Duration,
+    pub(super) window_limited: Duration,
     /// The part of `window_limited` in intervals that closed with the window's limit at its floor.
-    pub(crate) floor: Duration,
+    pub(super) floor: Duration,
     /// The part of `floor` in intervals that lost nothing.
-    pub(crate) floor_lossless: Duration,
+    pub(super) floor_lossless: Duration,
     /// The highest delivery rate of a counted interval, in bytes per second.
-    pub(crate) peak: u64,
+    pub(super) peak: u64,
     /// The highest base loss in force when a counted interval closed, in parts per million.
     pub(super) base_loss_peak: u64,
     /// The bytes acknowledged in counted intervals, and the sum over those bytes of their time in
@@ -142,26 +142,28 @@ impl Record {
         let micros = interval.length.as_micros();
         self.base_loss = self
             .base_loss
-            .saturating_add(u128::from(interval.base_loss_ppm) * micros);
+            .saturating_add(u128::from(interval.base_loss_ppm).saturating_mul(micros));
         self.gain = self
             .gain
-            .saturating_add(u128::from(interval.gain_permille) * micros);
+            .saturating_add(u128::from(interval.gain_permille).saturating_mul(micros));
         // Byte-microseconds over the minimum RTT's microseconds, in per mille: the bytes times
         // their mean time in flight in minimum RTTs.
         let (bytes, byte_micros) = interval.flight;
         let min_rtt = interval.min_rtt.as_micros();
-        if let Some(in_min_rtts) = (byte_micros * 1000).checked_div(min_rtt) {
+        if let Some(in_min_rtts) = byte_micros.saturating_mul(1000).checked_div(min_rtt) {
             self.flight.0 = self.flight.0.saturating_add(bytes);
             self.flight.1 = self.flight.1.saturating_add(in_min_rtts);
-            self.window_time = self
-                .window_time
-                .saturating_add(u128::from(interval.window) * micros * 1000 / min_rtt);
+            let win_rtts = u128::from(interval.window)
+                .saturating_mul(micros)
+                .saturating_mul(1000)
+                / min_rtt;
+            self.window_time = self.window_time.saturating_add(win_rtts);
         }
     }
 
     /// The mean time in flight of the bytes acknowledged in counted intervals, in per mille of the
     /// minimum RTT; `None` when none was acknowledged.
-    pub(crate) fn flight_permille(&self) -> Option<u64> {
+    pub(super) fn flight_permille(&self) -> Option<u64> {
         let (bytes, sum) = self.flight;
         u64::try_from(sum.checked_div(u128::from(bytes))?).ok()
     }
@@ -169,13 +171,13 @@ impl Record {
     /// How many minimum RTTs the window took to deliver its own size over the counted intervals, in
     /// per mille: the window times the time, over the bytes acknowledged. `None` when none was
     /// acknowledged.
-    pub(crate) fn turnover_permille(&self) -> Option<u64> {
+    pub(super) fn turnover_permille(&self) -> Option<u64> {
         u64::try_from(self.window_time.checked_div(u128::from(self.flight.0))?).ok()
     }
 
     /// The mean base loss in force over the counted time, in parts per million; `None` when no
     /// interval was counted.
-    pub(crate) fn base_loss_mean(&self) -> Option<u64> {
+    pub(super) fn base_loss_mean(&self) -> Option<u64> {
         u64::try_from(
             self.base_loss
                 .checked_div(self.window_limited.as_micros())?,
@@ -185,13 +187,13 @@ impl Record {
 
     /// The highest base loss in force in a counted interval, in parts per million; `None` when no
     /// interval was counted.
-    pub(crate) fn base_loss_highest(&self) -> Option<u64> {
+    pub(super) fn base_loss_highest(&self) -> Option<u64> {
         (!self.window_limited.is_zero()).then_some(self.base_loss_peak)
     }
 
     /// The mean steady gain over the counted time, in per mille; `None` when no interval was
     /// counted.
-    pub(crate) fn gain_mean(&self) -> Option<u64> {
+    pub(super) fn gain_mean(&self) -> Option<u64> {
         u64::try_from(self.gain.checked_div(self.window_limited.as_micros())?).ok()
     }
 }

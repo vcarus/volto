@@ -3,8 +3,8 @@
 //!
 //! # Why
 //!
-//! quinn 0.11.12 holds the connection's `std::sync::Mutex` for the whole of `ConnectionDriver::poll`
-//! and calls the controller inside it. A panic there poisons that mutex. quinn takes it with
+//! quinn 0.11.12 holds the connection's `std::sync::Mutex` for the whole of
+//! `ConnectionDriver::poll` and calls the controller inside it. A panic there poisons that mutex. quinn takes it with
 //! `lock().unwrap()` (`src/mutex.rs`), so the next call into quinn from any task of the connection
 //! panics too. tokio drops that task's future while the second panic unwinds, the quinn handles in
 //! the future lock the mutex again in their `Drop` (`SendStream`, `RecvStream`, `ConnectionRef`),
@@ -45,9 +45,10 @@
 //!
 //! # Cost
 //!
-//! Without a panic: one relaxed load of a flag in the controller itself per call, and the
-//! `catch_unwind`, which compiles to a call with an unwind landing pad and runs nothing more until a
-//! panic. No allocation, lock or `Box` is added per call. `on_sent` and `window` run per packet.
+//! Without a panic: relaxed flag loads (`failed` on every call and `watch.closing` on `window`)
+//! plus `catch_unwind`, which compiles to a call with an unwind landing pad and runs nothing more
+//! until a panic. No allocation, lock or `Box` is added per call. `on_sent` and `window` run per
+//! packet.
 //!
 //! # What is not covered
 //!
@@ -68,7 +69,7 @@ use crate::quicapi::congestion::{Controller, RttEstimator};
 
 /// What a failed controller answers quinn's readings of the window: two packets of 1200 bytes, the
 /// `minimum_window` quinn-proto 0.11.19 gives its own NewReno and Cubic (`2 * BASE_DATAGRAM_SIZE`).
-pub(crate) const FAILED_WINDOW: u64 = 2 * 1200;
+const FAILED_WINDOW: u64 = 2 * 1200;
 
 const _: () = assert!(FAILED_WINDOW > 0, "quinn's pacer divides by the window");
 
@@ -96,7 +97,7 @@ impl Guarded {
     }
 
     /// Whether a panic has failed this controller.
-    pub(crate) fn failed(&self) -> bool {
+    fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
     }
 
@@ -187,12 +188,11 @@ impl Controller for Guarded {
 
     /// `AssertUnwindSafe`: a panic here fails the controller, so the state is never read again.
     fn window(&self) -> u64 {
+        if self.watch.closing() {
+            return u64::MAX;
+        }
         if self.failed() {
-            return if self.watch.closing() {
-                u64::MAX
-            } else {
-                FAILED_WINDOW
-            };
+            return FAILED_WINDOW;
         }
         catch_unwind(AssertUnwindSafe(|| self.bbr.window())).unwrap_or_else(|_| {
             self.fail();

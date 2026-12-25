@@ -518,8 +518,9 @@ fn the_controller_cloned_at_each_look_is_at_most_1472_bytes() {
 /// Every wait is from 1.0 to 1.5 s, and the draws are spread over the range.
 #[test]
 fn a_wait_is_drawn_from_one_to_one_and_a_half_seconds() {
-    let waits: Vec<Duration> = (0..1000).map(|_| wait()).collect();
-    assert!(waits.iter().all(|w| (INTERVAL..LONGEST_WAIT).contains(w)));
+    let mut rng = WaitRng::new();
+    let waits: Vec<Duration> = (0..1000).map(|_| rng.next_wait()).collect();
+    assert!(waits.iter().all(|w| (INTERVAL..=LONGEST_WAIT).contains(w)));
     let below = waits.iter().filter(|w| **w < INTERVAL + SPREAD / 2).count();
     assert!((400..=600).contains(&below), "{below} of 1000 below 1.25 s");
 }

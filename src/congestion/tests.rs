@@ -391,3 +391,19 @@ async fn on_ack_records_quinns_smoothed_rtt_and_the_stored_window_stays_current(
     );
     assert!(shadow.estimate.is_some(), "on_ack fed the delivery rate");
 }
+
+#[test]
+fn cap_for_saturates_across_extreme_u64_and_duration_bounds() {
+    let steady = super::cap_for(
+        u64::MAX,
+        Duration::MAX,
+        u64::MAX,
+        400_000,
+        u64::MAX,
+        true,
+        false,
+    );
+    assert_eq!(steady, u64::MAX);
+    let probing = super::cap_for(u64::MAX, Duration::MAX, 1250, 0, u64::MAX, true, true);
+    assert_eq!(probing, u64::MAX);
+}

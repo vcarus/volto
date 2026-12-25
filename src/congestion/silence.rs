@@ -199,8 +199,8 @@ use tokio::sync::Notify;
 /// of 60 ms (0.2 and 0.6 s), which cover a short outage without help.
 pub(crate) const SILENCE: Duration = Duration::from_secs(1);
 
-/// The most sends past the window in one silence, from one ACK batch to the next. After them quinn's
-/// own probes, cut to the minimum MTU, go out again; see "The rule".
+/// The most sends past the window in one silence, from one ACK batch to the next. After them
+/// quinn's own probes, cut to the minimum MTU, go out again; see "The rule".
 pub(crate) const SENDS_PER_SILENCE: u64 = 20;
 
 /// The packets by which in-flight data as the controller counts it may be under the window and the
@@ -214,7 +214,7 @@ const COUNTED_FROM_PERMILLE: u64 = 500;
 
 /// The shortest wait of the task of a connection between two looks at the silence. Not longer than
 /// [`SILENCE`], so a silence of the shortest limit is served within one wait.
-pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const INTERVAL: Duration = Duration::from_secs(1);
 
 /// How much longer than [`INTERVAL`] a wait can be; see "How the controller learns the time".
 const SPREAD: Duration = Duration::from_millis(500);
@@ -224,10 +224,38 @@ const SPREAD: Duration = Duration::from_millis(500);
 #[cfg(test)]
 pub(super) const LONGEST_WAIT: Duration = INTERVAL.saturating_add(SPREAD);
 
-/// A wait drawn uniformly from [`INTERVAL`] to [`INTERVAL`] plus [`SPREAD`], from AWS-LC's random
-/// number generator. The longest wait if the generator fails.
-fn wait() -> Duration {
-    crate::jitter::between(INTERVAL, INTERVAL + SPREAD)
+/// Per-task SplitMix64 generator seeded once from AWS-LC so [`run`] draws uniform `1.0..=1.5 s`
+/// waits without invoking `RAND_bytes` on every tick across idle connections. Falls back to the
+/// longest wait if seeding fails.
+struct WaitRng(Option<u64>);
+
+impl WaitRng {
+    fn new() -> Self {
+        let mut seed = [0_u8; 8];
+        let state = crate::tls::random_bytes(&mut seed)
+            .ok()
+            .map(|()| u64::from_le_bytes(seed));
+        Self(state)
+    }
+
+    fn next_wait(&mut self) -> Duration {
+        let max = INTERVAL + SPREAD;
+        let Some(state) = &mut self.0 else {
+            return max;
+        };
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let (Ok(lo), Ok(hi)) = (
+            u64::try_from(INTERVAL.as_micros()),
+            u64::try_from(max.as_micros()),
+        ) else {
+            return max;
+        };
+        Duration::from_micros(crate::jitter::sample_u64(lo, hi, z))
+    }
 }
 
 /// What the controller and the task of its connection share.
@@ -417,29 +445,30 @@ impl Failure {
     }
 }
 
-/// Looks at the silence of the connection's current controller after each [`wait`], and calls
-/// `wake` when the look issued a ticket, when `tickets` is set. `current` answers the [`Watch`] of
-/// that controller, `None` under a controller other than `bbr`, which ends the task with
-/// [`Ended::Other`]. The task ends with [`Ended::Failed`] when a look finds the controller failed
-/// by a panic, or as soon as the controller it last looked at fails; otherwise it runs until it is
-/// dropped. The time is Tokio's, which quinn's Tokio runtime also hands the controller.
+/// Looks at the silence of the connection's current controller after each `1.0..=1.5 s` wait, and
+/// calls `wake` when the look issued a ticket, when `tickets` is set. `current` answers the
+/// [`Watch`] of that controller, `None` under a controller other than `bbr`, which ends the task
+/// with [`Ended::Other`]. The task ends with [`Ended::Failed`] when a look finds the controller
+/// failed by a panic, or as soon as the controller it last looked at fails; otherwise it runs until
+/// it is dropped. The time is Tokio's, which quinn's Tokio runtime also hands the controller.
 ///
 /// It looks once before the first wait, to have a [`Watch`] whose failure it can wait on, and then
-/// once after each wait, so each look is one copy of the controller as before.
+/// once after each wait.
 pub(crate) async fn run(
-    current: impl Fn() -> Option<Arc<Watch>>,
+    mut current: impl FnMut() -> Option<Arc<Watch>>,
     tickets: bool,
     wake: impl Fn(),
 ) -> Ended {
     let Some(mut watch) = current() else {
         return Ended::Other;
     };
+    let mut rng = WaitRng::new();
     loop {
         if watch.failed() {
             return Ended::Failed(Failure(watch));
         }
         tokio::select! {
-            () = tokio::time::sleep(wait()) => {}
+            () = tokio::time::sleep(rng.next_wait()) => {}
             () = watch.failure.notified() => return Ended::Failed(Failure(watch)),
         }
         let Some(now_current) = current() else {
@@ -541,9 +570,9 @@ impl Silence {
         past
     }
 
-    /// Takes quinn's in-flight data at the end of an ACK batch at `now`, and closes the silence: the
-    /// tickets issued so far are dropped, the count of sends starts again, and the limit counts from
-    /// `now` if the window is still full.
+    /// Takes quinn's in-flight data at the end of an ACK batch at `now`, and closes the silence:
+    /// the tickets issued so far are dropped, the count of sends starts again, and the limit counts
+    /// from `now` if the window is still full.
     pub(crate) fn on_end_acks(
         &mut self,
         now: Instant,

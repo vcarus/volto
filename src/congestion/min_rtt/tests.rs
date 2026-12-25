@@ -488,3 +488,32 @@ fn a_gap_shorter_than_the_latest_round_trip_is_no_silence_while_the_smoothed_rtt
     );
     assert!(c.probe.is_some(), "the clump's sample starts the probe");
 }
+
+/// During an active probe after the entry interval has already closed (`before_probe == None`), an
+/// ACK-only batch (`on_end_acks` with `app_limited == false` and no `record_ack` calls) must still
+/// be treated as app-limited so it never stores a zero rate sample or advances `Record`.
+#[test]
+fn ack_only_interval_during_active_probe_stays_app_limited() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    end_acks(&mut c, t0, false);
+    let mut at = t0 + ms(11_000);
+    // Enter a probe and close the entry interval while keeping `in_flight` above the probe window
+    // so `probe` stays active in `Draining` after `before_probe` is consumed.
+    ack(&mut c, at, MIN_RTT + ms(5), 24_000, false);
+    c.on_end_acks(at, 900_000, false, None);
+    assert!(c.probe.is_some() && c.before_probe.is_none());
+    let record_before = c.record();
+    let zeros_before = c.rate.samples.iter().filter(|&&s| s == 0).count();
+
+    // One smoothed RTT later an ACK-only batch closes with `app_limited == false`.
+    at += SRTT;
+    c.on_end_acks(at, 900_000, false, None);
+    let zeros_after = c.rate.samples.iter().filter(|&&s| s == 0).count();
+    assert_eq!(zeros_after, zeros_before, "probe ACK-only batch stored 0");
+    assert_eq!(
+        c.record(),
+        record_before,
+        "probe interval counted in Record"
+    );
+}

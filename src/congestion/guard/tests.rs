@@ -146,3 +146,25 @@ async fn a_released_failure_answers_the_largest_window() {
     assert_eq!(c.clone_box().window(), u64::MAX);
     assert_eq!(c.metrics().congestion_window, u64::MAX);
 }
+
+/// When quinn clones a live controller on IPv4 port rebinding, a panic on the cloned path followed
+/// by `Failure::release_window` also releases the original controller's window if quinn restores
+/// the old path to transmit `CONNECTION_CLOSE`.
+#[tokio::test(start_paused = true)]
+async fn released_failure_on_rebinding_clone_releases_restored_original_window() {
+    let original = faulty(Fault::None);
+    let mut copy = original
+        .clone_box()
+        .into_any()
+        .downcast::<Guarded>()
+        .expect("a Guarded");
+    copy.bbr.fault = Fault::OnEndAcks;
+    let watch = copy.watch();
+    end_acks(&mut copy, Instant::now());
+    let failure = match tokio::spawn(run(move || Some(Arc::clone(&watch)), false, || {})).await {
+        Ok(Ended::Failed(failure)) => failure,
+        other => panic!("the task ends on the failure: {other:?}"),
+    };
+    failure.release_window();
+    assert_eq!(original.window(), u64::MAX);
+}

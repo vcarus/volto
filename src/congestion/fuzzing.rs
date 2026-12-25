@@ -110,6 +110,11 @@ impl Driven {
         self.bbr.watch().tick(now)
     }
 
+    /// Signals an active-to-unprotected FEC ceiling transition (`Watch::note_unprotected_transition`).
+    pub fn note_unprotected_transition(&self) {
+        self.bbr.watch().note_unprotected_transition();
+    }
+
     /// Asserts the bounds on the stored window that the module documentation of `super` states.
     ///
     /// # Panics

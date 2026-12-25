@@ -195,9 +195,9 @@ pub(super) const PROBE_TIME: Duration = Duration::from_millis(200);
 /// before the minimum comes down, to the highest of their lowest samples.
 const MIN_RTT_CONFIRMATIONS: usize = 3;
 
-/// Monotonic timestamp abstraction for [`LowSamples`] and [`Arrivals`], allowing Kani harnesses to
-/// drive the production code symbolically with microsecond `u64` stamps and zero OS syscalls
-/// (D169).
+/// Monotonic timestamp abstraction for [`LowSamples`], [`Arrivals`], and `DeliveryRate`, allowing
+/// Kani harnesses to drive the production code symbolically with nanosecond `u32` stamps and zero
+/// OS syscalls (D169).
 pub(crate) trait Stamp: Copy + Eq {
     /// Non-negative duration elapsed since `earlier`, saturating at zero if `self < earlier`.
     fn elapsed_since(self, earlier: Self) -> Duration;

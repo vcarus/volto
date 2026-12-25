@@ -13,6 +13,8 @@
 
 use std::time::{Duration, Instant};
 
+use super::min_rtt::Stamp;
+
 /// After how many sample intervals a stored delivery-rate sample can leave the bandwidth estimate:
 /// the length of BBR's own bandwidth filter in round trips. A sample interval lasts about one round
 /// trip. Every closed interval counts, including one whose sample is not stored, and a sample
@@ -42,10 +44,10 @@ pub(super) const SAMPLES: usize = 10;
 /// (draft-cheng-iccrg-delivery-rate-estimation), which keeps these times per packet. If nothing had
 /// been acknowledged before the interval started, the send interval starts at the earliest packet
 /// acknowledged in it.
-#[derive(Debug, Clone, Default)]
-pub(super) struct DeliveryRate {
+#[derive(Debug, Clone)]
+pub(crate) struct DeliveryRate<T = Instant> {
     /// When the current interval started; `None` until the first ACK batch.
-    started: Option<Instant>,
+    started: Option<T>,
     /// Bytes acknowledged since `started`.
     bytes: u64,
     /// Whether any ACK in the current interval found the sender app-limited.
@@ -53,18 +55,18 @@ pub(super) struct DeliveryRate {
     /// The latest ACK-arrival instant at which the sender was known to be app-limited or probing.
     /// Any packet sent at or before this instant is treated as app-limited when acknowledged so
     /// pre-burst trickle ACKs do not expire all [`SAMPLES`] slots on burst resume.
-    last_app_limited: Option<Instant>,
+    last_app_limited: Option<T>,
     /// The latest send time of any packet acknowledged so far.
-    sent: Option<Instant>,
+    sent: Option<T>,
     /// The earliest send time among the packets acknowledged since the current interval started, or
     /// the latest send time acknowledged before it, whichever is earlier.
-    earliest: Option<Instant>,
+    earliest: Option<T>,
     /// Whether in-flight data fell to zero while the current interval had acknowledged nothing; see
     /// [`Self::resume`].
     idle: bool,
     /// Stored samples in bytes per second, oldest overwritten first; a slot holds zero where expiry
     /// cleared it.
-    pub(super) samples: [u64; SAMPLES],
+    pub(crate) samples: [u64; SAMPLES],
     /// The interval count when each sample was stored.
     stored_at: [usize; SAMPLES],
     next: usize,
@@ -72,8 +74,26 @@ pub(super) struct DeliveryRate {
     intervals: usize,
 }
 
-impl DeliveryRate {
-    pub(super) fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool) {
+impl<T> Default for DeliveryRate<T> {
+    fn default() -> Self {
+        Self {
+            started: None,
+            bytes: 0,
+            app_limited: false,
+            last_app_limited: None,
+            sent: None,
+            earliest: None,
+            idle: false,
+            samples: [0; SAMPLES],
+            stored_at: [0; SAMPLES],
+            next: 0,
+            intervals: 0,
+        }
+    }
+}
+
+impl<T: Stamp + Ord> DeliveryRate<T> {
+    pub(crate) fn on_ack(&mut self, now: T, sent: T, bytes: u64, app_limited: bool) {
         if std::mem::take(&mut self.idle) {
             self.started = Some(sent);
             self.earliest = None;
@@ -91,9 +111,9 @@ impl DeliveryRate {
     }
 
     /// Ends the current interval if it has lasted `round`, and then returns its sample.
-    pub(super) fn on_end_acks(
+    pub(crate) fn on_end_acks(
         &mut self,
-        now: Instant,
+        now: T,
         app_limited: bool,
         round: Duration,
     ) -> Option<Sample> {
@@ -110,7 +130,7 @@ impl DeliveryRate {
             self.restart(now);
             return None;
         };
-        let elapsed = now.saturating_duration_since(started);
+        let elapsed = now.elapsed_since(started);
         if elapsed.is_zero() || elapsed < round {
             return None;
         }
@@ -118,7 +138,7 @@ impl DeliveryRate {
         // before it when that is earlier, to the latest one acknowledged when the interval ends.
         // Zero when none was acknowledged.
         let send_elapsed = match (self.earliest, self.sent) {
-            (Some(first), Some(last)) => last.saturating_duration_since(first),
+            (Some(first), Some(last)) => last.elapsed_since(first),
             _ => Duration::ZERO,
         };
         let ack_elapsed = elapsed;
@@ -160,7 +180,7 @@ impl DeliveryRate {
         Some(sample)
     }
 
-    fn restart(&mut self, now: Instant) {
+    fn restart(&mut self, now: T) {
         self.started = Some(now);
         self.earliest = self.sent;
         self.bytes = 0;
@@ -187,30 +207,30 @@ impl DeliveryRate {
     }
 
     /// The bandwidth estimate in bytes per second; `None` before any sample above zero.
-    pub(super) fn max(&self) -> Option<u64> {
+    pub(crate) fn max(&self) -> Option<u64> {
         self.samples.iter().copied().max().filter(|&max| max > 0)
     }
 
     /// Whether a packet sent after `at` has been acknowledged.
-    pub(super) fn acked_sent_after(&self, at: Instant) -> bool {
+    pub(super) fn acked_sent_after(&self, at: T) -> bool {
         self.sent.is_some_and(|sent| sent > at)
     }
 }
 
 /// One closed sample interval of [`DeliveryRate`].
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Sample {
+pub(crate) struct Sample {
     /// The delivery rate in bytes per second.
-    pub(super) rate: u64,
+    pub(crate) rate: u64,
     /// Whether any ACK in the interval found the sender app-limited.
-    pub(super) app_limited: bool,
+    pub(crate) app_limited: bool,
     /// Whether the sample went into the filter; an app-limited one below the estimate does not.
-    pub(super) stored: bool,
+    pub(crate) stored: bool,
     /// The ACK interval.
-    pub(super) ack_elapsed: Duration,
+    pub(crate) ack_elapsed: Duration,
     /// The send span of the acknowledged packets; zero when none was acknowledged or they were all
     /// sent at one time.
-    pub(super) send_elapsed: Duration,
+    pub(crate) send_elapsed: Duration,
 }
 
 #[cfg(test)]

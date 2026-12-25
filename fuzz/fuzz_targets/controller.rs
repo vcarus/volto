@@ -21,7 +21,8 @@
 //! * 7, a copy for a new path, as quinn's `clone_box` for a rebinding: the copy becomes the
 //!   current controller and the other is kept.
 //! * 8, a return to the kept controller, as quinn does when it restores a validated path.
-//! * 9 and above, a look of the connection's task, which issues a ticket when the silence is due.
+//! * 9, an active-to-unprotected FEC ceiling transition (`note_unprotected_transition`).
+//! * 10 and above, a look of the connection's task, which issues a ticket when the silence is due.
 //!
 //! A record cut short by the end of the input reads zeros for what is missing.
 //!
@@ -150,6 +151,9 @@ fuzz_target!(|data: &[u8]| {
                 if let Some(other) = &mut kept {
                     std::mem::swap(&mut current, other);
                 }
+            }
+            9 => {
+                current.note_unprotected_transition();
             }
             _ => {
                 current.look(now);
