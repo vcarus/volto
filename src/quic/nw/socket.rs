@@ -301,11 +301,15 @@ struct Counts {
     receive_errors: u64,
 }
 
+/// The flow's link state: active with a phase and viability flag, or permanently failed.
+enum Link {
+    Active { phase: Phase, viable: bool },
+    Failed,
+}
+
 /// The socket's queues and its flow's state, behind [`Shared`]'s lock.
 struct State {
-    phase: Phase,
-    viable: bool,
-    failed: bool,
+    link: Link,
     local: Option<SocketAddr>,
     outbound: VecDeque<Vec<u8>>,
     drain_scheduled: bool,
@@ -323,9 +327,10 @@ struct State {
 impl State {
     fn new() -> Self {
         Self {
-            phase: Phase::Opening,
-            viable: true,
-            failed: false,
+            link: Link::Active {
+                phase: Phase::Opening,
+                viable: true,
+            },
             local: None,
             outbound: VecDeque::new(),
             drain_scheduled: false,
@@ -341,11 +346,16 @@ impl State {
     }
 
     fn mode(&self) -> Mode {
-        match self.phase {
-            _ if self.failed || !self.viable => Mode::Drop,
-            Phase::Ready => Mode::Send,
-            Phase::Opening => Mode::Hold,
-            Phase::Waiting => Mode::Drop,
+        match self.link {
+            Link::Active {
+                phase: Phase::Ready,
+                viable: true,
+            } => Mode::Send,
+            Link::Active {
+                phase: Phase::Opening,
+                viable: true,
+            } => Mode::Hold,
+            Link::Active { .. } | Link::Failed => Mode::Drop,
         }
     }
 
@@ -428,7 +438,8 @@ impl State {
         } else {
             self.inbound.push_back(datagram.to_vec());
         }
-        (!self.failed && !mem::replace(&mut self.carried, true)).then_some(Report::Carried)
+        (!matches!(self.link, Link::Failed) && !mem::replace(&mut self.carried, true))
+            .then_some(Report::Carried)
     }
 
     /// Moves received datagrams into `bufs`, one each, and returns how many. A datagram longer than
@@ -470,17 +481,17 @@ impl State {
                 None
             };
         }
-        if self.failed {
+        let Link::Active { phase, viable } = &mut self.link else {
             return None;
-        }
+        };
         match &event {
             Event::Ready(path) => {
-                self.phase = Phase::Ready;
+                *phase = Phase::Ready;
                 self.local = path.local;
             }
-            Event::Waiting(_) => self.phase = Phase::Waiting,
-            Event::Failed(_) => self.failed = true,
-            Event::Viable(viable) => self.viable = *viable,
+            Event::Waiting(_) => *phase = Phase::Waiting,
+            Event::Failed(_) => self.link = Link::Failed,
+            Event::Viable(is_viable) => *viable = *is_viable,
             Event::BetterPath(_) => {}
             Event::ReceiveError(_) => unreachable!("handled above"),
         }
@@ -489,13 +500,14 @@ impl State {
 
     /// Stops sending on the flow and returns the writers to wake.
     fn fail(&mut self) -> Vec<Waker> {
-        self.failed = true;
+        self.link = Link::Failed;
         self.settle().1
     }
 
     /// Gives up on the flow once, for `why`.
     fn give_up(&mut self, why: &'static str) -> Option<Report> {
-        (!mem::replace(&mut self.failed, true)).then_some(Report::Broken(why))
+        (!matches!(mem::replace(&mut self.link, Link::Failed), Link::Failed))
+            .then_some(Report::Broken(why))
     }
 
     /// Brings the queue in line with the mode: whether to drain, and the writers to wake because

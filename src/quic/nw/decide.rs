@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use volto_nwflow::{Event, Path};
 
-use super::{FlowId, Phase, Report};
+use super::{FlowId, Report};
 
 // The four numbers below were chosen from what the first trials saw of the framework. They are not
 // measured optima.
@@ -58,18 +58,24 @@ pub(super) enum Action {
     FallBack { failed: u32 },
 }
 
+/// Lifecycle phase of one flow as the supervisor's decisions see it.
+enum FlowPhase {
+    /// Opened and waiting for its first ready or waiting state before `silent_until`.
+    Opening { silent_until: Instant },
+    /// Usable unless `viable` is false.
+    Ready,
+    /// Waiting for a path.
+    Waiting,
+    /// Permanently failed for `why`; `counted` tracks whether `failed_in_row` already counted it.
+    Failed { why: &'static str, counted: bool },
+}
+
 /// One flow as the decisions see it.
 struct Flow {
     id: FlowId,
-    /// When the flow counts as failed if it has reported neither ready nor waiting by then.
-    silent_until: Option<Instant>,
-    phase: Phase,
+    phase: FlowPhase,
     viable: bool,
     better: bool,
-    /// Why the flow failed.
-    failed: Option<&'static str>,
-    /// Whether the failure is in the count of failed flows.
-    counted: bool,
     path: Option<Path>,
     /// The flow has received a datagram.
     carried: bool,
@@ -81,28 +87,53 @@ impl Flow {
     fn new(id: FlowId, now: Instant) -> Self {
         Self {
             id,
-            silent_until: Some(now + SILENT),
-            phase: Phase::Opening,
+            phase: FlowPhase::Opening {
+                silent_until: now + SILENT,
+            },
             viable: true,
             better: false,
-            failed: None,
-            counted: false,
             path: None,
             carried: false,
             saw_trouble: false,
         }
     }
 
+    fn silent_until(&self) -> Option<Instant> {
+        match self.phase {
+            FlowPhase::Opening { silent_until } => Some(silent_until),
+            _ => None,
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        matches!(self.phase, FlowPhase::Failed { .. })
+    }
+
+    fn fail(&mut self, why: &'static str) {
+        if !self.is_failed() {
+            self.phase = FlowPhase::Failed {
+                why,
+                counted: false,
+            };
+        }
+    }
+
     /// Why the flow is not usable, if it is not: failed, waiting or not viable.
     fn trouble(&self) -> Option<&'static str> {
-        self.failed
-            .or((self.phase == Phase::Waiting).then_some("the current flow is waiting"))
-            .or((!self.viable).then_some("the current flow is not viable"))
+        match self.phase {
+            FlowPhase::Failed { why, .. } => Some(why),
+            FlowPhase::Waiting => Some("the current flow is waiting"),
+            FlowPhase::Opening { .. } | FlowPhase::Ready => {
+                (!self.viable).then_some("the current flow is not viable")
+            }
+        }
     }
 
     /// Whether the flow runs on another interface or local address than `path`.
     fn differs_from(&self, path: Option<&Path>) -> bool {
-        let key = |path: &Path| (path.interface.clone(), path.local.map(|local| local.ip()));
+        fn key(path: &Path) -> (&str, Option<std::net::IpAddr>) {
+            (path.interface.as_str(), path.local.map(|local| local.ip()))
+        }
         self.path.as_ref().map(key) != path.map(key)
     }
 }
@@ -147,8 +178,8 @@ impl Decide {
             .retry_at
             .filter(|_| self.candidate.is_none() && self.wanted().is_some());
         [
-            self.current.silent_until,
-            self.candidate.as_ref().and_then(|c| c.silent_until),
+            self.current.silent_until(),
+            self.candidate.as_ref().and_then(Flow::silent_until),
             retry,
         ]
         .into_iter()
@@ -201,24 +232,20 @@ impl Decide {
                 flow.carried = true;
                 self.failed_in_row = 0;
             }
-            Report::Broken(why) => {
-                flow.silent_until = None;
-                flow.failed.get_or_insert(why);
-            }
+            Report::Broken(why) => flow.fail(why),
             Report::Event(event) => match event {
                 Event::Ready(path) => {
-                    flow.phase = Phase::Ready;
-                    flow.silent_until = None;
+                    if !flow.is_failed() {
+                        flow.phase = FlowPhase::Ready;
+                    }
                     flow.path = Some(path);
                 }
                 Event::Waiting(_) => {
-                    flow.phase = Phase::Waiting;
-                    flow.silent_until = None;
+                    if !flow.is_failed() {
+                        flow.phase = FlowPhase::Waiting;
+                    }
                 }
-                Event::Failed(_) => {
-                    flow.silent_until = None;
-                    flow.failed.get_or_insert("the framework failed the flow");
-                }
+                Event::Failed(_) => flow.fail("the framework failed the flow"),
                 Event::Viable(viable) => flow.viable = viable,
                 Event::BetterPath(better) => {
                     better_rose = Some(better && !flow.better);
@@ -238,20 +265,21 @@ impl Decide {
     pub(super) fn tick(&mut self, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
         let why = "no ready or waiting state within 3 s";
-        for flow in [Some(&mut self.current), self.candidate.as_mut()]
-            .into_iter()
-            .flatten()
+        if self
+            .current
+            .silent_until()
+            .is_some_and(|until| now >= until)
         {
-            if flow.silent_until.is_some_and(|until| now >= until) {
-                flow.silent_until = None;
-                flow.failed.get_or_insert(why);
-            }
-        }
-        if self.current.failed == Some(why) && !self.current.counted {
+            self.current.fail(why);
             actions.push(Action::Fail {
                 id: self.current.id,
                 why,
             });
+        }
+        if let Some(candidate) = &mut self.candidate
+            && candidate.silent_until().is_some_and(|until| now >= until)
+        {
+            candidate.fail(why);
         }
         self.settle(now, &mut actions);
         actions
@@ -285,20 +313,23 @@ impl Decide {
 
     /// Acts on the state as it now is.
     fn settle(&mut self, now: Instant, actions: &mut Vec<Action>) {
-        if self.current.failed.is_some() && !self.current.counted {
-            self.current.counted = true;
+        if let FlowPhase::Failed { counted, .. } = &mut self.current.phase
+            && !*counted
+        {
+            *counted = true;
             self.count_failure(self.current.carried, now);
         }
-        if let Some(candidate) = self
-            .candidate
-            .take_if(|candidate| candidate.failed.is_some())
-        {
+        if let Some(candidate) = self.candidate.take_if(|candidate| candidate.is_failed()) {
+            let why = match candidate.phase {
+                FlowPhase::Failed { why, .. } => why,
+                _ => "it failed",
+            };
             actions.push(Action::Drop {
                 id: candidate.id,
-                why: candidate.failed.unwrap_or("it failed"),
+                why,
             });
             self.count_failure(candidate.carried, now);
-            if self.current.failed.is_none() {
+            if !self.current.is_failed() {
                 actions.push(Action::Watch {
                     id: self.current.id,
                 });
@@ -318,7 +349,7 @@ impl Decide {
         }
         if let Some(candidate) = self
             .candidate
-            .take_if(|candidate| candidate.phase == Phase::Ready)
+            .take_if(|candidate| matches!(candidate.phase, FlowPhase::Ready))
         {
             self.better_pending = false;
             if candidate.saw_trouble || candidate.differs_from(self.current.path.as_ref()) {

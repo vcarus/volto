@@ -431,38 +431,21 @@ impl ProxyRebinder {
     /// receive datagrams to and from `relay`. When `relay` is on loopback the socket binds to
     /// loopback as well, so nothing off the host can address it.
     pub(crate) fn open_udp(&self, relay: SocketAddr) -> Result<Arc<dyn quicapi::AsyncUdpSocket>> {
-        use socket2::{Domain, Socket, Type};
-
-        let (domain, bind_ip): (Domain, std::net::IpAddr) = match relay {
-            SocketAddr::V4(v4) => {
-                let ip = if v4.ip().is_loopback() {
-                    std::net::Ipv4Addr::LOCALHOST
-                } else {
-                    std::net::Ipv4Addr::UNSPECIFIED
-                };
-                (Domain::IPV4, ip.into())
+        let bind_ip: std::net::IpAddr = match relay {
+            SocketAddr::V4(v4) => if v4.ip().is_loopback() {
+                std::net::Ipv4Addr::LOCALHOST
+            } else {
+                std::net::Ipv4Addr::UNSPECIFIED
             }
-            SocketAddr::V6(v6) => {
-                let ip = if v6.ip().is_loopback() {
-                    std::net::Ipv6Addr::LOCALHOST
-                } else {
-                    std::net::Ipv6Addr::UNSPECIFIED
-                };
-                (Domain::IPV6, ip.into())
+            .into(),
+            SocketAddr::V6(v6) => if v6.ip().is_loopback() {
+                std::net::Ipv6Addr::LOCALHOST
+            } else {
+                std::net::Ipv6Addr::UNSPECIFIED
             }
+            .into(),
         };
-        let socket = Socket::new(domain, Type::DGRAM, None)
-            .context("failed to open the SOCKS5 relay UDP socket")?;
-        if relay.is_ipv6() {
-            socket
-                .set_only_v6(true)
-                .context("failed to make the SOCKS5 relay UDP socket IPv6 only")?;
-        }
-        socket
-            .bind(&SocketAddr::new(bind_ip, 0).into())
-            .context("failed to bind the SOCKS5 relay UDP socket")?;
-        let socket = std::net::UdpSocket::from(socket);
-        SocketBuffers::request_for_client(&socket);
+        let socket = open_client_udp(bind_ip, None, "the SOCKS5 relay UDP socket")?;
         let wrapped = self
             .under
             .sockets
@@ -538,19 +521,31 @@ impl Binding {
 /// With `interface`, the socket sends and receives through that interface alone (`IP_BOUND_IF` or
 /// `IPV6_BOUND_IF` on macOS), whatever the routing table says. An IPv6 socket takes IPv6 only.
 fn client_socket(ipv6: bool, interface: Option<NonZeroU32>) -> Result<std::net::UdpSocket> {
+    let bind_ip: std::net::IpAddr = if ipv6 {
+        std::net::Ipv6Addr::UNSPECIFIED.into()
+    } else {
+        std::net::Ipv4Addr::UNSPECIFIED.into()
+    };
+    open_client_udp(bind_ip, interface, "the client's UDP socket")
+}
+
+/// Opens a port-0 UDP socket on `bind_ip` (IPv6-only when `bind_ip` is IPv6), optionally bound to
+/// `interface`, and requests client socket buffer sizes. `kind` names the socket in error contexts.
+fn open_client_udp(
+    bind_ip: std::net::IpAddr,
+    interface: Option<NonZeroU32>,
+    kind: &str,
+) -> Result<std::net::UdpSocket> {
     use socket2::{Domain, Socket, Type};
 
-    let (domain, wildcard) = if ipv6 {
-        (Domain::IPV6, std::net::Ipv6Addr::UNSPECIFIED.into())
-    } else {
-        (Domain::IPV4, std::net::Ipv4Addr::UNSPECIFIED.into())
-    };
+    let ipv6 = bind_ip.is_ipv6();
+    let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let socket =
-        Socket::new(domain, Type::DGRAM, None).context("failed to open the client's UDP socket")?;
+        Socket::new(domain, Type::DGRAM, None).with_context(|| format!("failed to open {kind}"))?;
     if ipv6 {
         socket
             .set_only_v6(true)
-            .context("failed to make the client's UDP socket IPv6 only")?;
+            .with_context(|| format!("failed to make {kind} IPv6 only"))?;
     }
     if interface.is_some() {
         if ipv6 {
@@ -558,11 +553,11 @@ fn client_socket(ipv6: bool, interface: Option<NonZeroU32>) -> Result<std::net::
         } else {
             socket.bind_device_by_index_v4(interface)
         }
-        .context("failed to bind the client's UDP socket to its interface")?;
+        .with_context(|| format!("failed to bind {kind} to its interface"))?;
     }
     socket
-        .bind(&SocketAddr::new(wildcard, 0).into())
-        .context("failed to bind the client's UDP socket")?;
+        .bind(&SocketAddr::new(bind_ip, 0).into())
+        .with_context(|| format!("failed to bind {kind}"))?;
     let socket = std::net::UdpSocket::from(socket);
     SocketBuffers::request_for_client(&socket);
     Ok(socket)

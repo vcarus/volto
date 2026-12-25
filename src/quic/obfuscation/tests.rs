@@ -614,6 +614,10 @@ async fn first_flight(first: Arc<dyn Fn() -> ConnectionId + Send + Sync>) -> Vec
     let silent = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("bind");
+    silent
+        .connect(client.local_addr().expect("client addr"))
+        .await
+        .expect("connect silent to client");
     let _connecting = client
         .connect_with(client_config, silent.local_addr().unwrap(), "localhost")
         .expect("a connection attempt");
@@ -682,9 +686,12 @@ async fn answers_to(flight: &[Vec<u8>]) -> Vec<(Duration, Vec<u8>)> {
     let prober = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("bind");
+    // Connect `prober` to `address` so stray loopback datagrams from concurrent tests whose
+    // ephemeral port was just reused are discarded by the kernel rather than read as answers.
+    prober.connect(address).await.expect("connect");
     let sent = tokio::time::Instant::now();
     for datagram in flight {
-        prober.send_to(datagram, address).await.expect("send");
+        prober.send(datagram).await.expect("send");
     }
     let mut answers = Vec::new();
     let mut buf = [0; 2048];
@@ -742,6 +749,50 @@ async fn a_first_flight_with_a_wrong_tag_or_an_eight_byte_id_draws_no_handshake(
     let flight = first_flight(Arc::new(|| ConnectionId::new(&[8; 8]))).await;
     let answers = handshake_answers(&answers_to(&flight[..2]).await);
     assert_eq!(answers, NONE, "eight bytes");
+}
+
+/// Unsupported-version 1200-byte long-header datagrams sent to a masked server (as refused masked
+/// first Initials look to quinn when their first byte has the long-header bit set) draw only
+/// unmasked Version Negotiation packets (`is_long` with version `0x00000000`) and never a
+/// handshake or masked reply.
+#[tokio::test]
+async fn unsupported_version_datagrams_draw_only_unmasked_version_negotiation() {
+    let (server, _) = masked_server();
+    let address = server.local_addr().expect("an address");
+    let accepting = tokio::spawn(async move {
+        while let Some(incoming) = server.accept().await {
+            let _ = incoming.await;
+        }
+    });
+    let prober = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    prober.connect(address).await.expect("connect");
+    let mut buf = [0u8; 2048];
+    let mut vn_seen = 0usize;
+    for dcid_len in [0u8, 8, 16, 20] {
+        for scid_len in [0u8, 8, 16, 20] {
+            let mut pkt = vec![0xab; 1200];
+            pkt[0] = 0xc0;
+            pkt[1..5].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+            pkt[5] = dcid_len;
+            pkt[6 + usize::from(dcid_len)] = scid_len;
+            prober.send(&pkt).await.expect("send");
+            let len = tokio::time::timeout(Duration::from_secs(2), prober.recv(&mut buf))
+                .await
+                .expect("VN reply in time")
+                .expect("recv");
+            let reply = &buf[..len];
+            assert!(
+                is_long(reply) && reply.get(1..5) == Some(&[0; 4][..]),
+                "unexpected non-VN reply for dcid={dcid_len} scid={scid_len}: {:02x?}",
+                &reply[..len.min(32)]
+            );
+            vn_seen += 1;
+        }
+    }
+    assert_eq!(vn_seen, 16);
+    accepting.abort();
 }
 
 /// A masked client's handshake completes when its ClientHello spans two datagrams under one first
@@ -920,11 +971,19 @@ async fn masked_client_randomizes_initial_datagrams_and_keeps_ml_dsa_44_one_rtt(
             let before = seen.lock().unwrap().len();
             conn.send_datagram(bytes::Bytes::from_static(b"hi"))
                 .expect("send 1-RTT datagram");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let entries = seen.lock().unwrap();
-            small_1rtt_seen = entries[before..]
-                .iter()
-                .any(|&(only_init, len)| !only_init && len < 200);
+            small_1rtt_seen = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if seen.lock().unwrap()[before..]
+                        .iter()
+                        .any(|&(only_init, len)| !only_init && len < 200)
+                    {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or(false);
         }
         for &(only_init, len) in seen.lock().unwrap().iter() {
             if only_init {
