@@ -23,7 +23,7 @@ use crate::quicapi;
 pub const REFUSAL_SUMMARY_PERIOD: Duration = Duration::from_secs(60);
 
 /// Number of refusal classes tracked in [`Refusals`].
-pub(super) const CLASS_COUNT: usize = 10;
+pub(super) const CLASS_COUNT: usize = 12;
 
 const MASK_TIME: usize = 0;
 const MASK_OTHER: usize = 1;
@@ -33,8 +33,15 @@ const GATE_SNI: usize = 4;
 const GATE_REPLAY: usize = 5;
 const GATE_OTHER: usize = 6;
 const FULL_REFUSED: usize = 7;
-const HANDSHAKE_FAILED: usize = 8;
-const HANDSHAKE_TIMEOUT: usize = 9;
+const HANDSHAKE_PEER: usize = 8;
+const HANDSHAKE_CRYPTO: usize = 9;
+const HANDSHAKE_OTHER: usize = 10;
+const HANDSHAKE_TIMEOUT: usize = 11;
+
+/// Whether `code` lies in the RFC 9000 section 20.1 `CRYPTO_ERROR` range (`0x0100..=0x01ff`).
+fn is_crypto_error(code: quicapi::TransportErrorCode) -> bool {
+    u64::from(code) & !0xff == 0x0100
+}
 
 /// Per-endpoint monotonic counters for pre-handshake and handshake refusals.
 ///
@@ -105,9 +112,30 @@ impl Refusals {
         self.inc(FULL_REFUSED);
     }
 
-    /// Records a QUIC or TLS handshake that ended with an error.
-    pub(crate) fn record_handshake_failed(&self) {
-        self.inc(HANDSHAKE_FAILED);
+    /// Records a QUIC or TLS handshake that ended with an error, split into peer-sent non-TLS
+    /// closes, TLS cryptographic alerts (`CRYPTO_ERROR`), and all other transport or local errors
+    /// (D168).
+    pub(crate) fn record_handshake_failed(&self, error: &quicapi::ConnectionError) {
+        let class = match error {
+            quicapi::ConnectionError::ApplicationClosed(_) => HANDSHAKE_PEER,
+            quicapi::ConnectionError::ConnectionClosed(close) => {
+                if is_crypto_error(close.error_code) {
+                    HANDSHAKE_CRYPTO
+                } else {
+                    HANDSHAKE_PEER
+                }
+            }
+            quicapi::ConnectionError::TransportError(err) if is_crypto_error(err.code) => {
+                HANDSHAKE_CRYPTO
+            }
+            quicapi::ConnectionError::VersionMismatch
+            | quicapi::ConnectionError::TransportError(_)
+            | quicapi::ConnectionError::Reset
+            | quicapi::ConnectionError::TimedOut
+            | quicapi::ConnectionError::LocallyClosed
+            | quicapi::ConnectionError::CidsExhausted => HANDSHAKE_OTHER,
+        };
+        self.inc(class);
     }
 
     /// Records a QUIC handshake that did not complete within the handshake deadline.
@@ -147,9 +175,12 @@ impl Refusals {
             gate_replay,
             gate_other,
             full_refused,
-            handshake_failed,
+            handshake_peer,
+            handshake_crypto,
+            handshake_other,
             handshake_timeout,
         ] = deltas;
+        let handshake_failed = handshake_peer + handshake_crypto + handshake_other;
         info!(
             log_id = "m4r8k2p9",
             total,
@@ -162,6 +193,9 @@ impl Refusals {
             gate_other,
             full_refused,
             handshake_failed,
+            handshake_peer,
+            handshake_crypto,
+            handshake_other,
             handshake_timeout,
             "summarised pre-handshake and handshake refusals"
         );
@@ -216,9 +250,13 @@ impl StatusHandle {
             refused_gate_replay,
             refused_gate_other,
             refused_full,
-            refused_handshake_failed,
+            refused_handshake_peer,
+            refused_handshake_crypto,
+            refused_handshake_other,
             refused_handshake_timeout,
         ] = self.refusals.snapshot();
+        let refused_handshake_failed =
+            refused_handshake_peer + refused_handshake_crypto + refused_handshake_other;
         info!(
             log_id = "p6n3v8t4",
             open_connections,
@@ -235,6 +273,9 @@ impl StatusHandle {
             refused_gate_other,
             refused_full,
             refused_handshake_failed,
+            refused_handshake_peer,
+            refused_handshake_crypto,
+            refused_handshake_other,
             refused_handshake_timeout,
             "live server status"
         );
@@ -244,6 +285,14 @@ impl StatusHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn transport_error(code: quicapi::TransportErrorCode) -> quicapi::ConnectionError {
+        quicapi::ConnectionError::TransportError(quicapi::crypto::TransportError {
+            code,
+            frame: None,
+            reason: String::new(),
+        })
+    }
 
     #[test]
     fn summarise_interval_reports_only_non_zero_deltas() {
@@ -260,13 +309,17 @@ mod tests {
         refusals.record_gate_drop(&Dropped::Replayed);
         refusals.record_gate_refusal(&Refusal::Version(0xdead_beef));
         refusals.record_full_refused();
-        refusals.record_handshake_failed();
+        refusals.record_handshake_failed(&quicapi::application_closed(0, "abort"));
+        refusals.record_handshake_failed(&transport_error(quicapi::TransportErrorCode::crypto(40)));
+        refusals.record_handshake_failed(&quicapi::ConnectionError::TimedOut);
         refusals.record_handshake_timeout();
 
         let first = crate::logfmt::captured("info", || refusals.summarise_interval());
         assert_eq!(first.matches("m4r8k2p9").count(), 1, "{first}");
+        // `total` sums the 12 mutually exclusive slots (9 other + 3 handshake sub-counters + 1
+        // timeout = 13) without double-counting the derived `handshake_failed` sum.
         for expected in [
-            "total=11",
+            "total=13",
             "mask_time=1",
             "mask_other=1",
             "gate_ech_required=1",
@@ -275,7 +328,10 @@ mod tests {
             "gate_replay=1",
             "gate_other=1",
             "full_refused=1",
-            "handshake_failed=1",
+            "handshake_failed=3",
+            "handshake_peer=1",
+            "handshake_crypto=1",
+            "handshake_other=1",
             "handshake_timeout=1",
             "summarised pre-handshake and handshake refusals",
         ] {
@@ -287,5 +343,121 @@ mod tests {
             quiet.is_empty(),
             "a quiet interval after activity must write no line: {quiet}"
         );
+    }
+
+    #[test]
+    fn handshake_failed_classifies_every_connection_error_variant() {
+        let peer_cases = [
+            quicapi::application_closed(0, "staggered flight aborted"),
+            quicapi::transport_closed(quicapi::TransportErrorCode::NO_ERROR, "done"),
+            quicapi::transport_closed(quicapi::TransportErrorCode::PROTOCOL_VIOLATION, "bad"),
+            quicapi::transport_closed(quicapi::TransportErrorCode::APPLICATION_ERROR, "app"),
+        ];
+        for error in &peer_cases {
+            let refusals = Refusals::default();
+            refusals.record_handshake_failed(error);
+            let line = crate::logfmt::captured("info", || refusals.summarise_interval());
+            for expected in [
+                "total=1",
+                "handshake_failed=1",
+                "handshake_peer=1",
+                "handshake_crypto=0",
+                "handshake_other=0",
+            ] {
+                assert!(
+                    line.contains(expected),
+                    "peer case {error:?}: missing {expected} in {line}"
+                );
+            }
+        }
+
+        let crypto_cases = [
+            transport_error(quicapi::TransportErrorCode::crypto(0)),
+            transport_error(quicapi::TransportErrorCode::crypto(40)),
+            transport_error(quicapi::TransportErrorCode::crypto(0xff)),
+            quicapi::transport_closed(quicapi::TransportErrorCode::crypto(0), "min alert"),
+            quicapi::transport_closed(quicapi::TransportErrorCode::crypto(112), "sni alert"),
+            quicapi::transport_closed(quicapi::TransportErrorCode::crypto(0xff), "max alert"),
+        ];
+        for error in &crypto_cases {
+            let refusals = Refusals::default();
+            refusals.record_handshake_failed(error);
+            let line = crate::logfmt::captured("info", || refusals.summarise_interval());
+            for expected in [
+                "total=1",
+                "handshake_failed=1",
+                "handshake_peer=0",
+                "handshake_crypto=1",
+                "handshake_other=0",
+            ] {
+                assert!(
+                    line.contains(expected),
+                    "crypto case {error:?}: missing {expected} in {line}"
+                );
+            }
+        }
+
+        let other_cases = [
+            quicapi::ConnectionError::VersionMismatch,
+            transport_error(quicapi::TransportErrorCode::NO_ERROR),
+            transport_error(quicapi::TransportErrorCode::PROTOCOL_VIOLATION),
+            transport_error(quicapi::TransportErrorCode::APPLICATION_ERROR),
+            quicapi::ConnectionError::Reset,
+            quicapi::ConnectionError::TimedOut,
+            quicapi::ConnectionError::LocallyClosed,
+            quicapi::ConnectionError::CidsExhausted,
+        ];
+        for error in &other_cases {
+            let refusals = Refusals::default();
+            refusals.record_handshake_failed(error);
+            let line = crate::logfmt::captured("info", || refusals.summarise_interval());
+            for expected in [
+                "total=1",
+                "handshake_failed=1",
+                "handshake_peer=0",
+                "handshake_crypto=0",
+                "handshake_other=1",
+            ] {
+                assert!(
+                    line.contains(expected),
+                    "other case {error:?}: missing {expected} in {line}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn status_snapshot_reports_handshake_sub_counters_and_sum() {
+        let endpoint = quicapi::Endpoint::client("127.0.0.1:0".parse().expect("loopback"))
+            .expect("client endpoint");
+        let refusals = Arc::new(Refusals::default());
+        refusals.record_handshake_failed(&quicapi::application_closed(0, "abort"));
+        refusals.record_handshake_failed(&quicapi::transport_closed(
+            quicapi::TransportErrorCode::NO_ERROR,
+            "bye",
+        ));
+        refusals.record_handshake_failed(&transport_error(quicapi::TransportErrorCode::crypto(40)));
+        refusals.record_handshake_failed(&quicapi::ConnectionError::Reset);
+        refusals.record_handshake_timeout();
+
+        let status = StatusHandle::new(
+            endpoint,
+            Arc::new(Roster::new()),
+            UnauthenticatedTotal::default(),
+            None,
+            refusals,
+        );
+        let line = crate::logfmt::captured("info", || status.log_snapshot());
+        assert_eq!(line.matches("p6n3v8t4").count(), 1, "{line}");
+        for expected in [
+            "refused_handshake_failed=4",
+            "refused_handshake_peer=2",
+            "refused_handshake_crypto=1",
+            "refused_handshake_other=1",
+            "refused_handshake_timeout=1",
+            "live server status",
+        ] {
+            assert!(line.contains(expected), "missing {expected} in {line}");
+        }
     }
 }

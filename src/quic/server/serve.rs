@@ -463,7 +463,7 @@ pub(super) fn handshake_failed(
     error: quicapi::ConnectionError,
     refusals: &Refusals,
 ) {
-    refusals.record_handshake_failed();
+    refusals.record_handshake_failed(&error);
     if crate::tls::ended_on_panic(&error)
         && let Some(panics) = TLS_PANICS.record()
     {

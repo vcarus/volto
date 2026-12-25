@@ -423,9 +423,9 @@ To prevent handshake floods from exhausting journald's per-service rate limit, t
 journalctl -u volto --since -24h | grep log_id=q2piagmb
 ```
 
-Individual pre-handshake drops and failed QUIC handshakes log only at `debug`. Every 60 s, when at least one refusal occurred, volto writes one summary at `info` (`log_id=m4r8k2p9`) with `total=` and the per-class delta counts (`mask_time`, `mask_other`, `gate_ech_required`, `gate_ech_failed`, `gate_sni`, `gate_replay`, `gate_other`, `full_refused`, `handshake_failed`, `handshake_timeout`).
+Individual pre-handshake drops and failed QUIC handshakes log only at `debug`. Every 60 s, when at least one refusal occurred, volto writes one summary at `info` (`log_id=m4r8k2p9`) with `total=` and the per-class delta counts (`mask_time`, `mask_other`, `gate_ech_required`, `gate_ech_failed`, `gate_sni`, `gate_replay`, `gate_other`, `full_refused`, `handshake_failed`, `handshake_peer`, `handshake_crypto`, `handshake_other`, `handshake_timeout`). `handshake_failed` is the sum of the three mutually exclusive handshake failure sub-counters: `handshake_peer` (peer-sent `CONNECTION_CLOSE` without a TLS alert, such as a client aborting a staggered handshake attempt), `handshake_crypto` (TLS cryptographic alert in the RFC 9000 `CRYPTO_ERROR` range `0x0100..=0x01ff`, raised locally or received from the peer), and `handshake_other` (all remaining transport or local errors); `total` counts each failure once without double-counting `handshake_failed`.
 
-Send `SIGUSR1` (`systemctl kill -s USR1 volto`) to inspect live endpoint state without disturbing tunnels; volto writes one snapshot at `info` (`log_id=p6n3v8t4`, rate-limited to 1/s) carrying `open_connections`, `living_slots`, `closing_slots`, `unauthenticated_charge`, `fec_flows`, and cumulative refusal totals since startup:
+Send `SIGUSR1` (`systemctl kill -s USR1 volto`) to inspect live endpoint state without disturbing tunnels; volto writes one snapshot at `info` (`log_id=p6n3v8t4`, rate-limited to 1/s) carrying `open_connections`, `living_slots`, `closing_slots`, `unauthenticated_charge`, `fec_flows`, and cumulative refusal totals since startup (including `refused_handshake_failed` alongside its `refused_handshake_peer`, `refused_handshake_crypto` and `refused_handshake_other` breakdown):
 
 ```sh
 journalctl -u volto --since -1m | grep log_id=p6n3v8t4
