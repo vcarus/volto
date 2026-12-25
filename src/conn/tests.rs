@@ -440,7 +440,12 @@ async fn a_connection_has_one_flow_at_a_time_and_its_stream_ends_it() {
     .expect("the client handshake");
     let ask = || async {
         let request = client
-            .extended_connect(fec::PROTOCOL, "localhost", "/", &h3api::Fields::new())
+            .extended_connect(
+                crate::quic::fec::PROTOCOL,
+                "localhost",
+                "/",
+                &h3api::Fields::new(),
+            )
             .await
             .expect("the request");
         let answered = tokio::time::timeout(PROMPTLY, request.response.response())
@@ -526,7 +531,12 @@ async fn a_request_for_a_flow_when_every_number_is_taken_gets_503() {
     let mut tunnel = answered.tunnel.expect("the tunnel's receiving half");
 
     let refused = client
-        .extended_connect(fec::PROTOCOL, "localhost", "/", &h3api::Fields::new())
+        .extended_connect(
+            crate::quic::fec::PROTOCOL,
+            "localhost",
+            "/",
+            &h3api::Fields::new(),
+        )
         .await
         .expect("the request");
     let refused = tokio::time::timeout(PROMPTLY, refused.response.response())
@@ -968,13 +978,18 @@ async fn deferred_session_waits_for_peer_settings_before_deciding() {
         let mut control = client.open_uni().await.expect("open control stream");
         control.write_all(&[0x00]).await.expect("stream type");
 
-        // Stream 1: authenticated CONNECT. Wait briefly so the server's `mark_authenticated` runs
-        // before stream 2 arrives (while SETTINGS is still unread).
-        let (mut s1, _r1) = client.open_bi().await.expect("stream 1");
+        // Stream 1: authenticated CONNECT. Wait deterministically for its 200 response header so
+        // `mark_authenticated` has completed before stream 2 arrives (while SETTINGS is unread).
+        let (mut s1, mut r1) = client.open_bi().await.expect("stream 1");
         s1.write_all(&connect_frame(Some(b"Basic YWxpY2U6Z29vZDE=")))
             .await
             .expect("write stream 1");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut s1_hdr = [0u8; 5];
+        tokio::time::timeout(PROMPTLY, r1.read_exact(&mut s1_hdr))
+            .await
+            .expect("stream 1 response header")
+            .expect("read stream 1 header");
+        assert_eq!(s1_hdr, [0x01, 0x03, 0x00, 0x00, 0xd9], "stream 1 200");
 
         // Stream 2: credential-less CONNECT while SETTINGS has not arrived yet.
         let (mut s2, mut r2) = client.open_bi().await.expect("stream 2");
@@ -1013,6 +1028,45 @@ async fn deferred_session_waits_for_peer_settings_before_deciding() {
             assert!(
                 block.windows(3).any(|w| w == b"407"),
                 "stream 2 must answer 407 when SETTINGS omits SETTING_VOLTO_SESSION: {block:02x?}"
+            );
+        }
+    }
+}
+
+/// Exhaustively checks all 64 boolean input combinations of [`session_branch`]: an unauthenticated
+/// connection never enters `Defer` or `AdmitSession`, and a request carrying credentials always
+/// runs full authentication.
+#[test]
+fn session_branch_never_defers_or_admits_unauthenticated() {
+    for mask in 0u8..64 {
+        let has_credentials = (mask & 1) != 0;
+        let auth_disabled = (mask & 2) != 0;
+        let session_auth_config = (mask & 4) != 0;
+        let is_authenticated = (mask & 8) != 0;
+        let peer_settings_read = (mask & 16) != 0;
+        let peer_session_auth = (mask & 32) != 0;
+        let outcome = session_branch(
+            has_credentials,
+            auth_disabled,
+            session_auth_config,
+            is_authenticated,
+            peer_settings_read,
+            peer_session_auth,
+        );
+        if !is_authenticated {
+            assert_eq!(outcome, SessionBranch::Authenticate, "mask={mask}");
+        }
+        if has_credentials || auth_disabled || !session_auth_config {
+            assert_eq!(outcome, SessionBranch::Authenticate, "mask={mask}");
+        }
+        if outcome == SessionBranch::Defer {
+            assert!(
+                !has_credentials
+                    && !auth_disabled
+                    && session_auth_config
+                    && is_authenticated
+                    && !peer_settings_read,
+                "mask={mask}"
             );
         }
     }

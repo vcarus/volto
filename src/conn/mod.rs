@@ -24,15 +24,20 @@ use crate::h3api;
 use crate::h3api::{FieldValue, Request, Status};
 #[cfg(test)]
 use crate::logfmt::bounded;
-use crate::quic::fec::{self, Flows, Tally};
+use crate::quic::fec::{self as quic_fec, Flows, Tally};
 use crate::quicapi;
 use crate::shutdown::Shutdown;
 use crate::tunnel::{self, Context};
 
-mod request;
+mod fec;
+mod log;
+pub(crate) mod request;
+use self::fec::Fec;
+#[cfg(test)]
+use self::log::*;
+use self::request::handle_request;
 #[cfg(test)]
 use self::request::*;
-use self::request::{Fec, handle_request};
 
 /// What one connection counts for its closing line.
 ///
@@ -52,7 +57,7 @@ pub(crate) struct Counts {
 
 impl Counts {
     /// The counts of the connection's last flow, if it had one.
-    pub(crate) fn fec(&self) -> Option<fec::Counts> {
+    pub(crate) fn fec(&self) -> Option<quic_fec::Counts> {
         let tally = self.fec.lock().unwrap_or_else(PoisonError::into_inner);
         tally.as_ref().map(Tally::counts)
     }

@@ -526,3 +526,55 @@ fn consecutive_reads_come_out_of_one_block() {
              {blocks} blocks, over the {ceiling} that carrying {CARRIED} bytes of each allows"
     );
 }
+
+/// When the target finishes and `target_to_client` is parked in `until_delivered` waiting for the
+/// client to acknowledge the response tail, a client `RESET_STREAM` on the upload half must reset
+/// the response half with `H3_REQUEST_CANCELLED` (RFC 9114 §4.4).
+#[tokio::test]
+async fn client_upload_reset_during_until_delivered_resets_response_stream() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (client, server) = crate::tunnel::lab::loopback_pair_with_client_window(4).await;
+    let (mut send, mut recv) = client.open_bi().await.expect("open request stream");
+    send.write_all(&[0x00, 0x00])
+        .await
+        .expect("open stream on server");
+    let (server_send, server_recv) = server.accept_bi().await.expect("accept stream");
+    let (writer, reader) = crate::h3api::tunnel_halves(server.clone(), server_send, server_recv);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let (proxied, target) = tokio::join!(TcpStream::connect(address), listener.accept());
+    let proxied = proxied.expect("connect");
+    let mut target = target.expect("accept").0;
+
+    // Target writes 64 bytes (exceeding the 4-byte client receive window) and closes so
+    // `target_to_client` calls `writer.finish()` and parks in `until_delivered`.
+    target.write_all(&[0x5a; 64]).await.expect("target writes");
+    target.shutdown().await.expect("target closes");
+    drop(target);
+
+    let cancel = crate::h3api::varint(crate::h3api::Code::H3_REQUEST_CANCELLED);
+    let client_for_wait = client.clone();
+    let aborter = tokio::spawn(async move {
+        crate::tunnel::lab::wait_for_stream_data_blocked(&client_for_wait).await;
+        send.reset(cancel).expect("reset upload half");
+        send
+    });
+
+    let state = pump((writer, reader, server.clone()), proxied).await;
+    assert_eq!(state, State::TornDown(Teardown::ClientAbort));
+    let _send = aborter.await.expect("aborter");
+
+    let err = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(1024))
+        .await
+        .expect("response stream ends")
+        .expect_err("response stream must be reset, not finished");
+    assert!(
+        matches!(err, quicapi::ReadToEndError::Read(quicapi::ReadError::Reset(code)) if code == cancel),
+        "expected ReadError::Reset(H3_REQUEST_CANCELLED), got {err:?}"
+    );
+    drop((client, server));
+}

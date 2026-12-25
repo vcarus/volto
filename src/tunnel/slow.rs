@@ -19,7 +19,7 @@ use super::walk::{Later, Walk, first_reachable_then};
 /// answer and be forgotten sooner.
 pub const SLOW_ADDRESS_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
-/// The most addresses [`SlowAddresses`] holds at once (D134).
+/// The most addresses `SlowAddresses` holds at once (D134).
 ///
 /// Our own rule, not a protocol number. An authenticated client can add an address only by making
 /// this host dial it and wait for at least [`super::CONNECT_ATTEMPT_DELAY`], one tunnel per try.
@@ -42,7 +42,7 @@ pub const SLOW_ADDRESS_CAPACITY: usize = 256;
 /// to an address, and a client spreads its requests over many connections. Nothing is persisted.
 /// The lock is a `std::sync::Mutex`, held for one map operation and never across an await.
 #[derive(Debug, Default)]
-pub struct SlowAddresses {
+pub(crate) struct SlowAddresses {
     missed: Mutex<HashMap<SocketAddr, Instant>>,
 }
 

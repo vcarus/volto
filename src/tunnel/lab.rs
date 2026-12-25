@@ -415,3 +415,15 @@ pub(crate) fn test_context(
     )))));
     test_context_with_shares(server, h3_datagram, shares)
 }
+
+/// Polls until `client` has received at least one `STREAM_DATA_BLOCKED` frame from the server,
+/// guaranteeing the server's stream write is parked on the client's narrow receive window.
+pub(crate) async fn wait_for_stream_data_blocked(client: &crate::quicapi::Connection) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.stats().frame_rx.stream_data_blocked == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("server must hit stream flow control within timeout");
+}

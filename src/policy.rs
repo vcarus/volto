@@ -83,6 +83,7 @@ impl Policy {
     ///
     /// A name that resolves to both a public and a private address keeps only the public ones,
     /// which is what makes DNS rebinding onto loopback pointless.
+    #[cfg(test)]
     pub(crate) fn allowed_addresses(&self, addresses: &[SocketAddr]) -> Vec<SocketAddr> {
         addresses
             .iter()
@@ -193,7 +194,7 @@ fn translated_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
 /// reads it, because the IPv4 addresses that bucket refuses do not include `0.0.0.1`, so `::1`
 /// keeps its verdict there. `::` and `::1` are returned as `0.0.0.0` and `0.0.0.1`, so a caller
 /// that must keep them as IPv6 tells them apart itself.
-pub(crate) fn compatible_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+fn compatible_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     match v6.octets() {
         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] => Some(Ipv4Addr::new(a, b, c, d)),
         _ => None,

@@ -313,3 +313,30 @@ async fn the_read_bound_decides_whether_the_connect_fails() {
         .await
         .expect("the queue empties inside the bound");
 }
+
+/// On a Linux host with IPv6 disabled at boot, `socket(AF_INET6, ...)` fails with `EAFNOSUPPORT`,
+/// which must be classified as `Ok(false)` via `bind_answer` rather than propagated as an unknown
+/// error.
+#[test]
+fn holds_with_slot_maps_afnosupport_from_socket_creation_to_false() {
+    let mut slot: Option<()> = None;
+    let answer = holds_with_slot(
+        &mut slot,
+        || Err(rustix::io::Errno::AFNOSUPPORT.into()),
+        |()| Ok(()),
+    )
+    .expect("AFNOSUPPORT means the host does not hold the address");
+    assert!(!answer);
+    assert!(slot.is_none());
+
+    let err = holds_with_slot(
+        &mut slot,
+        || Err(rustix::io::Errno::MFILE.into()),
+        |()| Ok(()),
+    )
+    .expect_err("EMFILE must still propagate as an unknown error");
+    assert_eq!(
+        rustix::io::Errno::from_io_error(&err),
+        Some(rustix::io::Errno::MFILE)
+    );
+}

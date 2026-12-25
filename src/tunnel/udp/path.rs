@@ -76,8 +76,8 @@ impl DatagramPath {
     /// already is, and holding this packet back would only trade a fresh datagram for a stale one.
     /// The reading only decides what is logged.
     ///
-    /// `datagram_send_buffer_space()` already excludes one datagram's own overhead, so
-    /// `len <= space` is quinn's own fit test.
+    /// `datagram_send_buffer_space()` already excludes one datagram's own overhead, so `len <=
+    /// space` is quinn's own fit test.
     pub(super) fn send(&mut self, ctx: &Context, packets: &mut PacketBlock) -> bool {
         let encoded_len = packets.encoded_len();
 

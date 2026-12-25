@@ -1,15 +1,16 @@
-//! Per-request pipeline: message checks, authentication, routing, FEC flow, and request logging.
+//! Per-request pipeline: message checks, authentication, and routing.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tracing::{debug, warn};
 
+use super::fec::{Fec, flow};
+use super::log::log_request;
 use crate::auth;
-use crate::h3api::{self, FieldValue, Request, Status};
+use crate::h3api::{self, Request, Status};
 use crate::logfmt::bounded;
-use crate::quic::fec::{self, Flows, Tally};
 use crate::tunnel::{self, Context, Pending, ProxyError, Route, udp};
 
 /// Resolves one request, authenticates it, and routes it to a tunnel.
@@ -108,6 +109,74 @@ enum Next {
     DeferredSession(Request, h3api::Stream),
 }
 
+/// Pure decision outcome for the pre-auth / `session_auth` / `DeferredSession` branch in
+/// [`judge`], exposed for exhaustive state-space verification in `crate::formal`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionBranch {
+    /// Run full `authenticate` (credentials present, auth disabled, session auth off, or
+    /// connection not yet authenticated).
+    Authenticate,
+    /// Admit without re-verifying credentials (`SETTING_VOLTO_SESSION = 1` already read).
+    AdmitSession,
+    /// Refuse with missing credentials (peer SETTINGS read without `SETTING_VOLTO_SESSION`).
+    DenyMissing,
+    /// Defer until peer SETTINGS arrive (only reachable on an already-authenticated
+    /// `session_auth` connection).
+    Defer,
+}
+
+/// Pure predicate matching [`judge`]'s session-auth branching across all 64 boolean inputs.
+#[cfg(test)]
+pub(crate) const fn session_branch(
+    has_credentials: bool,
+    auth_disabled: bool,
+    session_auth_config: bool,
+    is_authenticated: bool,
+    peer_settings_read: bool,
+    peer_session_auth: bool,
+) -> SessionBranch {
+    if !has_credentials && !auth_disabled && session_auth_config && is_authenticated {
+        if peer_settings_read {
+            if peer_session_auth {
+                SessionBranch::AdmitSession
+            } else {
+                SessionBranch::DenyMissing
+            }
+        } else {
+            SessionBranch::Defer
+        }
+    } else {
+        SessionBranch::Authenticate
+    }
+}
+
+/// Decides a credential-less request once peer SETTINGS have been read on an authenticated
+/// `session_auth` connection: admits it if the peer advertised `SETTING_VOLTO_SESSION = 1`,
+/// otherwise charges a missing-credentials denial and drops `req` before answering 407.
+fn decide_session(req: Request, stream: h3api::Stream, context: &Context) -> Next {
+    if context.peer_settings.session_auth() {
+        log_authenticated(stream.id(), context.session_user());
+        return admit(req, stream, context);
+    }
+    match deny(&auth::Denied::Missing.into(), context, &stream) {
+        Verdict::Refuse => {
+            drop(req);
+            Next::Refuse(
+                None,
+                stream,
+                Status::PROXY_AUTHENTICATION_REQUIRED,
+                auth::challenge_fields(),
+            )
+        }
+        Verdict::Closed => {
+            reject(stream);
+            Next::Done
+        }
+        Verdict::Pass => unreachable!("a missing-credentials denial never passes"),
+    }
+}
+
 /// Reads the outcome of a request's headers: the checks on the message, the credentials, and for
 /// a request that passed them, [`admit`]. It drops the request before it returns.
 ///
@@ -153,26 +222,7 @@ fn judge(
         && context.is_authenticated()
     {
         if context.peer_settings.is_read() {
-            if context.peer_settings.session_auth() {
-                log_authenticated(stream_id, context.session_user());
-                return admit(req, stream, context);
-            }
-            return match deny(&auth::Denied::Missing.into(), context, &stream) {
-                Verdict::Refuse => {
-                    drop(req);
-                    Next::Refuse(
-                        None,
-                        stream,
-                        Status::PROXY_AUTHENTICATION_REQUIRED,
-                        auth::challenge_fields(),
-                    )
-                }
-                Verdict::Closed => {
-                    reject(stream);
-                    Next::Done
-                }
-                Verdict::Pass => unreachable!("a missing-credentials denial never passes"),
-            };
+            return decide_session(req, stream, context);
         }
         return Next::DeferredSession(req, stream);
     }
@@ -271,28 +321,6 @@ async fn refuse(
     tunnel::refuse_with(&mut stream, status, fields).await;
 }
 
-/// Serves a request for forward error correction until its flow ends, or refuses it with 501 as a
-/// request for any other unknown protocol when the connection does not take it (D139).
-async fn flow(
-    context: Arc<Context>,
-    fec: Option<Arc<Fec>>,
-    pending: Pending,
-    mut stream: h3api::Stream,
-) {
-    if let Some(fec) = fec
-        && Fec::takes(&context).await
-    {
-        drop(pending);
-        fec.serve(stream, &context).await;
-        return;
-    }
-
-    // The 501 `route` gives a `:protocol` this server does not implement, which this one is when
-    // the connection does not take it.
-    unsupported_protocol(stream.id(), fec::PROTOCOL);
-    tunnel::refuse(&mut stream, Status::NOT_IMPLEMENTED).await;
-}
-
 /// Runs a tunnel until it ends.
 ///
 /// The arguments are ordered so an abort drops the stream, the slot, `pending`, and then the
@@ -321,28 +349,7 @@ async fn deferred_session(
     stream: h3api::Stream,
 ) {
     context.peer_settings.read().await;
-    let next = if context.peer_settings.session_auth() {
-        log_authenticated(stream.id(), context.session_user());
-        admit(req, stream, &context)
-    } else {
-        match deny(&auth::Denied::Missing.into(), &context, &stream) {
-            Verdict::Refuse => {
-                drop(req);
-                Next::Refuse(
-                    None,
-                    stream,
-                    Status::PROXY_AUTHENTICATION_REQUIRED,
-                    auth::challenge_fields(),
-                )
-            }
-            Verdict::Closed => {
-                reject(stream);
-                Next::Done
-            }
-            Verdict::Pass => unreachable!("a missing-credentials denial never passes"),
-        }
-    };
-    match next {
+    match decide_session(req, stream, &context) {
         Next::Done => {}
         Next::Refuse(slot, stream, status, fields) => {
             refuse(pending, slot, stream, status, fields).await;
@@ -354,7 +361,7 @@ async fn deferred_session(
             serve(context, pending, slot, target, stream).await;
         }
         Next::DeferredSession(..) => {
-            unreachable!("admit never returns DeferredSession")
+            unreachable!("decide_session never returns DeferredSession")
         }
     }
 }
@@ -450,17 +457,20 @@ pub(super) fn authenticate(req: &Request, context: &Context, stream: &h3api::Str
                 // header cannot hide a batch password oracle against another configured user.
                 // Malformed or anonymous headers and same-user retries are not charged so a
                 // dual-header client retrying as itself still succeeds.
-                let cross_user: Vec<&auth::Denied> = earlier
-                    .iter()
-                    .filter(|denied| denied.username().is_some_and(|u| u != username))
-                    .collect();
-                if !cross_user.is_empty() {
+                if !earlier.is_empty()
+                    && let Some(first) = earlier
+                        .iter()
+                        .find(|denied| denied.username().is_some_and(|u| u != username))
+                {
                     let authenticated = context.is_authenticated();
-                    match context.record_auth_failures(cross_user.iter().map(|d| d.username())) {
+                    let claims = earlier
+                        .iter()
+                        .filter(|denied| denied.username().is_some_and(|u| u != username))
+                        .map(auth::Denied::username);
+                    match context.record_auth_failures(claims) {
                         tunnel::AuthCap::Within => {}
                         tunnel::AuthCap::JustSpent => {
-                            let denied = cross_user[0];
-                            warn_auth_failed(stream_id, context, authenticated, denied);
+                            warn_auth_failed(stream_id, context, authenticated, first);
                             close_on_auth_limit(context, authenticated, stream);
                             return Verdict::Closed;
                         }
@@ -574,85 +584,6 @@ fn close_on_auth_limit(context: &Context, authenticated: bool, stream: &h3api::S
     );
 }
 
-/// A connection's forward error correction, when `[server] fec` is on (D150).
-///
-/// The request stream of a flow is not a tunnel: it opens no socket and takes no tunnel slot, and
-/// it does not hold the drain after GOAWAY, which ends it with the connection. One flow per
-/// connection bounds it, after the credentials check every request passes.
-pub(super) struct Fec {
-    pub(super) flows: Flows,
-    /// Set while the connection's flow is open.
-    pub(super) open: AtomicBool,
-    /// Where the closing line reads the counts of the connection's last flow.
-    pub(super) tally: Arc<Mutex<Option<Tally>>>,
-}
-
-impl Fec {
-    /// Whether `req` is a request for forward error correction: a CONNECT with its `:protocol`.
-    fn asks(req: &Request) -> bool {
-        req.method == h3api::Method::Connect && req.protocol.as_deref() == Some(fec::PROTOCOL)
-    }
-
-    /// Whether a connection with `fec` on takes a request that [`Fec::asks`]: whether the peer's
-    /// SETTINGS offer it. Every other request takes the route it took before the key existed, so a
-    /// request for the protocol from any other peer is refused as an unknown protocol (D139).
-    ///
-    /// The peer's SETTINGS are waited for within their bound, as a UDP session waits (D119): `bauta`
-    /// sends this request only after reading the server's, which follow its own.
-    async fn takes(context: &Context) -> bool {
-        context.peer_settings.read().await;
-        context.peer_settings.fec()
-    }
-
-    /// Serves an authenticated request for a flow until its stream or the connection ends.
-    ///
-    /// A connection has one flow at a time: a second request while it is open is refused with 409,
-    /// the status for a request that conflicts with the state of its target, here the connection's
-    /// flow. With every flow number taken the answer is 503, as for any other limit of this server.
-    async fn serve(&self, mut stream: h3api::Stream, context: &Context) {
-        let stream_id = stream.id();
-        if self.open.swap(true, Ordering::AcqRel) {
-            debug!(
-                stream_id,
-                "a second fec request while the connection's flow is open"
-            );
-            tunnel::refuse(&mut stream, Status::CONFLICT).await;
-            return;
-        }
-        let _open = Open(&self.open);
-        let Some(flow) = self.flows.assign() else {
-            debug!(stream_id, "every fec flow number is taken");
-            tunnel::refuse(&mut stream, Status::SERVICE_UNAVAILABLE).await;
-            return;
-        };
-        let mut fields = h3api::Fields::new();
-        fields.append("capsule-protocol", FieldValue::from_static("?1"));
-        if !tunnel::respond(
-            &mut stream,
-            Status::OK,
-            fields,
-            "failed to send 200 for a fec flow",
-            "gave up on a 200 the peer would not take for a fec flow",
-        )
-        .await
-        {
-            return;
-        }
-        *self.tally.lock().unwrap_or_else(PoisonError::into_inner) = Some(flow.tally());
-        let (writer, reader) = stream.split();
-        fec::serve(flow, writer, reader, &context.quic).await;
-    }
-}
-
-/// Clears the flag of an open flow when the flow's request ends, however it ends.
-struct Open<'a>(&'a AtomicBool);
-
-impl Drop for Open<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 /// Takes one of the connection's tunnel slots, or logs the refusal and returns `None` when it has
 /// none left. The caller answers 503 with `ProxyError::ConnectionLimitReached`.
 ///
@@ -750,7 +681,7 @@ pub(super) fn route(req: &mut Request, stream_id: u64) -> Result<Wanted, Status>
 }
 
 /// Logs a request whose `:protocol` this server does not implement, before its 501.
-fn unsupported_protocol(stream_id: u64, protocol: &str) {
+pub(super) fn unsupported_protocol(stream_id: u64, protocol: &str) {
     debug!(
         stream_id,
         // A token, cut by `bounded` and still escaped as a `str`, so neither the token check nor
@@ -758,80 +689,4 @@ fn unsupported_protocol(stream_id: u64, protocol: &str) {
         protocol = bounded(protocol).as_ref(),
         "unsupported :protocol"
     );
-}
-
-/// Logs every inbound request at DEBUG, with credentials redacted.
-///
-/// The header name and the auth scheme are kept and only the secret is redacted, so a client
-/// sending the wrong scheme or field is visible in the log.
-pub(super) fn log_request(req: &Request, stream_id: u64) {
-    if !tracing::enabled!(tracing::Level::DEBUG) {
-        return;
-    }
-
-    let headers: Vec<String> = req
-        .fields
-        .iter()
-        .map(|(name, value)| {
-            let name = bounded(name);
-            if auth::is_credential_field(&name) {
-                return format!("{name}: {}", redact_credentials(value));
-            }
-            match value.to_str() {
-                Some(value) => format!("{name}: {}", bounded(value)),
-                None => format!("{name}: <{} non-utf8 bytes>", value.len()),
-            }
-        })
-        .collect();
-
-    // Every value below is the peer's, chosen before it has authenticated, so `bounded` cuts each
-    // one. Those printed with `?` are escaped as well, as the 501 line in `route` does.
-    let protocol = req.protocol.as_deref().map(bounded);
-    let authority = req.authority.as_deref().map(bounded);
-    let scheme = req.scheme.as_deref().map(bounded);
-
-    // `:method` is a token and `:path` is pchar, `/` and `?` only, so `%` cannot forge a line with
-    // either.
-    debug!(
-        stream_id,
-        method = %bounded(req.method.as_str()),
-        path = %bounded(req.path.as_deref().unwrap_or_default()),
-        authority = ?authority,
-        scheme = ?scheme,
-        protocol = ?protocol,
-        headers = ?headers,
-        "inbound request"
-    );
-}
-
-/// Renders a credential header value as its scheme plus the size of the secret.
-///
-/// The length is kept because it is diagnostic ("Basic <redacted 0 bytes>" is a client sending an
-/// empty credential, which looks nothing like a wrong password), and because it reveals nothing a
-/// network observer could not count for itself.
-///
-/// The scheme is echoed only when it is short and alphanumeric. It is attacker-controlled, so this
-/// bounds what an unauthenticated peer can write into the log: without the check, a huge or
-/// newline-laden "scheme" could bloat the log or forge log lines through it.
-pub(super) fn redact_credentials(value: &FieldValue) -> String {
-    /// Longest scheme name echoed into the log. "Negotiate" is 9.
-    const MAX_SCHEME: usize = 16;
-
-    let Some(text) = value.to_str() else {
-        return format!("<redacted {} bytes>", value.len());
-    };
-
-    match text.split_once(' ') {
-        Some((scheme, secret))
-            if !scheme.is_empty()
-                && scheme.len() <= MAX_SCHEME
-                && scheme.chars().all(|c| c.is_ascii_alphanumeric()) =>
-        {
-            // Extra spaces between scheme and token are legal, and are not secret.
-            let secret = secret.trim_start_matches(' ');
-            format!("{scheme} <redacted {} bytes>", secret.len())
-        }
-        // No scheme, or one not worth trusting: redact the whole value.
-        _ => format!("<redacted {} bytes>", text.len()),
-    }
 }

@@ -220,7 +220,6 @@ impl Authenticator {
 
         let token = basic_token(value)?;
         let decoded = crate::base64::decode(token.as_bytes())
-            .map(zeroize::Zeroizing::new)
             .ok_or(Denied::Malformed("credentials are not valid base64"))?;
 
         // RFC 7617 §2: `user-id ":" password`, split at the *first* colon since a password may

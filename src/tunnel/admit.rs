@@ -63,8 +63,8 @@ pub(crate) struct Admitted {
 /// rather than for this proxy.
 ///
 /// The question is asked of every form in which the host could hold the target
-/// ([`own_address_probes`]), and the `SocketAddr` keeps the scope ID that selects the interface for
-/// a link-local address.
+/// ([`own_address_probes_array`]), and the `SocketAddr` keeps the scope ID that selects the
+/// interface for a link-local address.
 ///
 /// The cost is one `bind(2)` per form per allowed address per tunnel opened, and an address has at
 /// most two forms. That is per request and never per packet, and it is paid only by addresses the
@@ -80,7 +80,7 @@ fn is_the_proxys_own(
     mut holds: impl FnMut(std::net::SocketAddr) -> std::io::Result<bool>,
 ) -> std::io::Result<bool> {
     let mut unknown = None;
-    for probe in own_address_probes(address) {
+    for probe in own_address_probes_array(address).into_iter().flatten() {
         match holds(probe) {
             Ok(true) => return Ok(true),
             Ok(false) => {}
@@ -114,7 +114,7 @@ fn is_the_proxys_own(
 ///
 /// Pure, so both forms and the scope are tested without a transition or link-local address on the
 /// test host.
-fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
+fn own_address_probes_array(address: std::net::SocketAddr) -> [Option<std::net::SocketAddr>; 2] {
     use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 
     let written = match (policy::canonical(address.ip()), address) {
@@ -132,7 +132,8 @@ fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr
         IpAddr::V6(v6) => policy::non_routed_ipv4(v6),
     };
 
-    let mut probes = Vec::with_capacity(2);
+    let mut probes = [None; 2];
+    let mut len = 0;
     for probe in [
         Some(written),
         carried.map(|v4| SocketAddr::new(v4.into(), 0)),
@@ -140,11 +141,20 @@ fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr
     .into_iter()
     .flatten()
     {
-        if !probe.ip().is_loopback() && !probes.contains(&probe) {
-            probes.push(probe);
+        if !probe.ip().is_loopback() && !probes[..len].contains(&Some(probe)) {
+            probes[len] = Some(probe);
+            len += 1;
         }
     }
     probes
+}
+
+#[cfg(test)]
+fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
+    own_address_probes_array(address)
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Turns a request's target into the addresses it may be dialled on, answering the request itself
@@ -299,7 +309,11 @@ pub(super) fn sift(
     mut holds: impl FnMut(std::net::SocketAddr) -> std::io::Result<bool>,
 ) -> Usable {
     let mut usable = Usable::default();
-    for address in policy.allowed_addresses(addresses) {
+    for address in addresses
+        .iter()
+        .copied()
+        .filter(|address| policy.allows_address(address.ip()))
+    {
         match is_the_proxys_own(address, &mut holds) {
             Ok(false) => usable
                 .addresses

@@ -461,8 +461,9 @@ async fn capsule_write_stop_sending_propagates_client_code_to_upload_half() {
         .await
         .expect("send target packet");
 
+    let client_for_wait = client.clone();
     let stopper = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        crate::tunnel::lab::wait_for_stream_data_blocked(&client_for_wait).await;
         recv.stop(code).expect("stop reading capsules");
         recv
     });

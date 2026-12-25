@@ -142,8 +142,8 @@ pub(crate) struct Context {
     /// Snapshotted with the rest of the connection's `[limits]`, so a reload changes what
     /// connections accepted from then on do and leaves a running one alone.
     pub(crate) ip_family_preference: IpFamilyPreference,
-    /// Whether a TCP tunnel answers its 200 before its target connects
-    /// (`[limits] answer_before_connect`, D135).
+    /// Whether a TCP tunnel answers its 200 before its target connects (`[limits]
+    /// answer_before_connect`, D135).
     ///
     /// Snapshotted with the rest of the connection's `[limits]`, as `ip_family_preference` is.
     pub(crate) answer_before_connect: bool,
@@ -151,8 +151,8 @@ pub(crate) struct Context {
     ///
     /// Snapshotted per connection from the configuration generation it was accepted under.
     pub(crate) session_auth: bool,
-    /// The first authenticated username remembered on this connection, for debug logs on
-    /// subsequent credential-less requests when [`Self::session_active`] holds.
+    /// The first authenticated username remembered on this connection, for debug logs on subsequent
+    /// credential-less requests when [`Self::session_active`] holds.
     session_user: OnceLock<Option<Box<str>>>,
     /// Packets this connection's UDP sessions may send towards targets that have never answered,
     /// per session and in total (RFC 9298 §7, D84).

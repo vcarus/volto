@@ -43,7 +43,8 @@ pub use request::connection_specific_field;
 pub(crate) use request::{MAX_HOST_LEN, Route, parse_host, parse_port, route};
 #[cfg(test)]
 pub(crate) use resolve::resolve_within;
-pub use slow::{SLOW_ADDRESS_CAPACITY, SLOW_ADDRESS_LIFETIME, SlowAddresses};
+pub(crate) use slow::SlowAddresses;
+pub use slow::{SLOW_ADDRESS_CAPACITY, SLOW_ADDRESS_LIFETIME};
 pub(crate) use status::ProxyError;
 pub(crate) use status::{
     ResolveFailure, Unreachable, accept_then_close, refuse, refuse_because, refuse_unreachable,

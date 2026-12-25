@@ -61,30 +61,19 @@ impl AddressProber {
             SocketAddr::V4(_) => &mut self.v4,
             SocketAddr::V6(_) => &mut self.v6,
         };
-        let socket = match slot.take() {
-            Some(socket) => socket,
-            None => {
+        holds_with_slot(
+            slot,
+            || {
                 let socket = socket2::Socket::new(
                     socket2::Domain::for_address(address),
                     socket2::Type::DGRAM,
                     None,
                 )?;
                 no_port(&socket);
-                socket
-            }
-        };
-        let bound = socket.bind(&address.into());
-        // In Linux `__inet_bind` and `__inet6_bind`, `EADDRNOTAVAIL` returns from the
-        // address-presence check before mutating `inet_sk` or reserving a port, leaving the socket
-        // unbound with `IP_BIND_ADDRESS_NO_PORT` intact. On `Ok(())` (the socket is now bound to a
-        // local address) or any other error, drop `socket` so the next probe opens a fresh unbound
-        // descriptor instead of hitting `EINVAL` on an already-bound fd.
-        if let Err(ref error) = bound
-            && rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::ADDRNOTAVAIL)
-        {
-            *slot = Some(socket);
-        }
-        bind_answer(bound)
+                Ok(socket)
+            },
+            |socket| socket.bind(&address.into()),
+        )
     }
 
     /// Whether this host holds `address`. Non-Linux kernels lack `IP_BIND_ADDRESS_NO_PORT`, so
@@ -93,6 +82,35 @@ impl AddressProber {
     pub(crate) fn holds(&mut self, address: SocketAddr) -> io::Result<bool> {
         bind_answer(probe(address).map(drop))
     }
+}
+
+/// Runs one slot-reusing probe step on Linux, routing both socket creation and `bind` errors
+/// through [`bind_answer`] so `EAFNOSUPPORT` on IPv6-disabled kernels returns `Ok(false)`.
+#[cfg(any(target_os = "linux", test))]
+fn holds_with_slot<S>(
+    slot: &mut Option<S>,
+    open: impl FnOnce() -> io::Result<S>,
+    bind: impl FnOnce(&S) -> io::Result<()>,
+) -> io::Result<bool> {
+    let socket = match slot.take() {
+        Some(socket) => socket,
+        None => match open() {
+            Ok(socket) => socket,
+            Err(error) => return bind_answer(Err(error)),
+        },
+    };
+    let bound = bind(&socket);
+    // In Linux `__inet_bind` and `__inet6_bind`, `EADDRNOTAVAIL` returns from the
+    // address-presence check before mutating `inet_sk` or reserving a port, leaving the socket
+    // unbound with `IP_BIND_ADDRESS_NO_PORT` intact. On `Ok(())` (the socket is now bound to a
+    // local address) or any other error, drop `socket` so the next probe opens a fresh unbound
+    // descriptor instead of hitting `EINVAL` on an already-bound fd.
+    if let Err(ref error) = bound
+        && rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::ADDRNOTAVAIL)
+    {
+        *slot = Some(socket);
+    }
+    bind_answer(bound)
 }
 
 /// A one-shot probe socket for [`AddressProber`], bound to `address`.

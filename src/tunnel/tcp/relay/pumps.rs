@@ -408,10 +408,14 @@ pub(super) async fn target_to_client(
                 };
                 let delivered = tokio::select! {
                     biased;
-                    // A client abort ends the wait, and the upload pump has put it on its own
-                    // half. A target error does not match, and disables the arm: the upload pump
-                    // writes once, so no client abort can follow it.
-                    Teardown::ClientAbort = torn_down(&mut teardown_rx) => return,
+                    // A client abort on the upload half cancels the response half too (RFC 9114
+                    // §4.4): breaking out runs `writer.reset(H3_REQUEST_CANCELLED)` so quinn stops
+                    // retransmitting an unacknowledged response tail. A target error does not
+                    // match, and disables the arm: the upload pump writes once, so no client abort
+                    // can follow it.
+                    Teardown::ClientAbort = torn_down(&mut teardown_rx) => {
+                        break Teardown::ClientAbort;
+                    }
                     delivered = progress::until_delivered(
                         stopped.as_mut(),
                         until(&mut half_close_rx, upload_over),
