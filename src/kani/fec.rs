@@ -1,0 +1,65 @@
+use crate::fec::{self, PendingWindow, SEQ_BITS, SEQ_MASK};
+
+/// Proves over all symbolic 25-bit FEC sequence numbers and 32-bit deltas that `fec::{add, sub,
+/// distance, is_after}` form an overflow-free modular ring with irreflexive, strictly asymmetric
+/// half-space ordering across wrap-around boundaries.
+#[kani::proof]
+fn proof_fec_sequence_ring_laws() {
+    let seq: u32 = kani::any();
+    let other: u32 = kani::any();
+    let delta: u32 = kani::any();
+    kani::assume(seq <= SEQ_MASK && other <= SEQ_MASK);
+
+    let advanced = fec::add(seq, delta);
+    assert!(advanced <= SEQ_MASK);
+    assert_eq!(fec::sub(advanced, delta), seq);
+    assert_eq!(fec::distance(seq, advanced), delta & SEQ_MASK);
+
+    assert!(!fec::is_after(seq, seq));
+    assert!(!(fec::is_after(seq, other) && fec::is_after(other, seq)));
+
+    let step: u32 = kani::any();
+    kani::assume((1..1 << (SEQ_BITS - 1)).contains(&step));
+    let ahead = fec::add(seq, step);
+    assert!(fec::is_after(ahead, seq));
+    assert!(!fec::is_after(seq, ahead));
+    assert_eq!(fec::distance(seq, ahead), step);
+}
+
+/// Proves over symbolic 25-bit FEC sequence triples (`first`, `second` within 4 steps of `first`,
+/// and `third` up to 1,000,000 steps after `first`, covering duplicates, `< 64` reordering,
+/// `64`-slot boundary retirement, large skips, and wrap-around across `SEQ_MASK -> 0` with at most
+/// 5 pending slots retired in the loop) that `PendingWindow::record` never panics or shifts
+/// `>= 64`, preserves pending bitmap invariants, and conserves
+/// `settled.0 + settled.1 + pending.known == distance(first, highest) + 1` (D169).
+#[kani::proof]
+#[kani::unwind(7)]
+fn proof_fec_fates_arrived_bitmask_and_batch_invariants() {
+    let first: u32 = kani::any();
+    let second: u32 = kani::any();
+    let third: u32 = kani::any();
+    kani::assume(first <= SEQ_MASK && second <= SEQ_MASK && third <= SEQ_MASK);
+
+    let d2 = fec::distance(first, second);
+    let d3 = fec::distance(first, third);
+    kani::assume(d2 <= 4 && d3 <= 1_000_000);
+
+    let mut window = PendingWindow::default();
+    window.record_symbolic(first);
+    window.assert_invariants();
+    assert!(window.high_bits_clear());
+
+    window.record_symbolic(second);
+    window.assert_invariants();
+    assert!(window.high_bits_clear());
+
+    window.record_symbolic(third);
+    window.assert_invariants();
+    assert!(window.high_bits_clear());
+
+    let (arrived, lost) = window.settled();
+    assert_eq!(
+        arrived + lost + u64::from(window.known()),
+        u64::from(d2.max(d3)) + 1
+    );
+}
