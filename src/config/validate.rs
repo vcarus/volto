@@ -70,9 +70,8 @@ pub(crate) fn validate_fec(fec: bool, obfuscation_key: Option<&ObfuscationKey>) 
 /// `server.ech_previous_key` needs `server.ech_key`.
 ///
 /// The previous key is the one a rotation still accepts beside the current one, so without a
-/// current key there is nothing for the clients to move to and no ECHConfigList to send as retry
-/// configs. That the two keys differ in config_id needs both files, and
-/// [`validate_certificate_paths`] checks it with them (`EchKeySet::load`).
+/// current key there is nothing for clients to move to. That the two keys differ in config_id needs
+/// both files, and [`validate_certificate_paths`] checks it with them (`EchKeySet::load`).
 fn validate_ech_previous_key(server: &Server) -> Result<()> {
     if server.ech_previous_key.is_some() && server.ech_key.is_none() {
         bail!(

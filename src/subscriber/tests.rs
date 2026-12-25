@@ -1,41 +1,11 @@
 use std::assert_matches;
-use std::sync::{Arc, Mutex};
 
 use tracing::{Level, error, info};
 use tracing_subscriber::Registry;
-use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::{DefaultFields, Format};
 
 use super::*;
-
-/// Collects everything a subscriber writes, so the formatted bytes can be asserted on directly.
-#[derive(Clone, Default)]
-struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl SharedBuffer {
-    fn contents(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().expect("buffer lock")).into_owned()
-    }
-}
-
-impl std::io::Write for SharedBuffer {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("buffer lock").extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for SharedBuffer {
-    type Writer = SharedBuffer;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
+use crate::logfmt::CaptureBuffer;
 
 /// One event per level, captured with the given formatter, newest last.
 fn capture<E>(format: E) -> String
@@ -45,7 +15,7 @@ where
     use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    let buffer = SharedBuffer::default();
+    let buffer = CaptureBuffer::default();
     let subscriber = tracing_subscriber::registry().with(
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
@@ -220,11 +190,11 @@ fn reloadable(
 ) -> (
     LogFilter,
     impl Subscriber + Send + Sync + use<>,
-    SharedBuffer,
+    CaptureBuffer,
 ) {
     let chosen = chosen_filter(rust_log.map(OsStr::new), level).expect("a filter that parses");
     assert_eq!(chosen.ignored, None, "the filter is the one asked for");
-    let buffer = SharedBuffer::default();
+    let buffer = CaptureBuffer::default();
     let (subscriber, log_filter) =
         assembled(chosen, level, Format::default(), false, buffer.clone());
     (log_filter, subscriber, buffer)
@@ -338,7 +308,7 @@ fn a_level_that_cannot_be_applied_leaves_the_filter_in_force() {
     // A value `Config::validate` refuses, so it never reaches a real reload; here it stands for a
     // filter that does not build.
     let (mut log_filter, subscriber, buffer) = reloadable("info", None);
-    let errors = |buffer: &SharedBuffer| {
+    let errors = |buffer: &CaptureBuffer| {
         buffer
             .contents()
             .lines()
@@ -428,7 +398,7 @@ fn colour_needs_a_terminal_and_no_no_color() {
 
 /// What `body` wrote under the subscriber [`init_tracing`] installs at `info`, as lines.
 fn lines_at_info(body: impl FnOnce()) -> Vec<String> {
-    let buffer = SharedBuffer::default();
+    let buffer = CaptureBuffer::default();
     let (subscriber, _) = level_subscriber("info", buffer.clone()).expect("info is a level");
     crate::logfmt::with_subscriber(subscriber, body);
     buffer.contents().lines().map(str::to_owned).collect()

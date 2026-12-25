@@ -590,9 +590,21 @@ impl Config {
     /// value that does not validate, gives an error [`is_refused`] answers yes for; a file that could
     /// not be read gives one it answers no for.
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path)
-            .map(zeroize::Zeroizing::new)
+        use std::io::Read as _;
+
+        let mut file = std::fs::File::open(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
+        #[cfg(unix)]
+        let file_mode = {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.metadata()
+                .ok()
+                .map(|metadata| (path.to_owned(), metadata.permissions().mode()))
+        };
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)
+            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        let bytes = zeroize::Zeroizing::new(raw);
         let text = std::str::from_utf8(&bytes)
             .map_err(|error| refused(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))
             .with_context(|| format!("failed to read config file {}", path.display()))?;
@@ -603,10 +615,7 @@ impl Config {
             .with_context(|| format!("invalid config file {}", path.display()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            config.file_mode = std::fs::metadata(path)
-                .ok()
-                .map(|metadata| (path.to_owned(), metadata.permissions().mode()));
+            config.file_mode = file_mode;
         }
         Ok(config)
     }

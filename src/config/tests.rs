@@ -764,7 +764,7 @@ fn a_config_that_names_a_key_from_the_future_is_refused_whole() {
     );
 
     // And the position is the operator's only thread back to the offending key, because
-    // `parse_error` redacts every quoted segment of the message — the key name included. Rolling
+    // `parse_error` redacts every quoted segment of the message, the key name included. Rolling
     // back turns on that span still being there.
     assert!(
         err.span().is_some(),
@@ -990,11 +990,11 @@ pub(crate) fn any_limits() -> impl Strategy<Value = Limits> {
 /// [`Limits`] that [`Config::validate`] accepts.
 ///
 /// [`any_limits`] folded into the accepted space rather than filtered down to it: a filter would
-/// reject essentially every case, since a value is only legal when all seventeen of its independently
-/// generated fields are, while clamping maps the whole invalid region onto the boundaries — which
-/// is where a transport parameter is most likely to be the one that cannot be built. The folding is
-/// a second statement of the ranges `validate` enforces, so the property that uses it checks that
-/// claim rather than trusting it.
+/// reject essentially every case, since a value is only legal when all seventeen of its
+/// independently generated fields are, while clamping maps the whole invalid region onto the
+/// boundaries, which is where a transport parameter is most likely to be the one that cannot be
+/// built. The folding is a second statement of the ranges `validate` enforces, so the property that
+/// uses it checks that claim rather than trusting it.
 pub(crate) fn valid_limits() -> impl Strategy<Value = Limits> {
     any_limits().prop_map(|limits| {
         let max_idle_timeout = limits.max_idle_timeout.clamp(1, MAX_IDLE_TIMEOUT_CEILING);
@@ -1039,8 +1039,8 @@ pub(crate) fn valid_limits() -> impl Strategy<Value = Limits> {
 /// A config carrying `limits`, with everything else at its default.
 ///
 /// Its certificate paths do not exist, so a config whose limits are all legal still fails
-/// validation on the certificate check — the last thing `validate` does, and hence the marker that
-/// everything before it passed.
+/// validation on the certificate check, which is the last thing `validate` does and hence the
+/// marker that everything before it passed.
 pub(crate) fn config_with(limits: Limits) -> Config {
     let mut config = parse("");
     config.limits = limits;

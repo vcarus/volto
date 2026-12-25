@@ -5,7 +5,7 @@ use crate::config::Config;
 /// A file that removes itself however the test ends.
 ///
 /// The test below writes a password into the system temp directory, and a plain `remove_file` after
-/// the assertions only cleans up when they all pass — the failing run, the one somebody is about to
+/// the assertions only cleans up when they all pass; the failing run, the one somebody is about to
 /// go and look at, is exactly the run that would leave the file behind.
 struct TempConfig(std::path::PathBuf);
 
@@ -40,7 +40,7 @@ fn config_with_raw_user(entry: &str) -> String {
 }
 
 /// [`config_with_raw_user`] with `password` written into a user table, so the password is the value
-/// serde rejects — on line 7.
+/// serde rejects, on line 7.
 fn config_with_raw_password(password: &str) -> String {
     config_with_raw_user(&format!(
         "{{ username = \"user1\", password = {password} }}"
@@ -78,10 +78,9 @@ fn config_with_raw_congestion_control(value: &str) -> String {
 /// in its message (``invalid type: integer `8675309`, expected a string``): the password on stderr
 /// by a route the caret block never touched.
 ///
-/// The rest are the same objection about a value serde renders in double quotes
-/// (`invalid type: string "user1:hunter2", expected struct User`) or, for an enum value, in
-/// backticks, most of them with a quote character or a phrase of the parser's own inside the
-/// secret.
+/// The rest are the same objection about a value serde renders in double quotes (`invalid type:
+/// string "user1:hunter2", expected struct User`) or, for an enum value, in backticks, most of them
+/// with a quote character or a phrase of the parser's own inside the secret.
 ///
 /// Both renderings of an `anyhow` error are checked because the two print different things: `{:#}`
 /// walks the chain of messages, `{:?}` adds the sources and any backtrace.
@@ -236,7 +235,7 @@ fn a_rejected_value_is_replaced_rather_than_dropped() {
 /// A backtick segment is a `{}` rendering with no escapes: a backslash inside one is just a byte,
 /// and skipping the character behind it would swallow the closing backtick and take the rest of the
 /// message with it. A double-quoted segment is a `{:?}` rendering where `\\` must be stepped over
-/// whole — a scan that read its second half as an escape would run past the real closing quote and
+/// whole: a scan that read its second half as an escape would run past the real closing quote and
 /// redact the `expected` clause, which is the half of the message the operator fixes the typo by.
 #[test]
 fn each_quote_kind_is_scanned_by_its_own_rules() {

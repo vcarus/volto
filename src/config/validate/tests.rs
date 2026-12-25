@@ -657,8 +657,8 @@ fn each_certificate_key_takes_the_leaf_of_its_own_kind() {
 proptest! {
     /// Property 1: validation answers. It never panics (D86).
     ///
-    /// Every integer here is reachable from the file — TOML deserializes across the whole of each
-    /// target type — so a `u64` that breaks the arithmetic *inside* `validate` is an operator's
+    /// Every integer here is reachable from the file (TOML deserializes across the whole of each
+    /// target type), so a `u64` that breaks the arithmetic *inside* `validate` is an operator's
     /// typo turning startup into an abort, and a `SIGHUP` into one on a running server. The
     /// property is weak on purpose: `Ok` or `Err`, but a third outcome is not allowed to exist.
     #[test]

@@ -124,8 +124,8 @@ type FilteredRegistry = Layered<
 /// [`LogFilter`] that replaces its filter.
 ///
 /// A line that cannot be written is dropped and nothing is said about it. tracing-subscriber's
-/// default reports the failed write with `eprintln!`, which panics when stderr cannot be written either,
-/// and the panic ends the task that logged. Under systemd both streams are the one journal
+/// default reports the failed write with `eprintln!`, which panics when stderr cannot be written
+/// either, and the panic ends the task that logged. Under systemd both streams are the one journal
 /// connection, so they fail together. The main future would end the process at its next line, and
 /// the signal watcher would end before it fires the shutdown trigger, which leaves a server that
 /// ignores `SIGTERM`.

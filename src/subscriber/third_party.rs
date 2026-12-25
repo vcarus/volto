@@ -18,6 +18,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use tracing::callsite::Identifier;
@@ -52,6 +53,9 @@ pub(super) struct ThirdPartyLines {
     /// The static directives of the filter in force, as [`crate::config::static_directives`] reads
     /// them.
     directives: RwLock<Vec<crate::config::StaticDirective>>,
+    /// Whether any directive in `directives` enables `DEBUG` or `TRACE`, allowing [`Self::judge`]
+    /// to skip locking `directives` on the default `info` filter (K-P1).
+    any_debug: AtomicBool,
 }
 
 /// What [`ThirdPartyLines::judge`] decides for one event.
@@ -69,9 +73,12 @@ enum Verdict {
 impl ThirdPartyLines {
     /// No line seen yet, under the filter whose normalised text is `filter`.
     pub(super) fn new(filter: &str) -> Self {
+        let directives = crate::config::static_directives(filter);
+        let any_debug = has_debug(&directives);
         Self {
             samplers: RwLock::new(HashMap::new()),
-            directives: RwLock::new(crate::config::static_directives(filter)),
+            directives: RwLock::new(directives),
+            any_debug: AtomicBool::new(any_debug),
         }
     }
 
@@ -79,10 +86,14 @@ impl ThirdPartyLines {
     ///
     /// Called after a reload has replaced the filter. The samplers are kept.
     pub(super) fn follow(&self, filter: &str) {
-        *self
+        let directives = crate::config::static_directives(filter);
+        let any_debug = has_debug(&directives);
+        let mut slot = self
             .directives
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = crate::config::static_directives(filter);
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = directives;
+        self.any_debug.store(any_debug, Ordering::Relaxed);
     }
 
     /// What happens to an event the filter has let through.
@@ -116,19 +127,25 @@ impl ThirdPartyLines {
                 .record()
         });
 
-        let shown_at_debug = shows_debug(
-            &self
-                .directives
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
-            target,
-        );
+        let shown_at_debug = self.any_debug.load(Ordering::Relaxed)
+            && shows_debug(
+                &self
+                    .directives
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner),
+                target,
+            );
         match recorded {
             _ if shown_at_debug => Verdict::Whole,
             Some(count) => Verdict::Counted(count),
             None => Verdict::Dropped,
         }
     }
+}
+
+/// Whether any directive in `directives` enables `DEBUG` or `TRACE`.
+fn has_debug(directives: &[crate::config::StaticDirective]) -> bool {
+    directives.iter().any(|d| d.level >= LevelFilter::DEBUG)
 }
 
 /// Whether `directives` let a DEBUG line at `target` through.

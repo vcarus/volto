@@ -2,7 +2,7 @@ use super::*;
 
 use crate::config::tests::{Minted, assert_valid_apart_from_certs, parse};
 
-/// Zero disables keep-alives rather than failing the ratio check — but it is warned about, because
+/// Zero disables keep-alives rather than failing the ratio check, but it is warned about because
 /// behind a relay it is how idle connections die.
 #[test]
 fn disabling_keep_alives_is_allowed_but_warned_about() {
@@ -224,6 +224,65 @@ fn a_configuration_file_readable_by_others_is_warned_about() {
         } else {
             assert!(about_mode.is_empty(), "{mode:o}: {warnings:?}");
         }
+    }
+}
+
+/// A world-writable configuration file (`mode & 0o002 != 0`) is warned about with `chmod o=`,
+/// both when it holds secrets (`0o602`, `0o642`, `0o666`) and when it holds none (`0o602`,
+/// `0o666`), because any local user can overwrite security policy before the next reload (K-B2).
+#[cfg(unix)]
+#[test]
+fn a_world_writable_configuration_file_is_warned_about() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Minted { dir, cert, key } =
+        &Minted::new(&["proxy.example"], &rcgen::PKCS_ECDSA_P256_SHA256);
+    let with_users = format!(
+        "[server]\nlisten = \"127.0.0.1:4433\"\ncert = {:?}\nkey = {:?}\n\
+         [auth]\nusers = [{{ username = \"u\", password = \"a long secret\" }}]\n",
+        cert.display().to_string(),
+        key.display().to_string(),
+    );
+    let without_secrets = format!(
+        "[server]\nlisten = \"127.0.0.1:4433\"\ncert = {:?}\nkey = {:?}\n",
+        cert.display().to_string(),
+        key.display().to_string(),
+    );
+
+    for (mode, access) in [
+        (0o602, "write"),
+        (0o642, "write"),
+        (0o666, "read and write"),
+    ] {
+        let path = dir.join(format!("config-secrets-{mode:o}.toml"));
+        std::fs::write(&path, &with_users).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let warnings = Config::load(&path).expect("load").warnings();
+        let about_mode: Vec<_> = warnings.iter().filter(|w| w.contains("chmod")).collect();
+        assert_eq!(about_mode.len(), 1, "{mode:o}: {warnings:?}");
+        let warning = about_mode[0];
+        assert!(warning.contains(&format!("mode 0{mode:o}")), "{warning}");
+        assert!(warning.contains(&format!("can {access} it")), "{warning}");
+        assert!(
+            warning.contains(&format!("chmod o= {}", path.display())),
+            "{warning}"
+        );
+    }
+
+    for (mode, access) in [(0o602, "write"), (0o666, "read and write")] {
+        let path = dir.join(format!("config-open-{mode:o}.toml"));
+        std::fs::write(&path, &without_secrets).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let warnings = Config::load(&path).expect("load").warnings();
+        let about_mode: Vec<_> = warnings.iter().filter(|w| w.contains("chmod")).collect();
+        assert_eq!(about_mode.len(), 1, "no-secrets {mode:o}: {warnings:?}");
+        let warning = about_mode[0];
+        assert!(warning.contains(&format!("mode 0{mode:o}")), "{warning}");
+        assert!(warning.contains(&format!("can {access} it")), "{warning}");
+        assert!(
+            warning.contains(&format!("chmod o= {}", path.display())),
+            "{warning}"
+        );
     }
 }
 

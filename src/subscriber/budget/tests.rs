@@ -1,7 +1,4 @@
-use std::sync::Mutex;
-
 use tracing::{debug, error, info};
-use tracing_subscriber::fmt::MakeWriter;
 
 use super::*;
 
@@ -86,43 +83,15 @@ fn a_summary_needs_a_withheld_line_and_the_period() {
     assert_eq!(budget.take_withheld(start + SUMMARY_PERIOD * 3), None);
 }
 
-/// Collects what a subscriber writes.
-#[derive(Clone, Default)]
-struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Buffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("buffer lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Buffer {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 /// The lines `body` writes under the subscriber the server installs at `level`. `body` is given
 /// that subscriber's withheld lines.
 fn written(level: &str, body: impl FnOnce(&WithheldLines)) -> Vec<String> {
-    let buffer = Buffer::default();
+    let buffer = crate::logfmt::CaptureBuffer::default();
     let (subscriber, filter) = super::super::level_subscriber(level, buffer.clone())
         .unwrap_or_else(|error| panic!("{level} is a level: {error:#}"));
     let withheld = filter.withheld();
     crate::logfmt::with_subscriber(subscriber, || body(&withheld));
-    let bytes = buffer.0.lock().expect("buffer lock").clone();
-    String::from_utf8(bytes)
-        .expect("the fmt layer writes UTF-8")
-        .lines()
-        .map(str::to_owned)
-        .collect()
+    buffer.contents().lines().map(str::to_owned).collect()
 }
 
 /// The lines of one handshake that never authenticates, as [`HANDSHAKE`] lists them.

@@ -83,7 +83,9 @@ impl Config {
         // The file holds every password and the obfuscation key in clear text. Group-readable
         // (0640) is the installed state, where the service reads it through its group; a file
         // readable by others is usually a copy made under a permissive umask. A file with neither
-        // secret draws no warning. `file_mode` is set by `load`, on Unix only.
+        // secret draws no read-only warning, but a world-writable file always warns because any
+        // local user could overwrite security policy before the next reload. `file_mode` is set by
+        // `load`, on Unix only.
         let secrets = match (
             !self.auth.users.is_empty(),
             self.server.obfuscation_key.is_some(),
@@ -93,11 +95,25 @@ impl Config {
             (false, true) => Some("server.obfuscation_key"),
             (false, false) => None,
         };
-        if let Some((path, mode)) = &self.file_mode
-            && let Some(secrets) = secrets
-            && let Some(warning) = readable_by_others(path, *mode, secrets)
-        {
-            warnings.push(warning);
+        if let Some((path, mode)) = &self.file_mode {
+            if let Some(secrets) = secrets {
+                if let Some(warning) = readable_by_others(path, *mode, secrets) {
+                    warnings.push(warning);
+                }
+            } else if mode & 0o002 != 0 {
+                let access = if mode & 0o004 != 0 {
+                    "read and write"
+                } else {
+                    "write"
+                };
+                warnings.push(format!(
+                    "the configuration file {} has mode {:04o}, so every user on this host can \
+                     {access} it. Run chmod o= {} to keep it to its owner and group.",
+                    path.display(),
+                    mode & 0o7777,
+                    path.display()
+                ));
+            }
         }
     }
 
@@ -324,21 +340,25 @@ pub fn copy_hidden_warnings(warnings: &[String], shown: bool) {
 }
 
 /// The warning for a configuration file at `path` with permission bits `mode` that every user on
-/// the host can read, or `None` when others cannot read it.
+/// the host can read or write, or `None` when others can do neither.
 ///
 /// `secrets` names what the file holds in clear text. The server's file and the client's file are
 /// judged by this one rule.
 pub(crate) fn readable_by_others(path: &Path, mode: u32, secrets: &str) -> Option<String> {
-    (mode & 0o004 != 0).then(|| {
-        format!(
-            "the configuration file {} has mode {:04o}, so every user on this host can read \
-             it, and it holds {secrets} in clear text. Run chmod o-r {} to keep it to its \
-             owner and group.",
-            path.display(),
-            mode & 0o7777,
-            path.display()
-        )
-    })
+    let (access, fix) = match (mode & 0o004 != 0, mode & 0o002 != 0) {
+        (true, false) => ("read", "chmod o-r"),
+        (false, true) => ("write", "chmod o="),
+        (true, true) => ("read and write", "chmod o="),
+        (false, false) => return None,
+    };
+    Some(format!(
+        "the configuration file {} has mode {:04o}, so every user on this host can {access} \
+         it, and it holds {secrets} in clear text. Run {fix} {} to keep it to its \
+         owner and group.",
+        path.display(),
+        mode & 0o7777,
+        path.display()
+    ))
 }
 
 /// The warning for the private key file at `path`, which the configuration key `setting` names,

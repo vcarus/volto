@@ -49,15 +49,7 @@ pub(crate) fn normalise_filter(filter: &str) -> String {
 
 /// Parses a single level token: case-insensitive `LevelFilter` names or single digits `0` to `5`.
 fn parse_level(text: &str) -> Option<LevelFilter> {
-    match text {
-        "0" => Some(LevelFilter::OFF),
-        "1" => Some(LevelFilter::ERROR),
-        "2" => Some(LevelFilter::WARN),
-        "3" => Some(LevelFilter::INFO),
-        "4" => Some(LevelFilter::DEBUG),
-        "5" => Some(LevelFilter::TRACE),
-        other => other.parse::<LevelFilter>().ok(),
-    }
+    text.parse::<LevelFilter>().ok()
 }
 
 /// One static directive of a target/level filter: a target prefix, or `None` for the default level.

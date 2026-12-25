@@ -94,6 +94,7 @@ pub(crate) fn syslog_prefix(level: &Level) -> &'static str {
 /// the start of every line when `journal` is true.
 ///
 /// Every line, because journald reads the prefix per line and a text may span several.
+#[doc(hidden)]
 pub fn with_priority(text: &str, level: &Level, journal: bool) -> String {
     if !journal {
         return format!("{text}\n");

@@ -288,38 +288,55 @@ pub(crate) fn with_subscriber<T>(
     tracing::subscriber::with_default(subscriber, body)
 }
 
+/// Collects everything a subscriber writes, so tests can assert on formatted log bytes directly.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct CaptureBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(test)]
+impl CaptureBuffer {
+    pub(crate) fn contents(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("buffer lock")).into_owned()
+    }
+}
+
+#[cfg(test)]
+impl std::io::Write for CaptureBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("buffer lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureBuffer {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
 /// What `body` logs under a subscriber that `filter` configures as a target/level directive, as the
 /// plain text the fmt layer writes, colours off. For the unit tests that read a log line.
 #[cfg(test)]
 pub(crate) fn captured(filter: &str, body: impl FnOnce()) -> String {
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    #[derive(Clone, Default)]
-    struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Buffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("buffer lock").extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let buffer = Buffer::default();
-    let writer = buffer.clone();
+    let buffer = CaptureBuffer::default();
     let targets = crate::config::parse_targets(filter).expect("valid test filter");
     let subscriber = tracing_subscriber::registry().with(targets).with(
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
-            .with_writer(move || writer.clone()),
+            .with_writer(buffer.clone()),
     );
     with_subscriber(subscriber, body);
 
-    let bytes = buffer.0.lock().expect("buffer lock").clone();
-    String::from_utf8(bytes).expect("the fmt layer writes UTF-8")
+    buffer.contents()
 }
 
 /// Runs `write` on a locked stdout and drops the error it returns.
@@ -412,7 +429,7 @@ mod tests {
         assert!(logged.len() < 80, "{logged}");
     }
 
-    /// Truncation must land on a character boundary, or slicing panics — and on the boundary
+    /// Truncation must land on a character boundary, or slicing panics, and on the boundary
     /// *below* [`MAX_TOKEN`], since the one above it is past the bound and so no bound at all.
     #[test]
     fn a_multibyte_token_is_cut_on_a_boundary() {
@@ -505,8 +522,8 @@ mod tests {
         assert_eq!(ours, quicapi::ConnectionError::TimedOut.to_string());
     }
 
-    /// The first occurrence is never held back — a bound that made an operator wait for the second
-    /// probe before saying anything would have traded the flood for a blind spot — and the reports
+    /// The first occurrence is never held back (a bound that made an operator wait for the second
+    /// probe before saying anything would have traded the flood for a blind spot), and the reports
     /// carry the running total.
     #[test]
     fn a_sampler_reports_on_a_doubling_schedule() {
