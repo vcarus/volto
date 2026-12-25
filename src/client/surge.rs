@@ -1,9 +1,10 @@
 //! What `bauta` asks Surge when the server's address is a host name.
 //!
 //! `bauta` resolves no name itself. Surge already resolves the name for its own policies, and on
-//! the same machine its command line program answers without a password. So each connection attempt
-//! runs that program twice and keeps nothing: `dns lookup` for the name's addresses, then
-//! `dump summary` for the primary interface of the chosen address's family.
+//! the same machine its command line program answers without a password. Each connection attempt
+//! runs `dns lookup` for the name's addresses and `dump summary` for the primary interface of each
+//! family at the same time, keeping nothing between attempts. `dump summary` takes no input from
+//! `dns lookup`, so running both together hides the summary's startup and query time behind DNS.
 //!
 //! Both answers are read in the program's text form, which needs no JSON parser, and only the text
 //! form of `dump summary` names a primary interface for each family. Text that does not read as
@@ -13,8 +14,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::process::Stdio;
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
+
+/// How long to wait for `dns lookup` to fail after `dump summary` fails, so an outage reports the
+/// lookup failure instead of racing between the two commands.
+const LOOKUP_FAILURE_GRACE: Duration = Duration::from_millis(250);
 
 /// Where Surge says the server is.
 pub(super) struct Route {
@@ -28,26 +34,66 @@ pub(super) struct Route {
 ///
 /// The address is the first IPv4 one, or the first IPv6 one when there is no IPv4 one. That order
 /// is ours, chosen because it is predictable.
+///
+/// `dns lookup` is spawned first so a missing or non-executable `cli` fails once without starting a
+/// second child. When both commands fail together (for example, when Surge is not running), the
+/// `dns lookup` failure takes precedence within [`LOOKUP_FAILURE_GRACE`] so callers see a stable
+/// error.
 pub(super) async fn route(cli: &Path, name: &str) -> Result<Route> {
-    let lookup = run(cli, &["dns", "lookup", name]).await?;
+    let lookup = spawn(cli, &["dns", "lookup", name])?;
+    let summary = spawn(cli, &["dump", "summary"])?;
+
+    let lookup = finish(cli, lookup);
+    let summary = finish(cli, summary);
+    tokio::pin!(lookup, summary);
+
+    let (lookup, summary) = tokio::select! {
+        biased;
+        res = &mut lookup => {
+            let lookup = res?;
+            let summary = summary.await?;
+            (lookup, summary)
+        }
+        res = &mut summary => match res {
+            Ok(summary) => (lookup.await?, summary),
+            Err(summary_err) => {
+                if let Ok(Err(lookup_err)) =
+                    tokio::time::timeout(LOOKUP_FAILURE_GRACE, &mut lookup).await
+                {
+                    return Err(lookup_err);
+                }
+                return Err(summary_err);
+            }
+        }
+    };
+
     let address =
         first_address(&lookup)?.with_context(|| format!("Surge has no address for {name}"))?;
-    let summary = run(cli, &["dump", "summary"]).await?;
     let interface = primary_interface(&summary, address.is_ipv6())?;
     Ok(Route { address, interface })
 }
 
-/// Runs the program at `cli` with `args` and returns what it printed.
+/// Starts `cli` with `args` and piped output.
 ///
-/// The child is killed when the returned future is dropped, which is what happens when the
-/// attempt's deadline passes.
-async fn run(cli: &Path, args: &[&str]) -> Result<String> {
+/// `kill_on_drop` terminates the child if the caller drops the future on a sibling failure or when
+/// the attempt's deadline passes.
+fn spawn(cli: &Path, args: &[&str]) -> Result<(String, tokio::process::Child)> {
     let command = format!("{} {}", cli.display(), args.join(" "));
-    let output = tokio::process::Command::new(cli)
+    let child = tokio::process::Command::new(cli)
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
+        .spawn()
+        .with_context(|| format!("cannot run surge.cli = {}", cli.display()))?;
+    Ok((command, child))
+}
+
+/// Waits for a spawned `cli` child to exit and returns its UTF-8 stdout.
+async fn finish(cli: &Path, (command, child): (String, tokio::process::Child)) -> Result<String> {
+    let output = child
+        .wait_with_output()
         .await
         .with_context(|| format!("cannot run surge.cli = {}", cli.display()))?;
     ensure!(
@@ -239,5 +285,118 @@ mod tests {
                 "{value:?}: {error}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    struct ScriptDir(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl ScriptDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("volto-surge-{tag}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn write_cli(&self, body: &str) -> std::path::PathBuf {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let path = self.0.join("surge-cli");
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake cli");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake cli");
+            path
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ScriptDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lookup_and_summary_run_at_once() {
+        let dir = ScriptDir::new("parallel");
+        std::fs::write(dir.0.join("lookup.txt"), TWO_V4).expect("write lookup fixture");
+        std::fs::write(dir.0.join("summary.txt"), SUMMARY).expect("write summary fixture");
+        let cli = dir.write_cli(
+            r#"dir="$(dirname "$0")"
+case "$*" in
+  "dns lookup example.com")
+    : > "$dir/in-lookup"
+    i=0
+    while [ ! -e "$dir/in-summary" ]; do
+      i=$((i + 1))
+      [ "$i" -ge 100 ] && { echo "timed out waiting for summary" >&2; exit 1; }
+      sleep 0.02
+    done
+    cat "$dir/lookup.txt"
+    ;;
+  "dump summary")
+    : > "$dir/in-summary"
+    i=0
+    while [ ! -e "$dir/in-lookup" ]; do
+      i=$((i + 1))
+      [ "$i" -ge 100 ] && { echo "timed out waiting for lookup" >&2; exit 1; }
+      sleep 0.02
+    done
+    cat "$dir/summary.txt"
+    ;;
+  *) exit 1 ;;
+esac"#,
+        );
+
+        let result = route(&cli, "example.com").await.expect("concurrent route");
+        assert_eq!(result.address, "192.0.2.10".parse::<IpAddr>().unwrap());
+        assert_eq!(result.interface, "en0");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lookup_error_takes_precedence_when_both_commands_fail() {
+        let dir = ScriptDir::new("both-fail");
+        let cli = dir.write_cli(
+            r#"case "$*" in
+  "dump summary") echo "Error: summary failed" >&2; exit 1 ;;
+  "dns lookup example.com") sleep 0.04; echo "Error: Surge is not running" >&2; exit 1 ;;
+  *) exit 1 ;;
+esac"#,
+        );
+
+        let error = format!(
+            "{:#}",
+            route(&cli, "example.com").await.err().expect("route fails")
+        );
+        assert!(error.contains("dns lookup example.com` failed"), "{error}");
+        assert!(error.contains("Error: Surge is not running"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failing_lookup_aborts_a_hanging_summary_without_waiting() {
+        let dir = ScriptDir::new("hang-summary");
+        let cli = dir.write_cli(
+            r#"case "$*" in
+  "dns lookup example.com") echo "Error: lookup failed" >&2; exit 1 ;;
+  "dump summary") exec sleep 30 ;;
+  *) exit 1 ;;
+esac"#,
+        );
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            route(&cli, "example.com"),
+        )
+        .await
+        .expect("route did not wait for hanging summary");
+        let error = format!("{:#}", outcome.err().expect("route fails"));
+        assert!(error.contains("dns lookup example.com` failed"), "{error}");
+        assert!(error.contains("Error: lookup failed"), "{error}");
     }
 }
