@@ -329,12 +329,21 @@ impl Watch {
         true
     }
 
-    /// When the silence is due, or `None` while it is not. For the line simulator, which wakes the
-    /// task only then.
+    /// When the silence is due, or `None` while it is not. For the line simulator and formal model
+    /// checks (D169).
     #[cfg(test)]
-    pub(super) fn due(&self) -> Option<Instant> {
+    pub(crate) fn due(&self) -> Option<Instant> {
         let due = self.due.load(Ordering::Relaxed);
         (due != u64::MAX).then(|| self.base + Duration::from_micros(due))
+    }
+
+    /// Current `(tickets, taken)` atomic counters, for formal model checks (D169).
+    #[cfg(test)]
+    pub(crate) fn tickets_and_taken(&self) -> (u64, u64) {
+        (
+            self.tickets.load(Ordering::Relaxed),
+            self.taken.load(Ordering::Relaxed),
+        )
     }
 
     /// Sets the silence due a limit after `now`, or clears it with `None`.
@@ -434,7 +443,7 @@ pub(crate) async fn run(
 
 /// The controller's side of the rule; see the [module documentation](self).
 #[derive(Debug, Clone)]
-pub(super) struct Silence {
+pub(crate) struct Silence {
     watch: Arc<Watch>,
     /// In-flight data as the controller counts it; see "Whether the window is full".
     in_flight: u64,
@@ -454,7 +463,7 @@ pub(super) struct Silence {
 }
 
 impl Silence {
-    pub(super) fn new(base: Instant) -> Self {
+    pub(crate) fn new(base: Instant) -> Self {
         Self {
             watch: Arc::new(Watch::new(base)),
             in_flight: 0,
@@ -479,14 +488,14 @@ impl Silence {
     }
 
     /// The state the task of the connection needs.
-    pub(super) fn watch(&self) -> Arc<Watch> {
+    pub(crate) fn watch(&self) -> Arc<Watch> {
         Arc::clone(&self.watch)
     }
 
     /// What the controller answers a reading of `window`, the window it has stored: `u64::MAX` when
     /// the window is full, the silence has sends left and a ticket is open, which the reading then
     /// takes; the stored window otherwise.
-    pub(super) fn window(&self, window: u64) -> u64 {
+    pub(crate) fn window(&self, window: u64) -> u64 {
         if !self.full || self.sends >= SENDS_PER_SILENCE {
             return window;
         }
@@ -502,7 +511,7 @@ impl Silence {
     /// whether a reading took a ticket since the last batch. Such a send sets the next one due a
     /// limit later, or never again in this silence after its last send. A batch smaller than half
     /// a packet counts as such a send but is not added to in-flight data.
-    pub(super) fn on_sent(&mut self, now: Instant, bytes: u64, window: u64, mtu: u64) -> bool {
+    pub(crate) fn on_sent(&mut self, now: Instant, bytes: u64, window: u64, mtu: u64) -> bool {
         let taken = self.watch.taken.load(Ordering::Relaxed);
         let past = taken != self.used;
         if past {
@@ -521,7 +530,7 @@ impl Silence {
     /// Takes quinn's in-flight data at the end of an ACK batch at `now`, and closes the silence: the
     /// tickets issued so far are dropped, the count of sends starts again, and the limit counts from
     /// `now` if the window is still full.
-    pub(super) fn on_end_acks(
+    pub(crate) fn on_end_acks(
         &mut self,
         now: Instant,
         in_flight: u64,
@@ -539,14 +548,38 @@ impl Silence {
     }
 
     /// Takes `bytes` declared lost at `now` out of in-flight data.
-    pub(super) fn on_lost(&mut self, now: Instant, bytes: u64, window: u64, mtu: u64) {
+    pub(crate) fn on_lost(&mut self, now: Instant, bytes: u64, window: u64, mtu: u64) {
         self.in_flight = self.in_flight.saturating_sub(bytes);
         self.update(now, window, mtu);
     }
 
     /// Takes a window that changed with no event of its own, at the time of the latest event.
-    pub(super) fn on_window(&mut self, window: u64, mtu: u64) {
+    pub(crate) fn on_window(&mut self, window: u64, mtu: u64) {
         self.update(self.last, window, mtu);
+    }
+
+    /// Current sends past the window in this silence, for formal model checks (D169).
+    #[cfg(test)]
+    pub(crate) fn sends(&self) -> u64 {
+        self.sends
+    }
+
+    /// Whether the controller currently treats the window as full, for formal model checks (D169).
+    #[cfg(test)]
+    pub(crate) fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// Current tracked in-flight bytes, for formal model checks (D169).
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> u64 {
+        self.in_flight
+    }
+
+    /// Current silence limit duration, for formal model checks (D169).
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> Duration {
+        self.limit
     }
 
     /// When the window has become full at `now`, sets the silence due a limit later; when it has

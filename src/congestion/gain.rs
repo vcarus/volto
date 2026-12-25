@@ -54,11 +54,11 @@
 
 /// The window as a multiple of the estimated bandwidth-delay product, in per mille, once the
 /// startup has ended: the steady gain a connection starts with and the highest one it uses.
-const CWND_GAIN_PERMILLE: u64 = 1_250;
+pub(crate) const CWND_GAIN_PERMILLE: u64 = 1_250;
 
 /// The lowest steady gain, in per mille. It is the lowest one measured: in the lab a fixed 1.05
 /// lost 0.9 percent through a queue of 0.04 bandwidth-delay products where 1.25 lost 19 percent.
-const GAIN_FLOOR_PERMILLE: u64 = 1_050;
+pub(crate) const GAIN_FLOOR_PERMILLE: u64 = 1_050;
 
 /// How much a trial raises a lowered gain, in per mille.
 const GAIN_STEP_UP_PERMILLE: u64 = 50;
@@ -133,7 +133,7 @@ const GUARD_PERCENT: u128 = 75;
 
 /// The steady gain and the rule that moves it; see the [module documentation](super).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Gain {
+pub(crate) struct Gain {
     /// The steady gain in per mille, from [`GAIN_FLOOR_PERMILLE`] to [`CWND_GAIN_PERMILLE`].
     pub(super) permille: u64,
     /// The lowest gain a trial may set. Raised when the guard gives up a gain, and lowered again a
@@ -213,16 +213,18 @@ impl Default for Gain {
 impl Gain {
     /// The gain at which in-flight data is what the path carried at gain `permille` with `loss_ppm`
     /// lost: the gain times the share delivered.
-    fn carried(permille: u64, loss_ppm: u64) -> u64 {
-        permille * (1_000_000 - loss_ppm.min(1_000_000)) / 1_000_000
+    pub(crate) fn carried(permille: u64, loss_ppm: u64) -> u64 {
+        let delivered = u128::from(1_000_000 - loss_ppm.min(1_000_000));
+        u64::try_from(u128::from(permille) * delivered / 1_000_000).unwrap_or(u64::MAX)
     }
 
     /// The loss share at gain `to`, in parts per million, if what the path lost at gain `from` was
     /// what its queue could not hold. The in-flight data the path carries is then the same at both
     /// gains.
-    fn predicted_loss_ppm(from: u64, loss_ppm: u64, to: u64) -> u64 {
-        let carried = from * (1_000_000 - loss_ppm.min(1_000_000));
-        1_000_000u64.saturating_sub(carried / to.max(1))
+    pub(crate) fn predicted_loss_ppm(from: u64, loss_ppm: u64, to: u64) -> u64 {
+        let carried = u128::from(from) * u128::from(1_000_000 - loss_ppm.min(1_000_000));
+        let share = u64::try_from(carried / u128::from(to.max(1))).unwrap_or(u64::MAX);
+        1_000_000u64.saturating_sub(share)
     }
 
     fn restart(&mut self) {

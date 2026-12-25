@@ -133,13 +133,14 @@ const VERIFY_PPM: u64 = 750_000;
 pub(super) const EARLY_PROBE_PPM: u64 = 50_000;
 
 /// The loss share of `lost` bytes among `acked + lost`, in parts per million; `None` when the two
-/// are fewer than `least` bytes.
+/// are zero or fewer than `least` bytes.
 pub(crate) fn share_ppm(acked: u64, lost: u64, least: u64) -> Option<u64> {
     let bytes = u128::from(acked) + u128::from(lost);
     if bytes == 0 || bytes < u128::from(least) {
         return None;
     }
-    u64::try_from(u128::from(lost) * 1_000_000 / bytes).ok()
+    let ppm = u128::from(lost) * 1_000_000 / bytes.max(1);
+    u64::try_from(ppm).ok()
 }
 
 /// The readings of the base loss and the one in progress; see the [module documentation](super).

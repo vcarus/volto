@@ -83,17 +83,24 @@ mod test_support;
 
 #[cfg(test)]
 use base_loss::Closed;
+#[cfg(kani)]
+pub(crate) use base_loss::share_ppm;
 use base_loss::{BaseLoss, READING_PACKETS};
 pub use fuzzing::Driven;
-use gain::{Gain, WINDOW_PACKETS};
+pub(crate) use gain::Gain;
+use gain::WINDOW_PACKETS;
+#[cfg(kani)]
+pub(crate) use gain::{CWND_GAIN_PERMILLE, GAIN_FLOOR_PERMILLE};
 pub(crate) use guard::Guarded;
-use min_rtt::{Arrivals, LowSamples, Probe};
+use min_rtt::Probe;
+pub(crate) use min_rtt::{Arrivals, LowSamples};
 use rate::{DeliveryRate, Sample};
 use record::Counted;
 pub(crate) use record::Record;
 use recovery::Recovery;
-use silence::Silence;
-pub(crate) use silence::{Ended, Watch};
+pub(crate) use silence::{Ended, Silence, Watch};
+#[cfg(test)]
+pub(crate) use silence::{SENDS_PER_SILENCE, SILENCE};
 use startup::Startup;
 
 /// The window a connection starts with, and the floor of the window outside a probe and a recovery:
@@ -101,7 +108,7 @@ use startup::Startup;
 /// (`quinn::congestion::BbrConfig::default()`), which this controller replaced. On a path whose
 /// bandwidth-delay product is under 192 kB the window is therefore above 1.25 of it. The floor was
 /// measured against larger, smaller and adaptive ones and kept (D121).
-const INITIAL_WINDOW: u64 = 200 * 1200;
+pub(crate) const INITIAL_WINDOW: u64 = 200 * 1200;
 
 /// The probe window as a multiple of the estimated bandwidth-delay product, in per mille: half, the
 /// target of BBRv2's ProbeRTT.
@@ -113,7 +120,7 @@ const STARTUP_GAIN_PERMILLE: u128 = 2_885;
 
 /// The smallest probe window and the smallest recovery window, in packets: BBR's minimum congestion
 /// window.
-const MIN_WINDOW_PACKETS: u64 = 4;
+pub(crate) const MIN_WINDOW_PACKETS: u64 = 4;
 
 /// How old a packet must be, as a multiple of the round-trip time, before quinn declares it lost
 /// once a later packet has been acknowledged.
@@ -477,21 +484,48 @@ impl Bbr {
     fn compute_cap(&self) -> Option<u64> {
         let bandwidth = self.rate.max()?;
         let (min_rtt, _) = self.min_rtt?;
-        let (gain_permille, floor) = match self.probe {
-            None if self.startup.ended => (u128::from(self.gain.permille), INITIAL_WINDOW),
-            None => (STARTUP_GAIN_PERMILLE, INITIAL_WINDOW),
-            Some(_) => (PROBE_GAIN_PERMILLE, MIN_WINDOW_PACKETS * self.mtu),
-        };
-        // Bytes per second times microseconds times per mille.
-        let mut bytes = u128::from(bandwidth) * min_rtt.as_micros() * gain_permille / 1_000_000_000;
-        if self.probe.is_none() && self.startup.ended {
-            // Parts per million times per mille.
-            let base = u128::from(self.base.ppm());
-            bytes = bytes * (1_000_000_000 + LOSS_DELAY_EXTRA_PERMILLE * base)
-                / (1_000_000u128.saturating_sub(base).max(1) * 1_000);
-        }
-        Some(u64::try_from(bytes).unwrap_or(u64::MAX).max(floor))
+        Some(cap_for(
+            bandwidth,
+            min_rtt,
+            self.gain.permille,
+            self.base.ppm(),
+            self.mtu,
+            self.startup.ended,
+            self.probe.is_some(),
+        ))
     }
+}
+
+/// Computes the congestion window cap from its pure inputs (D117, D121, D169).
+///
+/// Outside a probe the limit is never below [`INITIAL_WINDOW`]; during a probe it is at least
+/// [`MIN_WINDOW_PACKETS`] packets of `mtu`. In steady state (`startup_ended && !probing`) the
+/// base-loss factor `(1 + t p) / (1 - p)` with `t = LOSS_DELAY_EXTRA_PERMILLE` is applied.
+pub(crate) fn cap_for(
+    bandwidth: u64,
+    min_rtt: Duration,
+    gain_permille: u64,
+    base_ppm: u64,
+    mtu: u64,
+    startup_ended: bool,
+    probing: bool,
+) -> u64 {
+    let (gain_permille, floor) = if probing {
+        (PROBE_GAIN_PERMILLE, MIN_WINDOW_PACKETS * mtu)
+    } else if startup_ended {
+        (u128::from(gain_permille), INITIAL_WINDOW)
+    } else {
+        (STARTUP_GAIN_PERMILLE, INITIAL_WINDOW)
+    };
+    // Bytes per second times microseconds times per mille.
+    let mut bytes = u128::from(bandwidth) * min_rtt.as_micros() * gain_permille / 1_000_000_000;
+    if !probing && startup_ended {
+        // Parts per million times per mille.
+        let base = u128::from(base_ppm);
+        bytes = bytes * (1_000_000_000 + LOSS_DELAY_EXTRA_PERMILLE * base)
+            / (1_000_000u128.saturating_sub(base).max(1) * 1_000);
+    }
+    u64::try_from(bytes).unwrap_or(u64::MAX).max(floor)
 }
 
 impl Controller for Bbr {

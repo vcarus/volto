@@ -195,19 +195,45 @@ pub(super) const PROBE_TIME: Duration = Duration::from_millis(200);
 /// before the minimum comes down, to the highest of their lowest samples.
 const MIN_RTT_CONFIRMATIONS: usize = 3;
 
+/// Monotonic timestamp abstraction for [`LowSamples`] and [`Arrivals`], allowing Kani harnesses to
+/// drive the production code symbolically with microsecond `u64` stamps and zero OS syscalls
+/// (D169).
+pub(crate) trait Stamp: Copy + Eq {
+    /// Non-negative duration elapsed since `earlier`, saturating at zero if `self < earlier`.
+    fn elapsed_since(self, earlier: Self) -> Duration;
+}
+
+impl Stamp for Instant {
+    fn elapsed_since(self, earlier: Self) -> Duration {
+        self.saturating_duration_since(earlier)
+    }
+}
+
+impl Stamp for u32 {
+    fn elapsed_since(self, earlier: Self) -> Duration {
+        Duration::new(0, self.saturating_sub(earlier))
+    }
+}
+
 /// The lowest RTT samples of up to [`MIN_RTT_CONFIRMATIONS`] arrival times. One `now` counts once;
 /// the module documentation says why.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct LowSamples([Option<(Instant, Duration)>; MIN_RTT_CONFIRMATIONS]);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LowSamples<T = Instant>([Option<(T, Duration)>; MIN_RTT_CONFIRMATIONS]);
 
-impl LowSamples {
+impl<T> Default for LowSamples<T> {
+    fn default() -> Self {
+        Self([const { None }; MIN_RTT_CONFIRMATIONS])
+    }
+}
+
+impl<T: Stamp> LowSamples<T> {
     /// Takes a sample that arrived at `now`. Entries older than `lifetime` are dropped first. The
     /// lowest sample per `now` is kept, for the [`MIN_RTT_CONFIRMATIONS`] values of `now` whose
     /// lowest sample is lowest.
-    pub(super) fn add(&mut self, now: Instant, rtt: Duration, lifetime: Option<Duration>) {
+    pub(crate) fn add(&mut self, now: T, rtt: Duration, lifetime: Option<Duration>) {
         if let Some(lifetime) = lifetime {
             for entry in &mut self.0 {
-                if entry.is_some_and(|(at, _)| now.saturating_duration_since(at) > lifetime) {
+                if entry.is_some_and(|(at, _)| now.elapsed_since(at) > lifetime) {
                     *entry = None;
                 }
             }
@@ -225,7 +251,7 @@ impl LowSamples {
 
     /// The highest of the kept samples once every slot is filled: the [`MIN_RTT_CONFIRMATIONS`]-th
     /// lowest of the arrival times seen.
-    pub(super) fn confirmed(&self) -> Option<Duration> {
+    pub(crate) fn confirmed(&self) -> Option<Duration> {
         let mut highest = Duration::ZERO;
         for entry in &self.0 {
             highest = highest.max(entry.as_ref()?.1);
@@ -235,10 +261,10 @@ impl LowSamples {
 }
 
 /// When ACK batches arrived, for the rule on a sample after a silence (the module documentation).
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Arrivals {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Arrivals<T = Instant> {
     /// The `now` of the latest ACK batch.
-    latest: Option<Instant>,
+    latest: Option<T>,
     /// The lowest RTT sample of the latest batch so far.
     lowest: Option<Duration>,
     /// The time between ACK batches, smoothed by an eighth per batch as RFC 6298 smooths the RTT.
@@ -247,16 +273,27 @@ pub(super) struct Arrivals {
     silence: Option<Duration>,
 }
 
-impl Arrivals {
+impl<T> Default for Arrivals<T> {
+    fn default() -> Self {
+        Self {
+            latest: None,
+            lowest: None,
+            interval: None,
+            silence: None,
+        }
+    }
+}
+
+impl<T: Stamp> Arrivals<T> {
     /// Notes the sample `rtt` of a packet whose ACK batch arrived at `now`, with quinn's smoothed
     /// RTT `srtt` as it was before the batch. The packets of one batch share their `now`.
-    pub(super) fn on_ack(&mut self, now: Instant, srtt: Duration, rtt: Duration) {
+    pub(crate) fn on_ack(&mut self, now: T, srtt: Duration, rtt: Duration) {
         let Some(latest) = self.latest.filter(|&latest| latest != now) else {
             self.latest = Some(now);
             self.lowest = Some(self.lowest.map_or(rtt, |lowest| lowest.min(rtt)));
             return;
         };
-        let gap = now.saturating_duration_since(latest);
+        let gap = now.elapsed_since(latest);
         let round_trip = srtt.max(self.lowest.unwrap_or_default());
         self.silence = self
             .interval
@@ -269,8 +306,20 @@ impl Arrivals {
 
     /// Whether `rtt`, a sample of the latest batch, waited out a silence: the batch ended one, and
     /// the packet waited longer than the limit.
-    pub(super) fn silent(&self, rtt: Duration) -> bool {
+    pub(crate) fn silent(&self, rtt: Duration) -> bool {
         self.silence.is_some_and(|limit| rtt > limit)
+    }
+
+    /// The lowest RTT sample recorded in the latest batch, for Kani proofs (D169).
+    #[cfg(kani)]
+    pub(crate) fn lowest(&self) -> Option<Duration> {
+        self.lowest
+    }
+
+    /// The smoothed inter-batch interval, for Kani proofs (D169).
+    #[cfg(kani)]
+    pub(crate) fn interval(&self) -> Option<Duration> {
+        self.interval
     }
 }
 
