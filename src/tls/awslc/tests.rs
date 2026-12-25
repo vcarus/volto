@@ -1316,10 +1316,10 @@ fn next_1rtt_keys_follow_quic_ku() {
     } = handshake(config, client, &recorder, &untouched);
     // The server holds its 1-RTT keys once its handshake is done.
     assert!(outcome.server_done, "{outcome:?}");
-    // libssl freed the handshake configuration when the handshake completed,
-    // and the calls made after it still work.
-    // SAFETY: the session's SSL is valid. With a length of 0 the call copies
-    // nothing; it returns 0 only when the SSL holds no configuration.
+    // libssl freed the handshake configuration when the handshake completed, and the calls made
+    // after it still work.
+    // SAFETY: the session's SSL is valid. With a length of 0 the call copies nothing; it returns 0
+    // only when the SSL holds no configuration.
     let shed =
         unsafe { sys::SSL_set_session_id_context(session.ssl.as_ptr(), [0u8; 0].as_ptr(), 0) } == 0;
     assert!(shed, "the handshake configuration is still held");
@@ -1963,4 +1963,17 @@ async fn an_ech_client_hello_with_a_post_quantum_share_spans_two_initials() {
             hello.len()
         );
     }
+}
+
+#[test]
+fn export_keying_material_failure_clears_error_queue() {
+    let config = server(&identity(), None, &[]);
+    let session = Session::new(config, Version::V1, &[]).expect("create unhandshaken session");
+    let mut out = [0u8; 32];
+    assert!(
+        session
+            .export_keying_material(&mut out, b"EXPORTER-test", b"")
+            .is_err()
+    );
+    assert_eq!(ffi::error_stack(), "no error on the AWS-LC error queue");
 }

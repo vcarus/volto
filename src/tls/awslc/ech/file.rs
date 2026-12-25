@@ -183,6 +183,43 @@ pub(super) struct ConfigFields {
     suites: Vec<(u16, u16)>,
 }
 
+/// The parsed fields of one RFC 9849 §4 `ECHConfigContents`.
+struct ParsedContents {
+    config_id: u8,
+    kem: u16,
+    suites: Vec<(u16, u16)>,
+    max_name_length: u8,
+    public_name: String,
+}
+
+/// Parses one RFC 9849 §4 `ECHConfigContents` slice.
+fn parse_contents(contents: &[u8]) -> Result<ParsedContents> {
+    let mut r = Reader::new(contents);
+    let config_id = r.u8().context(ENDS_EARLY)?;
+    let kem = r.u16().context(ENDS_EARLY)?;
+    r.vec16().context(ENDS_EARLY)?; // public_key
+    let mut list = Reader::new(r.vec16().context(ENDS_EARLY)?);
+    let mut suites = Vec::new();
+    while !list.is_empty() {
+        let kdf = list.u16().context(ENDS_EARLY)?;
+        let aead = list.u16().context(ENDS_EARLY)?;
+        suites.push((kdf, aead));
+    }
+    let max_name_length = r.u8().context(ENDS_EARLY)?;
+    let name = r.vec8().context(ENDS_EARLY)?;
+    r.vec16().context(ENDS_EARLY)?; // extensions
+    ensure!(r.is_empty(), "bytes follow the ECHConfig's extensions");
+    let public_name =
+        String::from_utf8(name.to_vec()).context("the ECHConfig's public name is not text")?;
+    Ok(ParsedContents {
+        config_id,
+        kem,
+        suites,
+        max_name_length,
+        public_name,
+    })
+}
+
 impl ConfigFields {
     /// Reads the ECHConfig of RFC 9849 §4 for the fields this server reports, and refuses with a
     /// reason a version or a KEM it does not serve and bytes after the contents or after the
@@ -196,32 +233,17 @@ impl ConfigFields {
         );
         let contents = r.vec16().context(ENDS_EARLY)?;
         ensure!(r.is_empty(), "bytes follow the ECHConfig");
-        let mut r = Reader::new(contents);
-        let config_id = r.u8().context(ENDS_EARLY)?;
-        let kem = r.u16().context(ENDS_EARLY)?;
+        let parsed = parse_contents(contents)?;
         ensure!(
-            kem == KEM_X25519_HKDF_SHA256,
-            "the ECHConfig names KEM {kem:#06x}, and this server serves only {KEM_X25519_HKDF_SHA256:#06x}"
+            parsed.kem == KEM_X25519_HKDF_SHA256,
+            "the ECHConfig names KEM {:#06x}, and this server serves only {KEM_X25519_HKDF_SHA256:#06x}",
+            parsed.kem
         );
-        r.vec16().context(ENDS_EARLY)?; // public_key
-        let mut list = Reader::new(r.vec16().context(ENDS_EARLY)?);
-        let mut suites = Vec::new();
-        while !list.is_empty() {
-            let kdf = list.u16().context(ENDS_EARLY)?;
-            let aead = list.u16().context(ENDS_EARLY)?;
-            suites.push((kdf, aead));
-        }
-        let max_name_length = r.u8().context(ENDS_EARLY)?;
-        let name = r.vec8().context(ENDS_EARLY)?;
-        r.vec16().context(ENDS_EARLY)?; // extensions
-        ensure!(r.is_empty(), "bytes follow the ECHConfig's extensions");
-        let public_name =
-            String::from_utf8(name.to_vec()).context("the ECHConfig's public name is not text")?;
         Ok(Self {
-            config_id,
-            public_name,
-            max_name_length,
-            suites,
+            config_id: parsed.config_id,
+            public_name: parsed.public_name,
+            max_name_length: parsed.max_name_length,
+            suites: parsed.suites,
         })
     }
 }
@@ -261,26 +283,12 @@ pub fn summarize_ech_config_list(list: &[u8]) -> Result<Vec<EchConfigEntry>> {
             entries.push(EchConfigEntry::Unknown { version });
             continue;
         }
-        let mut cr = Reader::new(contents);
-        let config_id = cr.u8().context(ENDS_EARLY)?;
-        let kem = cr.u16().context(ENDS_EARLY)?;
-        cr.vec16().context(ENDS_EARLY)?; // public_key
-        let mut suites = Reader::new(cr.vec16().context(ENDS_EARLY)?);
-        while !suites.is_empty() {
-            suites.u16().context(ENDS_EARLY)?;
-            suites.u16().context(ENDS_EARLY)?;
-        }
-        let max_name_length = cr.u8().context(ENDS_EARLY)?;
-        let name = cr.vec8().context(ENDS_EARLY)?;
-        cr.vec16().context(ENDS_EARLY)?; // extensions
-        ensure!(cr.is_empty(), "bytes follow the ECHConfig's extensions");
-        let public_name =
-            String::from_utf8(name.to_vec()).context("the ECHConfig's public name is not text")?;
+        let parsed = parse_contents(contents)?;
         entries.push(EchConfigEntry::Supported {
-            config_id,
-            kem,
-            public_name,
-            max_name_length,
+            config_id: parsed.config_id,
+            kem: parsed.kem,
+            public_name: parsed.public_name,
+            max_name_length: parsed.max_name_length,
         });
     }
     Ok(entries)

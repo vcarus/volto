@@ -359,8 +359,9 @@ unsafe fn choose_alpn(
 ///
 /// The ECH line comes first. With an ECH key configured, a ClientHello that carried an ECH
 /// extension libssl did not accept is refused, and under `require_ech` so is every ClientHello
-/// libssl accepted no ECH on. The socket gate drops both before libssl sees them, so neither should
-/// ever fire; they are here so that a defect in the gate costs an alert and not the ECHConfigList,
+/// libssl accepted no ECH on. For unmasked peers the socket gate drops both before libssl sees
+/// them; for `Obfuscated`-admitted `bauta` peers whose first Initial bypassed `Gate::hold` (D165),
+/// this callback is the primary check. Refusing here costs an alert rather than the ECHConfigList,
 /// which libssl would otherwise send as `retry_configs` in EncryptedExtensions (RFC 9849 §7.1). The
 /// callback runs before the server writes any handshake message, so a refusal here sends no
 /// ServerHello and no EncryptedExtensions. `SSL_client_hello_get0_ext` reads the same ClientHello
@@ -422,8 +423,7 @@ unsafe fn judge(ssl: *mut sys::SSL, alert: *mut c_int, arg: *mut c_void) -> c_in
         debug!(
             ech_offered,
             require_ech = data.require_ech,
-            "TLS: refused a ClientHello whose ECH was not accepted, which the socket gate should \
-             have dropped"
+            "TLS: refused a ClientHello whose ECH was not accepted"
         );
         // SAFETY: AWS-LC passes a writable alert slot.
         unsafe { *alert = ALERT_HANDSHAKE_FAILURE };

@@ -88,9 +88,9 @@ pub(super) static QUIC_METHOD: sys::SSL_QUIC_METHOD = sys::SSL_QUIC_METHOD {
 /// # Safety
 ///
 /// `ssl` must be a valid SSL. When it was made by [`start`], its ex_data slot holds the address of
-/// that session's `Shared`, which lives as long as the SSL does. Every session is made
-/// through `start`: a server's by [`Session::new`], and a client's by `Session::client`. Any other
-/// SSL's slot is null.
+/// that session's `Shared`, which lives as long as the SSL does. Every session is made through
+/// `start`: a server's by [`Session::new`], and a client's by `Session::client`. Any other SSL's
+/// slot is null.
 pub(in super::super) unsafe fn shared<'a>(ssl: *const sys::SSL) -> Option<&'a Mutex<Shared>> {
     // Without an index no session was made, so no SSL holds a `Shared`.
     let index = *SESSION_INDEX.get()?;

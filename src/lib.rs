@@ -86,6 +86,7 @@ pub(crate) mod fec;
 pub mod gate;
 pub mod h3;
 pub mod h3api;
+#[doc(hidden)]
 pub mod hello;
 mod jitter;
 pub mod logfmt;

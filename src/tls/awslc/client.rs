@@ -130,8 +130,7 @@ const fn randomized_ml_dsa_hello_len(algorithm: Option<MlDsaAlgorithm>) -> usize
 /// variable-length encoding: 3127, which is 31 * 100 + 27. RFC 9000 §18.1 reserves identifiers of
 /// the form 31 * N + 27 to exercise the rule that a receiver ignores a transport parameter it does
 /// not know; such a parameter has no meaning and may carry any value. quinn-proto also writes one
-/// reserved parameter, under a random identifier, which is this one about once in 2^57
-/// connections.
+/// reserved parameter, under a random identifier, which is this one about once in 2^57 connections.
 const PADDING_PARAMETER: [u8; 2] = (0x4000 | (31 * 100 + 27_u16)).to_be_bytes();
 
 /// The bytes of [`PADDING_PARAMETER`] before its value: the identifier and a two-byte length.

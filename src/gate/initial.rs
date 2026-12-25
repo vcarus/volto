@@ -55,14 +55,16 @@ pub(super) fn decrypt(
     datagram: &[u8],
     header: &InitialHeader,
 ) -> Option<(ClientInitialKeys, Opened)> {
-    // The header key (`tls::awslc::keys`) reads its sample from four bytes past the start of the
-    // packet number and indexes the buffer it is given without a check, so a packet too short for
-    // that would panic rather than fail. RFC 9001 §5.4.2 puts the sample there.
-    //
-    // Checked before the key derivation, which is most of a packet's cost; `open_with` checks the
-    // half that needs the cipher's sample size.
-    let number_end_limit = header.packet_number_offset.checked_add(4)?;
-    if number_end_limit > header.packet_end {
+    // The header key (`tls::awslc::keys`) reads its 16-byte sample (RFC 9001 §5.2 fixes QUIC v1
+    // Initial packets to AES-128-GCM) from four bytes past the start of the packet number and
+    // indexes the buffer without a check, so a shorter packet would panic rather than fail. RFC
+    // 9001 §5.4.2 puts the sample there. Checking `4 + 16` before `client_initial_keys` skips HKDF
+    // and AES key schedules on malformed `4 <= Length < 20` Initials.
+    if header
+        .packet_number_offset
+        .checked_add(4 + 16)
+        .is_none_or(|end| end > header.packet_end)
+    {
         return None;
     }
 

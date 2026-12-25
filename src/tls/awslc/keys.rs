@@ -22,7 +22,7 @@ use crate::quicapi::crypto::{CryptoError, HeaderKey, KeyPair, Keys, PacketKey, S
 
 /// The three TLS 1.3 cipher suites QUIC can run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Suite {
+pub(super) enum Suite {
     /// TLS_AES_128_GCM_SHA256 (0x1301).
     Aes128GcmSha256,
     /// TLS_AES_256_GCM_SHA384 (0x1302).
@@ -33,7 +33,7 @@ pub(crate) enum Suite {
 
 impl Suite {
     /// The suite for an IANA cipher suite number, if QUIC can use it.
-    pub(crate) fn from_protocol_id(id: u16) -> Option<Self> {
+    pub(super) fn from_protocol_id(id: u16) -> Option<Self> {
         match id {
             0x1301 => Some(Self::Aes128GcmSha256),
             0x1302 => Some(Self::Aes256GcmSha384),
@@ -100,7 +100,7 @@ const MAX_KEY_LEN: usize = 32;
 /// QUIC versions this provider derives keys for, which are the ones quinn's own rustls provider
 /// accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Version {
+pub(super) enum Version {
     /// QUIC version 1 (RFC 9000).
     V1,
     /// Drafts 29 to 32, which share one salt and one Retry key.
@@ -110,7 +110,7 @@ pub(crate) enum Version {
 impl Version {
     /// The same mapping as quinn-proto's `interpret_version` (`src/crypto/rustls.rs`), so this
     /// provider accepts exactly the versions the rustls provider it replaces accepted.
-    pub(crate) fn from_wire(version: u32) -> Option<Self> {
+    pub(super) fn from_wire(version: u32) -> Option<Self> {
         match version {
             0xff00_001d..=0xff00_0020 => Some(Self::Draft),
             0x0000_0001 | 0xff00_0021..=0xff00_0022 => Some(Self::V1),
@@ -199,7 +199,7 @@ const MAX_SECRET_LEN: usize = 48;
 ///
 /// Stored inline on the stack in a fixed 48-byte zeroizing buffer so `store_secret` and key
 /// updates never allocate on the heap. It is not `Clone`, so a secret is not copied by accident.
-pub(crate) struct Secret {
+pub(super) struct Secret {
     suite: Suite,
     bytes: Zeroizing<[u8; MAX_SECRET_LEN]>,
     len: u8,
@@ -208,7 +208,7 @@ pub(crate) struct Secret {
 impl Secret {
     /// Copies `raw` into a fixed-size zeroizing buffer, or returns `None` if `raw` exceeds
     /// [`MAX_SECRET_LEN`] (avoiding any panic inside an AWS-LC FFI callback).
-    pub(crate) fn new(suite: Suite, raw: &[u8]) -> Option<Self> {
+    pub(super) fn new(suite: Suite, raw: &[u8]) -> Option<Self> {
         if raw.len() > MAX_SECRET_LEN {
             return None;
         }
@@ -218,7 +218,7 @@ impl Secret {
         Some(Self { suite, bytes, len })
     }
 
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub(super) fn as_bytes(&self) -> &[u8] {
         &self.bytes[..usize::from(self.len)]
     }
 
@@ -248,7 +248,7 @@ impl Secret {
     }
 
     /// RFC 9001 §6.1: the next generation's secret, "quic ku".
-    pub(crate) fn updated(&self) -> Self {
+    pub(super) fn updated(&self) -> Self {
         let mut bytes = Zeroizing::new([0u8; MAX_SECRET_LEN]);
         let len = usize::from(self.len);
         expand_label(
@@ -267,7 +267,7 @@ impl Secret {
 
 /// quinn's `Keys` for one packet number space, from the local (write) and the remote (read) secret
 /// of that space.
-pub(crate) fn keys(local: &Secret, remote: &Secret) -> Keys {
+pub(super) fn keys(local: &Secret, remote: &Secret) -> Keys {
     Keys {
         header: KeyPair {
             local: Box::new(local.header_key()),
@@ -278,7 +278,7 @@ pub(crate) fn keys(local: &Secret, remote: &Secret) -> Keys {
 }
 
 /// quinn's packet key pair for one 1-RTT generation.
-pub(crate) fn packet_keys(local: &Secret, remote: &Secret) -> KeyPair<Box<dyn PacketKey>> {
+pub(super) fn packet_keys(local: &Secret, remote: &Secret) -> KeyPair<Box<dyn PacketKey>> {
     KeyPair {
         local: Box::new(local.packet_key()),
         remote: Box::new(remote.packet_key()),
@@ -286,7 +286,7 @@ pub(crate) fn packet_keys(local: &Secret, remote: &Secret) -> KeyPair<Box<dyn Pa
 }
 
 /// The client and server Initial secrets of a connection ID (RFC 9001 §5.2).
-pub(crate) fn initial_secrets(version: Version, dst_cid: &[u8]) -> (Secret, Secret) {
+pub(super) fn initial_secrets(version: Version, dst_cid: &[u8]) -> (Secret, Secret) {
     let prk = initial_prk(version, dst_cid);
     (
         initial_secret(&prk, b"client in"),
@@ -331,7 +331,7 @@ pub(crate) fn client_initial_keys(version: Version, dst_cid: &[u8]) -> ClientIni
 }
 
 /// The Initial keys of `dst_cid` for `side`.
-pub(crate) fn initial_keys(version: Version, dst_cid: &[u8], side: Side) -> Keys {
+pub(super) fn initial_keys(version: Version, dst_cid: &[u8], side: Side) -> Keys {
     let (client, server) = initial_secrets(version, dst_cid);
     match side {
         Side::Server => keys(&server, &client),
@@ -340,7 +340,7 @@ pub(crate) fn initial_keys(version: Version, dst_cid: &[u8], side: Side) -> Keys
 }
 
 /// The Retry Integrity Tag over a Retry pseudo-packet (RFC 9001 §5.8).
-pub(crate) fn retry_tag(version: Version, orig_dst_cid: &[u8], parts: &[&[u8]]) -> [u8; 16] {
+pub(super) fn retry_tag(version: Version, orig_dst_cid: &[u8], parts: &[&[u8]]) -> [u8; 16] {
     let (key, nonce) = version.retry_key_and_nonce();
     let payload_len: usize = parts.iter().map(|part| part.len()).sum();
     let mut pseudo = Vec::with_capacity(1 + orig_dst_cid.len() + payload_len);

@@ -358,7 +358,8 @@ fn private_key_der(key: &PrivateKey) -> Result<OpensslBytes> {
 
 /// The notAfter of `cert`, as RFC 3339 writes a UTC time.
 fn not_after(cert: &X509) -> Result<String> {
-    // SAFETY: `sys::tm` is a C struct of integers, for which all zeros is a valid value.
+    // SAFETY: `sys::tm` is a C struct of integers and a raw pointer (`tm_zone`), for which all
+    // zeros is a valid value.
     let mut tm: sys::tm = unsafe { std::mem::zeroed() };
     // SAFETY: X509_get0_notAfter returns the certificate's own time, and ASN1_TIME_to_tm writes
     // the calendar fields of `tm`.

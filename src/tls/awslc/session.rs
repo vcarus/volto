@@ -589,9 +589,9 @@ impl crypto::Session for Session {
 
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
         // Answers after a panic in a callback too, since quinn-proto expects keys here and no
-        // callback writes `self.next` (`boundary`, "The session after a panic").
-        // RFC 9001 §6.1, one generation ahead, as rustls's `quic::Secrets` does. The header
-        // protection keys stay: "The header protection key is not updated." (RFC 9001 §6.1).
+        // callback writes `self.next` (`boundary`, "The session after a panic"). RFC 9001 §6.1,
+        // one generation ahead, as rustls's `quic::Secrets` does. The header protection keys stay:
+        // "The header protection key is not updated." (RFC 9001 §6.1).
         let (local, remote) = self.next.take()?;
         let keys = keys::packet_keys(&local, &remote);
         self.next = Some((local.updated(), remote.updated()));
@@ -641,6 +641,7 @@ impl crypto::Session for Session {
         if rc == 1 {
             Ok(())
         } else {
+            ffi::clear_errors();
             Err(ExportKeyingMaterialError)
         }
     }

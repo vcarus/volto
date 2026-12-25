@@ -568,3 +568,23 @@ fn crypto_frames_matches_the_per_byte_model() {
         );
     }
 }
+
+/// An Initial packet whose Length is shorter than 4 + 16 (the four-byte packet-number window plus
+/// the 16-byte AES-128-GCM header-protection sample) is rejected before key derivation.
+#[test]
+fn decrypt_rejects_short_length_initials() {
+    for length in [4u8, 8, 19] {
+        // Long header Initial, QUIC v1, 8-byte DCID, 0-byte SCID, 0-byte token, 1-byte Length.
+        let mut datagram = vec![0xc0, 0x00, 0x00, 0x00, 0x01, 0x08];
+        datagram.extend_from_slice(&[0xaa; 8]);
+        datagram.push(0x00); // SCID len
+        datagram.push(0x00); // Token len
+        datagram.push(length);
+        datagram.resize(1200, 0x00);
+        let header = InitialHeader::parse(&datagram).expect("header parses");
+        assert!(
+            decrypt(&datagram, &header).is_none(),
+            "length={length} must be rejected"
+        );
+    }
+}

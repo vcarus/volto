@@ -259,9 +259,9 @@ pub fn hold_input_key() -> EchKey {
     EchKey::from_private_bytes(&[0x42; 32], "public.example", 7, 0).expect("the hold input key")
 }
 
-/// The previous ECH key of the `hold` fuzz target, which an input's policy byte may put
-/// beside [`hold_input_key`]: other fixed bytes and config_id 8, so the two keys differ in
-/// config_id as a server's two keys must.
+/// The previous ECH key of the `hold` fuzz target, which an input's policy byte may put beside
+/// [`hold_input_key`]: other fixed bytes and config_id 8, so the two keys differ in config_id as a
+/// server's two keys must.
 #[doc(hidden)]
 pub fn hold_input_previous_key() -> EchKey {
     EchKey::from_private_bytes(&[0x43; 32], "public.example", 8, 0)
