@@ -408,8 +408,8 @@ esac"#,
 esac"#,
         );
 
-        // Well below the 30 s `sleep` so a `route` that waits for `dump summary` still fails,
-        // and wide enough for two `/bin/sh` spawns under full-suite parallel load on macOS.
+        // Well below the 30 s `sleep` so a `route` that waits for `dump summary` still fails, and
+        // wide enough for two `/bin/sh` spawns under full-suite parallel load on macOS.
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             route(&cli, "example.com"),

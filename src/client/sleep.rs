@@ -8,32 +8,32 @@
 //! is close to the same moment: its keep-alive draws an acknowledgement every
 //! `CLIENT_KEEP_ALIVE_INTERVAL` of 10 s at most.
 //!
-//! quinn's own idle timer runs on the clock that stops during a sleep, so after a wake it waits
-//! for up to the whole timeout of awake time, while every request in that time gets a SOCKS5
-//! success and then silence. So the rule closes the connection when a silence of
-//! [`CLIENT_IDLE_TIMEOUT`] or more, on the clock that counts the machine's sleep
-//! (`crate::quic::clocks`), had [`SLEEP_IN_A_SILENCE`] or more of sleep in it, 10 s summed over
-//! the silence. It looks at two silences: the one from the connection's last receive to now, and
-//! the last silence of the whole endpoint that the receive layer recorded between two receives of
-//! datagrams in the short header form (`crate::quic::received`).
+//! quinn's own idle timer runs on the clock that stops during a sleep, so after a wake it waits for
+//! up to the whole timeout of awake time, while every request in that time gets a SOCKS5 success
+//! and then silence. So the rule closes the connection when a silence of [`CLIENT_IDLE_TIMEOUT`] or
+//! more, on the clock that counts the machine's sleep (`crate::quic::clocks`), had
+//! [`SLEEP_IN_A_SILENCE`] or more of sleep in it, 10 s summed over the silence. It looks at two
+//! silences: the one from the connection's last receive to now, and the last silence of the whole
+//! endpoint that the receive layer recorded between two receives of datagrams in the short header
+//! form (`crate::quic::received`).
 //!
 //! The second is there for the datagrams the system holds through a sleep. A datagram that arrived
 //! as the machine fell asleep, or during the sleep, is read by quinn at the wake, so the
-//! connection's last receive is then the wake, whatever the server did during the sleep. The
-//! layer compares each receive with the one before it, so the silence before such a datagram is
-//! recorded when the datagram is read. A gap of the endpoint is a silence of every connection open
-//! during it, from the gap's start or the connection's opening, whichever is later: none of them
-//! received anything in that time. So the rule closes a connection open for a recorded gap of the
-//! timeout with 10 s of sleep in it, whatever was read after the wake. The connection's own count
-//! is not needed for a gap, as it is for the last receive. No time window after the wake is used.
+//! connection's last receive is then the wake, whatever the server did during the sleep. The layer
+//! compares each receive with the one before it, so the silence before such a datagram is recorded
+//! when the datagram is read. A gap of the endpoint is a silence of every connection open during
+//! it, from the gap's start or the connection's opening, whichever is later: none of them received
+//! anything in that time. So the rule closes a connection open for a recorded gap of the timeout
+//! with 10 s of sleep in it, whatever was read after the wake. The connection's own count is not
+//! needed for a gap, as it is for the last receive. No time window after the wake is used.
 //!
-//! A silence with less than 10 s of sleep in it closes nothing, and the gap before a receive is
-//! not recorded then. quinn's idle timer ends such a connection after 30 s of awake time past the
-//! later of the last receive and the first send after it, so up to 40 s after the last receive on
-//! an idle connection, plus the sleep. A path that comes back before that timer ends the
-//! connection keeps it. After a silence of 30 s or more with 10 s of sleep or more in it, a path
-//! that comes back does not keep the connection: the gap is recorded at the first receive, and the
-//! rule closes on it.
+//! A silence with less than 10 s of sleep in it closes nothing, and the gap before a receive is not
+//! recorded then. quinn's idle timer ends such a connection after 30 s of awake time past the later
+//! of the last receive and the first send after it, so up to 40 s after the last receive on an idle
+//! connection, plus the sleep. A path that comes back before that timer ends the connection keeps
+//! it. After a silence of 30 s or more with 10 s of sleep or more in it, a path that comes back
+//! does not keep the connection: the gap is recorded at the first receive, and the rule closes on
+//! it.
 //!
 //! Where the premise is false, and what follows:
 //!
@@ -186,7 +186,9 @@ impl SleepRule {
         let silence = {
             let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
             let (last, gap) = self.received.stamps();
-            heard.update(self.quic.stats().udp_rx.datagrams, last);
+            if let Some(stats) = crate::congestion::stats_if_no_open_ticket(&self.quic) {
+                heard.update(stats.udp_rx.datagrams, last);
+            }
             closing(&heard, self.opened, gap, self.received.now())
         };
         let Some(silence) = silence else {
@@ -361,5 +363,115 @@ mod tests {
             ended: at(origin, 13, 25),
         };
         assert_eq!(closing(&heard, opened, Some(short), now), None);
+    }
+
+    #[tokio::test]
+    async fn open_silence_ticket_is_not_consumed_by_sleep_check() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut client_transport = quicapi::TransportConfig::default();
+        client_transport.congestion_controller_factory(Arc::new(crate::congestion::BbrConfig));
+        let (server_config, mut client_config) =
+            crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+        client_config.transport_config(Arc::new(client_transport));
+        let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+            .expect("bind server");
+        let server_addr = server.local_addr().expect("server addr");
+        let accept = tokio::spawn(async move {
+            let incoming = server.accept().await.expect("incoming");
+            incoming.await.expect("server handshake")
+        });
+
+        // A one-hop UDP forwarder so we can blackhole the path after handshake and fill the
+        // client's congestion window (`Silence::full == true`).
+        let forward_client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind forwarder");
+        let forward_addr = forward_client.local_addr().expect("forwarder addr");
+        let forward_server = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind forwarder server leg");
+        let cut = Arc::new(AtomicBool::new(false));
+        let cut_task = Arc::clone(&cut);
+        let proxy_task = tokio::spawn(async move {
+            let mut client_peer = None;
+            let mut c2s = [0u8; 2048];
+            let mut s2c = [0u8; 2048];
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = forward_client.recv_from(&mut c2s) => {
+                        client_peer = Some(from);
+                        if !cut_task.load(Ordering::Relaxed) {
+                            let _ = forward_server.send_to(&c2s[..n], server_addr).await;
+                        }
+                    }
+                    Ok((n, _)) = forward_server.recv_from(&mut s2c) => {
+                        if let Some(peer) = client_peer && !cut_task.load(Ordering::Relaxed) {
+                            let _ = forward_client.send_to(&s2c[..n], peer).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut client =
+            quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("bind client");
+        client.set_default_client_config(client_config);
+        let quic = client
+            .connect(forward_addr, "localhost")
+            .expect("connect")
+            .await
+            .expect("client handshake");
+        let _server_conn = accept.await.expect("accept task");
+
+        let watch = crate::congestion::watch_of(&quic).expect("bbr watch");
+        let (_, ep_config) =
+            crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+        let endpoint = crate::quic::client_endpoint(
+            None,
+            ep_config,
+            crate::quic::Datapath::Socket,
+            None,
+            false,
+            Duration::from_millis(333),
+            0,
+        )
+        .expect("client endpoint");
+        let rule = SleepRule::new(endpoint.received().clone(), quic.clone());
+
+        // Cut the path and fill the client's congestion window so `Silence::full` becomes true.
+        cut.store(true, Ordering::Relaxed);
+        let mut send = quic.open_uni().await.expect("open uni");
+        let filler = tokio::spawn(async move {
+            let _ = send.write_all(&vec![0x5a; 256 * 1024]).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while watch.due().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("congestion window fills on blackholed path");
+
+        watch.open_ticket_for_test();
+        assert!(watch.has_open_ticket());
+
+        assert!(!rule.check());
+        assert!(
+            watch.has_open_ticket(),
+            "SleepRule::check must not consume an open D158 silence ticket via quic.stats()"
+        );
+        assert_eq!(
+            super::super::link::tx_work(&quic),
+            None,
+            "tx_work must skip quic.stats() while a D158 silence ticket is open"
+        );
+        assert!(
+            watch.has_open_ticket(),
+            "tx_work must not consume an open D158 silence ticket"
+        );
+        filler.abort();
+        proxy_task.abort();
     }
 }

@@ -134,10 +134,15 @@ impl ClientConnection {
     /// `quinn::Connection` in `quinn` 0.11 does not expose QUIC `PING` directly; RFC 9114 §7.2.8
     /// reserves frame types of the form `0x1f * N + 0x21` (`N = 0` here) with no semantics to be
     /// ignored by receivers on any stream where frames are allowed, so writing `[0x21, 0x00]`
-    /// produces an ack-eliciting QUIC `STREAM` frame without affecting HTTP/3 state. If only 1
-    /// byte of credit was available, [`Self::keep_alive_pending_zero`] remembers the remaining
-    /// `0x00` length byte for the next probe so control-stream framing stays intact.
-    pub(crate) async fn send_keep_alive(&self) -> bool {
+    /// produces an ack-eliciting QUIC `STREAM` frame without affecting HTTP/3 state. Polls with
+    /// [`std::task::Waker::noop`] so full flow-control credit never registers a spurious wake on
+    /// `Link::log_end`. If only 1 byte of credit was available, [`Self::keep_alive_pending_zero`]
+    /// remembers the remaining `0x00` length byte for the next probe so control-stream framing
+    /// stays intact.
+    pub(crate) fn send_keep_alive(&self) -> bool {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
         const KEEP_ALIVE_FRAME: [u8; 2] = [0x21, 0x00];
         let Ok(mut control) = self.core.control.try_lock() else {
             return false;
@@ -147,23 +152,20 @@ impl ClientConnection {
         } else {
             &KEEP_ALIVE_FRAME[..]
         };
-        std::future::poll_fn(|cx| {
-            let mut wrote_any = false;
-            while !pending.is_empty() {
-                let mut write = std::pin::pin!(control.write(pending));
-                match write.as_mut().poll(cx) {
-                    std::task::Poll::Ready(Ok(n)) if n > 0 => {
-                        wrote_any = true;
-                        pending = &pending[n..];
-                    }
-                    _ => break,
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut wrote_any = false;
+        while !pending.is_empty() {
+            match Pin::new(&mut *control).poll_write(&mut cx, pending) {
+                Poll::Ready(Ok(n)) if n > 0 => {
+                    wrote_any = true;
+                    pending = &pending[n..];
                 }
+                _ => break,
             }
-            self.keep_alive_pending_zero
-                .store(pending.len() == 1, Ordering::Relaxed);
-            std::task::Poll::Ready(wrote_any)
-        })
-        .await
+        }
+        self.keep_alive_pending_zero
+            .store(pending.len() == 1, Ordering::Relaxed);
+        wrote_any
     }
 
     /// Sends a classic CONNECT for `authority`, with `fields` after the pseudo-header fields.

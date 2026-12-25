@@ -36,7 +36,8 @@ enum DropKind {
     /// [`Routes::claimed`]): a request a later stream's claim overtook, or one that never claims.
     Unclaimed = 2,
     /// A Quarter Stream ID whose session had claimed it and ended, one further below the mark than
-    /// [`CLAIMED_WINDOW`], or any datagram with no session once the connection has been dropped.
+    /// [`window::CLAIMED_WINDOW`], or any datagram with no session once the connection has been
+    /// dropped.
     Ended = 3,
     /// A session whose inbound queue was full.
     QueueFull = 4,

@@ -16,9 +16,10 @@
 //! the old connection undisturbed.
 //!
 //! `Connection::stats` reads the congestion controller's window, which would consume an open D158
-//! silence ticket (`crate::congestion::Watch::has_open_ticket`). Polling skips `stats()` while a
-//! ticket is open and still advances the unanswered clock, since a silence ticket is only issued
-//! after a second or more of full-window silence without ACKs.
+//! silence ticket (`crate::congestion::Watch::has_open_ticket`). Polling uses
+//! `crate::congestion::stats_if_no_open_ticket` so `stats()` is skipped while a ticket is open and
+//! still advances the unanswered clock, since a silence ticket is only issued after a second or
+//! more of full-window silence without ACKs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError, Weak};
@@ -34,11 +35,11 @@ use crate::quicapi;
 pub(super) const STALL_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Unanswered awake time after an ack-eliciting send before sending one active keep-alive probe.
-pub(super) const STALL_PROBE_AFTER: Duration = Duration::from_millis(1500);
+pub(crate) const STALL_PROBE_AFTER: Duration = Duration::from_millis(1500);
 
 /// Unanswered awake time after an ack-eliciting send before marking the connection stalled so new
 /// requests open a replacement connection.
-pub(super) const STALL_AFTER: Duration = Duration::from_secs(4);
+pub(crate) const STALL_AFTER: Duration = Duration::from_secs(4);
 
 /// Sums every ack-eliciting frame counter in `stats.frame_tx`. Per RFC 9002 section 2, all frames
 /// other than `ACK`, `PADDING`, and `CONNECTION_CLOSE` are ack-eliciting (`PADDING` has no counter
@@ -71,22 +72,23 @@ fn eliciting(stats: &quicapi::ConnectionStats) -> u64 {
 
 /// What one observation of the connection's counters tells [`StallRule`] to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StepOutcome {
-    stalled: bool,
-    send_probe: bool,
+pub(crate) struct StepOutcome {
+    pub(crate) stalled: bool,
+    pub(crate) send_probe: bool,
 }
 
-/// Pure state machine behind [`StallRule`], driven by received datagram and sent ack-eliciting
-/// frame counts.
-struct Inner {
+/// Pure `Instant`-free state machine behind [`StallRule`], driven by received datagram and sent
+/// ack-eliciting frame counts plus elapsed awake [`Duration`] since the connection opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Inner {
     last_rx: u64,
     baseline_eliciting: u64,
-    unanswered_since: Option<Instant>,
+    unanswered_since: Option<Duration>,
     probed: bool,
 }
 
 impl Inner {
-    fn new(last_rx: u64, baseline_eliciting: u64) -> Self {
+    pub(crate) fn new(last_rx: u64, baseline_eliciting: u64) -> Self {
         Self {
             last_rx,
             baseline_eliciting,
@@ -95,8 +97,14 @@ impl Inner {
         }
     }
 
-    /// Advances the state machine for a new `(rx_datagrams, tx_eliciting)` sample at `now`.
-    fn step(&mut self, rx_datagrams: u64, tx_eliciting: u64, now: Instant) -> StepOutcome {
+    /// Advances the state machine for a new `(rx_datagrams, tx_eliciting)` sample at `now`
+    /// (elapsed awake time since the connection opened).
+    pub(crate) fn step(
+        &mut self,
+        rx_datagrams: u64,
+        tx_eliciting: u64,
+        now: Duration,
+    ) -> StepOutcome {
         if rx_datagrams != self.last_rx {
             self.last_rx = rx_datagrams;
             self.baseline_eliciting = tx_eliciting;
@@ -116,7 +124,7 @@ impl Inner {
                 send_probe: false,
             };
         };
-        let silent = now.saturating_duration_since(since);
+        let silent = now.saturating_sub(since);
         let send_probe = !self.probed && silent >= STALL_PROBE_AFTER;
         if send_probe {
             self.probed = true;
@@ -130,15 +138,16 @@ impl Inner {
     /// Advances the unanswered clock without reading `quic.stats()` when an open D158 silence
     /// ticket is present. `Watch` only issues a ticket after at least one second of full-window
     /// silence without ACKs, so starting the timer at `now` is conservative and never fires early.
-    fn note_open_ticket(&mut self, now: Instant) -> bool {
+    pub(crate) fn note_open_ticket(&mut self, now: Duration) -> bool {
         let since = *self.unanswered_since.get_or_insert(now);
-        now.saturating_duration_since(since) >= STALL_AFTER
+        now.saturating_sub(since) >= STALL_AFTER
     }
 }
 
 /// The stall rule of one connection.
 pub(super) struct StallRule {
     quic: quicapi::Connection,
+    origin: Instant,
     stalled: AtomicBool,
     inner: Mutex<Inner>,
 }
@@ -149,26 +158,31 @@ impl StallRule {
         let stats = quic.stats();
         Self {
             quic,
+            origin: Instant::now(),
             stalled: AtomicBool::new(false),
             inner: Mutex::new(Inner::new(stats.udp_rx.datagrams, eliciting(&stats))),
         }
+    }
+
+    /// Elapsed awake time since this rule was created.
+    fn elapsed(&self) -> Duration {
+        Instant::now().saturating_duration_since(self.origin)
     }
 
     /// Polls `quic`'s progress every [`STALL_CHECK_INTERVAL`], queueing one keep-alive probe at
     /// [`STALL_PROBE_AFTER`] and marking the connection stalled at [`STALL_AFTER`]. Skips
     /// `quic.stats()` while a D158 silence ticket is open so the ticket stays available for
     /// quinn's driver.
-    pub(super) async fn poll(&self, weak: &Weak<ClientConnection>, server: &str) {
-        let now = Instant::now();
-        if crate::congestion::watch_of(&self.quic).is_some_and(|w| w.has_open_ticket()) {
+    pub(super) fn poll(&self, weak: &Weak<ClientConnection>, server: &str) {
+        let now = self.elapsed();
+        let Some(stats) = crate::congestion::stats_if_no_open_ticket(&self.quic) else {
             let stalled = {
                 let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 inner.note_open_ticket(now)
             };
             self.update_stalled(stalled, server);
             return;
-        }
-        let stats = self.quic.stats();
+        };
         let outcome = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.step(stats.udp_rx.datagrams, eliciting(&stats), now)
@@ -177,7 +191,7 @@ impl StallRule {
         if outcome.send_probe
             && let Some(conn) = weak.upgrade()
         {
-            let _ = conn.send_keep_alive().await;
+            let _ = conn.send_keep_alive();
         }
     }
 
@@ -190,13 +204,12 @@ impl StallRule {
         if !self.stalled.load(Ordering::Relaxed) {
             return false;
         }
-        if crate::congestion::watch_of(&self.quic).is_some_and(|w| w.has_open_ticket()) {
+        let Some(stats) = crate::congestion::stats_if_no_open_ticket(&self.quic) else {
             return true;
-        }
-        let stats = self.quic.stats();
+        };
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if stats.udp_rx.datagrams != inner.last_rx {
-            inner.step(stats.udp_rx.datagrams, eliciting(&stats), Instant::now());
+            inner.step(stats.udp_rx.datagrams, eliciting(&stats), self.elapsed());
             self.stalled.store(false, Ordering::Relaxed);
             return false;
         }
@@ -225,10 +238,9 @@ mod tests {
 
     #[test]
     fn idle_silence_never_probes_or_stalls() {
-        let origin = Instant::now();
         let mut inner = Inner::new(10, 5);
         for second in [1, 2, 4, 10, 60] {
-            let out = inner.step(10, 5, origin + Duration::from_secs(second));
+            let out = inner.step(10, 5, Duration::from_secs(second));
             assert_eq!(
                 out,
                 StepOutcome {
@@ -242,12 +254,11 @@ mod tests {
 
     #[test]
     fn unanswered_send_probes_once_stalls_at_threshold_and_clears_on_rx() {
-        let origin = Instant::now();
         let mut inner = Inner::new(10, 5);
 
         // First ack-eliciting send starts the unanswered clock.
         assert_eq!(
-            inner.step(10, 6, origin),
+            inner.step(10, 6, Duration::ZERO),
             StepOutcome {
                 stalled: false,
                 send_probe: false
@@ -255,7 +266,7 @@ mod tests {
         );
         // Before STALL_PROBE_AFTER: neither probe nor stall.
         assert_eq!(
-            inner.step(10, 6, origin + Duration::from_millis(1499)),
+            inner.step(10, 6, Duration::from_millis(1499)),
             StepOutcome {
                 stalled: false,
                 send_probe: false
@@ -263,7 +274,7 @@ mod tests {
         );
         // At STALL_PROBE_AFTER: send_probe fires once.
         assert_eq!(
-            inner.step(10, 6, origin + STALL_PROBE_AFTER),
+            inner.step(10, 6, STALL_PROBE_AFTER),
             StepOutcome {
                 stalled: false,
                 send_probe: true
@@ -271,7 +282,7 @@ mod tests {
         );
         // Subsequent ticks before STALL_AFTER do not re-send the probe.
         assert_eq!(
-            inner.step(10, 7, origin + Duration::from_millis(3999)),
+            inner.step(10, 7, Duration::from_millis(3999)),
             StepOutcome {
                 stalled: false,
                 send_probe: false
@@ -279,7 +290,7 @@ mod tests {
         );
         // At STALL_AFTER: stalled becomes true.
         assert_eq!(
-            inner.step(10, 7, origin + STALL_AFTER),
+            inner.step(10, 7, STALL_AFTER),
             StepOutcome {
                 stalled: true,
                 send_probe: false
@@ -287,14 +298,14 @@ mod tests {
         );
         // A single received datagram clears the stall and resets the probe state.
         assert_eq!(
-            inner.step(11, 7, origin + Duration::from_secs(5)),
+            inner.step(11, 7, Duration::from_secs(5)),
             StepOutcome {
                 stalled: false,
                 send_probe: false
             }
         );
         // A later unanswered send starts a fresh cycle and probes again at STALL_PROBE_AFTER.
-        let second_start = origin + Duration::from_secs(6);
+        let second_start = Duration::from_secs(6);
         assert_eq!(
             inner.step(11, 8, second_start),
             StepOutcome {
@@ -358,20 +369,16 @@ mod tests {
         let _server_conn = accept.await.expect("accept task");
 
         let watch = crate::congestion::watch_of(&quic).expect("bbr watch");
-        // Seed a full window by driving `Bbr` is unnecessary: `Watch::tick` opens a ticket once
-        // `due` is reached, or we can verify via `StallRule::poll` when a ticket is open.
-        // Force a ticket on `watch` by checking that `poll` leaves an open ticket untouched.
+        // Open a ticket directly via `Watch::open_ticket_for_test` so the test does not depend on
+        // loopback socket buffer sizes.
         let rule = StallRule::new(quic.clone());
         let weak: Weak<ClientConnection> = Weak::new();
         assert!(!watch.has_open_ticket());
 
-        // Drive the connection's BBR into an open ticket by filling its window or directly testing
-        // the guard. Here we open a ticket via `Watch::open_ticket_for_test` so the test does not
-        // depend on loopback socket buffer sizes.
         watch.open_ticket_for_test();
         assert!(watch.has_open_ticket());
 
-        rule.poll(&weak, "127.0.0.1:0").await;
+        rule.poll(&weak, "127.0.0.1:0");
         assert!(
             watch.has_open_ticket(),
             "StallRule::poll must not consume an open D158 silence ticket via quic.stats()"

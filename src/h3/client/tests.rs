@@ -1538,16 +1538,12 @@ async fn send_keep_alive_never_blocks_and_resumes_a_one_byte_partial_frame() {
     // Only 1 byte of control-stream credit remains after the client's SETTINGS preface: the first
     // keep-alive writes `0x21` and returns immediately without blocking on flow control, and a
     // second attempt while credit is still 0 returns `false` immediately.
-    let first = tokio::time::timeout(Duration::from_millis(100), client.send_keep_alive())
-        .await
-        .expect("send_keep_alive must not block when only 1 byte of credit remains");
+    let first = client.send_keep_alive();
     assert!(
         first,
         "the 1-byte partial write queues an ack-eliciting STREAM frame"
     );
-    let blocked = tokio::time::timeout(Duration::from_millis(100), client.send_keep_alive())
-        .await
-        .expect("send_keep_alive must not block at 0 credit");
+    let blocked = client.send_keep_alive();
     assert!(
         !blocked,
         "0 bytes written when control-stream credit is exhausted"
@@ -1581,7 +1577,7 @@ async fn send_keep_alive_never_blocks_and_resumes_a_one_byte_partial_frame() {
     // send one more full `[0x21, 0x00]` keep-alive frame.
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     loop {
-        if client.send_keep_alive().await {
+        if client.send_keep_alive() {
             break;
         }
         assert!(
@@ -1591,7 +1587,7 @@ async fn send_keep_alive_never_blocks_and_resumes_a_one_byte_partial_frame() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(
-        client.send_keep_alive().await,
+        client.send_keep_alive(),
         "full keep-alive succeeds once credit is open"
     );
 

@@ -603,8 +603,8 @@ fn diagnostics_summarizes_multi_entry_ech_config_list_and_unknown_versions() {
     assert_eq!(
         entries,
         vec![
-            EchConfigEntry::Unknown { version: 0xfe0c },
-            EchConfigEntry::Supported {
+            crate::tls::EchConfigEntry::Unknown { version: 0xfe0c },
+            crate::tls::EchConfigEntry::Supported {
                 config_id: 42,
                 kem: 0x0020,
                 public_name: "cover.example".to_owned(),

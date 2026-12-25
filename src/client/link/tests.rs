@@ -1377,3 +1377,150 @@ fn silence_sends_fires_on_full_window_outage_and_wakes_driver() {
          in: {record_line}"
     );
 }
+
+/// Once a connection has received `GOAWAY`, `Link::log_end` stops polling `StallRule` so draining
+/// connections do not wake every 500 ms or mark themselves stalled (B-P1).
+#[tokio::test]
+async fn goaway_stops_stall_polling_on_draining_connection() {
+    let (link, mut served) = served_link(TestClocks::new(), false);
+    let first = link.connection().await.expect("a connection");
+    served.half().await;
+    let stall = link
+        .state
+        .lock()
+        .await
+        .current()
+        .expect("current connection")
+        .stall
+        .clone();
+
+    // Server sends GOAWAY; wait until the client receives it.
+    let mut goaway = first.goaway();
+    served
+        .kept
+        .last_mut()
+        .expect("server half")
+        .shutdown()
+        .await
+        .expect("send GOAWAY");
+    tokio::time::timeout(TIMEOUT, goaway.wait_for(Option::is_some))
+        .await
+        .expect("GOAWAY arrives")
+        .expect("watch open");
+
+    // Cut the path, send an ack-eliciting frame, and advance past `STALL_AFTER`.
+    served.cut.store(true, Ordering::Relaxed);
+    assert!(first.send_keep_alive(), "queues ack-eliciting frame");
+    tokio::time::pause();
+    for _ in 0..14 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !stall.is_stalled(),
+        "stall_tick must stop polling once GOAWAY has arrived"
+    );
+}
+
+/// End-to-end Track 2 stall recovery: an existing tunnel stays open on `old`, the path cuts until
+/// `old` stalls, the path returns, a new request detaches `old` and opens a replacement connection
+/// (waking `old` with `old.send_keep_alive()`), and the surviving tunnel on `old` finishes.
+#[tokio::test]
+async fn stalled_connection_surviving_tunnel_recovers_after_replacement_wakes_it() {
+    use bytes::BytesMut;
+
+    let (link, mut served) = served_link(TestClocks::new(), false);
+    let old = link.connection().await.expect("initial connection");
+    served.half().await;
+    let stall = link
+        .state
+        .lock()
+        .await
+        .current()
+        .expect("current connection")
+        .stall
+        .clone();
+
+    // Open a CONNECT tunnel on `old` and complete its 200 handshake.
+    let (mut writer, pending) = old
+        .connect("example.com:443", &Fields::new())
+        .await
+        .expect("send CONNECT");
+    let server_old = served.kept.last_mut().expect("server half");
+    let resolver = tokio::time::timeout(TIMEOUT, server_old.accept())
+        .await
+        .expect("server accepts request")
+        .expect("request arrives");
+    let (_, mut server_stream) = tokio::time::timeout(TIMEOUT, resolver.resolve())
+        .await
+        .expect("resolve headers")
+        .expect("valid request");
+    server_stream
+        .respond_within(h3api::Status::OK, Fields::new())
+        .await
+        .expect("respond 200");
+    let response = tokio::time::timeout(TIMEOUT, pending.response())
+        .await
+        .expect("response arrives")
+        .expect("200 response");
+    assert_eq!(response.status, h3api::Status::OK);
+    let mut client_reader = response.tunnel.expect("200 opens tunnel");
+
+    // Cut the path, send tunnel bytes on `old`, and advance virtual time until `old` stalls.
+    served.cut.store(true, Ordering::Relaxed);
+    let mut chunk = BytesMut::with_capacity(h3api::DATA_HEADER_ROOM + 4);
+    chunk.resize(h3api::DATA_HEADER_ROOM, 0);
+    chunk.extend_from_slice(b"ping");
+    writer
+        .send_data_in_place(chunk)
+        .await
+        .expect("queue tunnel payload");
+
+    tokio::time::pause();
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        if stall.is_stalled() {
+            break;
+        }
+    }
+    assert!(stall.is_stalled(), "old connection must be marked stalled");
+    tokio::time::resume();
+
+    // Restore the path; a new request detaches `old`, opens `replacement`, and wakes `old`.
+    served.cut.store(false, Ordering::Relaxed);
+    let replacement = link.connection().await.expect("replacement connection");
+    served.half().await;
+    assert!(
+        !Arc::ptr_eq(&old, &replacement),
+        "new request must open a replacement connection"
+    );
+
+    // The surviving tunnel on `old` finishes cleanly once `old` is woken.
+    writer.finish().expect("finish client upload");
+    let (mut server_writer, mut server_reader) = server_stream.split();
+    let received = tokio::time::timeout(TIMEOUT, server_reader.recv_data())
+        .await
+        .expect("server reads tunnel payload")
+        .expect("no stream error")
+        .expect("payload bytes");
+    assert_eq!(&received[..], b"ping");
+
+    let mut reply = BytesMut::with_capacity(h3api::DATA_HEADER_ROOM + 4);
+    reply.resize(h3api::DATA_HEADER_ROOM, 0);
+    reply.extend_from_slice(b"pong");
+    server_writer
+        .send_data_in_place(reply)
+        .await
+        .expect("server sends reply");
+    server_writer.finish().expect("finish server reply");
+
+    let client_got = tokio::time::timeout(TIMEOUT, client_reader.recv_data())
+        .await
+        .expect("client reads reply on surviving tunnel")
+        .expect("no stream error")
+        .expect("reply bytes");
+    assert_eq!(&client_got[..], b"pong");
+}

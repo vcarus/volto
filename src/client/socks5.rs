@@ -57,8 +57,8 @@ pub const MAX_HANDSHAKE: usize = (2 + 255) + (4 + 1 + 255 + 2);
 /// and a 2-byte port.
 pub const MAX_REPLY: usize = 4 + 1 + 255 + 2;
 
-/// The longest SOCKS5 UDP datagram header accepted or written: 3 header bytes, an address type,
-/// a 1-byte length, [`MAX_DOMAIN`] bytes of domain name, and a 2-byte port.
+/// The longest SOCKS5 UDP datagram header accepted or written: 3 header bytes, an address type, a
+/// 1-byte length, [`MAX_DOMAIN`] bytes of domain name, and a 2-byte port.
 pub const MAX_UDP_HEADER: usize = 3 + 1 + 1 + MAX_DOMAIN + 2;
 
 /// The greeting `bauta` sends to an upstream SOCKS5 proxy: version 5, offering "no authentication"
@@ -109,14 +109,14 @@ pub enum Host {
 
 /// Borrowed form of [`Address`] for zero-allocation UDP table lookups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct AddressRef<'a> {
-    pub(super) host: HostRef<'a>,
-    pub(super) port: u16,
+pub(crate) struct AddressRef<'a> {
+    pub(crate) host: HostRef<'a>,
+    pub(crate) port: u16,
 }
 
 /// Borrowed form of [`Host`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum HostRef<'a> {
+pub(crate) enum HostRef<'a> {
     Ip(IpAddr),
     Name(&'a str),
 }
@@ -241,7 +241,7 @@ pub fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
 
 /// Reads the header of a datagram from the SOCKS5 client, returning a borrowed target and the
 /// payload behind it without allocating.
-pub(super) fn udp_header_ref(datagram: &[u8]) -> Result<(AddressRef<'_>, &[u8]), Unusable> {
+pub(crate) fn udp_header_ref(datagram: &[u8]) -> Result<(AddressRef<'_>, &[u8]), Unusable> {
     let Some(&[_, _, fragment]) = datagram.first_chunk::<3>() else {
         return Err(Unusable::Malformed);
     };

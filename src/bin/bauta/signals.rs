@@ -1,5 +1,5 @@
-//! The signal streams, and the tasks that turn `SIGHUP` into a `log.level` reload, `SIGUSR1` into
-//! a quiet stop, and `SIGTERM` or `SIGINT` into an immediate stop.
+//! The signal streams, and the tasks that turn `SIGHUP` into a `log.level` reload, `SIGUSR1` into a
+//! quiet stop, and `SIGTERM` or `SIGINT` into an immediate stop.
 
 use std::path::PathBuf;
 use std::time::Duration;

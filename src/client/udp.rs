@@ -426,8 +426,8 @@ impl Association {
     ///
     /// The flow takes a free permit from the link, or else the permit of this association's flow
     /// used longest ago, which ends. When this association has no open flow, it takes the permit of
-    /// the flow used longest ago over every association, which its association then ends. With
-    /// none of the three, no flow opens.
+    /// the flow used longest ago over every association, which its association then ends. With none
+    /// of the three, no flow opens.
     ///
     /// Only this path, taken once per new target, locks the link's record of the flows. A datagram
     /// for a target that has a flow does not reach it.

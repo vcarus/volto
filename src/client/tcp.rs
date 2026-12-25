@@ -193,9 +193,9 @@ impl<'a> Tunnel<'a> {
     /// A request the server resets with H3_REQUEST_REJECTED before its response ([`rejected`]) is
     /// sent once more, on the connection [`Link::after_rejection`] gives. Its first bytes then are
     /// a copy of every byte the client sent on the tunnel until then, in order: the upload copies
-    /// each block before it sends it ([`Replay`]), so a block whose send the rejection cut short
-    /// is in the copy too. Without a copy, because the client sent more than [`MAX_UNANSWERED`]
-    /// before the rejection, and on a second rejection, the tunnel fails as on any reset.
+    /// each block before it sends it ([`Replay`]), so a block whose send the rejection cut short is
+    /// in the copy too. Without a copy, because the client sent more than [`MAX_UNANSWERED`] before
+    /// the rejection, and on a second rejection, the tunnel fails as on any reset.
     async fn carry(
         &mut self,
         connection: &mut Arc<ClientConnection>,
@@ -262,8 +262,8 @@ impl Replay {
         }
     }
 
-    /// Adds `bytes`, which are about to be sent, to the copy while recording, unless the server
-    /// has `answered` or the copy would pass [`MAX_UNANSWERED`].
+    /// Adds `bytes`, which are about to be sent, to the copy while recording, unless the server has
+    /// `answered` or the copy would pass [`MAX_UNANSWERED`].
     fn keep(&mut self, bytes: &[u8], answered: &AtomicBool) {
         let Self::Recording(copy) = self else {
             return;
@@ -359,8 +359,8 @@ async fn upload(
     loop {
         ready_for_read(&mut block);
         let read = local.read_buf(&mut block).await.map_err(Failure::Local)?;
-        // A client that has sent its EOF reads it again, so a request sent once more after the
-        // EOF is finished here too.
+        // A client that has sent its EOF reads it again, so a request sent once more after the EOF
+        // is finished here too.
         if read == 0 {
             return writer.finish().map_err(Failure::Stream);
         }

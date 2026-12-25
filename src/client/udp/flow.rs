@@ -15,14 +15,14 @@
 //! The capsule rather than the QUIC datagram is our choice. A QUIC datagram that reaches the server
 //! before the request has claimed its stream is held only briefly and only a few at a time, and is
 //! dropped when a later request has claimed first: 5 to 8 percent of first payloads were lost on
-//! loopback with flows opening together. A capsule travels on the stream behind the request, so
-//! the server reads it once the request's session starts, and a lost packet is sent again.
+//! loopback with flows opening together. A capsule travels on the stream behind the request, so the
+//! server reads it once the request's session starts, and a lost packet is sent again.
 //!
 //! The capsules of one flow reach the target in the order they were sent. Only the change of path
 //! at the 2xx can reorder: a payload sent as a datagram right after the 2xx may reach the target
-//! before a capsule sent just before it, when the capsule's packet was lost and sent again, or
-//! when both reach the server's session at the same moment. A capsule that is late in this way is
-//! one a QUIC datagram could have lost.
+//! before a capsule sent just before it, when the capsule's packet was lost and sent again, or when
+//! both reach the server's session at the same moment. A capsule that is late in this way is one a
+//! QUIC datagram could have lost.
 //!
 //! While a capsule waits for the stream's flow-control credit, the response is still read
 //! ([`Flow::send_before_response`]), so a refusal that comes meanwhile is recorded as a refusal.
@@ -491,11 +491,11 @@ impl Flow {
 
     /// Reads the capsules in `chunk`, a read of the tunnel, and says whether the flow goes on.
     ///
-    /// The rules are the server's for the same stream (`tunnel::udp`), from the same
-    /// reader, [`CapsuleDecoder::next_udp_capsule`]: a DATAGRAM capsule with Context ID 0 is a
-    /// payload, one with another Context ID is dropped, a payload longer than a UDP datagram and a
-    /// capsule that cannot be decoded reset the stream with the code [`capsule::Error::code`]
-    /// gives, and a stream that ends inside a capsule resets it with H3_MESSAGE_ERROR.
+    /// The rules are the server's for the same stream (`tunnel::udp`), from the same reader,
+    /// [`CapsuleDecoder::next_udp_capsule`]: a DATAGRAM capsule with Context ID 0 is a payload, one
+    /// with another Context ID is dropped, a payload longer than a UDP datagram and a capsule that
+    /// cannot be decoded reset the stream with the code [`capsule::Error::code`] gives, and a
+    /// stream that ends inside a capsule resets it with H3_MESSAGE_ERROR.
     async fn read_capsules(
         &mut self,
         reader: &mut Reader,

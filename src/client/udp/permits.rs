@@ -20,8 +20,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-/// Where an association hears that another association took the permit of one of its flows: the
-/// key of that flow's [`Permit`].
+/// Where an association hears that another association took the permit of one of its flows: the key
+/// of that flow's [`Permit`].
 pub(super) type Evictions = UnboundedReceiver<u64>;
 
 /// The sending end of an association's [`Evictions`], which every record of its flows holds.
@@ -77,12 +77,12 @@ impl Permits {
         Some(self.record(&mut self.lock(), permit, owner, now))
     }
 
-    /// The permit of the flow used longest ago over every association, for a flow of `owner`
-    /// opened `now`, or `None` when no flow holds one.
+    /// The permit of the flow used longest ago over every association, for a flow of `owner` opened
+    /// `now`, or `None` when no flow holds one.
     ///
     /// The association that held it is sent the flow's key, and ends that flow when it reads it.
-    /// Until then the flow runs without a permit, as a flow its own association ended runs until
-    /// it sees its queue closed.
+    /// Until then the flow runs without a permit, as a flow its own association ended runs until it
+    /// sees its queue closed.
     pub(super) fn take_oldest(self: &Arc<Self>, owner: &Owner, now: Instant) -> Option<Permit> {
         let mut records = self.lock();
         let oldest = records

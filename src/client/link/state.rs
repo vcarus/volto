@@ -1,0 +1,258 @@
+//! Pure retry, outage, and connection-slot state types for [`super::Link`].
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use super::super::sleep::SleepRule;
+use super::super::stall::StallRule;
+use crate::h3api::ClientConnection;
+use crate::quic::clocks::{MEASURABLE_SLEEP, Reading};
+use crate::quicapi;
+
+/// The wait after a failed attempt before the next one, unless a path event has come since the
+/// failed attempt began ([`crate::quic::ClientEndpoint::path_events`]), or the machine has slept
+/// since it began: then the next attempt starts at once.
+pub(super) const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// The longest wait between attempts. Each failure doubles the wait up to this. A success resets
+/// it, and so do a path event and a sleep.
+pub(super) const LAST_RETRY_DELAY: Duration = Duration::from_secs(10);
+
+/// The connection and the record of failed attempts.
+#[derive(Default)]
+pub(super) enum State {
+    /// No active connection and no active outage (initial state or after GOAWAY / close).
+    #[default]
+    Idle,
+    /// An active connection with its sleep and stall rules.
+    Connected(Current),
+    /// A run of failed attempts since the last attempt that succeeded.
+    Failing {
+        outage: Outage,
+        /// The reason of the last failure that was logged. A failure with the same reason is not
+        /// logged again until an attempt succeeds.
+        logged: String,
+        /// The wait after a failed attempt, or `None` after an `Asker::Start` failure or once the
+        /// wait has been cleared.
+        retry: Option<Retry>,
+    },
+}
+
+impl State {
+    /// Gives `asker` no connection. A request is counted against the run of failures.
+    pub(super) fn refuse(&mut self, asker: Asker) -> Option<Arc<ClientConnection>> {
+        if asker == Asker::Request
+            && let Self::Failing { outage, .. } = self
+        {
+            outage.refused += 1;
+        }
+        None
+    }
+
+    pub(super) fn outage(&self) -> Option<Outage> {
+        match self {
+            Self::Failing { outage, .. } => Some(*outage),
+            Self::Idle | Self::Connected(_) => None,
+        }
+    }
+
+    /// Drops any retry wait that no longer holds and returns whether a wait is still active now.
+    pub(super) fn retry_waiting(&mut self, path_events: u64, now: Reading) -> bool {
+        let Self::Failing { retry, .. } = self else {
+            return false;
+        };
+        *retry = retry.filter(|wait| wait.holds(path_events, now));
+        retry.is_some_and(|wait| Instant::now() < wait.at)
+    }
+
+    /// Records a failed attempt and returns `Some(reason)` when the failure should be logged.
+    pub(super) fn record_failure(
+        &mut self,
+        asker: Asker,
+        path_events: u64,
+        began: Reading,
+        reason: String,
+    ) -> Option<&str> {
+        match self {
+            Self::Failing {
+                outage,
+                logged,
+                retry,
+            } => {
+                if asker == Asker::Request {
+                    *retry = Some(Retry::after(*retry, path_events, began));
+                }
+                outage.attempts += 1;
+                if *logged != reason {
+                    *logged = reason;
+                    Some(logged.as_str())
+                } else {
+                    None
+                }
+            }
+            Self::Idle | Self::Connected(_) => {
+                let retry =
+                    (asker == Asker::Request).then(|| Retry::after(None, path_events, began));
+                *self = Self::Failing {
+                    outage: Outage {
+                        since: Instant::now(),
+                        attempts: 1,
+                        refused: 0,
+                    },
+                    logged: reason,
+                    retry,
+                };
+                let Self::Failing { logged, .. } = self else {
+                    unreachable!("just assigned Failing");
+                };
+                Some(logged.as_str())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn current(&self) -> Option<&Current> {
+        match self {
+            Self::Connected(current) => Some(current),
+            Self::Idle | Self::Failing { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn logged(&self) -> Option<&str> {
+        match self {
+            Self::Failing { logged, .. } => Some(logged.as_str()),
+            Self::Idle | Self::Connected(_) => None,
+        }
+    }
+}
+
+/// The connection new tunnels go to, the sleep rule that may close it, and the stall rule that may
+/// hand new requests to a replacement connection, stored and cleared together.
+pub(super) struct Current {
+    pub(super) connection: Arc<ClientConnection>,
+    pub(super) rule: Arc<SleepRule>,
+    pub(super) stall: Arc<StallRule>,
+}
+
+/// The wait after a failed attempt. It holds only while the endpoint's count of path events has not
+/// moved and the machine has not slept since the attempt began, because a failure says nothing
+/// about a path that came after it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Retry {
+    /// When the next attempt may start.
+    pub(super) at: Instant,
+    /// The wait that came before it.
+    pub(super) delay: Duration,
+    /// The endpoint's count of path events when the failed attempt began.
+    path_events: u64,
+    /// The clocks when the failed attempt began.
+    began: Reading,
+}
+
+impl Retry {
+    /// The wait after an attempt that began at `began`, with the endpoint's count of path events at
+    /// `path_events`, and has failed now: twice `before`, the wait that held when the attempt
+    /// began, up to [`LAST_RETRY_DELAY`], or [`FIRST_RETRY_DELAY`] when none held. `delay` tracks
+    /// the clean doubling ladder so repeated doublings do not drift, while `at` draws uniformly
+    /// from `60%..=100%` of `delay`.
+    pub(super) fn after(before: Option<Self>, path_events: u64, began: Reading) -> Self {
+        let delay = before.map_or(FIRST_RETRY_DELAY, |retry| {
+            (retry.delay * 2).min(LAST_RETRY_DELAY)
+        });
+        let wait = crate::jitter::between(delay * 3 / 5, delay);
+        Self {
+            at: Instant::now() + wait,
+            delay,
+            path_events,
+            began,
+        }
+    }
+
+    /// Whether the wait still holds when the endpoint's count of path events is `path_events` and
+    /// the clocks read `now`.
+    fn holds(&self, path_events: u64, now: Reading) -> bool {
+        self.path_events == path_events && self.began.slept_until(now) < MEASURABLE_SLEEP
+    }
+}
+
+/// What asks the link for a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Asker {
+    /// A tunnel or a UDP flow.
+    Request,
+    /// The client as it starts to serve ([`super::Link::open_at_start`]).
+    Start,
+}
+
+/// A run of failed attempts, which the next connection's line and the line written at the stop
+/// report.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::client) struct Outage {
+    /// When the first attempt of the run failed.
+    since: Instant,
+    /// The attempts of the run, all failed.
+    pub(in crate::client) attempts: u64,
+    /// The requests that got no connection during the run.
+    pub(in crate::client) refused: u64,
+}
+
+impl Outage {
+    /// The whole seconds from the first failure of the run to now.
+    pub(in crate::client) fn seconds(&self) -> u64 {
+        self.since.elapsed().as_secs()
+    }
+}
+
+/// The step of an attempt, named on the line its failure writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Step {
+    /// Asking Surge for the address of the server's name and the interface to send through.
+    #[default]
+    Lookup,
+    /// Moving the endpoint to the server's address.
+    Retarget,
+    /// The QUIC handshake until the server's answer has been read: its TLS ServerHello and the
+    /// extensions after it, which name the protocol.
+    Answer,
+    /// The rest of the QUIC handshake: the server's certificate, its check, and the end of TLS.
+    Handshake,
+    /// The HTTP/3 handshake: opening this end's control stream and QPACK streams. It does not wait
+    /// for the server's SETTINGS.
+    Http3,
+}
+
+impl Step {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Lookup => "lookup",
+            Self::Retarget => "retarget",
+            Self::Answer => "answer",
+            Self::Handshake => "handshake",
+            Self::Http3 => "h3",
+        }
+    }
+}
+
+/// How far an attempt has come, read when it fails or runs out of time.
+pub(super) struct Progress {
+    pub(super) step: Step,
+    /// The first flights the attempt has sent.
+    pub(super) flights: usize,
+    /// The QUIC connection, once the QUIC handshake has completed.
+    pub(super) quic: Option<quicapi::Connection>,
+}
+
+/// An attempt that failed.
+pub(super) struct Failed {
+    pub(super) error: anyhow::Error,
+    pub(super) step: Step,
+    /// The first flights the attempt sent.
+    pub(super) flights: usize,
+    /// What the attempt's QUIC connection received from the server: datagrams and bytes. `None`
+    /// before the QUIC handshake completed, since quinn gives no counts for a handshake in
+    /// progress.
+    pub(super) received: Option<(u64, u64)>,
+}

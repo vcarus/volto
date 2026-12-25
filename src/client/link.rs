@@ -39,10 +39,11 @@
 //! (`sleep::SleepRule`), and nothing is opened then: the next request opens the next connection.
 
 mod flights;
+mod state;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -50,6 +51,10 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, error, info};
 
+pub(super) use self::state::Outage;
+use self::state::{Asker, Current, Failed, Progress, State, Step};
+#[cfg(test)]
+use self::state::{FIRST_RETRY_DELAY, LAST_RETRY_DELAY, Retry};
 use super::as_client::AsClient;
 use super::config::Address;
 use super::sleep::{Silence, SleepRule};
@@ -57,7 +62,9 @@ use super::stall::{STALL_CHECK_INTERVAL, StallRule};
 use super::{surge, udp};
 use crate::h3api::{self, ClientConnection, Code, Fields, StreamError};
 use crate::logfmt::or_dash;
-use crate::quic::clocks::{MEASURABLE_SLEEP, Reading};
+#[cfg(test)]
+use crate::quic::clocks::MEASURABLE_SLEEP;
+use crate::quic::clocks::Reading;
 use crate::quic::fec::{self, Ceiling};
 use crate::quic::{ClientEndpoint, Target};
 use crate::quicapi;
@@ -69,15 +76,6 @@ use crate::tls::HandshakeData;
 /// A request that finds no connection runs at most one attempt of its own, after the attempts ahead
 /// of it, and runs none when one of those fails: it takes that failure (`Link::connection`).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The wait after a failed attempt before the next one, unless a path event has come since the
-/// failed attempt began ([`ClientEndpoint::path_events`]), or the machine has slept since it
-/// began: then the next attempt starts at once.
-const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
-
-/// The longest wait between attempts. Each failure doubles the wait up to this. A success resets
-/// it, and so do a path event and a sleep.
-const LAST_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// The longest wait, after the server rejected a request with H3_REQUEST_REJECTED, for the GOAWAY
 /// or the end of the connection that rejected it ([`Link::after_rejection`]).
@@ -121,241 +119,28 @@ pub(super) struct Link {
     udp_flows: Arc<udp::Permits>,
 }
 
-/// The connection and the record of failed attempts.
-#[derive(Default)]
-enum State {
-    /// No active connection and no active outage (initial state or after GOAWAY / close).
-    #[default]
-    Idle,
-    /// An active connection with its sleep rule.
-    Connected(Current),
-    /// A run of failed attempts since the last attempt that succeeded.
-    Failing {
-        outage: Outage,
-        /// The reason of the last failure that was logged. A failure with the same reason is not
-        /// logged again until an attempt succeeds.
-        logged: String,
-        /// The wait after a failed attempt, or `None` after an `Asker::Start` failure or once the
-        /// wait has been cleared.
-        retry: Option<Retry>,
+/// Outcome of inspecting an existing [`State::Connected`] slot in [`Link::connect`].
+enum Existing {
+    /// Keep using this live connection.
+    Reuse(Arc<ClientConnection>),
+    /// Drop this slot and open a replacement connection, optionally waking a surviving stalled
+    /// connection once the replacement handshake proves the path is back.
+    Replace {
+        stalled_previous: Option<Weak<ClientConnection>>,
+    },
+    /// Healing the upstream SOCKS5 UDP association failed; report that failure directly without
+    /// opening a fresh attempt.
+    HealFailed {
+        before: (u64, Reading),
+        failed: Failed,
     },
 }
 
-impl State {
-    /// Gives `asker` no connection. A request is counted against the run of failures.
-    fn refuse(&mut self, asker: Asker) -> Option<Arc<ClientConnection>> {
-        if asker == Asker::Request
-            && let Self::Failing { outage, .. } = self
-        {
-            outage.refused += 1;
-        }
-        None
-    }
-
-    fn outage(&self) -> Option<Outage> {
-        match self {
-            Self::Failing { outage, .. } => Some(*outage),
-            Self::Idle | Self::Connected(_) => None,
-        }
-    }
-
-    /// Drops any retry wait that no longer holds and returns whether a wait is still active now.
-    fn retry_waiting(&mut self, path_events: u64, now: Reading) -> bool {
-        let Self::Failing { retry, .. } = self else {
-            return false;
-        };
-        *retry = retry.filter(|wait| wait.holds(path_events, now));
-        retry.is_some_and(|wait| Instant::now() < wait.at)
-    }
-
-    /// Records a failed attempt and returns `Some(reason)` when the failure should be logged.
-    fn record_failure(
-        &mut self,
-        asker: Asker,
-        path_events: u64,
-        began: Reading,
-        reason: String,
-    ) -> Option<&str> {
-        match self {
-            Self::Failing {
-                outage,
-                logged,
-                retry,
-            } => {
-                if asker == Asker::Request {
-                    *retry = Some(Retry::after(*retry, path_events, began));
-                }
-                outage.attempts += 1;
-                if *logged != reason {
-                    *logged = reason;
-                    Some(logged.as_str())
-                } else {
-                    None
-                }
-            }
-            Self::Idle | Self::Connected(_) => {
-                let retry =
-                    (asker == Asker::Request).then(|| Retry::after(None, path_events, began));
-                *self = Self::Failing {
-                    outage: Outage {
-                        since: Instant::now(),
-                        attempts: 1,
-                        refused: 0,
-                    },
-                    logged: reason,
-                    retry,
-                };
-                let Self::Failing { logged, .. } = self else {
-                    unreachable!("just assigned Failing");
-                };
-                Some(logged.as_str())
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn current(&self) -> Option<&Current> {
-        match self {
-            Self::Connected(current) => Some(current),
-            Self::Idle | Self::Failing { .. } => None,
-        }
-    }
-
-    #[cfg(test)]
-    fn logged(&self) -> Option<&str> {
-        match self {
-            Self::Failing { logged, .. } => Some(logged.as_str()),
-            Self::Idle | Self::Connected(_) => None,
-        }
-    }
-}
-
-/// The connection new tunnels go to, the sleep rule that may close it, and the stall rule that may
-/// hand new requests to a replacement connection, stored and cleared together.
-struct Current {
-    connection: Arc<ClientConnection>,
-    rule: Arc<SleepRule>,
-    stall: Arc<StallRule>,
-}
-
-/// The wait after a failed attempt. It holds only while the endpoint's count of path events has
-/// not moved and the machine has not slept since the attempt began, because a failure says nothing
-/// about a path that came after it.
-#[derive(Clone, Copy, Debug)]
-struct Retry {
-    /// When the next attempt may start.
-    at: Instant,
-    /// The wait that came before it.
-    delay: Duration,
-    /// The endpoint's count of path events when the failed attempt began.
-    path_events: u64,
-    /// The clocks when the failed attempt began.
-    began: Reading,
-}
-
-impl Retry {
-    /// The wait after an attempt that began at `began`, with the endpoint's count of path events
-    /// at `path_events`, and has failed now: twice `before`, the wait that held when the attempt
-    /// began, up to [`LAST_RETRY_DELAY`], or [`FIRST_RETRY_DELAY`] when none held. `delay` tracks
-    /// the clean doubling ladder so repeated doublings do not drift, while `at` draws uniformly
-    /// from `60%..=100%` of `delay`.
-    fn after(before: Option<Self>, path_events: u64, began: Reading) -> Self {
-        let delay = before.map_or(FIRST_RETRY_DELAY, |retry| {
-            (retry.delay * 2).min(LAST_RETRY_DELAY)
-        });
-        let wait = crate::jitter::between(delay * 3 / 5, delay);
-        Self {
-            at: Instant::now() + wait,
-            delay,
-            path_events,
-            began,
-        }
-    }
-
-    /// Whether the wait still holds when the endpoint's count of path events is `path_events` and
-    /// the clocks read `now`.
-    fn holds(&self, path_events: u64, now: Reading) -> bool {
-        self.path_events == path_events && self.began.slept_until(now) < MEASURABLE_SLEEP
-    }
-}
-
-/// What asks the link for a connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Asker {
-    /// A tunnel or a UDP flow.
-    Request,
-    /// The client as it starts to serve ([`Link::open_at_start`]).
-    Start,
-}
-
-/// A run of failed attempts, which the next connection's line and the line written at the stop
-/// report.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Outage {
-    /// When the first attempt of the run failed.
-    since: Instant,
-    /// The attempts of the run, all failed.
-    pub(super) attempts: u64,
-    /// The requests that got no connection during the run.
-    pub(super) refused: u64,
-}
-
-impl Outage {
-    /// The whole seconds from the first failure of the run to now.
-    pub(super) fn seconds(&self) -> u64 {
-        self.since.elapsed().as_secs()
-    }
-}
-
-/// The step of an attempt, named on the line its failure writes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Step {
-    /// Asking Surge for the address of the server's name and the interface to send through.
-    #[default]
-    Lookup,
-    /// Moving the endpoint to the server's address.
-    Retarget,
-    /// The QUIC handshake until the server's answer has been read: its TLS ServerHello and the
-    /// extensions after it, which name the protocol.
-    Answer,
-    /// The rest of the QUIC handshake: the server's certificate, its check, and the end of TLS.
-    Handshake,
-    /// The HTTP/3 handshake: opening this end's control stream and QPACK streams. It does not wait
-    /// for the server's SETTINGS.
-    Http3,
-}
-
-impl Step {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Lookup => "lookup",
-            Self::Retarget => "retarget",
-            Self::Answer => "answer",
-            Self::Handshake => "handshake",
-            Self::Http3 => "h3",
-        }
-    }
-}
-
-/// How far an attempt has come, read when it fails or runs out of time.
-struct Progress {
-    step: Step,
-    /// The first flights the attempt has sent.
-    flights: usize,
-    /// The QUIC connection, once the QUIC handshake has completed.
-    quic: Option<quicapi::Connection>,
-}
-
-/// An attempt that failed.
-struct Failed {
-    error: anyhow::Error,
-    step: Step,
-    /// The first flights the attempt sent.
-    flights: usize,
-    /// What the attempt's QUIC connection received from the server: datagrams and bytes. `None`
-    /// before the QUIC handshake completed, since quinn gives no counts for a handshake in
-    /// progress.
-    received: Option<(u64, u64)>,
+/// Counts outbound `STREAM` and `DATAGRAM` frames on `quic`, or returns `None` while an open D158
+/// silence ticket is present so `quic.stats()` never consumes the ticket before quinn's driver.
+pub(super) fn tx_work(quic: &quicapi::Connection) -> Option<u64> {
+    let f = crate::congestion::stats_if_no_open_ticket(quic)?.frame_tx;
+    Some(f.stream.saturating_add(f.datagram))
 }
 
 impl Link {
@@ -445,8 +230,8 @@ impl Link {
     }
 
     /// Runs the first attempt, as [`Link::connection`] does for a request, so that the first
-    /// request finds the connection open or waits for this attempt as for any other. Its failure
-    /// is logged and counted as any failure is, and the requests that waited behind it take that
+    /// request finds the connection open or waits for this attempt as for any other. Its failure is
+    /// logged and counted as any failure is, and the requests that waited behind it take that
     /// failure: they are refused and counted in the run of failures. The start itself is no request
     /// and is not counted. It starts no wait before the next attempt: a request that arrives after
     /// it makes an attempt of its own at once, as the first request would if this attempt had not
@@ -455,60 +240,65 @@ impl Link {
         let _ = self.connect(Asker::Start).await;
     }
 
+    /// Checks whether a [`State::Connected`] slot can still serve new requests, healing a dropped
+    /// SOCKS5 proxy association if needed.
+    async fn inspect_connected(&self, current: &Current) -> Existing {
+        // A connection the machine slept through is closed here, and the request goes on to an
+        // attempt. A stalled connection is detached for new requests while open tunnels keep it
+        // alive. When an upstream SOCKS5 proxy closed its UDP association, `heal` opens a
+        // replacement association and moves the connection onto it if the proxy answers now;
+        // otherwise the dead connection is closed and the proxy error is reported at once.
+        if !current.connection.takes_requests() || current.rule.check() {
+            return Existing::Replace {
+                stalled_previous: None,
+            };
+        }
+        if let Some(carrier) = &self.proxy_carrier
+            && !carrier.is_alive()
+        {
+            let before = (self.endpoint.path_events(), self.endpoint.received().now());
+            if let Err(error) = carrier.heal().await {
+                current.connection.quic().close(
+                    h3api::varint(Code::H3_NO_ERROR),
+                    b"the SOCKS5 proxy ended its UDP association",
+                );
+                return Existing::HealFailed {
+                    before,
+                    failed: Failed {
+                        error,
+                        step: Step::Retarget,
+                        flights: 0,
+                        received: None,
+                    },
+                };
+            }
+        }
+        if current.stall.is_stalled() {
+            Existing::Replace {
+                stalled_previous: Some(Arc::downgrade(&current.connection)),
+            }
+        } else {
+            Existing::Reuse(current.connection.clone())
+        }
+    }
+
     /// [`Link::connection`] for `asker`.
     async fn connect(&self, asker: Asker) -> Option<Arc<ClientConnection>> {
         // Read before the wait. The lock orders the read after the wait with the increment.
         let failures = self.failures.load(Ordering::Relaxed);
         let mut state = self.state.lock().await;
-        let mut heal_failed = None;
-        let mut stalled_previous = None;
-        if let State::Connected(current) = &*state {
-            // A connection the machine slept through is closed here, and the request goes on to an
-            // attempt. A stalled connection is detached for new requests while open tunnels keep
-            // it alive. When an upstream SOCKS5 proxy closed its UDP association, `heal` opens a
-            // replacement association and moves the connection onto it if the proxy answers now;
-            // otherwise the dead connection is closed and the proxy error is reported at once.
-            if current.connection.takes_requests() && !current.rule.check() {
-                let carrier_ok = match &self.proxy_carrier {
-                    None => true,
-                    Some(carrier) if carrier.is_alive() => true,
-                    Some(carrier) => {
-                        let before_heal =
-                            (self.endpoint.path_events(), self.endpoint.received().now());
-                        match carrier.heal().await {
-                            Ok(()) => true,
-                            Err(error) => {
-                                current.connection.quic().close(
-                                    h3api::varint(Code::H3_NO_ERROR),
-                                    b"the SOCKS5 proxy ended its UDP association",
-                                );
-                                heal_failed = Some((
-                                    before_heal,
-                                    Failed {
-                                        error,
-                                        step: Step::Retarget,
-                                        flights: 0,
-                                        received: None,
-                                    },
-                                ));
-                                false
-                            }
-                        }
-                    }
-                };
-                if carrier_ok {
-                    if current.stall.is_stalled() {
-                        stalled_previous = Some(Arc::downgrade(&current.connection));
-                    } else {
-                        return Some(current.connection.clone());
-                    }
-                }
+        let existing = match &*state {
+            State::Connected(current) => Some(self.inspect_connected(current).await),
+            State::Idle | State::Failing { .. } => None,
+        };
+        let (stalled_previous, ((path_events, now), result)) = match existing {
+            Some(Existing::Reuse(connection)) => return Some(connection),
+            Some(Existing::HealFailed { before, failed }) => {
+                *state = State::Idle;
+                (None, (before, Err(failed)))
             }
-            *state = State::Idle;
-        }
-        let ((path_events, now), result) = match heal_failed {
-            Some((before_heal, failed)) => (before_heal, Err(failed)),
-            None => {
+            Some(Existing::Replace { stalled_previous }) => {
+                *state = State::Idle;
                 if self.failures.load(Ordering::Relaxed) != failures {
                     return state.refuse(asker);
                 }
@@ -519,7 +309,24 @@ impl Link {
                 if state.retry_waiting(path_events, now) {
                     return state.refuse(asker);
                 }
-                ((path_events, now), self.open(state.outage(), now).await)
+                (
+                    stalled_previous,
+                    ((path_events, now), self.open(state.outage(), now).await),
+                )
+            }
+            None => {
+                if self.failures.load(Ordering::Relaxed) != failures {
+                    return state.refuse(asker);
+                }
+                let path_events = self.endpoint.path_events();
+                let now = self.endpoint.received().now();
+                if state.retry_waiting(path_events, now) {
+                    return state.refuse(asker);
+                }
+                (
+                    None,
+                    ((path_events, now), self.open(state.outage(), now).await),
+                )
             }
         };
 
@@ -547,7 +354,7 @@ impl Link {
                     // control-stream frame wakes the surviving stalled connection to transmit at
                     // once and trigger RACK recovery on its open tunnels without waiting for its
                     // backed-off PTO.
-                    let _ = old.send_keep_alive().await;
+                    let _ = old.send_keep_alive();
                 }
                 Some(connection)
             }
@@ -627,9 +434,11 @@ impl Link {
     /// Until then the task wakes on a jittered interval between
     /// [`crate::quic::CLIENT_KEEP_ALIVE_MIN`] and [`crate::quic::CLIENT_KEEP_ALIVE_MAX`], applies
     /// `rule`, and sends a two-byte RFC 9114 §7.2.8 keep-alive frame on the HTTP/3 control stream
-    /// when no outbound `STREAM` or `DATAGRAM` frames left since the previous tick. A close by the
-    /// rule opens nothing; its reason is `slept`, with the whole seconds slept during the silence
-    /// in `slept_s`, and there is no code.
+    /// when no outbound `STREAM` or `DATAGRAM` frames left since the previous tick. It also polls
+    /// `stall` every [`STALL_CHECK_INTERVAL`] until GOAWAY arrives, so a silent path cut detaches
+    /// new requests onto a replacement connection without polling draining connections. A close by
+    /// the sleep rule opens nothing; its reason is `slept`, with the whole seconds slept during
+    /// the silence in `slept_s`, and there is no code.
     ///
     /// The counts are quinn's, so they count the QUIC datagrams and not what the layers under quinn
     /// add or send of their own: the trailers and the repairs of forward error correction are not
@@ -668,11 +477,7 @@ impl Link {
                 waker.wake_driver();
             });
             tokio::pin!(controller);
-            let tx_work = |q: &quicapi::Connection| {
-                let f = q.stats().frame_tx;
-                f.stream.saturating_add(f.datagram)
-            };
-            let mut last_tx_work = tx_work(&quic);
+            let mut last_tx_work = tx_work(&quic).unwrap_or(0);
             let mut next_keep_alive = Instant::now()
                 + crate::jitter::between(
                     crate::quic::CLIENT_KEEP_ALIVE_MIN,
@@ -702,8 +507,8 @@ impl Link {
                             closer.wake_driver();
                         }
                     }
-                    _ = stall_tick.tick() => {
-                        stall.poll(&weak, &server).await;
+                    _ = stall_tick.tick(), if goaway.borrow().is_none() => {
+                        stall.poll(&weak, &server);
                     }
                     () = tokio::time::sleep_until(next_keep_alive) => {
                         next_keep_alive = Instant::now()
@@ -712,11 +517,12 @@ impl Link {
                                 crate::quic::CLIENT_KEEP_ALIVE_MAX,
                             );
                         rule.check();
-                        if rule.closed().is_none() {
-                            let current_work = tx_work(&quic);
+                        if rule.closed().is_none()
+                            && let Some(current_work) = tx_work(&quic)
+                        {
                             if current_work <= last_tx_work
                                 && let Some(conn) = weak.upgrade()
-                                && conn.send_keep_alive().await
+                                && conn.send_keep_alive()
                             {
                                 last_tx_work = current_work.saturating_add(1);
                             } else {

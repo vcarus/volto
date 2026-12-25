@@ -31,17 +31,17 @@ use crate::quicapi;
 /// Each attempt draws its actual offsets uniformly around these centers using
 /// [`SILENT_FLIGHT_SPREADS`] (`1.5..2.1 s` and `4.5..6.5 s`).
 ///
-/// With the default `initial_rtt_ms` of 333, quinn sends a first flight again at about 1, 3 and 7
-/// s after it: its probe timeout starts near 1 s and doubles each time. A path that was dead when
-/// the attempt began and returns between two of those is otherwise used only at the next. Each
-/// jittered window sits strictly between two of them: 1.5 to 2.1 s between 1 and 3 s, and 4.5 to
-/// 6.5 s between 3 and 7 s.
+/// With the default `initial_rtt_ms` of 333, quinn sends a first flight again at about 1, 3 and 7 s
+/// after it: its probe timeout starts near 1 s and doubles each time. A path that was dead when the
+/// attempt began and returns between two of those is otherwise used only at the next. Each jittered
+/// window sits strictly between two of them: 1.5 to 2.1 s between 1 and 3 s, and 4.5 to 6.5 s
+/// between 3 and 7 s.
 ///
 /// On a path that stays dead for the whole attempt, quinn sends each of the three flights again on
 /// its own schedule: the first at 0, 1, 3 and 7 s, the second around 1.8, 2.8, 4.8 and 8.8 s, and
-/// the third around 5.5, 6.5 and 8.5 s. That is about 11 sends of a first flight in the 10 s of
-/// the attempt, where one flight made 4, each of at least two datagrams of 1200 bytes, and one
-/// padded CONNECTION_CLOSE for each flight closed at the end.
+/// the third around 5.5, 6.5 and 8.5 s. That is about 11 sends of a first flight in the 10 s of the
+/// attempt, where one flight made 4, each of at least two datagrams of 1200 bytes, and one padded
+/// CONNECTION_CLOSE for each flight closed at the end.
 ///
 /// While nothing has come back, no server holds state for the flights that are lost, and a flight
 /// that arrives costs the server one accept. After a datagram has come back the path works, and a
@@ -49,14 +49,14 @@ use crate::quicapi;
 const SILENT_FLIGHTS_AT: [Duration; 2] = [Duration::from_millis(1800), Duration::from_millis(5500)];
 
 /// Half-width jitter spreads around [`SILENT_FLIGHTS_AT`]: `1500..=2100 ms` sits strictly between
-/// quinn's 1 s and 3 s PTOs (and below 2.5 s), and `4500..=6500 ms` sits strictly between 3 s and
-/// 7 s PTOs.
+/// quinn's 1 s and 3 s PTOs (and below 2.5 s), and `4500..=6500 ms` sits strictly between 3 s and 7
+/// s PTOs.
 const SILENT_FLIGHT_SPREADS: [Duration; 2] =
     [Duration::from_millis(300), Duration::from_millis(1000)];
 
-/// The most first flights an attempt sends on path events ([`ClientEndpoint::path_events`]). A
-/// path event on the Network.framework datapath says that a flow is ready or viable again, so a
-/// flight sent at once takes the path that has just come back. None come on a plain socket.
+/// The most first flights an attempt sends on path events ([`ClientEndpoint::path_events`]). A path
+/// event on the Network.framework datapath says that a flow is ready or viable again, so a flight
+/// sent at once takes the path that has just come back. None come on a plain socket.
 const EVENT_FLIGHTS: usize = 2;
 
 /// The least time from one flight of an attempt to a flight sent on a path event. A flow reports
@@ -84,12 +84,13 @@ pub(super) const MAX_FLIGHTS: usize = 4;
 /// attempt have most likely given up during the sleep, so the attempt fails, and they are refused.
 /// Their connection, opened after the wake, would only carry requests that nobody waits for. The
 /// wait after the failure holds no request back, because the machine slept since the attempt began
-/// ([`FIRST_RETRY_DELAY`](super::FIRST_RETRY_DELAY)): the next request starts an attempt at once.
+/// ([`FIRST_RETRY_DELAY`](super::state::FIRST_RETRY_DELAY)): the next request starts an attempt at
+/// once.
 ///
-/// The sleep counts from the attempt's start, the reading [`Retry`](super::Retry) keeps, before the
-/// lookup, so shorter sleeps add up. The attempt's [`HANDSHAKE_TIMEOUT`] runs on tokio's clock,
-/// which stops during a sleep. The attempt looks at the clocks when its flights begin, at each
-/// event of its flights, a completed handshake included, and at least every
+/// The sleep counts from the attempt's start, the reading [`Retry`](super::state::Retry) keeps,
+/// before the lookup, so shorter sleeps add up. The attempt's [`HANDSHAKE_TIMEOUT`] runs on tokio's
+/// clock, which stops during a sleep. The attempt looks at the clocks when its flights begin, at
+/// each event of its flights, a completed handshake included, and at least every
 /// [`ATTEMPT_CLOCK_CHECK`] of awake time. So an attempt lasts at most 10 s of awake time and under
 /// 20 s of sleep, plus at most [`ATTEMPT_CLOCK_CHECK`] of awake time after the wake that reaches 20
 /// s. A sleep during the lookup is seen before the first flight is sent, and a sleep during the
