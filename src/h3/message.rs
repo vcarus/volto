@@ -187,9 +187,15 @@ impl FieldValue {
 
     /// [`Self::parse`] for a value that is already an owned buffer.
     ///
-    /// The same octets are accepted and refused. The buffer becomes the value without shrinking.
-    pub(crate) fn from_vec(value: Vec<u8>) -> Option<Self> {
-        is_field_value(&value).then_some(Self(value))
+    /// The same octets are accepted and refused. The buffer becomes the value without shrinking; a
+    /// rejected buffer is zeroized before returning `None`.
+    pub(crate) fn from_vec(mut value: Vec<u8>) -> Option<Self> {
+        if is_field_value(&value) {
+            Some(Self(value))
+        } else {
+            zeroize::Zeroize::zeroize(&mut value);
+            None
+        }
     }
 
     /// The value as it appears on the wire.
@@ -210,6 +216,20 @@ impl FieldValue {
     /// Whether the value is the empty string, which is a legal field value.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+impl zeroize::Zeroize for FieldValue {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for FieldValue {}
+
+impl Drop for FieldValue {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
     }
 }
 
@@ -618,5 +638,20 @@ mod tests {
         for invalid in [&b""[..], b"GET POST", b"GET\r\n", b"GE(T", b"\xff"] {
             assert_eq!(Method::parse(invalid), None, "{invalid:?} is not a method");
         }
+    }
+
+    #[test]
+    fn field_value_zeroizes_on_drop_and_on_rejection() {
+        use zeroize::{Zeroize as _, ZeroizeOnDrop};
+
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<FieldValue>();
+
+        let mut value =
+            FieldValue::from_vec(b"Basic dXNlcjpwYXNz".to_vec()).expect("valid field value");
+        value.zeroize();
+        assert!(value.is_empty());
+
+        assert_eq!(FieldValue::from_vec(b"Basic bad\r\n".to_vec()), None);
     }
 }

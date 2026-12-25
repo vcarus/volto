@@ -182,10 +182,10 @@ impl Router {
             Entry::Vacant(slot) => slot.insert(sink),
         };
         routes.claimed(quarter_stream_id);
-        let (expired, released) = if routes.early.is_empty() {
-            (Vec::new(), 0)
-        } else {
+        let (expired, released) = if routes.has_early() {
             (routes.expire(now()), routes.release(quarter_stream_id))
+        } else {
+            (Vec::new(), 0)
         };
         drop(routes);
 
@@ -360,8 +360,10 @@ impl Router {
     pub(super) fn close_routes(&self) {
         let held = {
             let mut routes = self.lock();
-            routes.closed = true;
-            std::mem::take(&mut routes.early)
+            match std::mem::replace(&mut routes.hold, Hold::Closed) {
+                Hold::Open { early, .. } => early,
+                Hold::Closed => VecDeque::new(),
+            }
         };
         self.count_expired(held);
     }
@@ -454,101 +456,48 @@ struct Routes {
     /// [`DatagramReceiver`] it belongs to is dropped. A request stream that never asks, such as
     /// every TCP tunnel, never appears here.
     sessions: HashMap<u64, mpsc::Sender<Bytes>>,
-    /// Datagrams waiting for a claim, oldest first, at most [`EARLY_DATAGRAMS`].
-    ///
-    /// Arrival order is time order, because only the router adds to it and reads the clock under
-    /// this lock, so expiry only ever looks at the front.
-    early: VecDeque<Early>,
-    /// The highest Quarter Stream ID any session on this connection has claimed, together with the
-    /// [`CLAIMED_WINDOW`] bitmap at or below that mark (`None` until the first claim).
-    ///
-    /// A datagram at or below the mark is never held. Its stream has been accepted already, because
-    /// quinn hands out request streams in stream id order and a stream is claimed only after it was
-    /// accepted. So the stream has claimed its id, and the datagram was routed, or it has closed,
-    /// or it will never claim (a TCP tunnel, a refused request), or it is a CONNECT-UDP request
-    /// still on its way to a claim that a later stream overtook. The last case is the one this mark
-    /// gives up: such a datagram is dropped.
-    ///
-    /// The mark is the claimed one rather than the accepted one, because a datagram sent with its
-    /// request can reach the router after the request was accepted and before it was claimed, and
-    /// that is a case the hold is for (D114). The price is that a datagram for a TCP tunnel or a
-    /// refused request above the mark is held, then dropped when its hold time ends, rather than
-    /// dropped at once.
-    claimed: Option<Box<ClaimedWindow>>,
-    /// Set when the connection is dropped; nothing is held after that.
-    closed: bool,
+    /// The early-datagram hold and claimed-id window while the connection is open, or
+    /// [`Hold::Closed`] once [`Router::close_routes`] has dropped them.
+    hold: Hold,
 }
 
-/// How many Quarter Stream IDs at and below the mark [`ClaimedWindow`] remembers.
-///
-/// Our figure, for the count alone: what it decides is which field a dropped datagram adds to,
-/// never whether it is delivered. A request overtaken by later claims is one of the requests open
-/// at the same time, and those are a few hundred at most (`limits.max_streams_bidi`). A datagram
-/// for an id further below than this is counted as ended. The bits are 512 bytes, allocated with
-/// the first claim, so only on a connection that has authenticated a CONNECT-UDP request.
-const CLAIMED_WINDOW: u64 = 4096;
-
-/// The words of 64 bits that hold [`CLAIMED_WINDOW`] bits.
-const CLAIMED_WORDS: usize = 64;
-const _: () = assert!(CLAIMED_WINDOW == 64 * 64 && CLAIMED_WORDS == 64);
-
-/// The highest claimed Quarter Stream ID and a bit for each id from `highest - CLAIMED_WINDOW + 1`
-/// to `highest`: set when that id was claimed.
-///
-/// Indexed by the id modulo [`CLAIMED_WINDOW`]. As `highest` moves up, the bits of the ids it
-/// passes are cleared, since each slot held an id that has just left the window.
-struct ClaimedWindow {
-    highest: u64,
-    bits: [u64; CLAIMED_WORDS],
+/// Early-datagram hold state of [`Routes`]: either open with a bounded hold queue and claimed-id
+/// window, or closed with neither.
+enum Hold {
+    Open {
+        /// Datagrams waiting for a claim, oldest first, at most [`EARLY_DATAGRAMS`].
+        ///
+        /// Arrival order is time order, because only the router adds to it and reads the clock
+        /// under this lock, so expiry only ever looks at the front.
+        early: VecDeque<Early>,
+        /// The highest Quarter Stream ID any session on this connection has claimed, together with
+        /// the [`window::CLAIMED_WINDOW`] bitmap at or below that mark (`None` until the first
+        /// claim).
+        ///
+        /// A datagram at or below the mark is never held. Its stream has been accepted already,
+        /// because quinn hands out request streams in stream id order and a stream is claimed only
+        /// after it was accepted. So the stream has claimed its id, and the datagram was routed,
+        /// or it has closed, or it will never claim (a TCP tunnel, a refused request), or it is a
+        /// CONNECT-UDP request still on its way to a claim that a later stream overtook. The last
+        /// case is the one this mark gives up: such a datagram is dropped.
+        ///
+        /// The mark is the claimed one rather than the accepted one, because a datagram sent with
+        /// its request can reach the router after the request was accepted and before it was
+        /// claimed, and that is a case the hold is for (D114). The price is that a datagram for a
+        /// TCP tunnel or a refused request above the mark is held, then dropped when its hold time
+        /// ends, rather than dropped at once.
+        claimed: Option<Box<ClaimedWindow>>,
+    },
+    /// Set when the connection is dropped; nothing is held or remembered after that.
+    Closed,
 }
 
-impl ClaimedWindow {
-    /// The word and the bit of `quarter_stream_id`.
-    fn slot(quarter_stream_id: u64) -> (usize, u64) {
-        let index = quarter_stream_id % CLAIMED_WINDOW;
-        let word = usize::try_from(index / 64).expect("below CLAIMED_WORDS, so it fits");
-        (word, 1 << (index % 64))
-    }
-
-    /// A window opened by the connection's first claim.
-    fn first(quarter_stream_id: u64) -> Box<Self> {
-        let mut window = Box::new(Self {
-            highest: quarter_stream_id,
-            bits: [0; CLAIMED_WORDS],
-        });
-        let (word, bit) = Self::slot(quarter_stream_id);
-        window.bits[word] = bit;
-        window
-    }
-
-    /// Records the claim of `quarter_stream_id`, advancing `highest` when it is above the mark.
-    fn record(&mut self, quarter_stream_id: u64) {
-        if quarter_stream_id > self.highest {
-            let first = self.highest + 1;
-            if quarter_stream_id - first >= CLAIMED_WINDOW - 1 {
-                self.bits.fill(0);
-            } else {
-                for id in first..=quarter_stream_id {
-                    let (word, bit) = Self::slot(id);
-                    self.bits[word] &= !bit;
-                }
-            }
-            self.highest = quarter_stream_id;
+impl Default for Hold {
+    fn default() -> Self {
+        Self::Open {
+            early: VecDeque::new(),
+            claimed: None,
         }
-        if self.highest - quarter_stream_id < CLAIMED_WINDOW {
-            let (word, bit) = Self::slot(quarter_stream_id);
-            self.bits[word] |= bit;
-        }
-    }
-
-    /// Whether `quarter_stream_id`, at or below `self.highest`, was claimed, as far as the window
-    /// remembers. An id below the window counts as claimed.
-    fn was_claimed(&self, quarter_stream_id: u64) -> bool {
-        if self.highest - quarter_stream_id >= CLAIMED_WINDOW {
-            return true;
-        }
-        let (word, bit) = Self::slot(quarter_stream_id);
-        self.bits[word] & bit != 0
     }
 }
 
@@ -561,33 +510,41 @@ struct Early {
 }
 
 impl Routes {
+    /// Whether any datagram is currently waiting in the hold.
+    fn has_early(&self) -> bool {
+        matches!(&self.hold, Hold::Open { early, .. } if !early.is_empty())
+    }
+
     /// Whether a datagram for `quarter_stream_id`, which no session claims, may be held for a
     /// session that has yet to claim it.
     fn may_hold(&self, quarter_stream_id: u64) -> bool {
-        !self.closed
-            && self
-                .claimed
+        match &self.hold {
+            Hold::Open { claimed, .. } => claimed
                 .as_deref()
-                .is_none_or(|window| quarter_stream_id > window.highest)
+                .is_none_or(|window| quarter_stream_id > window.highest),
+            Hold::Closed => false,
+        }
     }
 
-    /// Records a claim, which moves the mark.
+    /// Records a claim, which moves the mark while the hold is open.
     fn claimed(&mut self, quarter_stream_id: u64) {
-        match &mut self.claimed {
+        let Hold::Open { claimed, .. } = &mut self.hold else {
+            return;
+        };
+        match claimed {
             Some(window) => window.record(quarter_stream_id),
-            None => self.claimed = Some(ClaimedWindow::first(quarter_stream_id)),
+            None => *claimed = Some(ClaimedWindow::first(quarter_stream_id)),
         }
     }
 
     /// What becomes of a datagram for `quarter_stream_id` that no session claims and that may not
     /// be held: which kind of drop it is.
     fn unroutable(&self, quarter_stream_id: u64) -> Routed {
-        match self.claimed.as_deref() {
-            Some(window)
-                if !self.closed
-                    && quarter_stream_id <= window.highest
-                    && !window.was_claimed(quarter_stream_id) =>
-            {
+        match &self.hold {
+            Hold::Open {
+                claimed: Some(window),
+                ..
+            } if quarter_stream_id <= window.highest && !window.was_claimed(quarter_stream_id) => {
                 Routed::Unclaimed
             }
             _ => Routed::Ended,
@@ -597,21 +554,28 @@ impl Routes {
     /// Takes out every held datagram that has been held for [`EARLY_DATAGRAM_HOLD`] or longer, for
     /// the caller to count once the lock is released.
     fn expire(&mut self, now: Instant) -> Vec<Early> {
+        let Hold::Open { early, .. } = &mut self.hold else {
+            return Vec::new();
+        };
         let mut expired = Vec::new();
-        while self.early.front().is_some_and(|early| {
-            now.saturating_duration_since(early.arrived) >= EARLY_DATAGRAM_HOLD
-        }) {
-            expired.extend(self.early.pop_front());
+        while early
+            .front()
+            .is_some_and(|item| now.saturating_duration_since(item.arrived) >= EARLY_DATAGRAM_HOLD)
+        {
+            expired.extend(early.pop_front());
         }
         expired
     }
 
     /// Holds a copy of `payload`, or reports that the hold is full.
     fn hold(&mut self, quarter_stream_id: u64, payload: &Bytes, now: Instant) -> Routed {
-        if self.early.len() >= EARLY_DATAGRAMS {
+        let Hold::Open { early, .. } = &mut self.hold else {
+            return Routed::Ended;
+        };
+        if early.len() >= EARLY_DATAGRAMS {
             return Routed::HoldFull;
         }
-        self.early.push_back(Early {
+        early.push_back(Early {
             quarter_stream_id,
             arrived: now,
             payload: Bytes::copy_from_slice(payload),
@@ -625,15 +589,18 @@ impl Routes {
     /// The queue was created with the claim and holds [`INBOUND_QUEUE_DEPTH`] payloads, more than
     /// the hold can, so every one fits. The payloads are copies already and go on as they are.
     fn release(&mut self, quarter_stream_id: u64) -> usize {
+        let Hold::Open { early, .. } = &mut self.hold else {
+            return 0;
+        };
         let Some(inbound) = self.sessions.get(&quarter_stream_id) else {
             return 0;
         };
         let mut released = 0;
-        self.early.retain_mut(|early| {
-            if early.quarter_stream_id != quarter_stream_id {
+        early.retain_mut(|item| {
+            if item.quarter_stream_id != quarter_stream_id {
                 return true;
             }
-            if inbound.try_send(std::mem::take(&mut early.payload)).is_ok() {
+            if inbound.try_send(std::mem::take(&mut item.payload)).is_ok() {
                 released += 1;
             }
             false
@@ -648,9 +615,9 @@ impl Routes {
 /// allocated with whatever else it carried. So a payload that will wait behind others is copied, at
 /// most `max_udp_payload_size` bytes. One that goes into an empty queue is passed on as it is: the
 /// copy would cost every datagram of a session that keeps up, and the queue then holds at most one
-/// slice. A full queue refuses the payload without a copy. The caller holds the routing
-/// lock, the only way into the queue, so the capacity read here is still true at the send, except
-/// that the session may take a payload in between, which only makes room.
+/// slice. A full queue refuses the payload without a copy. The caller holds the routing lock, the
+/// only way into the queue, so the capacity read here is still true at the send, except that the
+/// session may take a payload in between, which only makes room.
 fn enqueue(inbound: &mpsc::Sender<Bytes>, payload: Bytes) -> bool {
     match inbound.capacity() {
         0 => false,
@@ -784,49 +751,8 @@ pub(super) fn route_datagram(router: &Router, datagram: Bytes) -> Result<(), Vio
     }
 }
 
+mod window;
+use window::ClaimedWindow;
+
 #[cfg(test)]
 mod tests;
-
-#[cfg(kani)]
-mod kani_proofs {
-    use super::{CLAIMED_WINDOW, CLAIMED_WORDS, ClaimedWindow};
-    use crate::datagram::MAX_QUARTER_STREAM_ID;
-
-    /// Proves over all legal Quarter Stream IDs (`<= 2^60 - 1`) that `ClaimedWindow::slot` always
-    /// yields a valid word index and single-bit mask, and that `ClaimedWindow::{first, record,
-    /// was_claimed}` matches exact set membership across every 64-bit word boundary and 4096-bit
-    /// ring wrap-around (`>= CLAIMED_WINDOW` jumps are exhaustively verified by Tier-1 BFS in
-    /// `tests::model_check_claimed_window_against_btreeset_oracle`, D169). Kept inside `src/h3/`
-    /// so HTTP/3 internals stay behind `src/h3api.rs` (D78).
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn proof_router_claimed_window_slot_and_record() {
-        let qsid: u64 = kani::any();
-        kani::assume(qsid <= MAX_QUARTER_STREAM_ID);
-        let (word, bit) = ClaimedWindow::slot(qsid);
-        assert!(word < CLAIMED_WORDS);
-        assert_eq!(bit.count_ones(), 1);
-
-        let first_id: u64 = kani::any();
-        let second_id: u64 = kani::any();
-        let probe_id: u64 = kani::any();
-        kani::assume(
-            first_id <= MAX_QUARTER_STREAM_ID
-                && second_id <= MAX_QUARTER_STREAM_ID
-                && probe_id <= MAX_QUARTER_STREAM_ID,
-        );
-        // Three symbolic steps from an unrestricted `first_id` cross every 64-bit word boundary
-        // and 4096-bit ring wrap-around while keeping CBMC's static loop unwind at 6 iterations.
-        kani::assume(second_id <= first_id.saturating_add(3));
-
-        let mut window = ClaimedWindow::first(first_id);
-        window.record(second_id);
-        assert_eq!(window.highest, first_id.max(second_id));
-
-        kani::assume(probe_id <= window.highest);
-        let expected = (window.highest - probe_id >= CLAIMED_WINDOW)
-            || probe_id == first_id
-            || probe_id == second_id;
-        assert_eq!(window.was_claimed(probe_id), expected);
-    }
-}

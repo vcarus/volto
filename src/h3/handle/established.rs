@@ -164,13 +164,6 @@ impl PeerSettings {
             tx,
         )
     }
-
-    /// Whether the peer's SETTINGS frame has been read, without waiting, for the tests of the
-    /// control stream's reader.
-    #[cfg(test)]
-    pub(in crate::h3) fn has_been_read(&self) -> bool {
-        self.is_read()
-    }
 }
 
 /// What both halves of an HTTP/3 connection hold once the handshake is done.
@@ -274,8 +267,12 @@ impl Established {
 /// fault.
 const PANIC_REASON: &str = "an internal error";
 
-/// Runs `task`, one of the tasks that serve the connection of `handle` for its life, and closes the
-/// connection with H3_INTERNAL_ERROR if it panics.
+/// Process-wide sampler for HTTP/3 connection-task panics (`7dbwuq34`), which can fire before
+/// authentication where `crate::subscriber`'s budget does not rate-limit `ERROR` lines (D97).
+static H3_PANICS: crate::logfmt::Sampler = crate::logfmt::Sampler::new();
+
+/// Runs `future`, one of the tasks that serve the connection of `handle` for its life, and closes
+/// the connection with H3_INTERNAL_ERROR if it panics, logging `7dbwuq34` through [`H3_PANICS`].
 ///
 /// Without this a panic would end the task alone, and nothing joins these tasks: `Established`
 /// only aborts them. The connection would stay open without the reader of the peer's control and
@@ -285,14 +282,8 @@ const PANIC_REASON: &str = "an internal error";
 /// (`Shared::record`), so a connection gets at most one, however many of its tasks panic, and none
 /// when it had already been closed for another reason, an equal one among them.
 ///
-/// `AssertUnwindSafe`: after a panic `task` is dropped and never polled again. No allocation: the
-/// future is pinned in this one.
-/// Process-wide sampler for HTTP/3 connection-task panics (`7dbwuq34`), which can fire before
-/// authentication where `crate::subscriber`'s budget does not rate-limit `ERROR` lines (D97).
-static H3_PANICS: crate::logfmt::Sampler = crate::logfmt::Sampler::new();
-
-/// Runs `future` as a connection task, closing the connection and logging `7dbwuq34` through
-/// [`H3_PANICS`] if it panics.
+/// `AssertUnwindSafe`: after a panic `future` is dropped and never polled again. No allocation:
+/// the future is pinned in this one.
 pub(in crate::h3) async fn guarded(
     handle: Handle,
     task: &'static str,

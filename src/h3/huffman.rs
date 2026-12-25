@@ -159,9 +159,9 @@ pub fn decode(encoded: &[u8]) -> Result<Vec<u8>, Violation> {
     let table = table();
 
     // A Huffman code is at least five bits, so this never under-reserves and the loop below never
-    // grows the vector. The decoded length is not known without a second pass over the bits, so the
-    // spare capacity is left for `FieldValue::from_vec` and the field name conversion to shrink
-    // away.
+    // grows the vector. The decoded length is not known without a second pass over the bits; only
+    // `owned_field_name` shrinks spare capacity via `String::into_boxed_str`, while
+    // `FieldValue::from_vec` keeps the buffer as-is.
     let mut out = Vec::with_capacity(encoded.len() * 8 / 5 + 1);
 
     // The bits seen since the last complete symbol, and how many there are.

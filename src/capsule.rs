@@ -150,6 +150,15 @@ enum State {
     },
 }
 
+/// Operating mode of a [`CapsuleDecoder`].
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    /// Decodes DATAGRAM capsules (RFC 9297 section 3.5) and skips all other types.
+    Datagram,
+    /// Decodes only the listed non-empty private capsule types, skipping DATAGRAM and all others.
+    Kept(&'static [u64]),
+}
+
 /// An incremental capsule decoder.
 ///
 /// Feed it chunks with [`CapsuleDecoder::push`], then drain with [`CapsuleDecoder::next_capsule`]
@@ -170,9 +179,8 @@ pub struct CapsuleDecoder {
     /// The start of a DATAGRAM value that an earlier chunk ended inside.
     partial: BytesMut,
     state: State,
-    /// The types other than DATAGRAM it returns, whose DATAGRAM capsules it then skips; empty for a
-    /// decoder of DATAGRAM capsules.
-    kept: &'static [u64],
+    /// Whether this decoder returns DATAGRAM capsules or a fixed set of private capsule types.
+    mode: Mode,
 }
 
 impl Default for CapsuleDecoder {
@@ -189,7 +197,7 @@ impl CapsuleDecoder {
             header: TypeLength::default(),
             partial: BytesMut::new(),
             state: State::Header,
-            kept: &[],
+            mode: Mode::Datagram,
         }
     }
 
@@ -197,8 +205,12 @@ impl CapsuleDecoder {
     /// [`MAX_KEPT_VALUE`] bytes, through [`Self::next_kept`], and skips every other type, DATAGRAM
     /// among them.
     pub(crate) fn keeping(types: &'static [u64]) -> Self {
+        debug_assert!(
+            !types.is_empty(),
+            "keeping requires at least one capsule type"
+        );
         Self {
-            kept: types,
+            mode: Mode::Kept(types),
             ..Self::new()
         }
     }
@@ -262,8 +274,8 @@ impl CapsuleDecoder {
 
     /// The type and value of the next capsule of a type the decoder keeps ([`Self::keeping`]).
     ///
-    /// `None` means more bytes are needed, as for [`Self::next_capsule`]. Such a decoder skips every
-    /// DATAGRAM capsule, so it meets none of the errors that type has.
+    /// `None` means more bytes are needed, as for [`Self::next_capsule`]. Such a decoder skips
+    /// every DATAGRAM capsule, so it meets none of the errors that type has.
     pub(crate) fn next_kept(&mut self) -> Option<(u64, Bytes)> {
         self.next_value().ok().flatten()
     }
@@ -337,13 +349,12 @@ impl CapsuleDecoder {
                         return Ok(None);
                     };
 
-                    let (keeps, bound) = if self.kept.is_empty() {
-                        (
+                    let (keeps, bound) = match self.mode {
+                        Mode::Datagram => (
                             capsule_type == CAPSULE_TYPE_DATAGRAM,
                             MAX_DATAGRAM_CAPSULE_VALUE,
-                        )
-                    } else {
-                        (self.kept.contains(&capsule_type), MAX_KEPT_VALUE)
+                        ),
+                        Mode::Kept(types) => (types.contains(&capsule_type), MAX_KEPT_VALUE),
                     };
                     let within = usize::try_from(length).ok().filter(|_| length <= bound);
                     self.state = match within {
@@ -352,7 +363,7 @@ impl CapsuleDecoder {
                             capsule_type,
                             length: value,
                         },
-                        None if self.kept.is_empty() => {
+                        None if matches!(self.mode, Mode::Datagram) => {
                             return Err(Error::DatagramTooLarge { length });
                         }
                         None => State::Skip { remaining: length },

@@ -2,7 +2,23 @@ use std::sync::atomic::AtomicBool;
 
 use bytes::{BufMut, BytesMut};
 
+use super::window::CLAIMED_WINDOW;
 use super::*;
+
+impl Routes {
+    /// Held datagrams when open, or an empty slice-like view via `VecDeque` when inspecting open
+    /// state in tests.
+    fn early_len(&self) -> usize {
+        match &self.hold {
+            Hold::Open { early, .. } => early.len(),
+            Hold::Closed => 0,
+        }
+    }
+
+    fn early_is_empty(&self) -> bool {
+        self.early_len() == 0
+    }
+}
 
 /// [`DatagramReceiver::recv`] with a deadline, so a router that stops delivering is a named failure
 /// rather than a hung test binary.
@@ -410,13 +426,13 @@ async fn a_datagram_that_arrives_before_its_session_is_delivered_in_order() {
         "a delivered datagram is not a drop"
     );
     assert!(
-        router.lock().early.is_empty(),
+        router.lock().early_is_empty(),
         "the claim takes what was held for it"
     );
 }
 
-/// The hold keeps [`EARLY_DATAGRAMS`] and drops the newcomer past that, counted as early,
-/// rather than evicting one it already has.
+/// The hold keeps [`EARLY_DATAGRAMS`] and drops the newcomer past that, counted as early, rather
+/// than evicting one it already has.
 #[test]
 fn the_hold_is_bounded_in_count_and_drops_the_newcomer() {
     let router = Arc::new(Router::default());
@@ -431,7 +447,7 @@ fn the_hold_is_bounded_in_count_and_drops_the_newcomer() {
         b"one too many",
     ));
 
-    assert_eq!(router.lock().early.len(), EARLY_DATAGRAMS);
+    assert_eq!(router.lock().early_len(), EARLY_DATAGRAMS);
     assert_eq!(
         router.drops.read().total(),
         1,
@@ -463,7 +479,7 @@ fn a_release_moves_only_its_own_session_and_says_how_many() {
     let mut routes = router.lock();
     routes.sessions.insert(5, sink);
     assert_eq!(routes.release(5), 2, "both datagrams held for session 5");
-    assert_eq!(routes.early.len(), 1, "the one for session 6 stays held");
+    assert_eq!(routes.early_len(), 1, "the one for session 6 stays held");
     assert_eq!(routes.release(5), 0, "nothing is left to release");
     drop(routes);
 
@@ -501,7 +517,7 @@ fn the_hold_is_bounded_in_time() {
         1,
         "the expired one is counted as a drop"
     );
-    assert!(router.lock().early.is_empty(), "nothing is left behind");
+    assert!(router.lock().early_is_empty(), "nothing is left behind");
 }
 
 /// A full hold first lets go of what has expired, so expired entries never cost a current datagram
@@ -516,7 +532,10 @@ fn a_full_hold_makes_room_only_by_expiry() {
     }
     router.deliver_at(datagram(6, 0, b"new"), || start + EARLY_DATAGRAM_HOLD);
 
-    let early = &router.lock().early;
+    let routes = router.lock();
+    let Hold::Open { early, .. } = &routes.hold else {
+        panic!("routes must stay open");
+    };
     assert_eq!(
         early.len(),
         1,
@@ -543,12 +562,12 @@ fn a_datagram_for_a_stream_already_past_its_claim_is_not_held() {
     // 2 was accepted before 4 and never claimed.
     router.deliver(datagram(2, 0, b"never claimed"));
 
-    assert!(router.lock().early.is_empty(), "neither may be held");
+    assert!(router.lock().early_is_empty(), "neither may be held");
     assert_eq!(router.drops.read().total(), 2);
 
     // Above the mark, the hold applies again.
     router.deliver(datagram(5, 0, b"next request"));
-    assert_eq!(router.lock().early.len(), 1);
+    assert_eq!(router.lock().early_len(), 1);
 }
 
 /// Only Context ID 0 is held. A datagram under any other Context ID is dropped at once even for a
@@ -559,7 +578,7 @@ fn an_unknown_context_id_is_never_held() {
     let router = Arc::new(Router::default());
     router.deliver(datagram(5, 9, b"unknown context"));
 
-    assert!(router.lock().early.is_empty());
+    assert!(router.lock().early_is_empty());
     assert_eq!(router.drops.read().total(), 1);
 
     let mut inbound = router.register_datagrams(5).expect("a free id");
@@ -577,7 +596,7 @@ fn a_held_datagram_reaches_only_its_own_session() {
     let mut seven = router.register_datagrams(7).expect("a free id");
     assert_eq!(seven.try_recv().as_deref(), Some(b"for seven".as_slice()));
     assert_eq!(seven.try_recv(), None, "six's datagrams stay held");
-    assert_eq!(router.lock().early.len(), 2);
+    assert_eq!(router.lock().early_len(), 2);
 
     // 6 is below the mark now, but what was held for it before 7 claimed is still its own.
     let mut six = router.register_datagrams(6).expect("a free id");
@@ -585,7 +604,7 @@ fn a_held_datagram_reaches_only_its_own_session() {
     assert_eq!(six.try_recv().as_deref(), Some(b"for six again".as_slice()));
     assert_eq!(six.try_recv(), None);
     assert_eq!(seven.try_recv(), None);
-    assert!(router.lock().early.is_empty());
+    assert!(router.lock().early_is_empty());
     assert_eq!(router.drops.read().total(), 0);
 }
 
@@ -602,7 +621,7 @@ fn a_held_datagram_is_copied_out_of_its_batch() {
     let router = Arc::new(Router::default());
     router.deliver(decoded);
 
-    assert_eq!(router.lock().early.len(), 1);
+    assert_eq!(router.lock().early_len(), 1);
     assert!(
         batch.is_unique(),
         "a held datagram must not keep its receive batch alive"
@@ -618,7 +637,7 @@ fn closing_the_connection_empties_the_hold() {
     router.deliver(datagram(6, 0, b"two"));
 
     router.close_routes();
-    assert!(router.lock().early.is_empty());
+    assert!(matches!(router.lock().hold, Hold::Closed));
     assert_eq!(
         router.drops.read().total(),
         2,
@@ -626,7 +645,10 @@ fn closing_the_connection_empties_the_hold() {
     );
 
     router.deliver(datagram(7, 0, b"after the close"));
-    assert!(router.lock().early.is_empty(), "nothing is held after");
+    assert!(
+        matches!(router.lock().hold, Hold::Closed),
+        "nothing is held after"
+    );
     assert_eq!(router.drops.read().total(), 3);
 }
 
@@ -710,30 +732,33 @@ fn any_interleaving_keeps_the_hold_bounded_and_routes_nothing_astray() {
             }
 
             let routes = router.lock();
-            prop_assert!(routes.early.len() <= EARLY_DATAGRAMS, "count bound");
-            let bytes: usize = routes.early.iter().map(|early| early.payload.len()).sum();
-            prop_assert!(bytes <= EARLY_DATAGRAMS * MAX_PAYLOAD, "byte bound");
-            for early in &routes.early {
-                prop_assert!(
-                    !routes.sessions.contains_key(&early.quarter_stream_id),
-                    "a datagram is held for a session that has claimed it"
-                );
-            }
-            // Expiry is lazy, so an entry may stay past its hold time until the hold is next
-            // touched, and no further. Every touch that added or handed out an entry was at `now`.
-            if touched {
-                for early in &routes.early {
+            if let Hold::Open { early, .. } = &routes.hold {
+                prop_assert!(early.len() <= EARLY_DATAGRAMS, "count bound");
+                let bytes: usize = early.iter().map(|item| item.payload.len()).sum();
+                prop_assert!(bytes <= EARLY_DATAGRAMS * MAX_PAYLOAD, "byte bound");
+                for item in early {
                     prop_assert!(
-                        now.saturating_duration_since(early.arrived) < EARLY_DATAGRAM_HOLD,
-                        "an entry past its hold time survived a touch"
+                        !routes.sessions.contains_key(&item.quarter_stream_id),
+                        "a datagram is held for a session that has claimed it"
                     );
+                }
+                // Expiry is lazy, so an entry may stay past its hold time until the hold is next
+                // touched, and no further. Every touch that added or handed out an entry was at
+                // `now`.
+                if touched {
+                    for item in early {
+                        prop_assert!(
+                            now.saturating_duration_since(item.arrived) < EARLY_DATAGRAM_HOLD,
+                            "an entry past its hold time survived a touch"
+                        );
+                    }
                 }
             }
         }
 
         drop(receivers);
         router.close_routes();
-        prop_assert!(router.lock().early.is_empty());
+        prop_assert!(matches!(router.lock().hold, Hold::Closed));
         prop_assert_eq!(
             received + router.drops.read().total(),
             sent,
@@ -1070,16 +1095,18 @@ fn model_check_router_datagram_conservation() {
             }
 
             let routes = router.lock();
-            assert!(routes.early.len() <= EARLY_DATAGRAMS);
-            for e in &routes.early {
-                assert!(
-                    !routes.sessions.contains_key(&e.quarter_stream_id),
-                    "held datagram for live session {}",
-                    e.quarter_stream_id
-                );
+            if let Hold::Open { early, .. } = &routes.hold {
+                assert!(early.len() <= EARLY_DATAGRAMS);
+                for e in early {
+                    assert!(
+                        !routes.sessions.contains_key(&e.quarter_stream_id),
+                        "held datagram for live session {}",
+                        e.quarter_stream_id
+                    );
+                }
             }
             let queued_total: u64 = queued.iter().map(|&q| u64::from(q)).sum();
-            let held_total = u64::try_from(routes.early.len()).unwrap();
+            let held_total = u64::try_from(routes.early_len()).unwrap();
             let dropped_total = router.drops.read().total();
             assert_eq!(
                 received + queued_total + held_total + dropped_total,
@@ -1095,26 +1122,32 @@ fn model_check_router_datagram_conservation() {
                 live_mask |= 1 << i;
             }
         }
-        let early: Vec<(u64, u8)> = routes
-            .early
-            .iter()
-            .map(|e| {
-                let s = if e.arrived == start {
-                    0
-                } else if e.arrived == start + half {
-                    1
-                } else {
-                    2
-                };
-                (e.quarter_stream_id, s)
-            })
-            .collect();
+        let (early, highest_claimed, closed) = match &routes.hold {
+            Hold::Open { early, claimed } => (
+                early
+                    .iter()
+                    .map(|e| {
+                        let s = if e.arrived == start {
+                            0
+                        } else if e.arrived == start + half {
+                            1
+                        } else {
+                            2
+                        };
+                        (e.quarter_stream_id, s)
+                    })
+                    .collect(),
+                claimed.as_deref().map(|w| w.highest),
+                false,
+            ),
+            Hold::Closed => (Vec::new(), None, true),
+        };
         State {
             live_mask,
-            highest_claimed: routes.claimed.as_deref().map(|w| w.highest),
+            highest_claimed,
             early,
             queued,
-            closed: routes.closed,
+            closed,
             step,
             delivered,
         }

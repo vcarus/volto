@@ -613,3 +613,16 @@ fn diagnostics_summarizes_multi_entry_ech_config_list_and_unknown_versions() {
         ]
     );
 }
+
+#[test]
+fn credentials_field_values_zeroize_on_drop() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+    let loaded = Loaded::parse(Path::new("bauta.toml"), &file("", "")).expect("valid config");
+    let auth = loaded
+        .config
+        .credentials
+        .get("proxy-authorization")
+        .expect("proxy-authorization header present");
+    assert_zeroize_on_drop(auth);
+}

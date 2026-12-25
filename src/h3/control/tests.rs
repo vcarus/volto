@@ -118,7 +118,7 @@ fn the_peers_settings_reach_the_shared_flag() {
         let shared = Shared::default();
         let seen_by_a_session = shared.peer_settings(tokio::time::Instant::now());
         assert!(!seen_by_a_session.datagrams(), "nothing yet");
-        assert!(!seen_by_a_session.has_been_read(), "nothing read yet");
+        assert!(!seen_by_a_session.is_read(), "nothing read yet");
 
         Control::default()
             .accept(settings(datagrams), false, &shared)
@@ -126,7 +126,7 @@ fn the_peers_settings_reach_the_shared_flag() {
 
         assert_eq!(seen_by_a_session.datagrams(), datagrams);
         assert!(
-            seen_by_a_session.has_been_read(),
+            seen_by_a_session.is_read(),
             "the frame counts as read whatever it said, so a request that waits \
                  for it is not held by a peer that turns datagrams down"
         );
@@ -769,7 +769,7 @@ async fn a_unidirectional_stream_is_served_while_datagrams_keep_arriving() {
 
     let settings = established.peer_settings();
     tokio::time::timeout(PATIENCE, async {
-        while !settings.has_been_read() {
+        while !settings.is_read() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })

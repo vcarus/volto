@@ -427,7 +427,7 @@ impl Stream {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(RespondError::Failed(error)),
             Err(_elapsed) => {
-                self.reset(Code::H3_REQUEST_CANCELLED);
+                // Dropping `respond_with` runs `ResetOnDrop`, which already resets the stream.
                 Err(RespondError::Expired)
             }
         }
