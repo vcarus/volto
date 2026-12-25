@@ -17,7 +17,7 @@ UDP associations are answered immediately on loopback. Payloads sent before the 
 Each release includes `SHA256SUMS` and an `ssh-keygen` signature `SHA256SUMS.sig` signed under the `bauta-release` namespace by the `RELEASE_SIGNER` key in `script/deploy.sh` at that tag:
 
 ```sh
-version=0.7.0                  # whatever the releases page shows
+version=0.7.1                  # whatever the releases page shows
 name="bauta-${version}-universal-apple-darwin"
 base="https://github.com/vcarus/volto/releases/download/bauta-v${version}"
 

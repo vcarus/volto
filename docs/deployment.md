@@ -59,7 +59,7 @@ With `--enable-timer`, `volto-deploy` runs daily (`OnCalendar=daily` with up to 
 Static musl archives for `x86_64` and `aarch64` are published on the [releases page](https://github.com/vcarus/volto/releases) as `volto-<version>-<arch>-unknown-linux-musl.tar.gz`, containing `volto`, `LICENSE`, `README.md`, `script/` and `docs/`:
 
 ```sh
-version=2.9.0                  # whatever the releases page shows
+version=2.9.1                  # whatever the releases page shows
 name="volto-${version}-$(uname -m)-unknown-linux-musl"
 base="https://github.com/vcarus/volto/releases/download/v${version}"
 
