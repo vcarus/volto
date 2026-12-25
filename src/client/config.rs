@@ -394,14 +394,95 @@ pub struct Diagnostics {
     pub warnings: Vec<String>,
 }
 
-/// A loaded and checked configuration paired with its redacted diagnostic summary.
+/// What `StartupStamp` keeps of `server.address`, `server.socks5_proxy`, and `surge.cli`.
+#[derive(PartialEq, Eq)]
+enum AddressStamp {
+    Ip(SocketAddr),
+    Name {
+        name: String,
+        port: u16,
+        cli: PathBuf,
+    },
+    Proxied {
+        target: super::socks5::Address,
+        proxy: SocketAddr,
+    },
+}
+
+impl From<&Address> for AddressStamp {
+    fn from(address: &Address) -> Self {
+        match address {
+            Address::Ip(addr) => Self::Ip(*addr),
+            Address::Name { name, port, cli } => Self::Name {
+                name: name.clone(),
+                port: *port,
+                cli: cli.clone(),
+            },
+            Address::Proxied { target, proxy } => Self::Proxied {
+                target: target.clone(),
+                proxy: *proxy,
+            },
+        }
+    }
+}
+
+/// Secret-safe snapshot of every setting outside `[log]`, used on `SIGHUP` to detect whether any
+/// startup-only setting changed since `bauta` started.
 ///
-/// Not `Debug`: `config` holds the encoded credentials.
+/// Not `Debug`: holds the encoded credentials and obfuscation key in zeroizing buffers for
+/// constant-time comparison.
+pub struct StartupStamp {
+    server: AddressStamp,
+    sni: String,
+    certificate_pin: CertificatePin,
+    ech_config: Option<Vec<u8>>,
+    datapath: Datapath,
+    obfuscation_key: Option<ObfuscationKey>,
+    fec: Option<(u32, u32)>,
+    initial_rtt: Duration,
+    credentials: zeroize::Zeroizing<Vec<u8>>,
+    listen: SocketAddr,
+}
+
+impl StartupStamp {
+    /// Returns `true` when every setting outside `[log]` matches `other`.
+    pub fn matches(&self, other: &Self) -> bool {
+        let obf_equal = match (&self.obfuscation_key, &other.obfuscation_key) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                aws_lc_rs::constant_time::verify_slices_are_equal(a.bytes(), b.bytes()).is_ok()
+            }
+            _ => false,
+        };
+        let creds_equal = aws_lc_rs::constant_time::verify_slices_are_equal(
+            &self.credentials,
+            &other.credentials,
+        )
+        .is_ok();
+        self.server == other.server
+            && self.sni == other.sni
+            && self.certificate_pin == other.certificate_pin
+            && self.ech_config == other.ech_config
+            && self.datapath == other.datapath
+            && obf_equal
+            && self.fec == other.fec
+            && self.initial_rtt == other.initial_rtt
+            && creds_equal
+            && self.listen == other.listen
+    }
+}
+
+/// A loaded and checked configuration paired with its redacted diagnostic summary and startup
+/// comparison stamp.
+///
+/// Not `Debug`: `config` and `stamp` hold the encoded credentials.
 pub struct Loaded {
     /// The runtime configuration.
     pub config: Config,
     /// The redacted, secret-free diagnostic summary.
     pub diagnostics: Diagnostics,
+    /// The secret-safe stamp of every setting outside `[log]`, for `SIGHUP` comparison.
+    pub stamp: StartupStamp,
 }
 
 impl Loaded {
@@ -586,6 +667,25 @@ impl Loaded {
         let transport = TransportLimits::derive(fec.is_some(), proxy_overhead);
         let fec_summary =
             fec.map(|ceiling| (ceiling.depth / MEGABYTE, ceiling.rate / MEGABIT_PER_SECOND));
+        let initial_rtt = Duration::from_millis(server.initial_rtt_ms);
+        let stamp_credentials = zeroize::Zeroizing::new(
+            credentials
+                .get("proxy-authorization")
+                .map(|value| value.as_bytes().to_vec())
+                .unwrap_or_default(),
+        );
+        let stamp = StartupStamp {
+            server: AddressStamp::from(&address),
+            sni: server.sni.clone(),
+            certificate_pin: certificate_pin.clone(),
+            ech_config: ech_bytes.map(|bytes| bytes.to_vec()),
+            datapath,
+            obfuscation_key: server.obfuscation_key.clone(),
+            fec: fec_summary,
+            initial_rtt,
+            credentials: stamp_credentials,
+            listen,
+        };
         let diagnostics = Diagnostics {
             address: address.to_string(),
             address_mode,
@@ -613,13 +713,14 @@ impl Loaded {
                 datapath,
                 obfuscation_key: server.obfuscation_key,
                 fec,
-                initial_rtt: Duration::from_millis(server.initial_rtt_ms),
+                initial_rtt,
                 credentials,
                 listen,
                 log_level: file.log.level,
                 warnings: Vec::new(),
             },
             diagnostics,
+            stamp,
         })
     }
 }

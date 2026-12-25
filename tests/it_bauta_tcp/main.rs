@@ -324,10 +324,10 @@ esac"#,
         assert_eq!(echo(&mut socket, b"named").await, b"named");
         finish(&mut socket).await;
 
-        assert_eq!(
-            std::fs::read_to_string(&asked).expect("the script was run"),
-            "dns lookup example.com\ndump summary\n"
-        );
+        let asked_text = std::fs::read_to_string(&asked).expect("the script was run");
+        let mut asked_lines: Vec<&str> = asked_text.lines().collect();
+        asked_lines.sort_unstable();
+        assert_eq!(asked_lines, vec!["dns lookup example.com", "dump summary"]);
         log.wait_for_line(
             mark,
             &[

@@ -144,3 +144,74 @@ fn diagnostics_conflicts_with_check_config_refuses_bad_files_and_tolerates_close
         "{closed:?}"
     );
 }
+
+/// `SIGHUP` reloads `log.level` without dropping open tunnels, warns when settings outside `[log]`
+/// changed, and ignores an invalid configuration file while keeping the running filter and tunnels
+/// intact.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sighup_reloads_log_level_without_cutting_open_tunnels_and_ignores_bad_files() {
+    use rustix::process::Signal;
+
+    let server = TestServer::start().await;
+    let target = spawn_echo_target().await;
+    let dir = TempDir::new("bauta-sighup");
+    let base = config_text(server.addr, &server.ca, "unused", "127.0.0.1:0");
+    let info_cfg = base.replacen("level = \"debug\"", "level = \"info\"", 1);
+    let config_path = write_config(&dir, &info_cfg);
+
+    let mut bauta = Process::start(&config_path);
+    let listen = bauta.listen();
+
+    // Open a long-lived tunnel that must survive both SIGHUP reloads.
+    let (mut kept, reply) = connect_to(listen, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut kept, b"before-sighup").await, b"before-sighup");
+
+    // Open and finish a short tunnel at `info`; DEBUG "tunnel ended" must not be logged yet.
+    let (mut probe, reply) = connect_to(listen, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut probe, b"probe").await, b"probe");
+    finish(&mut probe).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(line) = bauta.lines.try_recv() {
+        bauta.log.push_str(&line);
+        bauta.log.push('\n');
+    }
+    assert!(
+        !bauta.log.contains("tunnel ended"),
+        "DEBUG line must not appear at info:\n{}",
+        bauta.log
+    );
+
+    // Rewrite bauta.toml with `log.level = "volto=debug"` and a startup-only setting change.
+    let debug_cfg = base
+        .replacen("level = \"debug\"", "level = \"volto=debug\"", 1)
+        .replacen("[server]\n", "[server]\ninitial_rtt_ms = 220\n", 1);
+    std::fs::write(&config_path, &debug_cfg).expect("rewrite config");
+    bauta.signal(Signal::HUP);
+    bauta.wait_for("log.level changed, and the new filter is in force");
+    bauta.wait_for("settings outside [log] changed, and SIGHUP reloads log.level alone");
+
+    // The open tunnel still carries traffic uninterrupted, and closing it now logs "tunnel ended".
+    assert_eq!(echo(&mut kept, b"after-sighup").await, b"after-sighup");
+    finish(&mut kept).await;
+    bauta.wait_for("tunnel ended");
+
+    // Overwrite bauta.toml with invalid TOML and send SIGHUP: bauta logs the failure, stays alive,
+    // and keeps the `volto=debug` filter in force.
+    std::fs::write(&config_path, "[server\nnot valid toml =\n").expect("write invalid config");
+    bauta.signal(Signal::HUP);
+    bauta.wait_for("configuration reload failed; the running configuration is unchanged");
+    assert!(bauta.running(), "bauta must survive a bad SIGHUP reload");
+
+    let (mut after_bad, reply) = connect_to(listen, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut after_bad, b"still-alive").await, b"still-alive");
+    finish(&mut after_bad).await;
+    bauta.wait_for("tunnel ended");
+
+    bauta.signal(Signal::TERM);
+    let log = bauta.exited(TIMEOUT);
+    assert!(log.contains("bauta stopped"), "{log}");
+}

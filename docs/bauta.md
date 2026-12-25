@@ -90,7 +90,7 @@ bauta = external, exec = "/path/to/bauta", args = "--config", args = "/path/to/b
 
 ### A host name as the address
 
-`server.address` may be a host name and a port, such as `"proxy.example.com:443"`, for a server or relay whose address changes. `bauta` does not resolve the name itself. At every connection attempt it runs Surge's command line program, the one `[surge].cli` names, twice: `surge-cli dns lookup NAME` for the name's addresses, then `surge-cli dump summary` for the primary interface of the address's family. It takes the first IPv4 address, or the first IPv6 address when there is no IPv4 one, and keeps neither answer for the next attempt.
+`server.address` may be a host name and a port, such as `"proxy.example.com:443"`, for a server or relay whose address changes. `bauta` does not resolve the name itself. At every connection attempt it runs Surge's command line program, the one `[surge].cli` names, twice: `surge-cli dns lookup NAME` for the name's addresses and `surge-cli dump summary` for the primary interface of the address's family, at once. It takes the first IPv4 address, or the first IPv6 address when there is no IPv4 one, and keeps neither answer for the next attempt.
 
 The datagrams to the server are then kept off Surge's virtual interface. On the `socket` [datapath](#the-datapath) the UDP socket is bound to the primary interface. On `network-framework` the flow is held to the primary interface's type: Wi-Fi, wired, cellular or loopback. That excludes Surge's virtual interface and every interface of another type, and it lets through any interface of the same type, so on a Mac with two wired interfaces the system may choose either. A primary interface of any other type fails the attempt. The policy line therefore carries no `addresses` parameter, which takes IP addresses only.
 
@@ -167,6 +167,14 @@ The `bauta is listening for SOCKS5 clients` line carries `fec=`. When a protecte
 
 A good file prints one line on stdout and exits 0. A bad one prints the reason on stderr and exits non-zero.
 
+`--diagnostics` loads the file and prints a redacted support bundle to stdout, then exits without opening a socket or running `surge-cli`:
+
+```sh
+/path/to/bauta --diagnostics --config /path/to/bauta.toml
+```
+
+The bundle shows the effective server settings, certificate pin, decoded ECH entries, derived QUIC MTU bounds, `RUST_LOG` status, configuration warnings, `RLIMIT_NOFILE`, and kernel version. Secrets are never printed: `auth.password` appears as `"<redacted>"` and `server.obfuscation_key` as `set` or `none`. `--diagnostics` cannot be combined with `--check-config`.
+
 ## The connection to the server
 
 `bauta` opens its connection to the server when it starts, and a keep-alive every 10 s keeps it open. A request that finds no open connection starts an attempt, and requests that arrive during an attempt wait for it. When the attempt fails, the requests that waited for it take its failure: they are refused and make no attempt of their own. An attempt has 10 s.
@@ -202,6 +210,8 @@ pkill -USR1 -x bauta
 The program that starts `bauta` starts it again from the new binary at the first request after it has stopped. The old binary and the new one speak to the same server, so nothing else changes.
 
 A `bauta` of version 0.5.0 or older has no handler for SIGUSR1, so the signal ends it at once and cuts every tunnel it carries.
+
+SIGHUP reloads `log.level` from the configuration file without closing the connection to the server or any open tunnel. When the file cannot be read or validated, `bauta` logs the error and keeps the running filter and connections unchanged. If settings outside `[log]` changed, `bauta` logs a warning: other settings take effect on a restart or after `SIGUSR1`.
 
 ## What it does not do
 
