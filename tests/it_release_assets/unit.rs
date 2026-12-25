@@ -126,6 +126,7 @@ fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
         "ExecReload=/bin/kill -HUP $MAINPID",
         "SystemCallFilter=@system-service",
         "SystemCallFilter=~@resources",
+        "SystemCallFilter=~@privileged ~@keyring",
     ] {
         assert!(
             directives.iter().any(|line| line == expected),

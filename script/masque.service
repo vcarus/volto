@@ -167,6 +167,11 @@ SystemCallFilter=@system-service
 # This line must come after the allow list above: when the first
 # SystemCallFilter= line is a ~ list, systemd allows every call it does not name.
 SystemCallFilter=~@resources
+# @system-service also includes @privileged (chown, @setuid, capset, chroot,
+# bpf) and @keyring. volto makes none of them, and under User=volto with
+# NoNewPrivileges=yes systemd applies user and capability setup before
+# installing the seccomp filter.
+SystemCallFilter=~@privileged ~@keyring
 # A refused call returns EPERM instead of killing the process with SIGSYS, so
 # code that handles the error keeps running. The kernel logs nothing for it.
 SystemCallErrorNumber=EPERM
