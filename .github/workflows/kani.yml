@@ -1,10 +1,11 @@
 name: Kani
 
 # Bit-precise symbolic bounded model checking of Volto's parsers, arithmetic bounds, packet-number
-# expansion, pre-authentication receive accounting, FEC sequence-ring laws, and congestion-control
-# invariants (`src/kani.rs`, D169). Tier-1 exhaustive finite-state BFS model checks (`src/formal.rs`
-# and `src/h3/frame/budget.rs`) run inside `cargo test` in `ci.yml`; this workflow runs the Tier-2
-# `#[cfg(kani)]` harnesses under CBMC and Kissat using a SHA-256-pinned Kani release bundle.
+# expansion, pre-authentication receive accounting, FEC sequence-ring and dormancy laws, client
+# stall/SOCKS5/MTU invariants, and congestion-control invariants (`src/kani/`, D169). Tier-1
+# exhaustive finite-state BFS model checks (`src/formal/` and inline module checkers) run inside
+# `cargo test` in `ci.yml`; this workflow runs the Tier-2 `#[cfg(kani)]` harnesses under CBMC and
+# Kissat using a SHA-256-pinned Kani release bundle.
 on:
   push:
     branches: [main]
@@ -81,4 +82,4 @@ jobs:
         run: |
           set -euo pipefail
           cargo kani --lib | tee "$RUNNER_TEMP/kani.log"
-          grep -q 'Complete - 19 successfully verified harnesses, 0 failures, 19 total' "$RUNNER_TEMP/kani.log"
+          grep -q 'Complete - 24 successfully verified harnesses, 0 failures, 24 total' "$RUNNER_TEMP/kani.log"

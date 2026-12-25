@@ -1,5 +1,6 @@
 # Rust
 /target
+/target-linux/
 
 # The Pages site .github/workflows/docs.yml assembles: the mdBook manual at
 # the root and the rustdoc laid out under api/. Running those steps by hand

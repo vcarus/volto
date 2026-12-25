@@ -2,8 +2,9 @@ use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::peer;
+use crate::congestion::Silence;
 use crate::fec::{self, Fates, SEQ_MASK};
-use crate::quic::fec::Flows;
+use crate::quic::fec::{Flows, note_ceiling_over};
 
 // ---------------------------------------------------------------------------
 // 6. FEC Flows atomic counter conservation & by_peer ownership (D166, D169)
@@ -400,6 +401,195 @@ fn model_check_fec_fates_conservation() {
     assert!(
         visited.len() >= 150 && sequences_checked >= 700,
         "unexpectedly small Fates state graph: visited={}, checked={sequences_checked}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. FEC Sender ceiling crossing -> Watch / Silence unprotected_epoch handoff
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CeilingEpochSpec {
+    protected_under_ceiling: bool,
+    over_ceiling: bool,
+    r_positive: bool,
+    in_startup_or_probe: bool,
+    pending_transition: bool,
+    /// Bounded to `<= 3` epochs so the state graph stays finite while covering repeated cycles.
+    epoch: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CeilingEpochOp {
+    /// Open or continue a source send under current `(r_positive, over_ceiling)`.
+    SendSource,
+    /// Repair drain exceeds the token-bucket ceiling (`note_ceiling_over`).
+    DrainOverCeiling,
+    /// Token bucket refills back under the ceiling.
+    RefillUnderCeiling,
+    /// Peer report toggles `R > 0` vs `R == 0`.
+    SetRepairsPositive(bool),
+    /// Toggle whether `Bbr` is currently inside `Startup` or an active `ProbeRTT`.
+    SetStartupOrProbe(bool),
+    /// Run `Bbr::on_end_acks`'s unprotected-transition check (`Silence::take_unprotected_transition`
+    /// only when `!in_startup_or_probe`).
+    BbrEndAcks,
+}
+
+fn step_ceiling_spec(mut s: CeilingEpochSpec, op: CeilingEpochOp) -> (CeilingEpochSpec, bool) {
+    match op {
+        CeilingEpochOp::SendSource => {
+            if s.r_positive && !s.over_ceiling {
+                s.protected_under_ceiling = true;
+            } else if s.over_ceiling && s.protected_under_ceiling {
+                s.protected_under_ceiling = false;
+                s.epoch += 1;
+                s.pending_transition = true;
+            }
+            (s, false)
+        }
+        CeilingEpochOp::DrainOverCeiling => {
+            s.over_ceiling = true;
+            if s.protected_under_ceiling {
+                s.protected_under_ceiling = false;
+                s.epoch += 1;
+                s.pending_transition = true;
+            }
+            (s, false)
+        }
+        CeilingEpochOp::RefillUnderCeiling => {
+            s.over_ceiling = false;
+            (s, false)
+        }
+        CeilingEpochOp::SetRepairsPositive(pos) => {
+            s.r_positive = pos;
+            if !pos {
+                // R == 0 closes any open burst without signalling an over-ceiling transition.
+                s.protected_under_ceiling = false;
+            }
+            (s, false)
+        }
+        CeilingEpochOp::SetStartupOrProbe(blocked) => {
+            s.in_startup_or_probe = blocked;
+            (s, false)
+        }
+        CeilingEpochOp::BbrEndAcks => {
+            if !s.in_startup_or_probe && s.pending_transition {
+                s.pending_transition = false;
+                (s, true)
+            } else {
+                (s, false)
+            }
+        }
+    }
+}
+
+fn replay_ceiling_trace(trace: &[CeilingEpochOp], expected: &CeilingEpochSpec) {
+    let mut silence = Silence::new(Instant::now());
+    let watch = Some(silence.watch());
+    let mut protected_under_ceiling = false;
+    let mut spec = CeilingEpochSpec {
+        protected_under_ceiling: false,
+        over_ceiling: false,
+        r_positive: true,
+        in_startup_or_probe: true,
+        pending_transition: false,
+        epoch: 0,
+    };
+
+    for &op in trace {
+        let (next_spec, expected_handoff) = step_ceiling_spec(spec, op);
+        let mut actual_handoff = false;
+        match op {
+            CeilingEpochOp::SendSource => {
+                if spec.r_positive && !spec.over_ceiling {
+                    protected_under_ceiling = true;
+                } else if spec.over_ceiling {
+                    note_ceiling_over(&mut protected_under_ceiling, &watch);
+                }
+            }
+            CeilingEpochOp::DrainOverCeiling => {
+                note_ceiling_over(&mut protected_under_ceiling, &watch);
+            }
+            CeilingEpochOp::RefillUnderCeiling | CeilingEpochOp::SetStartupOrProbe(_) => {}
+            CeilingEpochOp::SetRepairsPositive(pos) => {
+                if !pos {
+                    protected_under_ceiling = false;
+                }
+            }
+            CeilingEpochOp::BbrEndAcks => {
+                if !spec.in_startup_or_probe {
+                    actual_handoff = silence.take_unprotected_transition();
+                }
+            }
+        }
+
+        assert_eq!(protected_under_ceiling, next_spec.protected_under_ceiling);
+        assert_eq!(
+            watch.as_ref().unwrap().unprotected_epoch(),
+            u64::from(next_spec.epoch)
+        );
+        assert_eq!(actual_handoff, expected_handoff);
+        spec = next_spec;
+    }
+
+    assert_eq!(&spec, expected);
+}
+
+/// Exhaustively explores all reachable interleavings of FEC `Sender` protected/over-ceiling
+/// transitions (`note_ceiling_over`), `R == 0` dormant drops, token-bucket refills, and `Bbr`
+/// `Startup`/`ProbeRTT` deferral (`Silence::take_unprotected_transition`), proving:
+/// - `unprotected_epoch` increments at most once per protected-to-unprotected crossing (duplicate
+///   over-ceiling sends and `R == 0` drops never emit spurious base-loss wipes);
+/// - transitions occurring during `Startup` or an active `ProbeRTT` are never lost and fire
+///   atomically on the first steady-state `on_end_acks` handoff (D150, D169).
+#[test]
+fn model_check_fec_unprotected_epoch_transition() {
+    let init = CeilingEpochSpec {
+        protected_under_ceiling: false,
+        over_ceiling: false,
+        r_positive: true,
+        in_startup_or_probe: true,
+        pending_transition: false,
+        epoch: 0,
+    };
+    let mut visited: BTreeSet<CeilingEpochSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(CeilingEpochSpec, Vec<CeilingEpochOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_ceiling_trace(&trace, &state);
+
+        let mut ops = vec![
+            CeilingEpochOp::RefillUnderCeiling,
+            CeilingEpochOp::SetRepairsPositive(!state.r_positive),
+            CeilingEpochOp::SetStartupOrProbe(!state.in_startup_or_probe),
+            CeilingEpochOp::BbrEndAcks,
+        ];
+        if state.epoch < 3 {
+            ops.push(CeilingEpochOp::SendSource);
+            ops.push(CeilingEpochOp::DrainOverCeiling);
+        }
+
+        for op in ops {
+            let (next, _) = step_ceiling_spec(state, op);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            } else {
+                replay_ceiling_trace(&next_trace, &next);
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 60 && transitions >= 300,
+        "unexpectedly small ceiling-epoch state graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }

@@ -260,6 +260,18 @@ pub fn udp_header(datagram: &[u8]) -> Result<(Address, &[u8]), Unusable> {
     udp_header_ref(datagram).map(|(address, payload)| (address.to_owned(), payload))
 }
 
+impl Address {
+    /// Exact byte length that [`put_udp_header`] writes for `self`, without allocating.
+    pub(crate) fn udp_header_len(&self) -> usize {
+        let addr_len = match &self.host {
+            Host::Ip(IpAddr::V4(_)) => 1 + 4,
+            Host::Ip(IpAddr::V6(_)) => 1 + 16,
+            Host::Name(name) => 1 + 1 + name.len(),
+        };
+        3 + addr_len + 2
+    }
+}
+
 /// Writes the header of a datagram to the SOCKS5 client that names `address`.
 pub fn put_udp_header(out: &mut Vec<u8>, address: &Address) {
     out.extend_from_slice(&[0, 0, 0]);

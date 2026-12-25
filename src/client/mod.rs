@@ -45,7 +45,13 @@ use tracing::{debug, error, info, warn};
 
 use config::Config;
 use link::Link;
+#[cfg(kani)]
+pub(crate) use proxy::{mtu_overhead, mtu_overhead_for_header_len};
 use quiet::Activity;
+#[cfg(any(test, kani))]
+pub(crate) use stall::{
+    Inner as StallInner, STALL_AFTER, STALL_PROBE_AFTER, StepOutcome as StallStepOutcome,
+};
 
 /// `bauta`'s own version, which follows Semantic Versioning.
 ///

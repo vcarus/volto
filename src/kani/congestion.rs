@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use crate::congestion::{
-    Arrivals, CWND_GAIN_PERMILLE, GAIN_FLOOR_PERMILLE, Gain, INITIAL_WINDOW, LowSamples,
-    MIN_WINDOW_PACKETS, cap_for, share_ppm,
+    Arrivals, CWND_GAIN_PERMILLE, DeliveryRate, GAIN_FLOOR_PERMILLE, Gain, INITIAL_WINDOW,
+    LowSamples, MIN_WINDOW_PACKETS, cap_for, share_ppm,
 };
 
 /// Proves that `congestion::cap_for` never panics or overflows, always respects the floor bounds
@@ -21,7 +21,7 @@ fn proof_congestion_compute_cap_bounds_and_no_overflow() {
     let mtu_idx: usize = kani::any();
     let startup_ended: bool = kani::any();
     let probing: bool = kani::any();
-    kani::assume(bw_idx < 5 && rtt_idx < 4 && base_idx < 3 && gain_step <= 4 && mtu_idx < 3);
+    kani::assume(bw_idx < 5 && rtt_idx < 5 && base_idx < 3 && gain_step <= 4 && mtu_idx < 3);
 
     let bandwidth = [0, 1, 18_750_000, u64::from(u32::MAX), u64::MAX][bw_idx];
     let min_rtt = [
@@ -29,6 +29,7 @@ fn proof_congestion_compute_cap_bounds_and_no_overflow() {
         Duration::from_micros(1),
         Duration::from_millis(60),
         Duration::from_secs(600),
+        Duration::MAX,
     ][rtt_idx];
     let base_ppm = [0, 166_667, 400_000][base_idx];
     let gain_permille = GAIN_FLOOR_PERMILLE + u64::from(gain_step) * 50;
@@ -224,5 +225,74 @@ fn proof_congestion_arrivals_and_low_samples_invariants() {
         } else {
             assert!(!arrivals.silent(probe_rtt));
         }
+    }
+}
+
+/// Proves over symbolic 3-interval delivery trajectories on `DeliveryRate<u32>` that:
+/// - `on_end_acks` never panics or divides by zero;
+/// - an app-limited or active-probe ACK-only batch (`bytes == 0, app_limited == true`, `C-B1`)
+///   never stores a lower sample or overwrites a positive bandwidth estimate;
+/// - any packet whose `sent <= last_app_limited` forces its closing interval to `app_limited =
+///   true`, whereas a non-app-limited interval whose packets were sent strictly after
+///   `last_app_limited` stores its sample unconditionally (D169).
+#[kani::proof]
+#[kani::unwind(12)]
+fn proof_delivery_rate_last_app_limited_guard() {
+    let round = Duration::from_micros(10);
+    let mut rate = DeliveryRate::<u32>::default();
+
+    // Open the initial measurement interval at t = 1_000 ns (1 us).
+    assert!(rate.on_end_acks(1_000, false, round).is_none());
+
+    // Step 1: establish a warm positive estimate over a 10 us round at t = 11_000 ns.
+    let warm_bytes = u64::from((kani::any::<u8>() & 0x0f) + 1) * 1_000;
+    rate.on_ack(11_000, 2_000, warm_bytes, false);
+    let s1 = rate
+        .on_end_acks(11_000, false, round)
+        .expect("10 us round closes");
+    assert!(!s1.app_limited && s1.stored && s1.rate >= 100_000_000);
+    let warm_max = rate.max().expect("positive warm estimate");
+
+    // Step 2: symbolic app-limited or ACK-only probe interval closing at t = 21_000 ns (`C-B1`).
+    let ack2_present: bool = kani::any();
+    let ack2_limited: bool = kani::any();
+    let end2_limited: bool = kani::any();
+    kani::assume((ack2_present && ack2_limited) || end2_limited);
+    if ack2_present {
+        let small_bytes = u64::from(kani::any::<u8>() & 0x03);
+        rate.on_ack(18_000, 12_000, small_bytes, ack2_limited);
+    }
+    let s2 = rate
+        .on_end_acks(21_000, end2_limited, round)
+        .expect("second 10 us round closes");
+    assert!(s2.app_limited);
+    assert!(!s2.stored, "lower/zero app-limited sample must not store");
+    assert_eq!(rate.max(), Some(warm_max));
+
+    // Step 3: burst resumes (`app_limited = false` at ACK arrival t = 31_000 ns), acknowledging a
+    // packet sent either at/before `last_app_limited` or strictly after it.
+    let last_lim: u32 = if end2_limited { 21_000 } else { 18_000 };
+    let sent_before_or_at: bool = kani::any();
+    let sent3 = if sent_before_or_at {
+        last_lim - u32::from(kani::any::<u8>() & 0x07)
+    } else {
+        last_lim + 1 + u32::from(kani::any::<u8>() & 0x07)
+    };
+    let bytes3 = u64::from((kani::any::<u8>() & 0x03) + 1) * 100;
+    rate.on_ack(31_000, sent3, bytes3, false);
+    let s3 = rate
+        .on_end_acks(31_000, false, round)
+        .expect("third 10 us round closes");
+    if sent_before_or_at {
+        assert!(
+            s3.app_limited && !s3.stored,
+            "packet sent <= last_app_limited must stay app-limited"
+        );
+        assert_eq!(rate.max(), Some(warm_max));
+    } else {
+        assert!(
+            !s3.app_limited && s3.stored,
+            "packet sent > last_app_limited must store when not app-limited"
+        );
     }
 }

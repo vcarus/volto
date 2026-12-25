@@ -63,13 +63,18 @@ const ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// brief listener reopen gap of a local proxy reload.
 const QUICK_RETRY_DELAY: Duration = Duration::from_millis(200);
 
+/// Pure MTU overhead in bytes for a SOCKS5 UDP header of `header_len` bytes.
+pub(crate) fn mtu_overhead_for_header_len(header_len: usize) -> u16 {
+    let bytes = CRYPTO_FRAMING_OVERHEAD
+        .saturating_add(header_len)
+        .max(MIN_PROXY_OVERHEAD);
+    u16::try_from(bytes).unwrap_or(u16::MAX)
+}
+
 /// Bytes to subtract from the client's QUIC MTU upper bound and `max_udp_payload_size` when sending
 /// through a SOCKS5 proxy for `target`.
 pub(crate) fn mtu_overhead(target: &Address) -> u16 {
-    let mut header = Vec::new();
-    put_udp_header(&mut header, target);
-    let bytes = MIN_PROXY_OVERHEAD.max(CRYPTO_FRAMING_OVERHEAD + header.len());
-    u16::try_from(bytes).unwrap_or(u16::MAX)
+    mtu_overhead_for_header_len(target.udp_header_len())
 }
 
 /// Manages the SOCKS5 `UDP ASSOCIATE` control connection and its UDP relay socket under the client

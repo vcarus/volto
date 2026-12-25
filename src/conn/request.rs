@@ -110,8 +110,7 @@ enum Next {
 }
 
 /// Pure decision outcome for the pre-auth / `session_auth` / `DeferredSession` branch in
-/// [`judge`], exposed for exhaustive state-space verification in `crate::formal`.
-#[cfg(test)]
+/// [`judge`], shared with exhaustive state-space verification in `crate::formal`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionBranch {
     /// Run full `authenticate` (credentials present, auth disabled, session auth off, or
@@ -126,8 +125,7 @@ pub(crate) enum SessionBranch {
     Defer,
 }
 
-/// Pure predicate matching [`judge`]'s session-auth branching across all 64 boolean inputs.
-#[cfg(test)]
+/// Pure predicate driving [`judge`]'s session-auth branching across all 64 boolean inputs.
 pub(crate) const fn session_branch(
     has_credentials: bool,
     auth_disabled: bool,
@@ -216,15 +214,21 @@ fn judge(
     // scanning if the peer advertised `SETTING_VOLTO_SESSION = 1`. Any stream that does carry a
     // credential header still runs `authenticate` in full so wrong guesses are verified and
     // charged.
-    if auth::credential_values(&req.fields) == 0
-        && !context.generation.auth.is_disabled()
-        && context.session_auth
-        && context.is_authenticated()
-    {
-        if context.peer_settings.is_read() {
-            return decide_session(req, stream, context);
+    match session_branch(
+        auth::credential_values(&req.fields) > 0,
+        context.generation.auth.is_disabled(),
+        context.session_auth,
+        context.is_authenticated(),
+        context.peer_settings.is_read(),
+        context.peer_settings.session_auth(),
+    ) {
+        SessionBranch::AdmitSession => {
+            log_authenticated(stream_id, context.session_user());
+            return admit(req, stream, context);
         }
-        return Next::DeferredSession(req, stream);
+        SessionBranch::DenyMissing => return decide_session(req, stream, context),
+        SessionBranch::Defer => return Next::DeferredSession(req, stream),
+        SessionBranch::Authenticate => {}
     }
 
     match authenticate(&req, context, &stream) {

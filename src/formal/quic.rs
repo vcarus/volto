@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use super::peer;
+use crate::conn::request::{SessionBranch, session_branch};
 use crate::quic::drivers::Driver;
 use crate::quic::roster::{Registration, Roster};
 use crate::quic::unauthenticated::{
@@ -411,4 +412,161 @@ async fn replay_roster_trace(trace: &[RosterOp], expected: &RosterSpec) {
     for handle in spawned {
         handle.abort();
     }
+}
+
+// ---------------------------------------------------------------------------
+// 3. conn::request::session_branch pre-auth isolation & SETTINGS transitions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SessionConnState {
+    auth_disabled: bool,
+    session_auth_config: bool,
+    is_authenticated: bool,
+    peer_settings_read: bool,
+    peer_session_auth: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SessionOp {
+    Request {
+        has_credentials: bool,
+        valid_credentials: bool,
+    },
+    ArrivePeerSettings {
+        session_auth: bool,
+    },
+}
+
+/// Exhaustively explores all reachable connection states and request sequences over
+/// [`session_branch`] (all 64 boolean input combinations plus multi-step transitions across first
+/// authentication and peer SETTINGS arrival), proving:
+/// - `SessionBranch::Defer`, `SessionBranch::AdmitSession`, and `SessionBranch::DenyMissing` are
+///   unreachable whenever `!is_authenticated` (no unauthenticated request can defer on SETTINGS or
+///   bypass `authenticate`, D76 / D167);
+/// - `SessionBranch::AdmitSession` holds iff `!has_credentials && !auth_disabled &&
+///   session_auth_config && is_authenticated && peer_settings_read && peer_session_auth`;
+/// - once `peer_settings_read` becomes `true`, `SessionBranch::Defer` is permanently unreachable.
+#[test]
+fn model_check_request_session_auth_preauth_bounds() {
+    // 1. Direct exhaustive truth-table check over all 2^6 = 64 boolean tuples.
+    for mask in 0u8..64 {
+        let has_credentials = (mask & 1) != 0;
+        let auth_disabled = (mask & 2) != 0;
+        let session_auth_config = (mask & 4) != 0;
+        let is_authenticated = (mask & 8) != 0;
+        let peer_settings_read = (mask & 16) != 0;
+        let peer_session_auth = (mask & 32) != 0;
+
+        let branch = session_branch(
+            has_credentials,
+            auth_disabled,
+            session_auth_config,
+            is_authenticated,
+            peer_settings_read,
+            peer_session_auth,
+        );
+
+        if !is_authenticated || has_credentials || auth_disabled || !session_auth_config {
+            assert_eq!(branch, SessionBranch::Authenticate);
+        } else if !peer_settings_read {
+            assert_eq!(branch, SessionBranch::Defer);
+        } else if peer_session_auth {
+            assert_eq!(branch, SessionBranch::AdmitSession);
+        } else {
+            assert_eq!(branch, SessionBranch::DenyMissing);
+        }
+    }
+
+    // 2. Exhaustive BFS over multi-step connection trajectories (config combinations x request
+    // arrivals x asynchronous peer SETTINGS arrival).
+    let mut visited: BTreeSet<SessionConnState> = BTreeSet::new();
+    let mut queue: VecDeque<SessionConnState> = VecDeque::new();
+    for auth_disabled in [false, true] {
+        for session_auth_config in [false, true] {
+            let init = SessionConnState {
+                auth_disabled,
+                session_auth_config,
+                is_authenticated: false,
+                peer_settings_read: false,
+                peer_session_auth: false,
+            };
+            visited.insert(init);
+            queue.push_back(init);
+        }
+    }
+
+    let mut transitions = 0usize;
+    while let Some(state) = queue.pop_front() {
+        let ops = [
+            SessionOp::Request {
+                has_credentials: false,
+                valid_credentials: false,
+            },
+            SessionOp::Request {
+                has_credentials: true,
+                valid_credentials: false,
+            },
+            SessionOp::Request {
+                has_credentials: true,
+                valid_credentials: true,
+            },
+            SessionOp::ArrivePeerSettings {
+                session_auth: false,
+            },
+            SessionOp::ArrivePeerSettings { session_auth: true },
+        ];
+
+        for op in ops {
+            let mut next = state;
+            match op {
+                SessionOp::Request {
+                    has_credentials,
+                    valid_credentials,
+                } => {
+                    let branch = session_branch(
+                        has_credentials,
+                        state.auth_disabled,
+                        state.session_auth_config,
+                        state.is_authenticated,
+                        state.peer_settings_read,
+                        state.peer_session_auth,
+                    );
+                    if !state.is_authenticated {
+                        assert_eq!(branch, SessionBranch::Authenticate);
+                    }
+                    if state.peer_settings_read {
+                        assert_ne!(branch, SessionBranch::Defer);
+                    }
+                    let passes_auth = match branch {
+                        SessionBranch::Authenticate => {
+                            state.auth_disabled || (has_credentials && valid_credentials)
+                        }
+                        SessionBranch::AdmitSession => true,
+                        SessionBranch::DenyMissing => false,
+                        SessionBranch::Defer => {
+                            assert!(state.is_authenticated);
+                            false
+                        }
+                    };
+                    if passes_auth {
+                        next.is_authenticated = true;
+                    }
+                }
+                SessionOp::ArrivePeerSettings { session_auth } => {
+                    if !state.peer_settings_read {
+                        next.peer_settings_read = true;
+                        next.peer_session_auth = session_auth;
+                    }
+                }
+            }
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+
+    assert_eq!(visited.len(), 24, "4 configs x 2 auth x 3 settings states");
+    assert_eq!(transitions, 120);
 }

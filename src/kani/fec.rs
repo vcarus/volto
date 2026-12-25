@@ -1,4 +1,5 @@
 use crate::fec::{self, PendingWindow, SEQ_BITS, SEQ_MASK};
+use crate::quic::fec::dormant_path_stats_step;
 
 /// Proves over all symbolic 25-bit FEC sequence numbers and 32-bit deltas that `fec::{add, sub,
 /// distance, is_after}` form an overflow-free modular ring with irreflexive, strictly asymmetric
@@ -62,4 +63,38 @@ fn proof_fec_fates_arrived_bitmask_and_batch_invariants() {
         arrived + lost + u64::from(window.known()),
         u64::from(d2.max(d3)) + 1
     );
+}
+
+/// Proves over all 2^256 unconstrained 64-bit `(base_sent, base_lost, sent_packets, lost_packets)`
+/// tuples that `dormant_path_stats_step` never panics or overflows, rebases cleanly whenever
+/// either counter resets across a path change, triggers wakeup iff `d_lost >= 2` and `100 * d_lost
+/// >= d_sent` in exact unbounded arithmetic, and rebases non-waking windows iff `d_sent >= 200`
+/// (D166, D169).
+#[kani::proof]
+fn proof_fec_dormant_path_stats_thresholds() {
+    let init_sent: u64 = kani::any();
+    let init_lost: u64 = kani::any();
+    let sent_packets: u64 = kani::any();
+    let lost_packets: u64 = kani::any();
+
+    let mut base_sent = init_sent;
+    let mut base_lost = init_lost;
+    let wake = dormant_path_stats_step(&mut base_sent, &mut base_lost, sent_packets, lost_packets);
+
+    if sent_packets < init_sent || lost_packets < init_lost {
+        assert!(!wake);
+        assert_eq!((base_sent, base_lost), (sent_packets, lost_packets));
+    } else {
+        let d_sent = sent_packets - init_sent;
+        let d_lost = lost_packets - init_lost;
+        let expected_wake = d_lost >= 2 && u128::from(d_lost) * 100 >= u128::from(d_sent);
+        assert_eq!(wake, expected_wake);
+        if wake {
+            assert_eq!((base_sent, base_lost), (init_sent, init_lost));
+        } else if d_sent >= 200 {
+            assert_eq!((base_sent, base_lost), (sent_packets, lost_packets));
+        } else {
+            assert_eq!((base_sent, base_lost), (init_sent, init_lost));
+        }
+    }
 }

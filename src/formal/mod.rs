@@ -10,6 +10,7 @@
 
 use std::net::SocketAddr;
 
+mod client;
 mod congestion;
 mod fec;
 mod gate;

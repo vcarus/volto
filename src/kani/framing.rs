@@ -1,5 +1,9 @@
 use bytes::Bytes;
 
+use crate::client::socks5::{
+    self, GreetingRefusal, HostRef, MethodRefusal, Unusable, greeting, method_reply, parse_reply,
+    request, udp_header_ref,
+};
 use crate::datagram::{
     self, CONTEXT_ID_UDP_PAYLOAD, DecodeError, MAX_QUARTER_STREAM_ID, UDP_PAYLOAD_PREFIX_MAX,
     put_udp_payload_prefix, quarter_stream_id, udp_payload_prefix_len,
@@ -145,5 +149,93 @@ fn proof_http_datagram_roundtrip_and_qsid_bound() {
             datagram::decode(frozen),
             Err(DecodeError::QuarterStreamIdTooLarge(qsid))
         );
+    }
+}
+
+/// Proves over symbolic byte sequences up to 22 bytes (covering IPv4 = 10 bytes, IPv6 = 22 bytes,
+/// and 0..=2-byte domain names) that the SOCKS5 wire parsers (`greeting`, `method_reply`,
+/// `udp_header_ref`, `request`, and `parse_reply`) are panic-free and slice-safe, consume at most
+/// `len` bytes, reject non-zero UDP fragment numbers, and enforce RFC 1928 version and address
+/// length bounds without quadratic UTF-8 loop unrolling (D139, D164, D169).
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_socks5_framing_bounds() {
+    let raw: [u8; 22] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+    // Cap greeting method-list length and domain length at <= 2 under `unwind(4)` while still
+    // exercising empty, 1-byte, 2-byte, truncated, and invalid-character cases alongside full
+    // 10-byte IPv4 and 22-byte IPv6 headers.
+    let g_len = len.min(5);
+    if g_len >= 2 {
+        kani::assume(raw[1] <= 2);
+    }
+    if len >= 5 && raw[3] == 3 {
+        kani::assume(raw[4] <= 2);
+    }
+    let slice = &raw[..len];
+    let g_slice = &raw[..g_len];
+
+    // 1. Client greeting parser.
+    match greeting(g_slice) {
+        Ok(None) => {
+            assert!(g_len < 2 || (raw[0] == 5 && g_len < 2 + usize::from(raw[1])));
+        }
+        Ok(Some(used)) => {
+            assert!(raw[0] == 5);
+            assert!(used >= 2 && used <= g_len);
+            assert_eq!(used, 2 + usize::from(raw[1]));
+            assert!(g_slice[2..used].contains(&0));
+        }
+        Err(GreetingRefusal::Version) => assert!(g_len >= 1 && raw[0] != 5),
+        Err(GreetingRefusal::NoAcceptableMethod) => {
+            assert!(g_len >= 2 && raw[0] == 5 && g_len >= 2 + usize::from(raw[1]));
+        }
+    }
+
+    // 2. Upstream proxy 2-byte method reply parser.
+    match method_reply(g_slice) {
+        Ok(None) => assert!(g_len == 0 || (g_len == 1 && raw[0] == 5)),
+        Ok(Some(used)) => assert!(g_len >= 2 && raw[0] == 5 && raw[1] == 0 && used == 2),
+        Err(MethodRefusal::Version(v)) => assert!(g_len >= 1 && v == raw[0] && v != 5),
+        Err(MethodRefusal::Rejected(m)) => {
+            assert!(g_len >= 2 && raw[0] == 5 && m == raw[1] && m != 0)
+        }
+    }
+
+    // 3. Zero-allocation UDP datagram header parser (`udp_header_ref`) across IPv4, IPv6, and
+    // domain addresses.
+    match udp_header_ref(slice) {
+        Err(Unusable::Fragment) => assert!(len >= 3 && raw[2] != 0),
+        Err(Unusable::Malformed) => {}
+        Ok((addr, payload)) => {
+            assert!(len >= 8 && raw[2] == 0);
+            assert!(payload.len() <= len - 8);
+            match addr.host {
+                HostRef::Ip(std::net::IpAddr::V4(_)) => assert_eq!(len - payload.len(), 10),
+                HostRef::Ip(std::net::IpAddr::V6(_)) => assert_eq!(len - payload.len(), 22),
+                HostRef::Name(name) => {
+                    assert!(!name.is_empty() && name.len() <= socks5::MAX_DOMAIN);
+                    assert_eq!(len - payload.len(), 7 + name.len());
+                }
+            }
+        }
+    }
+
+    // 4. Request and upstream reply parsers (`request` and `parse_reply`). Skip repeating the
+    // `DOMAIN` (`raw[3] == 3`) `from_utf8` path already verified via `address_ref` in step 3 so
+    // `Box<str>` allocation + UTF-8 validation is not unwound three times per run.
+    if len < 4 || raw[3] != 3 {
+        if let Ok(Some((_, used))) = request(slice) {
+            assert!(used == 10 || used == 22);
+            assert!(used <= len);
+            assert_eq!(raw[0], 5);
+        }
+        if let Ok(Some((_, used))) = parse_reply(slice) {
+            assert!(used == 10 || used == 22);
+            assert!(used <= len);
+            assert_eq!(raw[0], 5);
+            assert_eq!(raw[1], 0);
+        }
     }
 }

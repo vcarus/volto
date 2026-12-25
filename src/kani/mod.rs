@@ -4,6 +4,7 @@
 //! safety, and exact specification invariants across all possible bit patterns of its symbolic
 //! inputs using CBMC and Kissat.
 
+mod client;
 mod congestion;
 mod fec;
 mod framing;

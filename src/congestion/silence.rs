@@ -521,7 +521,7 @@ impl Silence {
 
     /// Returns whether the FEC sender crossed into unprotected sending since the last handoff, and
     /// advances the observed epoch when it did.
-    pub(super) fn take_unprotected_transition(&mut self) -> bool {
+    pub(crate) fn take_unprotected_transition(&mut self) -> bool {
         let epoch = self.watch.unprotected_epoch();
         if epoch == self.unprotected_epoch {
             return false;
