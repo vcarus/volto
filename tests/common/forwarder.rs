@@ -166,7 +166,7 @@ impl Forwarder {
             cut_to_server,
             gap_micros,
             longest_hold_micros,
-            task: relay.into_task(),
+            task: relay.task,
         }
     }
 

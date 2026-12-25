@@ -269,3 +269,32 @@ fn budget_trip_distinguishes_exact_equality_from_overshoot() {
 fn unaccepted_buffer_total_is_two_mib() {
     assert_eq!(UNACCEPTED_BUFFER_TOTAL, 2 * 1024 * 1024);
 }
+
+/// If `mark()` opens the gate between `count`'s initial `is_open()` check and its read/add of the
+/// shared total, both `more == 0` and `more > 0` must return `None` so `over_budget` never closes
+/// an already-authenticated connection against the server-wide unauthenticated total.
+#[test]
+fn zero_delta_and_nonzero_counts_racing_mark_both_return_none_after_release() {
+    let total = UnauthenticatedTotal::default();
+    let other = AuthGate::counted_in(&total);
+    assert_eq!(other.count(200), Some(200));
+
+    let zero_gate = AuthGate::counted_in(&total);
+    assert_eq!(zero_gate.count(100), Some(300));
+    let zero_out = zero_gate.count_between(0, || {
+        assert_eq!(zero_gate.mark(), MarkOutcome::First);
+    });
+    assert_eq!(
+        zero_out, None,
+        "zero-delta fast path must recheck is_open() after loading total"
+    );
+    assert_eq!(sum(&total), 200);
+
+    let add_gate = AuthGate::counted_in(&total);
+    assert_eq!(add_gate.count(100), Some(300));
+    let add_out = add_gate.count_between(50, || {
+        assert_eq!(add_gate.mark(), MarkOutcome::First);
+    });
+    assert_eq!(add_out, None);
+    assert_eq!(sum(&total), 200);
+}

@@ -109,11 +109,17 @@ impl AuthGate {
     /// because its release follows its own compare-and-swap. Every operation is `SeqCst`, so the
     /// two orders are the only ones.
     pub(crate) fn count(&self, more: u64) -> Option<u64> {
+        self.count_between(more, || {})
+    }
+
+    fn count_between(&self, more: u64, after_first_read: impl FnOnce()) -> Option<u64> {
         if self.is_open() {
             return None;
         }
+        after_first_read();
         if more == 0 {
-            return Some(self.0.share.total.0.load(Ordering::SeqCst));
+            let total = self.0.share.total.0.load(Ordering::SeqCst);
+            return (!self.is_open()).then_some(total);
         }
         let total = self.0.share.add(more);
         if self.is_open() {
