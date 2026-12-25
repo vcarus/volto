@@ -16,6 +16,7 @@ mod reload;
 mod roster;
 mod server;
 mod socket;
+mod status;
 mod transport;
 mod unauthenticated;
 mod unbatch;
@@ -34,6 +35,8 @@ pub(crate) use received::{Gap, Received};
 pub use reload::ReloadHandle;
 pub use server::Server;
 pub use socket::FD_HEADROOM;
+pub use status::REFUSAL_SUMMARY_PERIOD;
+pub(crate) use status::Refusals;
 pub use transport::{
     BLACK_HOLE_COOLDOWN, CONNECTION_RECEIVE_WINDOW, INITIAL_BIDI_STREAMS,
     INITIAL_CONNECTION_RECEIVE_WINDOW, MAX_PEER_UNI_STREAMS, SEND_WINDOW, STREAM_RECEIVE_WINDOW,

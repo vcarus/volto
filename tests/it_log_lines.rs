@@ -501,6 +501,30 @@ const ACCOUNTED: &[Accounted] = &[
         reason: "The non-unix arm of the same watcher, once per process.",
     },
     Accounted {
+        id: "m4r8k2p9",
+        file: "quic/status.rs",
+        level: Level::Info,
+        message: "summarised pre-handshake and handshake refusals",
+        fields: &[
+            "log_id",
+            "total",
+            "mask_time",
+            "mask_other",
+            "gate_ech_required",
+            "gate_ech_failed",
+            "gate_sni",
+            "gate_replay",
+            "gate_other",
+            "full_refused",
+            "handshake_failed",
+            "handshake_timeout",
+        ],
+        bound: Bound::Periodic,
+        reason: "Written by `Server::run` at most once per `REFUSAL_SUMMARY_PERIOD` of \
+                 60 s and only when at least one refusal occurred, carrying numeric \
+                 counts only.",
+    },
+    Accounted {
         id: "77jqt7xj",
         file: "quic/server.rs",
         level: Level::Info,

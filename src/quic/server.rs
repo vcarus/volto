@@ -16,6 +16,7 @@ use super::fec::Flows;
 use super::reload::{Built, Live, LiveSlot, server_config};
 use super::roster::Roster;
 use super::socket::{SocketBuffers, warn_if_fd_budget_is_tight};
+use super::status::{REFUSAL_SUMMARY_PERIOD, Refusals};
 use super::unauthenticated::UnauthenticatedTotal;
 use super::{AuthGate, ReloadHandle, Stopped, cid, obfuscation, unbatch};
 use crate::config::{Config, Limits};
@@ -93,6 +94,9 @@ pub struct Server {
     /// [`AuthGate::over_budget`]. Endpoint-wide and never reloaded: it bounds this process's
     /// memory, not a generation's.
     unauthenticated: UnauthenticatedTotal,
+    /// Per-endpoint counters for pre-handshake and handshake refusals, shared with the socket
+    /// layers and summarised periodically by [`Server::run`].
+    refusals: Arc<Refusals>,
 }
 
 /// The server's socket layers over the runtime's `socket`, from the bottom up, and the key of the
@@ -115,14 +119,20 @@ fn layered(
     obfuscation_keys: Option<&Arc<obfuscation::Keys>>,
     fec: Option<Flows>,
     expected: Expected,
+    refusals: Arc<Refusals>,
 ) -> Result<(Arc<dyn quicapi::AsyncUdpSocket>, Option<u64>)> {
     let socket = unbatch::unbatched(socket);
     let (gate, own_cids) = match obfuscation_keys {
-        None => (Gate::new(socket, expected), None),
+        None => (Gate::new(socket, expected).with_refusals(refusals), None),
         Some(keys) => {
-            let (masked, own_cids) = obfuscation::Obfuscated::server(socket, keys.clone(), fec)?;
+            let (masked, own_cids) = obfuscation::Obfuscated::server_with_refusals(
+                socket,
+                keys.clone(),
+                fec,
+                Some(refusals.clone()),
+            )?;
             (
-                Gate::with_server_socket(Arc::new(masked), expected),
+                Gate::with_server_socket(Arc::new(masked), expected).with_refusals(refusals),
                 Some(own_cids),
             )
         }
@@ -171,11 +181,13 @@ impl Server {
             .filter(|_| config.server.fec)
             .map(|keys| Flows::new(keys.clone(), config.limits.mtu_upper_bound().into()));
         let expected = Expected::new(policy);
+        let refusals = Arc::new(Refusals::default());
         let (socket, own_cids) = layered(
             socket,
             obfuscation_keys.as_ref(),
             fec.clone(),
             expected.clone(),
+            refusals.clone(),
         )?;
 
         // quinn's default endpoint configuration, with the one change that the endpoint never sends
@@ -216,6 +228,7 @@ impl Server {
             shutdown,
             grace_expired: Arc::default(),
             unauthenticated: UnauthenticatedTotal::default(),
+            refusals,
         })
     }
 
@@ -346,6 +359,10 @@ impl Server {
 
         let mut shutdown = self.shutdown.clone();
         let mut connections = JoinSet::new();
+        let mut summary_ticks = tokio::time::interval(REFUSAL_SUMMARY_PERIOD);
+        summary_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so the first summary fires after one full period.
+        summary_ticks.tick().await;
 
         loop {
             // Reap eagerly rather than only in the select below: with `biased` ordering a steady
@@ -378,6 +395,8 @@ impl Server {
                 // Cancel-safe, so losing this race costs nothing; the eager drain above is what
                 // actually keeps the set trimmed.
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
+
+                _ = summary_ticks.tick() => self.refusals.summarise_interval(),
             }
         }
 
@@ -469,7 +488,7 @@ impl Server {
         // admitted has proved what a Retry would; [`Self::admitted_by_obfuscation`] says why.
         if !incoming.remote_address_validated() && !self.admitted_by_obfuscation(&incoming) {
             drop(live_guard);
-            retry_or_refuse(incoming, live, max_connections);
+            retry_or_refuse(incoming, live, max_connections, &self.refusals);
             return None;
         }
 
@@ -498,6 +517,7 @@ impl Server {
         // exactly when this fires.
         if remaining >= ceiling {
             drop(live_guard);
+            self.refusals.record_full_refused();
             debug!(
                 %remote,
                 live = remaining,
@@ -614,6 +634,7 @@ impl Server {
         let shutdown = self.shutdown.clone();
         let grace_expired = self.grace_expired.clone();
         let fec = self.fec.clone();
+        let refusals = self.refusals.clone();
 
         let handshake_deadline = handshake_deadline(&generation.config.limits);
 
@@ -645,7 +666,7 @@ impl Server {
                 Ok(Ok(half_open)) => half_open,
                 // Unreachable as quinn stands: it refuses only a client's connection.
                 Ok(Err(_connecting)) => return,
-                Err(error) => return handshake_failed(remote, error),
+                Err(error) => return handshake_failed(remote, error, &refusals),
             };
 
             // Created here rather than inside the connection so they survive it: `conn::handle`
@@ -678,7 +699,8 @@ impl Server {
                 }
 
                 closed = async {
-                    let peer = establish(&quic, handshaken, handshake_deadline, remote).await?;
+                    let peer =
+                        establish(&quic, handshaken, handshake_deadline, remote, &refusals).await?;
                     established = Some(peer);
 
                     let handled =
@@ -824,10 +846,12 @@ async fn establish(
     handshaken: quicapi::ZeroRttAccepted,
     deadline: Duration,
     remote: SocketAddr,
+    refusals: &Refusals,
 ) -> Option<SocketAddr> {
     // `handshaken` resolves when the handshake ends either way, to `false` for a completed one too,
     // since the server accepts no 0-RTT.
     if tokio::time::timeout(deadline, handshaken).await.is_err() {
+        refusals.record_handshake_timeout();
         // Routine, and logged at DEBUG like a failed handshake: a flood is exactly when this fires.
         debug!(
             %remote,
@@ -839,7 +863,7 @@ async fn establish(
     let Some(handshake) = completed(quic) else {
         // The handshake ended without completing, so the connection is closed and has a reason.
         if let Some(error) = quic.close_reason() {
-            handshake_failed(remote, error);
+            handshake_failed(remote, error, refusals);
         }
         return None;
     };
@@ -895,7 +919,8 @@ static TLS_PANICS: Sampler = Sampler::new();
 /// would repeat it once per handshake, before authentication, and the budget of
 /// `crate::subscriber` leaves an ERROR line alone, so it goes through [`TLS_PANICS`] as the gate's
 /// line for a panic while sending does.
-fn handshake_failed(remote: SocketAddr, error: quicapi::ConnectionError) {
+fn handshake_failed(remote: SocketAddr, error: quicapi::ConnectionError, refusals: &Refusals) {
+    refusals.record_handshake_failed();
     if crate::tls::ended_on_panic(&error)
         && let Some(panics) = TLS_PANICS.record()
     {
@@ -930,7 +955,12 @@ fn handshake_failed(remote: SocketAddr, error: quicapi::ConnectionError) {
 /// token key per configuration (D31).
 ///
 /// `live` and `max_connections` are for the log lines.
-fn retry_or_refuse(incoming: quicapi::Incoming, live: usize, max_connections: u32) {
+fn retry_or_refuse(
+    incoming: quicapi::Incoming,
+    live: usize,
+    max_connections: u32,
+    refusals: &Refusals,
+) {
     //= https://www.rfc-editor.org/rfc/rfc9000#section-8.1
     //# A server might wish to validate the client address
     //# before starting the cryptographic handshake.  QUIC
@@ -970,6 +1000,7 @@ fn retry_or_refuse(incoming: quicapi::Incoming, live: usize, max_connections: u3
         Err(error) => error.into_incoming(),
     };
 
+    refusals.record_full_refused();
     debug!(
         %remote,
         live,

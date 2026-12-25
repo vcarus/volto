@@ -114,6 +114,7 @@ use aws_lc_rs::{hkdf, hmac};
 use zeroize::Zeroizing;
 
 use super::fec::{Flows, Protected};
+use super::status::Refusals;
 use crate::config::{OBFUSCATION_KEY_LEN, ObfuscationKey};
 use crate::gate::{DCID_LENGTH_OFFSET, ServerSocket, each_datagram, starts_with_an_initial};
 use crate::quicapi::udp::{RecvMeta, Transmit};
@@ -299,6 +300,17 @@ impl Layer {
     /// Returns `true` on [`Side::Server`] when the buffer contained at least one non-empty datagram
     /// and every datagram in the buffer was unmasked and admitted as a fresh `bauta` first Initial.
     fn receive(&self, meta: &RecvMeta, buf: &mut [u8], now: &mut Option<u32>) -> bool {
+        self.receive_with_refusals(meta, buf, now, None)
+    }
+
+    /// As [`Self::receive`], recording masked first-Initial refusals into `refusals` when provided.
+    fn receive_with_refusals(
+        &self,
+        meta: &RecvMeta,
+        buf: &mut [u8],
+        now: &mut Option<u32>,
+        refusals: Option<&Refusals>,
+    ) -> bool {
         let mut any = false;
         let mut all_admitted = true;
         each_datagram(meta, buf, |datagram| match &self.side {
@@ -308,7 +320,7 @@ impl Layer {
             }
             Side::Server { own, tails } => {
                 any = true;
-                if !self.unmask_if_identified(own, tails, meta, datagram, now) {
+                if !self.unmask_if_identified(own, tails, refusals, meta, datagram, now) {
                     all_admitted = false;
                 }
             }
@@ -330,6 +342,7 @@ impl Layer {
         &self,
         own: &HashedConnectionIdGenerator,
         tails: &Mutex<Tails>,
+        refusals: Option<&Refusals>,
         meta: &RecvMeta,
         datagram: &mut [u8],
         now: &mut Option<u32>,
@@ -354,6 +367,14 @@ impl Layer {
         }
         let admitted = first_initial(own, copy);
         if admitted && let Err(refused) = self.admit(tails, copy, iv, now) {
+            if let Some(refusals) = refusals {
+                match refused {
+                    Refused::Time(_) => refusals.record_mask_time(),
+                    Refused::Length(_) | Refused::Hmac | Refused::Replay | Refused::Full => {
+                        refusals.record_mask_other();
+                    }
+                }
+            }
             log_refused(meta.addr, refused);
             return false;
         }
@@ -450,6 +471,8 @@ pub(crate) struct Obfuscated {
     /// The layer of forward error correction over `inner`, with `[server] fec`. Only a transmit
     /// this layer masks reaches it, so it frames nothing for a peer that is not `bauta`.
     fec: Option<Protected>,
+    /// Per-endpoint refusal counters when built by [`super::Server::bind`].
+    refusals: Option<Arc<Refusals>>,
     spare: Spare,
 }
 
@@ -486,6 +509,7 @@ impl Obfuscated {
             fec: fec.map(|flows| Protected::new(inner.clone(), flows)),
             inner,
             layer: Layer { keys, side },
+            refusals: None,
             spare: Spare::default(),
         }
     }
@@ -504,10 +528,22 @@ impl Obfuscated {
     /// the mask if there are any, and the key the endpoint's connection ID generator has to be
     /// built with, which the layer tells the server's own connection IDs by. The key is drawn at
     /// random, as quinn draws its default generator's.
+    #[cfg(test)]
     pub(crate) fn server(
         inner: Arc<dyn AsyncUdpSocket>,
         keys: Arc<Keys>,
         fec: Option<Flows>,
+    ) -> Result<(Self, u64)> {
+        Self::server_with_refusals(inner, keys, fec, None)
+    }
+
+    /// As [`Obfuscated::server`], recording masked first-Initial refusals into `refusals` when
+    /// provided.
+    pub(crate) fn server_with_refusals(
+        inner: Arc<dyn AsyncUdpSocket>,
+        keys: Arc<Keys>,
+        fec: Option<Flows>,
+        refusals: Option<Arc<Refusals>>,
     ) -> Result<(Self, u64)> {
         let mut own = [0; 8];
         crate::tls::random_bytes(&mut own)?;
@@ -516,7 +552,9 @@ impl Obfuscated {
             own: HashedConnectionIdGenerator::from_key(own),
             tails: Mutex::default(),
         };
-        Ok((Self::new(inner, keys, side, fec), own))
+        let mut socket = Self::new(inner, keys, side, fec);
+        socket.refusals = refusals;
+        Ok((socket, own))
     }
 }
 
@@ -609,7 +647,9 @@ impl ServerSocket for Obfuscated {
         let count = std::task::ready!(received)?;
         let mut now = None;
         for (idx, (meta, buf)) in metas.iter().zip(bufs.iter_mut()).take(count).enumerate() {
-            if self.layer.receive(meta, buf, &mut now)
+            if self
+                .layer
+                .receive_with_refusals(meta, buf, &mut now, self.refusals.as_deref())
                 && let Some(mask) = u32::try_from(idx)
                     .ok()
                     .and_then(|bit| 1_u64.checked_shl(bit))

@@ -199,6 +199,7 @@ use tracing::{debug, error};
 
 use crate::logfmt::{Sampler, escaped_bytes};
 pub use crate::names::Names;
+use crate::quic::Refusals;
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{AsyncUdpSocket, UdpPoller};
 
@@ -346,6 +347,8 @@ impl ServerSocket for PlainSocket {}
 pub(crate) struct Gate {
     inner: Arc<dyn ServerSocket>,
     expected: Expected,
+    /// Per-endpoint refusal counters when built by [`crate::quic::Server::bind`].
+    refusals: Option<Arc<Refusals>>,
     /// Set by a panic in the receive path, or by the send panic past [`SEND_PANIC_LIMIT`], after
     /// which every receive fails.
     failed: AtomicBool,
@@ -392,9 +395,16 @@ impl Gate {
         Self {
             inner,
             expected,
+            refusals: None,
             failed: AtomicBool::new(false),
             send_panics: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches per-endpoint refusal counters so gate refusals and hold drops are summarised.
+    pub(crate) fn with_refusals(mut self, refusals: Arc<Refusals>) -> Self {
+        self.refusals = Some(refusals);
+        self
     }
 
     /// Fails every receive from now on, and writes the one line that says so, naming `side`.
@@ -428,9 +438,18 @@ impl Gate {
         if !memory.policy.is_on() {
             return;
         }
-        match screen_one(memory, meta, datagram, now, &mut log_drop) {
+        let mut report = |remote, dropped: Dropped| {
+            if let Some(refusals) = &self.refusals {
+                refusals.record_gate_drop(&dropped);
+            }
+            log_drop(remote, dropped);
+        };
+        match screen_one(memory, meta, datagram, now, &mut report) {
             Screened::Passed => {}
             Screened::Refused(refusal) => {
+                if let Some(refusals) = &self.refusals {
+                    refusals.record_gate_refusal(&refusal);
+                }
                 log_refusal(meta.addr, &refusal);
                 blind(datagram);
             }
