@@ -47,12 +47,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use crate::config::{
-    Bound, DEFAULT_INITIAL_MTU, DEFAULT_INITIAL_RTT_MS, DEFAULT_LOG_LEVEL, DEFAULT_MTU_UPPER_BOUND,
-    INITIAL_RTT_RANGE_MS, MAX_MTU_UPPER_BOUND, MIN_INITIAL_MTU, ObfuscationKey,
+    Bound, DEFAULT_INITIAL_RTT_MS, DEFAULT_LOG_LEVEL, INITIAL_RTT_RANGE_MS, MAX_MTU_UPPER_BOUND,
+    ObfuscationKey,
 };
 use crate::h3api::{FieldValue, Fields};
 use crate::quic::Datapath;
-use crate::quic::fec::{Ceiling, DEPTH, MOST_DEPTH, MOST_RATE, RATE, TRAILER_LEN};
+use crate::quic::fec::{Ceiling, DEPTH, MOST_DEPTH, MOST_RATE, RATE};
 use crate::quicapi;
 use crate::tls::{ClientSettings, EchConfigEntry, MlDsaAlgorithm};
 
@@ -326,20 +326,10 @@ pub struct TransportLimits {
 
 impl TransportLimits {
     /// Computes the client's effective MTU limits using the same rules as
-    /// `crate::quic::transport::client_limits` and `crate::quic::client::endpoint_config`.
+    /// `crate::quic::client_limits` and `crate::quic::client::endpoint_config`.
     fn derive(fec: bool, proxy_overhead: u16) -> Self {
-        let trailer = if fec {
-            u16::try_from(TRAILER_LEN).expect("the trailer is a few bytes")
-        } else {
-            0
-        };
-        let less = trailer.saturating_add(proxy_overhead);
-        let initial_mtu = DEFAULT_INITIAL_MTU
-            .saturating_sub(less)
-            .max(MIN_INITIAL_MTU);
-        let mtu_upper_bound = DEFAULT_MTU_UPPER_BOUND
-            .saturating_sub(less)
-            .max(MIN_INITIAL_MTU);
+        let limits = crate::quic::client_limits(fec, proxy_overhead);
+        let mtu_upper_bound = limits.mtu_upper_bound();
         let max_udp_payload_size = if fec || proxy_overhead > 0 {
             mtu_upper_bound
         } else {
@@ -347,7 +337,7 @@ impl TransportLimits {
         };
         Self {
             proxy_overhead,
-            initial_mtu,
+            initial_mtu: limits.initial_mtu,
             mtu_upper_bound,
             max_udp_payload_size,
         }

@@ -22,7 +22,6 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::digest;
 use aws_lc_sys as sys;
-use subtle::ConstantTimeEq as _;
 use tracing::warn;
 
 use super::boundary::{Callback, PANIC_REASON, guarded};
@@ -478,7 +477,9 @@ unsafe fn compare_pin(ssl: *mut sys::SSL, alert: *mut u8) -> sys::ssl_verify_res
     // SAFETY: `ssl` is the SSL being handshaken.
     let leaf = unsafe { leaf_sha256(ssl) };
     let matches = match (shared.pinned, leaf) {
-        (Some(pinned), Some(leaf)) => bool::from(leaf.ct_eq(&pinned)),
+        (Some(pinned), Some(leaf)) => {
+            aws_lc_rs::constant_time::verify_slices_are_equal(&leaf, &pinned).is_ok()
+        }
         _ => false,
     };
     if matches {

@@ -7,7 +7,6 @@
 //! 200. It hands the socket and the claim to [`super::session::Session`]. What the setup held, the
 //! host, the address lists and the other family's lookup, is dropped before the session starts.
 
-use percent_encoding::percent_decode_str;
 use tokio::net::UdpSocket;
 use tracing::{debug, info};
 
@@ -300,16 +299,12 @@ pub fn parse_target(path: &str, query: Option<&str>) -> Result<(String, u16), &'
         return Err("too many path segments for the connect-udp template");
     }
 
-    let host = percent_decode_str(host)
-        .decode_utf8()
-        .map_err(|_| "target_host is not valid UTF-8")?;
+    let host = crate::percent::decode_utf8(host).map_err(|_| "target_host is not valid UTF-8")?;
 
     // RFC 9298 §3.1: the proxy "decodes their percent-encoding".
     let host = tunnel::parse_host(&host)?.to_owned();
 
-    let port = percent_decode_str(port)
-        .decode_utf8()
-        .map_err(|_| "target_port is not valid UTF-8")?;
+    let port = crate::percent::decode_utf8(port).map_err(|_| "target_port is not valid UTF-8")?;
     // RFC 9298 §3 writes `target_port = port`, which is RFC 3986 §3.2.3's `*DIGIT`; the template is
     // decoded first, so `%2B443` meets the same rule as `+443` does. See [`tunnel::parse_port`].
     let port = tunnel::parse_port(&port)?;

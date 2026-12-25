@@ -36,7 +36,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::sync::mpsc;
 use tracing::debug;
 
@@ -51,20 +50,6 @@ use crate::h3api::{
     StreamError, Writer, refused_after_goaway,
 };
 use crate::tunnel::udp::WELL_KNOWN_PREFIX;
-
-/// The bytes a `target_host` keeps as they are when the template is filled in: RFC 3986's
-/// unreserved characters. Every other byte is percent-encoded.
-///
-/// That is our rule, and it covers the one RFC 9298 §3 states:
-///
-//= https://www.rfc-editor.org/rfc/rfc9298#section-3
-//# if "target_host" contains an IPv6 literal, the colons (":") MUST
-//# be percent-encoded.
-const TEMPLATE_KEEPS: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
 
 /// The fields of every CONNECT-UDP request: the credentials, then `capsule-protocol: ?1`. The link
 /// builds them once.
@@ -102,7 +87,7 @@ fn template_path(target: &Address) -> Option<String> {
     if host.is_empty() || target.port == 0 {
         return None;
     }
-    let host = utf8_percent_encode(&host, TEMPLATE_KEEPS);
+    let host = crate::percent::encode_template_host(&host);
     Some(format!("{WELL_KNOWN_PREFIX}{host}/{}/", target.port))
 }
 

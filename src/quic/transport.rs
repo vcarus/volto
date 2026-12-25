@@ -142,7 +142,7 @@ pub(super) fn client_transport_config(
 /// within the outer path's DF ceiling (D81). Both stay at least the 1200 bytes QUIC requires
 /// (RFC 9000 section 14). The server's packets are capped at the same upper bound by the client's
 /// `max_udp_payload_size` (`super::client::client_endpoint`).
-pub(super) fn client_limits(fec: bool, proxy_overhead: u16) -> crate::config::Limits {
+pub(crate) fn client_limits(fec: bool, proxy_overhead: u16) -> crate::config::Limits {
     let mut limits = crate::config::Limits::default();
     let trailer = if fec {
         u16::try_from(super::fec::TRAILER_LEN).expect("the trailer is a few bytes")

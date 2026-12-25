@@ -9,21 +9,25 @@
 //!
 //! # Comparison discipline
 //!
-//! Username *and* password are compared with [`subtle::ConstantTimeEq`], and the loop over
-//! configured users deliberately does not stop at the first match, so neither the position of the
-//! matching user nor the length of a matching prefix is observable in the response time. What does
-//! remain observable is the *length* of the configured secrets: `ct_eq` reports a mismatch
-//! immediately when two slices differ in length. Credentials live in the config file as plaintext,
-//! so there is no way around that short of hashing them, and a length oracle on a password is not a
-//! meaningful attack.
+//! Username *and* password are compared with [`aws_lc_rs::constant_time::verify_slices_are_equal`],
+//! and the loop over configured users deliberately does not stop at the first match, so neither the
+//! position of the matching user nor the length of a matching prefix is observable in the response
+//! time. What does remain observable is the *length* of the configured secrets:
+//! `verify_slices_are_equal` reports a mismatch immediately when two slices differ in length.
+//! Credentials live in the config file as plaintext, so there is no way around that short of
+//! hashing them, and a length oracle on a password is not a meaningful attack.
 //!
 //! Comparison is on raw bytes rather than decoded text, so it is independent of whether the client
 //! encoded the credentials as UTF-8 or ISO-8859-1 (RFC 7617 §2.1 leaves that partly open).
 
-use subtle::ConstantTimeEq;
-
 use crate::config;
 use crate::h3api::{FieldValue, Fields};
+
+/// Constant-time byte-slice equality backed by AWS-LC's `CRYPTO_memcmp`, returning `1` when equal
+/// and `0` otherwise.
+fn ct_eq(a: &[u8], b: &[u8]) -> u8 {
+    u8::from(aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok())
+}
 
 /// The field a 407 carries its challenge in (RFC 9110 §11.7.1).
 const PROXY_AUTHENTICATE: &str = "proxy-authenticate";
@@ -162,13 +166,13 @@ impl Authenticator {
     /// its length caveat: the response is a 407 either way, and a name that can be found by timing
     /// reveals which user-ids exist.
     pub(crate) fn is_configured(&self, username: &str) -> bool {
-        let mut configured = subtle::Choice::from(0u8);
+        let mut configured = 0u8;
 
         for user in &self.users {
-            configured |= user.username.as_bytes().ct_eq(username.as_bytes());
+            configured |= ct_eq(user.username.as_bytes(), username.as_bytes());
         }
 
-        bool::from(configured)
+        std::hint::black_box(configured) != 0
     }
 
     /// Authenticates a request's headers.
@@ -243,10 +247,10 @@ impl Authenticator {
         let mut matched = None;
 
         for user in &self.users {
-            let hit =
-                user.username.as_bytes().ct_eq(username) & user.password.as_bytes().ct_eq(password);
+            let hit = ct_eq(user.username.as_bytes(), username)
+                & ct_eq(user.password.as_bytes(), password);
 
-            if bool::from(hit) {
+            if std::hint::black_box(hit) != 0 {
                 matched = Some(user.username.as_str());
             }
         }

@@ -123,10 +123,6 @@ tokio = { version = "1.50", features = [
 ] }
 
 bytes = "1"
-percent-encoding = "2"
-# Constant-time credential comparison (RFC 7617 secrets must not be compared with
-# a short-circuiting `==`). `ConstantTimeEq` is the only item used.
-subtle = "2"
 serde = { version = "1", features = ["derive"] }
 # Read only: the configuration is parsed and never written, so the default
 # `display` feature and its `toml_writer` crate are left out.

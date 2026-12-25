@@ -37,6 +37,7 @@
 //! * [`datagram`]: HTTP Datagram payload coding (RFC 9297).
 //! * [`varint`]: QUIC varints, and the type-and-length header of frames and capsules.
 //! * [`net`]: explicit name resolution and UDP socket setup.
+//! * `percent`: percent-encoding and decoding for the CONNECT-UDP URI template (a private module).
 //! * [`logfmt`]: how a log field spells a value, and the bounds, escaping and sampling applied to
 //!   what a peer can put in a log line.
 //! * [`tunnel`]: request routing, the per-connection context and the tunnels.
@@ -87,6 +88,7 @@ pub mod hello;
 pub mod logfmt;
 mod names;
 pub mod net;
+mod percent;
 pub mod policy;
 pub mod quic;
 pub mod quicapi;

@@ -582,12 +582,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "percent-encoding"
-version = "2.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1116,7 +1110,6 @@ dependencies = [
  "dns-lookup",
  "mimalloc",
  "nix",
- "percent-encoding",
  "quinn",
  "quinn-proto",
  "rustix",
@@ -1124,7 +1117,6 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "socket2",
- "subtle",
  "tokio",
  "toml",
  "tracing",

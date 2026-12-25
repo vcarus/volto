@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
 use aws_lc_sys as sys;
-use subtle::ConstantTimeEq as _;
 use tracing::debug;
 
 use super::boundary::panic_error;
@@ -613,7 +612,7 @@ impl crypto::Session for Session {
         };
         let (token, tag) = payload.split_at(tag_at);
         let expected = keys::retry_tag(self.version, orig_dst_cid, &[header, token]);
-        expected[..].ct_eq(tag).into()
+        aws_lc_rs::constant_time::verify_slices_are_equal(&expected, tag).is_ok()
     }
 
     fn export_keying_material(
