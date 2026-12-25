@@ -171,7 +171,7 @@ SystemCallFilter=~@resources
 # bpf) and @keyring. volto makes none of them, and under User=volto with
 # NoNewPrivileges=yes systemd applies user and capability setup before
 # installing the seccomp filter.
-SystemCallFilter=~@privileged ~@keyring
+SystemCallFilter=~@privileged @keyring
 # A refused call returns EPERM instead of killing the process with SIGSYS, so
 # code that handles the error keeps running. The kernel logs nothing for it.
 SystemCallErrorNumber=EPERM
