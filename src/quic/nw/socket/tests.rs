@@ -538,3 +538,93 @@ fn callback_panic_recovers_poisoned_locks_wakes_waiters_and_reports_broken_flow(
         "give_up reports Broken at most once"
     );
 }
+
+#[test]
+fn drain_reuses_outer_batch_capacity_and_clears_inner_datagrams() {
+    let shared = ready();
+    for i in 0..40_u8 {
+        shared.queue(&transmit(&[i; 16])).unwrap();
+    }
+    let mut first = Vec::new();
+    shared.drain_with(|datagram| first.push(datagram.to_vec()));
+    assert_eq!(first.len(), 40);
+    assert_eq!(first[0], vec![0_u8; 16]);
+    assert_eq!(first[39], vec![39_u8; 16]);
+
+    let cap = {
+        let batch = shared.drain_batch.lock().unwrap();
+        assert!(batch.is_empty(), "drain must drop every inner datagram");
+        assert!(batch.capacity() >= 40);
+        batch.capacity()
+    };
+
+    for i in 0..5_u8 {
+        shared.queue(&transmit(&[i + 100; 8])).unwrap();
+    }
+    let mut second = Vec::new();
+    shared.drain_with(|datagram| second.push(datagram.to_vec()));
+    assert_eq!(second.len(), 5);
+    assert_eq!(second[4], vec![104_u8; 8]);
+
+    let batch = shared.drain_batch.lock().unwrap();
+    assert!(batch.is_empty());
+    assert_eq!(batch.capacity(), cap, "outer batch capacity is reused");
+}
+
+#[test]
+fn counters_saturate_at_max_instead_of_wrapping() {
+    let shared = ready();
+    shared.with_send(|send| {
+        send.counts = SendCounts {
+            no_path: u64::MAX,
+            other_address: u64::MAX,
+            send_errors: u64::MAX,
+            too_big: u64::MAX,
+        };
+        send.drain_failures = u32::MAX;
+    });
+    shared.with_recv(|recv| {
+        recv.ring_full = u64::MAX;
+    });
+
+    let mut other = transmit(b"x");
+    other.destination = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 4444);
+    assert!(!shared.queue(&other).unwrap());
+
+    let too_big = Some(Error {
+        domain: 1,
+        code: rustix::io::Errno::MSGSIZE.raw_os_error(),
+    });
+    let error = Some(Error {
+        domain: 1,
+        code: 65,
+    });
+    shared.sent(1, too_big);
+    shared.sent(1, error);
+
+    // Queue in Drop mode (flow failed after send error) and saturate `no_path`.
+    assert!(!shared.queue(&transmit(b"dropped")).unwrap());
+    // Also exercise `settle` dropping a non-empty outbound queue when `no_path == u64::MAX`.
+    let opening_shared = opening();
+    opening_shared.with_send(|send| send.counts.no_path = u64::MAX);
+    opening_shared.queue(&transmit(b"held")).unwrap();
+    opening_shared.event(Event::Waiting(None));
+
+    // Saturate `RecvState::ring_full`.
+    for _ in 0..=RECV_RING {
+        shared.received(b"in");
+    }
+
+    shared.with_send(|send| {
+        assert_eq!(send.counts.no_path, u64::MAX);
+        assert_eq!(send.counts.other_address, u64::MAX);
+        assert_eq!(send.counts.send_errors, u64::MAX);
+        assert_eq!(send.counts.too_big, u64::MAX);
+        assert_eq!(send.drain_failures, u32::MAX);
+    });
+    assert_eq!(
+        opening_shared.with_send(|send| send.counts.no_path),
+        u64::MAX
+    );
+    assert_eq!(shared.with_recv(|recv| recv.ring_full), u64::MAX);
+}

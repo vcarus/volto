@@ -230,12 +230,15 @@ impl RecvSlot {
 /// Send and receive state sit behind separate cache-padded locks and are never locked together:
 /// every critical section is a leaf lock that moves `Vec<u8>` handles or updates counters, while
 /// payload copies, heap allocations, deallocations, channel sends, and `Waker::wake` calls run
-/// outside both locks.
+/// outside both locks. `drain_batch` is acquired only on the flow's serial dispatch queue outside
+/// `send` to reuse the outer `Vec<Vec<u8>>` allocation across drains without pooling datagram
+/// buffers (D141).
 pub(super) struct Shared {
     pub(super) id: FlowId,
     pub(super) target: Target,
     send: CachePadded<SendSlot>,
     recv: CachePadded<RecvSlot>,
+    drain_batch: Mutex<Vec<Vec<u8>>>,
     carried: AtomicBool,
     failed: AtomicBool,
     receive_failures: AtomicU32,
@@ -250,6 +253,7 @@ impl Shared {
             target,
             send: CachePadded(SendSlot::new()),
             recv: CachePadded(RecvSlot::new()),
+            drain_batch: Mutex::new(Vec::new()),
             carried: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             receive_failures: AtomicU32::new(0),
@@ -329,7 +333,9 @@ impl Shared {
     fn queue(&self, transmit: &Transmit) -> io::Result<bool> {
         let remote = self.target.remote;
         if transmit.destination != remote {
-            self.with_send(|send| send.counts.other_address += 1);
+            self.with_send(|send| {
+                send.counts.other_address = send.counts.other_address.saturating_add(1);
+            });
             return Ok(false);
         }
         let can_prepare = !self.send.0.dropping.load(Ordering::Relaxed)
@@ -457,20 +463,7 @@ impl Handler for Shared {
     }
 
     fn drain(&self, out: &mut Sender<'_>) {
-        let hint = self
-            .send
-            .0
-            .outbound_len
-            .load(Ordering::Relaxed)
-            .saturating_add(32)
-            .min(SEND_QUEUE);
-        let mut batch = Vec::with_capacity(hint);
-        let writers = self.with_send(|send| send.take_into(&mut batch));
-        for datagram in &batch {
-            out.send(datagram);
-        }
-        drop(batch);
-        writers.into_iter().for_each(Waker::wake);
+        self.drain_with(|datagram| out.send(datagram));
     }
 
     fn sent(&self, count: usize, error: Option<Error>) -> bool {
@@ -483,6 +476,32 @@ impl Handler for Shared {
 }
 
 impl Shared {
+    /// Drains ready outbound datagrams through `emit` using the reused serial `drain_batch`
+    /// buffer, freeing each inner `Vec<u8>` immediately while keeping the outer pointer-array
+    /// capacity for subsequent drains, and waking parked writers after releasing both locks.
+    fn drain_with(&self, mut emit: impl FnMut(&[u8])) {
+        let hint = self
+            .send
+            .0
+            .outbound_len
+            .load(Ordering::Relaxed)
+            .saturating_add(32)
+            .min(SEND_QUEUE);
+        let mut batch = self
+            .drain_batch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        batch.clear();
+        if batch.capacity() < hint {
+            batch.reserve(hint);
+        }
+        let writers = self.with_send(|send| send.take_into(&mut batch));
+        for datagram in batch.drain(..) {
+            emit(&datagram);
+        }
+        drop(batch);
+        writers.into_iter().for_each(Waker::wake);
+    }
     /// Fails the flow after a callback panic, sampling the error line through `sampler` and waking
     /// any parked writers or reader so the supervisor replaces the broken flow promptly.
     fn panicked_with(&self, sampler: &Sampler) {
@@ -577,7 +596,7 @@ impl SendState {
     /// whether to drain. `WouldBlock` when the queue is full.
     fn queue(&mut self, contents: &[u8], prepared: &mut Option<Vec<u8>>) -> io::Result<bool> {
         if self.mode() == Mode::Drop {
-            self.counts.no_path += 1;
+            self.counts.no_path = self.counts.no_path.saturating_add(1);
             return Ok(false);
         }
         if self.outbound.len() >= SEND_QUEUE {
@@ -627,11 +646,11 @@ impl SendState {
         match error {
             None => self.drain_failures = 0,
             Some(error) if error.posix() == Some(rustix::io::Errno::MSGSIZE.raw_os_error()) => {
-                self.counts.too_big += 1;
+                self.counts.too_big = self.counts.too_big.saturating_add(1);
             }
             Some(_) => {
-                self.counts.send_errors += 1;
-                self.drain_failures += 1;
+                self.counts.send_errors = self.counts.send_errors.saturating_add(1);
+                self.drain_failures = self.drain_failures.saturating_add(1);
                 if self.drain_failures >= FAILED_DRAINS {
                     return self.give_up("8 drains in a row failed");
                 }
@@ -676,7 +695,8 @@ impl SendState {
     fn settle(&mut self) -> (bool, Vec<Waker>) {
         match self.mode() {
             Mode::Drop if !self.outbound.is_empty() => {
-                self.counts.no_path += u64::try_from(self.outbound.len()).unwrap_or(u64::MAX);
+                let dropped = u64::try_from(self.outbound.len()).unwrap_or(u64::MAX);
+                self.counts.no_path = self.counts.no_path.saturating_add(dropped);
                 self.outbound.clear();
                 (false, mem::take(&mut self.writers))
             }
@@ -714,7 +734,7 @@ impl RecvState {
 
     fn push(&mut self, datagram: &[u8], prepared: &mut Option<Vec<u8>>) {
         if self.inbound.len() >= RECV_RING {
-            self.ring_full += 1;
+            self.ring_full = self.ring_full.saturating_add(1);
         } else {
             let copy = prepared.take().unwrap_or_else(|| datagram.to_vec());
             self.inbound.push_back(copy);
