@@ -1105,3 +1105,356 @@ fn frame_decoder_state_stays_compact() {
         std::mem::size_of::<FrameDecoder>()
     );
 }
+
+/// Exhaustively explores reachable [`FrameDecoder`] states across `Request`, `Tunnel`, and
+/// `ServerControl` streams under an 8-byte remaining [`BufferBudget`] (D75, D77, D78, D169),
+/// checking both bytewise and full-frame chunking plus `connect_completed()`.
+#[test]
+fn model_check_frame_decoder_transitions_and_budget_conservation() {
+    use std::collections::{BTreeSet, VecDeque};
+
+    /// Remaining connection budget headroom pinned for the model check so 2-byte `HEADERS` fits
+    /// while 9-byte `HEADERS` trips `H3_EXCESSIVE_LOAD`.
+    const HEADROOM: usize = 8;
+    const BASELINE: usize = HEADERS_BUFFER_BUDGET - HEADROOM;
+    const GREASE_KIND: u64 = 0x21;
+    const RESERVED_H2_KIND: u64 = 0x02;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Step {
+        SettingsEmpty,
+        ConnectCompleted,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FrameAction {
+        DataEmpty,
+        DataTwo,
+        HeadersTwo,
+        HeadersOverBudget,
+        SettingsEmpty,
+        UnknownTwo,
+        ReservedH2,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Chunking {
+        Bytewise,
+        Whole,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct StateKey {
+        stream: u8,
+        settings_seen: bool,
+        narrowed: bool,
+    }
+
+    fn stream_tag(stream: StreamKind) -> u8 {
+        match stream {
+            StreamKind::Request => 0,
+            StreamKind::Tunnel => 1,
+            StreamKind::ServerControl => 2,
+            _ => unreachable!("BFS only seeds Request, Tunnel, and ServerControl"),
+        }
+    }
+
+    fn encode_action(action: FrameAction) -> Vec<u8> {
+        match action {
+            FrameAction::DataEmpty => frame(DATA, &[]),
+            FrameAction::DataTwo => frame(DATA, &[0x11, 0x22]),
+            FrameAction::HeadersTwo => frame(HEADERS, &[0x33, 0x44]),
+            FrameAction::HeadersOverBudget => frame(HEADERS, &[0x55; HEADROOM + 1]),
+            FrameAction::SettingsEmpty => frame(SETTINGS, &[]),
+            FrameAction::UnknownTwo => frame(GREASE_KIND, &[0x66, 0x77]),
+            FrameAction::ReservedH2 => frame(RESERVED_H2_KIND, &[0x88, 0x99]),
+        }
+    }
+
+    fn assert_boundary_invariant(decoder: &FrameDecoder) {
+        let expected = matches!(decoder.state, State::Header) && decoder.header.held() == 0;
+        assert_eq!(decoder.at_frame_boundary(), expected);
+    }
+
+    /// Replays `trace` from `seed` on a fresh decoder sharing a budget pre-charged to `BASELINE`.
+    fn replay(
+        seed: StreamKind,
+        trace: &[Step],
+    ) -> (FrameDecoder, Arc<BufferBudget>, budget::Charge) {
+        let shared = Arc::new(BufferBudget::default());
+        let pre_charge = shared
+            .charge(BASELINE)
+            .expect("baseline headroom fits HEADERS_BUFFER_BUDGET");
+        let mut decoder = FrameDecoder::new(seed, Arc::clone(&shared));
+        assert_boundary_invariant(&decoder);
+        for &step in trace {
+            match step {
+                Step::SettingsEmpty => {
+                    decoder.push(Bytes::from(frame(SETTINGS, &[])));
+                    assert_matches!(
+                        decoder.next_item(),
+                        Ok(Some(Item::Frame(Frame::Settings(_))))
+                    );
+                }
+                Step::ConnectCompleted => {
+                    decoder.connect_completed();
+                }
+            }
+            assert_eq!(shared.held(), BASELINE);
+            assert_boundary_invariant(&decoder);
+        }
+        (decoder, shared, pre_charge)
+    }
+
+    const ACTIONS: [FrameAction; 7] = [
+        FrameAction::DataEmpty,
+        FrameAction::DataTwo,
+        FrameAction::HeadersTwo,
+        FrameAction::HeadersOverBudget,
+        FrameAction::SettingsEmpty,
+        FrameAction::UnknownTwo,
+        FrameAction::ReservedH2,
+    ];
+
+    let mut visited: BTreeSet<StateKey> = BTreeSet::new();
+    let mut queue: VecDeque<(StreamKind, Vec<Step>, bool)> = VecDeque::new();
+    for seed in [
+        StreamKind::Request,
+        StreamKind::Tunnel,
+        StreamKind::ServerControl,
+    ] {
+        let key = StateKey {
+            stream: stream_tag(seed),
+            settings_seen: false,
+            narrowed: false,
+        };
+        visited.insert(key);
+        queue.push_back((seed, Vec::new(), false));
+    }
+
+    while let Some((seed, trace, narrowed)) = queue.pop_front() {
+        let (probe, shared, pre_charge) = replay(seed, &trace);
+        let stream = probe.stream;
+        let settings_seen = probe.settings_seen;
+        drop(probe);
+        assert_eq!(shared.held(), BASELINE);
+        drop(pre_charge);
+        assert_eq!(shared.held(), 0);
+
+        // Explore `connect_completed()` narrowing `Request -> Tunnel` (RFC 9114 §4.4).
+        if stream == StreamKind::Request {
+            let (mut decoder, shared, pre_charge) = replay(seed, &trace);
+            decoder.connect_completed();
+            assert_eq!(decoder.stream, StreamKind::Tunnel);
+            assert_boundary_invariant(&decoder);
+            let mut next_trace = trace.clone();
+            next_trace.push(Step::ConnectCompleted);
+            let next_key = StateKey {
+                stream: stream_tag(StreamKind::Tunnel),
+                settings_seen: false,
+                narrowed: true,
+            };
+            if visited.insert(next_key) {
+                queue.push_back((seed, next_trace, true));
+            }
+            drop(decoder);
+            assert_eq!(shared.held(), BASELINE);
+            drop(pre_charge);
+            assert_eq!(shared.held(), 0);
+        }
+
+        for action in ACTIONS {
+            let wire = encode_action(action);
+            for chunking in [Chunking::Bytewise, Chunking::Whole] {
+                let (mut decoder, shared, pre_charge) = replay(seed, &trace);
+                let mut items = Vec::new();
+                let mut error = None;
+                let mut saw_buffering_charge = false;
+
+                let chunks: Vec<Bytes> = match chunking {
+                    Chunking::Bytewise => {
+                        wire.iter().map(|&b| Bytes::copy_from_slice(&[b])).collect()
+                    }
+                    Chunking::Whole => vec![Bytes::from(wire.clone())],
+                };
+
+                'feed: for chunk in chunks {
+                    decoder.push(chunk);
+                    loop {
+                        match decoder.next_item() {
+                            Ok(Some(item)) => {
+                                items.push(item);
+                                assert_boundary_invariant(&decoder);
+                                if matches!(action, FrameAction::DataEmpty | FrameAction::DataTwo) {
+                                    assert_eq!(
+                                        shared.held(),
+                                        BASELINE,
+                                        "DATA must never charge BufferBudget (D75/D77)"
+                                    );
+                                }
+                            }
+                            Ok(None) => {
+                                assert_boundary_invariant(&decoder);
+                                if matches!(
+                                    action,
+                                    FrameAction::DataEmpty
+                                        | FrameAction::DataTwo
+                                        | FrameAction::UnknownTwo
+                                ) {
+                                    assert_eq!(
+                                        shared.held(),
+                                        BASELINE,
+                                        "DATA and skipped frames must never charge BufferBudget"
+                                    );
+                                }
+                                if matches!(decoder.state, State::Buffering(_)) {
+                                    assert_eq!(shared.held(), BASELINE + 2);
+                                    saw_buffering_charge = true;
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                error = Some(err);
+                                assert_eq!(
+                                    shared.held(),
+                                    BASELINE,
+                                    "error must leave BufferBudget uncharged"
+                                );
+                                break 'feed;
+                            }
+                        }
+                    }
+                }
+
+                // Verify expected protocol verdict and state transition against the RFC 9114 model.
+                match (stream, settings_seen, action) {
+                    (_, _, FrameAction::ReservedH2) => {
+                        let Some(Error::Protocol(v)) = error else {
+                            panic!("reserved HTTP/2 frame must fail on {stream:?}");
+                        };
+                        assert_eq!(v.code(), Code::H3_FRAME_UNEXPECTED);
+                        assert!(v.is_connection_error());
+                    }
+                    (StreamKind::ServerControl, false, FrameAction::SettingsEmpty) => {
+                        assert!(error.is_none());
+                        assert_matches!(&items[..], [Item::Frame(Frame::Settings(_))]);
+                        assert!(decoder.settings_seen);
+                        assert!(decoder.at_frame_boundary());
+                        let mut next_trace = trace.clone();
+                        next_trace.push(Step::SettingsEmpty);
+                        let next_key = StateKey {
+                            stream: stream_tag(StreamKind::ServerControl),
+                            settings_seen: true,
+                            narrowed,
+                        };
+                        if visited.insert(next_key) {
+                            queue.push_back((seed, next_trace, narrowed));
+                        }
+                    }
+                    (StreamKind::ServerControl, false, _) => {
+                        let Some(Error::Protocol(v)) = error else {
+                            panic!("{action:?} before SETTINGS on ServerControl must fail");
+                        };
+                        assert_eq!(v.code(), Code::H3_MISSING_SETTINGS);
+                        assert!(v.is_connection_error());
+                    }
+                    (StreamKind::ServerControl, true, FrameAction::UnknownTwo) => {
+                        assert!(error.is_none());
+                        assert_matches!(&items[..], [Item::Skipped { kind: GREASE_KIND }]);
+                        assert!(decoder.at_frame_boundary());
+                    }
+                    (StreamKind::ServerControl, true, _) => {
+                        let Some(Error::Protocol(v)) = error else {
+                            panic!("{action:?} after SETTINGS on ServerControl must fail");
+                        };
+                        assert_eq!(v.code(), Code::H3_FRAME_UNEXPECTED);
+                        assert!(v.is_connection_error());
+                    }
+                    (StreamKind::Request, _, FrameAction::HeadersTwo) => {
+                        assert!(error.is_none());
+                        assert_matches!(
+                            &items[..],
+                            [Item::Frame(Frame::Headers(b))] if b[..] == [0x33, 0x44]
+                        );
+                        assert!(decoder.at_frame_boundary());
+                        if chunking == Chunking::Bytewise {
+                            assert!(saw_buffering_charge);
+                        }
+                    }
+                    (StreamKind::Request, _, FrameAction::HeadersOverBudget) => {
+                        let Some(Error::Protocol(v)) = error else {
+                            panic!("over-budget HEADERS on Request must fail");
+                        };
+                        assert_eq!(v.code(), Code::H3_EXCESSIVE_LOAD);
+                        assert!(!v.is_connection_error());
+                    }
+                    (StreamKind::Request, _, FrameAction::UnknownTwo) => {
+                        assert!(error.is_none());
+                        assert_matches!(&items[..], [Item::Skipped { kind: GREASE_KIND }]);
+                        assert!(decoder.at_frame_boundary());
+                    }
+                    (StreamKind::Request, _, _) => {
+                        let Some(Error::Protocol(v)) = error else {
+                            panic!("{action:?} on Request must fail");
+                        };
+                        assert_eq!(v.code(), Code::H3_FRAME_UNEXPECTED);
+                        assert!(v.is_connection_error());
+                    }
+                    (StreamKind::Tunnel, _, FrameAction::DataEmpty) => {
+                        assert!(error.is_none());
+                        assert_matches!(&items[..], [Item::Data(b)] if b.is_empty());
+                        assert!(decoder.at_frame_boundary());
+                    }
+                    (StreamKind::Tunnel, _, FrameAction::DataTwo) => {
+                        assert!(error.is_none());
+                        let collected: Vec<u8> = items
+                            .iter()
+                            .flat_map(|item| match item {
+                                Item::Data(chunk) => chunk.iter().copied().collect::<Vec<_>>(),
+                                other => panic!("expected DATA, got {other:?}"),
+                            })
+                            .collect();
+                        assert_eq!(collected, &[0x11, 0x22]);
+                        assert!(decoder.at_frame_boundary());
+                    }
+                    (StreamKind::Tunnel, _, FrameAction::UnknownTwo) => {
+                        assert!(error.is_none());
+                        assert_matches!(&items[..], [Item::Skipped { kind: GREASE_KIND }]);
+                        assert!(decoder.at_frame_boundary());
+                    }
+                    (StreamKind::Tunnel, _, _) => {
+                        let Some(Error::Protocol(v)) = error else {
+                            panic!("{action:?} on Tunnel must fail");
+                        };
+                        assert_eq!(v.code(), Code::H3_FRAME_UNEXPECTED);
+                        assert!(v.is_connection_error());
+                    }
+                    _ => unreachable!("unexpected stream kind"),
+                }
+
+                // Budget returns to baseline on completion/error/drop, and 0 when pre_charge drops.
+                assert_eq!(shared.held(), BASELINE);
+                drop(decoder);
+                assert_eq!(shared.held(), BASELINE);
+                drop(pre_charge);
+                assert_eq!(shared.held(), 0);
+            }
+        }
+    }
+
+    // Mid-frame drop conservation: dropping a Request decoder while buffering returns its charge.
+    let (mut partial, shared, pre_charge) = replay(StreamKind::Request, &[]);
+    let wire = encode_action(FrameAction::HeadersTwo);
+    partial.push(Bytes::copy_from_slice(&wire[..wire.len() - 1]));
+    assert!(partial.next_item().expect("decodes").is_none());
+    assert!(!partial.at_frame_boundary());
+    assert_eq!(shared.held(), BASELINE + 2);
+    drop(partial);
+    assert_eq!(shared.held(), BASELINE);
+    drop(pre_charge);
+    assert_eq!(shared.held(), 0);
+
+    // Every reachable abstract state (Request, fresh Tunnel, narrowed Tunnel, ServerControl before
+    // and after SETTINGS) must have been visited.
+    assert_eq!(visited.len(), 5);
+}
