@@ -266,6 +266,36 @@ fn failed(detail: &'static str) -> Violation {
     Violation::stream(Code::QPACK_DECOMPRESSION_FAILED, detail)
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{CODES, EOS, MAX_CODE_BITS, TABLE};
+
+    /// Proves canonical table bijectivity and code-bounds invariants across all 257 RFC 7541
+    /// Appendix B symbols (`0..=256`) using loop-free O(1) table indexing (D78, D169).
+    #[kani::proof]
+    fn proof_h3_huffman_canonical_table_and_code_roundtrip() {
+        let symbol: usize = kani::any();
+        kani::assume(symbol < CODES.len());
+
+        let (code, bits_u8) = CODES[symbol];
+        let bits = usize::from(bits_u8);
+        assert!((5..=MAX_CODE_BITS).contains(&bits));
+        assert!(code < (1u32 << bits));
+        assert!(code >= TABLE.first_code[bits]);
+
+        let offset = code - TABLE.first_code[bits];
+        assert!(offset < u32::from(TABLE.count[bits]));
+
+        let slot = usize::from(TABLE.first_index[bits]) + usize::try_from(offset).unwrap();
+        assert!(slot < CODES.len());
+        assert_eq!(usize::from(TABLE.symbols[slot]), symbol);
+        assert_eq!(
+            symbol == usize::from(EOS),
+            bits == 30 && code == 0x3fff_ffff
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

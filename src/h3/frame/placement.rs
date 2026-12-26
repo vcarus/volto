@@ -59,24 +59,58 @@ fn unexpected(detail: &'static str) -> Violation {
     Violation::connection(Code::H3_FRAME_UNEXPECTED, detail)
 }
 
-/// Why frame type `kind` may not appear on `stream` at all, or `None` if it may.
-///
-/// Every case is a MUST in RFC 9114 that turns on *where* the frame arrived rather than on anything
-/// inside it, which is what makes the verdict reachable from the frame header alone. Most are
-/// H3_FRAME_UNEXPECTED, but the control stream's first-frame rule is H3_MISSING_SETTINGS, so the
-/// violation is returned whole rather than as a reason phrase for the caller to wrap.
-///
-/// `settings_seen` is whether the decoder has already handed out a SETTINGS frame. Only the two
-/// control-stream kinds read it; the comments in the [`StreamKind::ServerControl`] arm state the
-/// ordering, which `it_fuzz::frameseq` models.
-///
-/// The control stream's first-frame rule (RFC 9114 §6.2.1) is decided before the length cap and
-/// before any payload is parsed. Otherwise an oversized HEADERS or PUSH_PROMISE sent first would
-/// get the cap's stream error (a 431 where the connection must close), a malformed first GOAWAY or
-/// MAX_PUSH_ID would get its payload error where §6.2.1 has already decided the frame, and an
-/// unknown first frame declaring 2^62-1 bytes would be skipped for as long as the peer kept
-/// sending.
-pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> Option<Violation> {
+/// Zero-allocation classification of a misplaced frame header before formatting any error detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlacementFault {
+    /// First frame on a control stream was not SETTINGS (RFC 9114 §6.2.1).
+    MissingSettings,
+    /// Frame type is forbidden on this stream (RFC 9114 §4.1, §4.4, §7.2).
+    Unexpected(&'static str),
+    /// PUSH_PROMISE arrived on a client response stream where no push ID was advertised (§7.2.5).
+    IdError(&'static str),
+}
+
+impl PlacementFault {
+    #[cfg(kani)]
+    const fn code(self) -> Code {
+        match self {
+            Self::MissingSettings => Code::H3_MISSING_SETTINGS,
+            Self::Unexpected(_) => Code::H3_FRAME_UNEXPECTED,
+            Self::IdError(_) => Code::H3_ID_ERROR,
+        }
+    }
+
+    fn into_violation(self, kind: u64) -> Violation {
+        match self {
+            Self::MissingSettings => Violation::connection(
+                Code::H3_MISSING_SETTINGS,
+                format!("frame type {kind:#x} before SETTINGS on the control stream"),
+            ),
+            Self::Unexpected(detail) => unexpected(detail),
+            Self::IdError(detail) => Violation::connection(Code::H3_ID_ERROR, detail),
+        }
+    }
+
+    #[cfg(kani)]
+    fn into_zero_heap_violation(self) -> Violation {
+        match self {
+            Self::MissingSettings => Violation::connection(
+                Code::H3_MISSING_SETTINGS,
+                "a frame before SETTINGS on the control stream",
+            ),
+            Self::Unexpected(detail) => unexpected(detail),
+            Self::IdError(detail) => Violation::connection(Code::H3_ID_ERROR, detail),
+        }
+    }
+}
+
+/// Pure zero-heap frame-placement classifier shared by [`misplaced`] and the inline Kani proof
+/// (D78, D169).
+fn classify_placement(
+    stream: StreamKind,
+    settings_seen: bool,
+    kind: u64,
+) -> Option<PlacementFault> {
     match stream {
         // Nothing: the permissive kind, built for a client's response stream. The server reads its
         // peer's control stream as [`StreamKind::ServerControl`] instead.
@@ -89,14 +123,11 @@ pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
             //# H3_MISSING_SETTINGS.
             //
             // The first frame's type is in its header, so this is decided before the length cap and
-            // before any payload is parsed, for every type; the doc above says what the other order
-            // would do. The first SETTINGS is the frame this stream is waiting for, so it is exempt
-            // here and its payload is parsed.
+            // before any payload is parsed, for every type; the doc on `misplaced` says what the
+            // other order would do. The first SETTINGS is the frame this stream is waiting for, so
+            // it is exempt here and its payload is parsed.
             if !settings_seen && kind != SETTINGS {
-                return Some(Violation::connection(
-                    Code::H3_MISSING_SETTINGS,
-                    format!("frame type {kind:#x} before SETTINGS on the control stream"),
-                ));
+                return Some(PlacementFault::MissingSettings);
             }
 
             // After SETTINGS, DATA, HEADERS, PUSH_PROMISE and a second SETTINGS are refused from
@@ -107,26 +138,32 @@ pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
                 //# If a DATA frame is received on a control stream, the
                 //# recipient MUST respond with a connection error of type
                 //# H3_FRAME_UNEXPECTED.
-                DATA => Some(unexpected("a DATA frame on the control stream")),
+                DATA => Some(PlacementFault::Unexpected(
+                    "a DATA frame on the control stream",
+                )),
 
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.2
                 //# HEADERS frames can only be sent on request streams or push
                 //# streams. If a HEADERS frame is received on a control stream,
                 //# the recipient MUST respond with a connection error of type
                 //# H3_FRAME_UNEXPECTED.
-                HEADERS => Some(unexpected("a HEADERS frame on the control stream")),
+                HEADERS => Some(PlacementFault::Unexpected(
+                    "a HEADERS frame on the control stream",
+                )),
 
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
                 //# A client MUST NOT send a PUSH_PROMISE frame. A server MUST
                 //# treat the receipt of a PUSH_PROMISE frame as a connection
                 //# error of type H3_FRAME_UNEXPECTED.
-                PUSH_PROMISE => Some(unexpected("a PUSH_PROMISE frame")),
+                PUSH_PROMISE => Some(PlacementFault::Unexpected("a PUSH_PROMISE frame")),
 
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
                 //# If an endpoint receives a second SETTINGS frame on the
                 //# control stream, the endpoint MUST respond with a connection
                 //# error of type H3_FRAME_UNEXPECTED.
-                SETTINGS if settings_seen => Some(unexpected("a second SETTINGS frame")),
+                SETTINGS if settings_seen => {
+                    Some(PlacementFault::Unexpected("a second SETTINGS frame"))
+                }
 
                 // GOAWAY, CANCEL_PUSH and MAX_PUSH_ID belong on this stream once SETTINGS has
                 // opened it, and the cap is their only bound. The first SETTINGS is allowed here,
@@ -141,19 +178,25 @@ pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
             //# control stream. If an endpoint receives a SETTINGS frame on a
             //# different stream, the endpoint MUST respond with a connection
             //# error of type H3_FRAME_UNEXPECTED.
-            SETTINGS => Some(unexpected("a SETTINGS frame on a request stream")),
+            SETTINGS => Some(PlacementFault::Unexpected(
+                "a SETTINGS frame on a request stream",
+            )),
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
             //# A CANCEL_PUSH frame is sent on the control stream. Receiving a
             //# CANCEL_PUSH frame on a stream other than the control stream MUST
             //# be treated as a connection error of type H3_FRAME_UNEXPECTED.
-            CANCEL_PUSH => Some(unexpected("a CANCEL_PUSH frame on a request stream")),
+            CANCEL_PUSH => Some(PlacementFault::Unexpected(
+                "a CANCEL_PUSH frame on a request stream",
+            )),
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
             //# The MAX_PUSH_ID frame is always sent on the control stream.
             //# Receipt of a MAX_PUSH_ID frame on any other stream MUST be
             //# treated as a connection error of type H3_FRAME_UNEXPECTED.
-            MAX_PUSH_ID => Some(unexpected("a MAX_PUSH_ID frame on a request stream")),
+            MAX_PUSH_ID => Some(PlacementFault::Unexpected(
+                "a MAX_PUSH_ID frame on a request stream",
+            )),
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
             //# A client MUST NOT send a PUSH_PROMISE frame. A server MUST treat
@@ -163,7 +206,7 @@ pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
             // The one rule here that is not about the stream: a server may not receive this frame
             // anywhere, so §7.2.5's separate sentence about the control stream is addressed to a
             // client and this is the sentence that governs both places for us.
-            PUSH_PROMISE => Some(unexpected(
+            PUSH_PROMISE => Some(PlacementFault::Unexpected(
                 "a PUSH_PROMISE frame, which only a server may send",
             )),
 
@@ -177,7 +220,9 @@ pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
             //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
             //# Receipt of an invalid sequence of frames MUST be treated as a
             //# connection error of type H3_FRAME_UNEXPECTED.
-            GOAWAY => Some(unexpected("a GOAWAY frame on a request stream")),
+            GOAWAY => Some(PlacementFault::Unexpected(
+                "a GOAWAY frame on a request stream",
+            )),
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
             //# Receipt of an invalid sequence of frames MUST be treated as a
@@ -188,7 +233,7 @@ pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
             // A request stream is read under this kind only up to its HEADERS: the next read comes
             // after `Stream::split`, under `StreamKind::Tunnel`. So a DATA frame here comes before
             // any HEADERS.
-            DATA => Some(unexpected(
+            DATA => Some(PlacementFault::Unexpected(
                 "a request stream that does not begin with HEADERS",
             )),
 
@@ -209,31 +254,34 @@ pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
         // is refused, a trailer section's HEADERS included: there is no representation on a tunnel
         // for a trailer to describe, and RFC 9220 §3 extends CONNECT to other protocols by pointing
         // at this same section.
-        StreamKind::Tunnel => {
-            BufferedKind::from_type(kind).map(|_| unexpected(NON_DATA_FRAME_ON_A_TUNNEL))
-        }
+        StreamKind::Tunnel => BufferedKind::from_type(kind)
+            .map(|_| PlacementFault::Unexpected(NON_DATA_FRAME_ON_A_TUNNEL)),
 
         // The client half never sends MAX_PUSH_ID, so no push ID is ever allowed on its
         // connections. Several rules in the two arms below turn on that fact.
         StreamKind::ClientControl => match kind {
             // The first-frame rule comes first, as on the server's reading of a control stream, so
             // it is left to that arm.
-            _ if !settings_seen => misplaced(StreamKind::ServerControl, false, kind),
+            _ if !settings_seen => classify_placement(StreamKind::ServerControl, false, kind),
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
             //# If a PUSH_PROMISE frame is received on the control stream, the client
             //# MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
-            PUSH_PROMISE => Some(unexpected("a PUSH_PROMISE frame on the control stream")),
+            PUSH_PROMISE => Some(PlacementFault::Unexpected(
+                "a PUSH_PROMISE frame on the control stream",
+            )),
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
             //# A server MUST NOT send a MAX_PUSH_ID frame.  A client MUST treat the
             //# receipt of a MAX_PUSH_ID frame as a connection error of type
             //# H3_FRAME_UNEXPECTED.
-            MAX_PUSH_ID => Some(unexpected("a MAX_PUSH_ID frame from a server")),
+            MAX_PUSH_ID => Some(PlacementFault::Unexpected(
+                "a MAX_PUSH_ID frame from a server",
+            )),
 
             // DATA, HEADERS and a second SETTINGS are refused for the same reasons, with the same
             // quotes, as on the server's reading.
-            _ => misplaced(StreamKind::ServerControl, settings_seen, kind),
+            _ => classify_placement(StreamKind::ServerControl, settings_seen, kind),
         },
 
         StreamKind::Response => match kind {
@@ -242,7 +290,9 @@ pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
             // status stops the reading. So a DATA frame here comes before the final response:
             // before any HEADERS, or after an interim response, which §4.1 says does "not contain
             // content".
-            DATA => Some(unexpected("a DATA frame before the final response")),
+            DATA => Some(PlacementFault::Unexpected(
+                "a DATA frame before the final response",
+            )),
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
             //# A client MUST treat
@@ -251,8 +301,7 @@ pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
             //
             // This client advertises no push ID at all, so every push ID is larger than what it
             // advertised. The verdict needs no payload, and is given from the frame header.
-            PUSH_PROMISE => Some(Violation::connection(
-                Code::H3_ID_ERROR,
+            PUSH_PROMISE => Some(PlacementFault::IdError(
                 "a PUSH_PROMISE frame on a connection where no push was allowed",
             )),
 
@@ -266,7 +315,140 @@ pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
             //
             // HEADERS is what a response is made of, and the request arm passes it. An unknown type
             // is skipped under §9.
-            _ => misplaced(StreamKind::Request, settings_seen, kind),
+            _ => classify_placement(StreamKind::Request, settings_seen, kind),
         },
+    }
+}
+
+/// Why frame type `kind` may not appear on `stream` at all, or `None` if it may.
+///
+/// Every case is a MUST in RFC 9114 that turns on *where* the frame arrived rather than on anything
+/// inside it, which is what makes the verdict reachable from the frame header alone. Most are
+/// H3_FRAME_UNEXPECTED, but the control stream's first-frame rule is H3_MISSING_SETTINGS, so the
+/// violation is returned whole rather than as a reason phrase for the caller to wrap.
+///
+/// `settings_seen` is whether the decoder has already handed out a SETTINGS frame. Only the two
+/// control-stream kinds read it; the comments in the [`StreamKind::ServerControl`] arm state the
+/// ordering, which `it_fuzz::frameseq` models.
+///
+/// The control stream's first-frame rule (RFC 9114 §6.2.1) is decided before the length cap and
+/// before any payload is parsed. Otherwise an oversized HEADERS or PUSH_PROMISE sent first would
+/// get the cap's stream error (a 431 where the connection must close), a malformed first GOAWAY or
+/// MAX_PUSH_ID would get its payload error where §6.2.1 has already decided the frame, and an
+/// unknown first frame declaring 2^62-1 bytes would be skipped for as long as the peer kept
+/// sending.
+pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> Option<Violation> {
+    classify_placement(stream, settings_seen, kind).map(|fault| fault.into_violation(kind))
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{
+        BufferedKind, CANCEL_PUSH, Code, DATA, GOAWAY, HEADERS, MAX_PUSH_ID, PUSH_PROMISE,
+        RESERVED_HTTP2_TYPES, SETTINGS, StreamKind, classify_placement,
+    };
+
+    /// Proves RFC 9114 §4.1/§4.4/§6.2.1/§7.2/§11.2.1 frame placement invariants and HTTP/2
+    /// reserved-type disjointness over symbolic `kind: u64`, `settings_seen`, and all
+    /// [`StreamKind`] variants without any heap allocation or `format!` reachability (D78, D169).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_h3_frame_placement_and_http2_reserved_invariants() {
+        for reserved in RESERVED_HTTP2_TYPES {
+            assert_ne!(reserved, DATA);
+            assert!(BufferedKind::from_type(reserved).is_none());
+        }
+
+        let kind: u64 = kani::any();
+        let settings_seen: bool = kani::any();
+        let stream_tag: u8 = kani::any();
+        kani::assume(stream_tag < 6);
+        let stream = match stream_tag {
+            0 => StreamKind::Control,
+            1 => StreamKind::ServerControl,
+            2 => StreamKind::Request,
+            3 => StreamKind::Tunnel,
+            4 => StreamKind::ClientControl,
+            _ => StreamKind::Response,
+        };
+
+        let verdict = classify_placement(stream, settings_seen, kind);
+        if let Some(fault) = verdict {
+            let violation = fault.into_zero_heap_violation();
+            assert!(violation.is_connection_error());
+            assert!(!violation.is_field_section_too_large());
+            assert_eq!(violation.code(), fault.code());
+        }
+
+        match stream {
+            StreamKind::Control => {
+                assert!(verdict.is_none());
+            }
+            StreamKind::Tunnel => {
+                assert_eq!(verdict.is_some(), BufferedKind::from_type(kind).is_some());
+                if let Some(fault) = verdict {
+                    assert_eq!(fault.code(), Code::H3_FRAME_UNEXPECTED);
+                }
+            }
+            StreamKind::Request => {
+                let forbidden = matches!(
+                    kind,
+                    DATA | SETTINGS | CANCEL_PUSH | MAX_PUSH_ID | PUSH_PROMISE | GOAWAY
+                );
+                assert_eq!(verdict.is_some(), forbidden);
+                if let Some(fault) = verdict {
+                    assert_eq!(fault.code(), Code::H3_FRAME_UNEXPECTED);
+                }
+            }
+            StreamKind::Response => {
+                if kind == PUSH_PROMISE {
+                    assert_eq!(verdict.map(|f| f.code()), Some(Code::H3_ID_ERROR));
+                } else {
+                    let forbidden =
+                        matches!(kind, DATA | SETTINGS | CANCEL_PUSH | MAX_PUSH_ID | GOAWAY);
+                    assert_eq!(verdict.is_some(), forbidden);
+                    if let Some(fault) = verdict {
+                        assert_eq!(fault.code(), Code::H3_FRAME_UNEXPECTED);
+                    }
+                }
+            }
+            StreamKind::ServerControl => {
+                if !settings_seen {
+                    if kind == SETTINGS {
+                        assert!(verdict.is_none());
+                    } else {
+                        assert_eq!(verdict.map(|f| f.code()), Some(Code::H3_MISSING_SETTINGS));
+                    }
+                } else {
+                    let forbidden = matches!(kind, DATA | HEADERS | PUSH_PROMISE | SETTINGS);
+                    assert_eq!(verdict.is_some(), forbidden);
+                    if let Some(fault) = verdict {
+                        assert_eq!(fault.code(), Code::H3_FRAME_UNEXPECTED);
+                    }
+                    if kind == MAX_PUSH_ID {
+                        assert!(verdict.is_none());
+                    }
+                }
+            }
+            StreamKind::ClientControl => {
+                if !settings_seen {
+                    if kind == SETTINGS {
+                        assert!(verdict.is_none());
+                    } else {
+                        assert_eq!(verdict.map(|f| f.code()), Some(Code::H3_MISSING_SETTINGS));
+                    }
+                } else {
+                    let forbidden =
+                        matches!(kind, DATA | HEADERS | PUSH_PROMISE | SETTINGS | MAX_PUSH_ID);
+                    assert_eq!(verdict.is_some(), forbidden);
+                    if let Some(fault) = verdict {
+                        assert_eq!(fault.code(), Code::H3_FRAME_UNEXPECTED);
+                    }
+                    if kind == MAX_PUSH_ID {
+                        assert_eq!(verdict.map(|f| f.code()), Some(Code::H3_FRAME_UNEXPECTED));
+                    }
+                }
+            }
+        }
     }
 }
