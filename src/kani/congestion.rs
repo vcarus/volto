@@ -306,7 +306,7 @@ fn proof_delivery_rate_last_app_limited_guard() {
 fn proof_congestion_startup_no_overflow_and_restart_bounds() {
     // 1. Extreme 64-bit corner matrix (keeping `__udivti3` bit-widths compact so CaDiCaL solves
     // 128-bit division in sub-second time while verifying `u64::MAX` saturation and product bounds).
-    const CORNERS: [u64; 5] = [0, 1, 1_000_000, u64::from(u32::MAX), u64::MAX];
+    let corners = [0, 1, 1_000_000, u64::from(u32::MAX), u64::MAX];
     let a1_idx: usize = kani::any();
     let l1_idx: usize = kani::any();
     let e1_idx: usize = kani::any();
@@ -314,11 +314,11 @@ fn proof_congestion_startup_no_overflow_and_restart_bounds() {
     let m_idx: usize = kani::any();
     kani::assume(a1_idx < 5 && l1_idx < 5 && e1_idx < 5 && x_idx < 5 && m_idx < 5);
 
-    let acked_c = CORNERS[a1_idx];
-    let lost_c = CORNERS[l1_idx];
-    let est_c = CORNERS[e1_idx];
-    let exit_c = CORNERS[x_idx];
-    let least_c = CORNERS[m_idx];
+    let acked_c = corners[a1_idx];
+    let lost_c = corners[l1_idx];
+    let est_c = corners[e1_idx];
+    let exit_c = corners[x_idx];
+    let least_c = corners[m_idx];
     let app_lim_c: bool = kani::any();
     let ecn_c: bool = kani::any();
 
