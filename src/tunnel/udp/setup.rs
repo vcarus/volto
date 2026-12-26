@@ -295,17 +295,26 @@ pub fn parse_target(path: &str, query: Option<&str>) -> Result<(String, u16), &'
 
     // Split before decoding: a percent-encoded slash inside a segment must not create a segment
     // boundary.
-    let mut segments = rest.split('/');
-    let host = segments.next().unwrap_or_default();
-    let port = segments.next().ok_or("missing target_port")?;
-    if segments.next().is_some() {
+    let (host, port) = rest.split_once('/').ok_or("missing target_port")?;
+    if port.contains('/') {
         return Err("too many path segments for the connect-udp template");
     }
 
-    let host = crate::percent::decode_utf8(host).map_err(|_| "target_host is not valid UTF-8")?;
-
-    // RFC 9298 §3.1: the proxy "decodes their percent-encoding".
-    let host = tunnel::parse_host(&host)?.to_owned();
+    // RFC 9298 §3.1: the proxy "decodes their percent-encoding". Reuse the owned decoded `String`
+    // directly when `parse_host` accepts the whole buffer (no surrounding IPv6 brackets stripped).
+    let decoded_host =
+        crate::percent::decode_utf8(host).map_err(|_| "target_host is not valid UTF-8")?;
+    let host = match decoded_host {
+        std::borrow::Cow::Owned(s) => {
+            let parsed = tunnel::parse_host(&s)?;
+            if parsed.len() == s.len() {
+                s
+            } else {
+                parsed.to_owned()
+            }
+        }
+        std::borrow::Cow::Borrowed(s) => tunnel::parse_host(s)?.to_owned(),
+    };
 
     let port = crate::percent::decode_utf8(port).map_err(|_| "target_port is not valid UTF-8")?;
     // RFC 9298 §3 writes `target_port = port`, which is RFC 3986 §3.2.3's `*DIGIT`; the template is

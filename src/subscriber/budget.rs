@@ -36,7 +36,8 @@
 //! crate's line meets the filter and then `third_party`, and never this budget, so the two rules of
 //! the formatter see disjoint lines and their order between them changes nothing.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -80,6 +81,13 @@ thread_local! {
     /// Set by [`exempt_if_authenticated`] while it writes the line of a connection that has
     /// authenticated. Read by [`WithinBudget`], which runs on the thread that writes the line.
     static AUTHENTICATED: Cell<bool> = const { Cell::new(false) };
+
+    /// Per-thread cache mapping each static tracing callsite to its [`BEFORE_AUTHENTICATION`]
+    /// index (or `None`). Every production log statement carries a fixed `log_id` literal
+    /// (enforced by `tests/it_log_lines.rs`), so resolving `log_id` once per callsite per thread
+    /// avoids walking event fields on every emitted line with zero cross-thread lock contention.
+    static CALLSITE_LINE: RefCell<HashMap<tracing::callsite::Identifier, Option<usize>>> =
+        RefCell::new(HashMap::new());
 }
 
 /// Runs `write`, which writes one or more lines of a connection, with `authenticated` saying
@@ -217,15 +225,24 @@ fn named(event: &Event<'_>) -> Option<usize> {
 
     let metadata = event.metadata();
     let level = *metadata.level();
-    if !(level == Level::INFO || level == Level::WARN)
-        || !ours(metadata.target())
-        || metadata.fields().field("log_id").is_none()
-    {
+    if !(level == Level::INFO || level == Level::WARN) || !ours(metadata.target()) {
         return None;
     }
-    let mut log_id = LogId(None);
-    event.record(&mut log_id);
-    log_id.0
+    let callsite = metadata.callsite();
+    if let Some(cached) = CALLSITE_LINE.with(|cache| cache.borrow().get(&callsite).copied()) {
+        return cached;
+    }
+    let line = if metadata.fields().field("log_id").is_some() {
+        let mut log_id = LogId(None);
+        event.record(&mut log_id);
+        log_id.0
+    } else {
+        None
+    };
+    CALLSITE_LINE.with(|cache| {
+        cache.borrow_mut().insert(callsite, line);
+    });
+    line
 }
 
 /// The event formatter that applies the [`Budget`]: wraps the one that writes the line.

@@ -209,10 +209,17 @@ fn a_flood_writes_the_budget_and_one_summary_that_counts_the_rest() {
 fn the_summary_gives_each_id_its_own_field() {
     let lines = written("info", |withheld| {
         withheld.spend_for(Duration::from_secs(3600));
-        for (times, id) in (1..).zip(&BEFORE_AUTHENTICATION[..4]) {
-            for _ in 0..times {
-                info!(log_id = *id, "a line before authentication");
-            }
+        // Distinct static callsites mirror production, where every log statement carries a fixed
+        // `log_id` literal and `CALLSITE_LINE` caches each callsite's resolved index.
+        info!(log_id = ESTABLISHED, "a line before authentication");
+        for _ in 0..2 {
+            info!(log_id = FAILED, "a line before authentication");
+        }
+        for _ in 0..3 {
+            info!(log_id = CLOSING, "a line before authentication");
+        }
+        for _ in 0..4 {
+            info!(log_id = CLOSED, "a line before authentication");
         }
         withheld.summarise_now();
     });
