@@ -257,6 +257,18 @@ impl CapsuleDecoder {
         self.header.held() + self.partial.len() + self.chunk.len()
     }
 
+    /// Snapshot of `(state_tag, header_held, partial_len, skip_remaining)` for formal BFS checks
+    /// (`0 = Header`, `1 = Value`, `2 = Skip`).
+    #[cfg(test)]
+    pub(crate) fn state_kind_for_tests(&self) -> (u8, usize, usize, u64) {
+        let (tag, remaining) = match self.state {
+            State::Header => (0, 0),
+            State::Value { .. } => (1, 0),
+            State::Skip { remaining } => (2, remaining),
+        };
+        (tag, self.header.held(), self.partial.len(), remaining)
+    }
+
     /// Decodes the next capsule of interest.
     ///
     /// `Ok(None)` means more bytes are needed, not an error. Unknown capsule types are consumed

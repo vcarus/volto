@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use crate::congestion::{
     Arrivals, BaseLoss, CONFIRM_INTERVALS, CWND_GAIN_PERMILLE, Closed, EMPTY_PROBES,
-    GAIN_FLOOR_PERMILLE, GAIN_MAX_WAIT, Gain, LowSamples, ProbeSchedule, READINGS,
-    SENDS_PER_SILENCE, SILENCE, Silence, Startup,
+    GAIN_FLOOR_PERMILLE, GAIN_MAX_WAIT, Gain, LowSamples, MIN_WINDOW_PACKETS, ProbeSchedule,
+    READINGS, SENDS_PER_SILENCE, SILENCE, Silence, Startup, step_recovery_window,
 };
 
 // ---------------------------------------------------------------------------
@@ -1621,5 +1621,222 @@ fn model_check_min_rtt_low_samples_and_arrivals_silence() {
         arr_visited.len() >= 100 && arr_transitions >= 2_000,
         "unexpectedly small Arrivals state graph: visited={}, transitions={arr_transitions}",
         arr_visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14. congestion::recovery lifecycle & floor BFS (D108, D169)
+// ---------------------------------------------------------------------------
+
+/// Canonical state of the `Idle` <-> `InRecovery` lifecycle at fixed `mtu = 1200`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RecoveryLifecycle {
+    Idle,
+    InRecovery {
+        window: u64,
+        /// Whether a later loss refreshed `last_loss` strictly past `began`, opening the
+        /// `began < sent <= last_loss` window where ACKs grow the window without exiting.
+        last_loss_after_began: bool,
+    },
+}
+
+/// Relative send epoch of the latest acknowledged packet in an ACK batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckSentEpoch {
+    BeforeBegan,
+    BetweenBeganAndLastLoss,
+    AfterLastLoss,
+}
+
+/// Exhaustively explores the multi-round `congestion::recovery` lifecycle (`Idle` <-> `InRecovery`)
+/// over discrete `(in_flight, acked, lost, ack_sent_epoch)` transitions at fixed `mtu = 1200`,
+/// proving: recovery never lowers the window below `max(in_flight + acked, 4 * mtu)`, window grows
+/// by `acked` iff `acked_after_began`, `last_loss` refreshes iff `lost > 0`, and recovery exits
+/// iff `lost == 0 && acked_after_last_loss`, with non-vacuous witnesses (D108, D169).
+#[test]
+fn model_check_recovery_lifecycle_and_floor() {
+    const MTU: u64 = 1_200;
+    const MIN_FLOOR: u64 = MIN_WINDOW_PACKETS * MTU;
+    const WINDOW_EXPLORE_CAP: u64 = 12 * MTU;
+
+    const IN_FLIGHTS: [u64; 4] = [0, MTU, 3 * MTU, 5 * MTU];
+    const ACKEDS: [u64; 4] = [0, 600, MTU, 2 * MTU];
+    const LOSTS: [u64; 4] = [0, 600, MTU, 3 * MTU];
+    const EPOCHS: [AckSentEpoch; 3] = [
+        AckSentEpoch::BeforeBegan,
+        AckSentEpoch::BetweenBeganAndLastLoss,
+        AckSentEpoch::AfterLastLoss,
+    ];
+
+    let mut visited: BTreeSet<RecoveryLifecycle> = BTreeSet::new();
+    let mut queue: VecDeque<RecoveryLifecycle> = VecDeque::new();
+    visited.insert(RecoveryLifecycle::Idle);
+    queue.push_back(RecoveryLifecycle::Idle);
+
+    let mut saw_entry_at_floor = false;
+    let mut saw_entry_above_floor = false;
+    let mut saw_no_growth_before_began = false;
+    let mut saw_growth_after_began = false;
+    let mut saw_loss_clamped_to_floor = false;
+    let mut saw_last_loss_refreshed = false;
+    let mut saw_loss_blocked_exit = false;
+    let mut saw_exit = false;
+    let mut transitions = 0usize;
+
+    while let Some(state) = queue.pop_front() {
+        for in_flight in IN_FLIGHTS {
+            for acked in ACKEDS {
+                for lost in LOSTS {
+                    let floor = in_flight.saturating_add(acked).max(MIN_FLOOR);
+                    let epochs: &[AckSentEpoch] = match state {
+                        RecoveryLifecycle::Idle => &[AckSentEpoch::BeforeBegan],
+                        RecoveryLifecycle::InRecovery {
+                            last_loss_after_began: false,
+                            ..
+                        } => &[AckSentEpoch::BeforeBegan, AckSentEpoch::AfterLastLoss],
+                        RecoveryLifecycle::InRecovery {
+                            last_loss_after_began: true,
+                            ..
+                        } => &EPOCHS,
+                    };
+
+                    for &epoch in epochs {
+                        let (prev_window, acked_after_began, acked_after_last_loss) = match state {
+                            RecoveryLifecycle::Idle => (None, false, false),
+                            RecoveryLifecycle::InRecovery { window, .. } => (
+                                Some(window),
+                                matches!(
+                                    epoch,
+                                    AckSentEpoch::BetweenBeganAndLastLoss
+                                        | AckSentEpoch::AfterLastLoss
+                                ),
+                                matches!(epoch, AckSentEpoch::AfterLastLoss),
+                            ),
+                        };
+
+                        let outcome = step_recovery_window(
+                            prev_window,
+                            in_flight,
+                            acked,
+                            lost,
+                            MTU,
+                            acked_after_began,
+                            acked_after_last_loss,
+                        );
+
+                        let next = match (state, outcome) {
+                            (RecoveryLifecycle::Idle, None) => {
+                                assert_eq!(lost, 0, "Idle with lost > 0 must enter recovery");
+                                RecoveryLifecycle::Idle
+                            }
+                            (RecoveryLifecycle::Idle, Some((win, refresh))) => {
+                                assert!(lost > 0, "Idle with lost == 0 must not enter recovery");
+                                assert!(refresh, "entering recovery must stamp last_loss");
+                                assert_eq!(win, floor);
+                                assert!(win >= MIN_FLOOR);
+                                if in_flight + acked < MIN_FLOOR {
+                                    saw_entry_at_floor = true;
+                                } else if in_flight + acked > MIN_FLOOR {
+                                    saw_entry_above_floor = true;
+                                }
+                                RecoveryLifecycle::InRecovery {
+                                    window: win,
+                                    last_loss_after_began: false,
+                                }
+                            }
+                            (RecoveryLifecycle::InRecovery { .. }, None) => {
+                                assert!(
+                                    lost == 0 && acked_after_last_loss,
+                                    "recovery must exit iff lost == 0 && acked_after_last_loss"
+                                );
+                                saw_exit = true;
+                                RecoveryLifecycle::Idle
+                            }
+                            (
+                                RecoveryLifecycle::InRecovery {
+                                    window: prev,
+                                    last_loss_after_began,
+                                },
+                                Some((win, refresh)),
+                            ) => {
+                                assert!(
+                                    !(lost == 0 && acked_after_last_loss),
+                                    "recovery failed to exit when lost == 0 && \
+                                     acked_after_last_loss"
+                                );
+                                assert_eq!(
+                                    refresh,
+                                    lost > 0,
+                                    "last_loss must refresh iff lost > 0"
+                                );
+                                assert!(win >= floor, "recovery window dropped below floor");
+                                assert!(win >= MIN_FLOOR, "recovery window dropped below 4*MTU");
+
+                                let grown = if acked_after_began { acked } else { 0 };
+                                let expected =
+                                    prev.saturating_sub(lost).saturating_add(grown).max(floor);
+                                assert_eq!(win, expected);
+
+                                if !acked_after_began && acked > 0 && lost == 0 && prev >= floor {
+                                    assert_eq!(win, prev);
+                                    saw_no_growth_before_began = true;
+                                }
+                                if acked_after_began
+                                    && acked > 0
+                                    && lost == 0
+                                    && prev + acked > floor
+                                {
+                                    assert_eq!(win, prev + acked);
+                                    saw_growth_after_began = true;
+                                }
+                                if lost > 0 && prev.saturating_sub(lost) + grown < floor {
+                                    assert_eq!(win, floor);
+                                    saw_loss_clamped_to_floor = true;
+                                }
+                                if refresh {
+                                    saw_last_loss_refreshed = true;
+                                }
+                                if lost > 0 && acked_after_last_loss {
+                                    saw_loss_blocked_exit = true;
+                                }
+
+                                RecoveryLifecycle::InRecovery {
+                                    window: win,
+                                    last_loss_after_began: last_loss_after_began || refresh,
+                                }
+                            }
+                        };
+
+                        transitions += 1;
+                        let within_cap = match next {
+                            RecoveryLifecycle::Idle => true,
+                            RecoveryLifecycle::InRecovery { window, .. } => {
+                                window <= WINDOW_EXPLORE_CAP
+                            }
+                        };
+                        if within_cap && visited.insert(next) {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        saw_entry_at_floor
+            && saw_entry_above_floor
+            && saw_no_growth_before_began
+            && saw_growth_after_began
+            && saw_loss_clamped_to_floor
+            && saw_last_loss_refreshed
+            && saw_loss_blocked_exit
+            && saw_exit,
+        "recovery BFS missed a required witness"
+    );
+    assert!(
+        visited.len() >= 20 && transitions >= 2_000,
+        "unexpectedly small recovery state graph: visited={}, transitions={transitions}",
+        visited.len()
     );
 }

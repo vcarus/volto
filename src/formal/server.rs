@@ -1333,3 +1333,470 @@ fn model_check_log_filter_specificity_and_silencing() {
          silences={refused_silences}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 9. CapsuleDecoder state transitions & chunk-split equivalence (D99, D169)
+// ---------------------------------------------------------------------------
+
+/// Encodes a raw capsule `(capsule_type, declared_len)` followed by `body` bytes.
+fn raw_capsule(capsule_type: u64, declared_len: u64, body: &[u8]) -> Vec<u8> {
+    let mut out = bytes::BytesMut::new();
+    crate::varint::put_varint(&mut out, capsule_type);
+    crate::varint::put_varint(&mut out, declared_len);
+    out.extend_from_slice(body);
+    out.to_vec()
+}
+
+/// Canonical BFS key for [`crate::capsule::CapsuleDecoder`] in `Mode::Datagram` or `Mode::Kept`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CapsuleKey {
+    /// `0 = Header`, `1 = Value`, `2 = Skip`, `3 = Errored`.
+    tag: u8,
+    header_held: usize,
+    /// `0 = empty`, `1 = partial`.
+    partial_bucket: u8,
+    /// `0 = none`, `1 = small (1..=64)`, `2 = huge (> 64)`.
+    skip_bucket: u8,
+    /// Error variant tag (`0 = none`, `1 = DatagramTooLarge`, `2 = MalformedDatagram`,
+    /// `3 = PayloadTooLarge`).
+    err_tag: u8,
+    /// Active streaming capsule index (`None` when at boundary between test items).
+    active_item: Option<u8>,
+    /// Next chunk index within `active_item`.
+    active_step: u8,
+}
+
+fn capsule_key(
+    decoder: &crate::capsule::CapsuleDecoder,
+    err: Option<crate::capsule::Error>,
+    active_item: Option<u8>,
+    active_step: u8,
+) -> CapsuleKey {
+    use crate::capsule::Error;
+    let (tag, header_held, partial_len, skip_rem) = decoder.state_kind_for_tests();
+    let err_tag = match err {
+        None => 0,
+        Some(Error::DatagramTooLarge { .. }) => 1,
+        Some(Error::MalformedDatagram) => 2,
+        Some(Error::PayloadTooLarge { .. }) => 3,
+    };
+    CapsuleKey {
+        tag: if err.is_some() { 3 } else { tag },
+        header_held,
+        partial_bucket: u8::from(partial_len > 0),
+        skip_bucket: match skip_rem {
+            0 => 0,
+            1..=64 => 1,
+            _ => 2,
+        },
+        err_tag,
+        active_item,
+        active_step,
+    }
+}
+
+/// Checks `at_capsule_boundary()` exactness and `buffered_len()` boundedness after a drain.
+fn assert_capsule_decoder_invariants(
+    decoder: &crate::capsule::CapsuleDecoder,
+    max_value_bound: usize,
+) {
+    let (tag, header_held, partial_len, skip_rem) = decoder.state_kind_for_tests();
+    let buffered = decoder.buffered_len();
+    assert_eq!(
+        decoder.at_capsule_boundary(),
+        tag == 0 && header_held == 0 && partial_len == 0 && buffered == 0,
+        "at_capsule_boundary mismatch: state=({tag}, {header_held}, {partial_len}, {skip_rem}), \
+         buffered={buffered}"
+    );
+    match tag {
+        0 => {
+            assert_eq!(partial_len, 0);
+            assert_eq!(buffered, header_held);
+            assert!(header_held < 16, "unfinished header exceeded 15 bytes");
+        }
+        1 => {
+            assert_eq!(header_held, 0);
+            assert_eq!(buffered, partial_len);
+            assert!(
+                buffered <= max_value_bound,
+                "buffered value {buffered} exceeded bound {max_value_bound}"
+            );
+        }
+        2 => {
+            assert_eq!(header_held, 0);
+            assert_eq!(partial_len, 0);
+            assert_eq!(
+                buffered, 0,
+                "skipped unknown-type capsule must never buffer payload bytes"
+            );
+            assert!(skip_rem > 0, "spent Skip must transition to Header");
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Exhaustively explores [`crate::capsule::CapsuleDecoder`] across `State::{Header, Value, Skip}`
+/// in both `Mode::Datagram` (`next_udp_capsule`) and `Mode::Kept(&[0x10])` (`next_kept`), stepping
+/// through 1-byte, multi-byte, and whole-buffer delivery of valid `DATAGRAM` capsules (Context ID
+/// `0` and non-zero unknown context), kept custom capsules, oversized kept capsules, unknown-type
+/// skipped capsules (including huge declared lengths), oversized `DATAGRAM` headers
+/// (`Error::DatagramTooLarge`), malformed 0-length `DATAGRAM` capsules
+/// (`Error::MalformedDatagram`), and Context-0 oversized payloads (`Error::PayloadTooLarge`),
+/// asserting exact chunk-split vs single-chunk output equivalence, `at_capsule_boundary()`
+/// exactness, and `buffered_len()` boundedness at every reachable state (D99, D169).
+#[test]
+fn model_check_capsule_decoder_state_transitions() {
+    use crate::capsule::{
+        CAPSULE_TYPE_DATAGRAM, CapsuleDecoder, Error, MAX_DATAGRAM_CAPSULE_VALUE, MAX_KEPT_VALUE,
+        UdpCapsule, encode_datagram,
+    };
+    use crate::datagram::MAX_UDP_PAYLOAD;
+    use bytes::Bytes;
+
+    // --- Part 1: Mode::Datagram (`next_udp_capsule`) ---
+    // Each item is `(wire_bytes, chunk_split_points)` where `chunk_split_points` partitions
+    // `wire_bytes` into incremental chunks (1-byte steps for small items, multi-byte for large).
+    let udp_payload = encode_datagram(0, &[0xAA, 0xBB]).to_vec();
+    let other_ctx = encode_datagram(0x42, &[0xCC]).to_vec();
+    let unknown_small = raw_capsule(0x11, 2, &[0x01, 0x02]);
+    // Unknown capsule declaring 1_000_000_000 bytes with only 3 payload bytes delivered so the
+    // decoder enters and stays in `State::Skip` with `buffered_len() == 0`.
+    let unknown_huge = raw_capsule(0x12, 1_000_000_000, &[0xDE, 0xAD, 0xBE]);
+    let malformed_zero = raw_capsule(CAPSULE_TYPE_DATAGRAM, 0, &[]);
+    let dgram_too_large = raw_capsule(CAPSULE_TYPE_DATAGRAM, MAX_DATAGRAM_CAPSULE_VALUE + 1, &[]);
+    let payload_too_large = encode_datagram(0, &vec![0x55u8; MAX_UDP_PAYLOAD + 1]).to_vec();
+
+    // Build chunk sequences for each item (1-byte chunks for small items, 4-chunk split spanning
+    // header + value for `payload_too_large`).
+    let byte_chunks = |wire: &[u8]| -> Vec<Vec<u8>> { wire.iter().map(|&b| vec![b]).collect() };
+    let dgram_items: Vec<(Vec<u8>, Vec<Vec<u8>>)> = vec![
+        (udp_payload.clone(), byte_chunks(&udp_payload)),
+        (other_ctx.clone(), byte_chunks(&other_ctx)),
+        (unknown_small.clone(), byte_chunks(&unknown_small)),
+        (unknown_huge.clone(), byte_chunks(&unknown_huge)),
+        (malformed_zero.clone(), byte_chunks(&malformed_zero)),
+        (dgram_too_large.clone(), byte_chunks(&dgram_too_large)),
+        (
+            payload_too_large.clone(),
+            vec![
+                payload_too_large[..2].to_vec(),
+                payload_too_large[2..16].to_vec(),
+                payload_too_large[16..1024].to_vec(),
+                payload_too_large[1024..].to_vec(),
+            ],
+        ),
+    ];
+
+    let max_dgram_bound = usize::try_from(MAX_DATAGRAM_CAPSULE_VALUE).unwrap();
+
+    struct DgramNode {
+        wire: Vec<u8>,
+        chunks: Vec<Vec<u8>>,
+        active_item: Option<u8>,
+        active_step: u8,
+        err: Option<Error>,
+    }
+
+    let drain_dgram = |chunks: &[Vec<u8>]| -> (CapsuleDecoder, Vec<UdpCapsule>, Option<Error>) {
+        let mut dec = CapsuleDecoder::new();
+        let mut out = Vec::new();
+        for c in chunks {
+            dec.push(Bytes::copy_from_slice(c));
+            loop {
+                match dec.next_udp_capsule() {
+                    Ok(Some(cap)) => out.push(cap),
+                    Ok(None) => {
+                        assert_capsule_decoder_invariants(&dec, max_dgram_bound);
+                        break;
+                    }
+                    Err(e) => return (dec, out, Some(e)),
+                }
+            }
+        }
+        (dec, out, None)
+    };
+
+    let init_dec = CapsuleDecoder::new();
+    assert_capsule_decoder_invariants(&init_dec, max_dgram_bound);
+    let init_key = capsule_key(&init_dec, None, None, 0);
+
+    let mut visited: BTreeSet<CapsuleKey> = BTreeSet::new();
+    let mut queue: VecDeque<DgramNode> = VecDeque::new();
+    visited.insert(init_key);
+    queue.push_back(DgramNode {
+        wire: Vec::new(),
+        chunks: Vec::new(),
+        active_item: None,
+        active_step: 0,
+        err: None,
+    });
+
+    let mut saw_udp_payload = false;
+    let mut saw_other_context = false;
+    let mut saw_skip_small = false;
+    let mut saw_skip_huge = false;
+    let mut saw_datagram_too_large = false;
+    let mut saw_malformed_datagram = false;
+    let mut saw_payload_too_large = false;
+    let mut dgram_transitions = 0usize;
+
+    while let Some(node) = queue.pop_front() {
+        if node.err.is_some() {
+            continue;
+        }
+        let mut next_actions: Vec<(Vec<u8>, Option<u8>, u8)> = Vec::new();
+        match node.active_item {
+            None => {
+                // At capsule boundary (or in persistent huge Skip): try whole-buffer delivery and
+                // incremental chunked delivery of every item.
+                for (idx, (whole, split)) in dgram_items.iter().enumerate() {
+                    let item_id = u8::try_from(idx).unwrap();
+                    next_actions.push((whole.clone(), None, 0));
+                    if split.len() > 1 {
+                        next_actions.push((split[0].clone(), Some(item_id), 1));
+                    }
+                }
+            }
+            Some(item_id) => {
+                let split = &dgram_items[usize::from(item_id)].1;
+                let step = usize::from(node.active_step);
+                let is_last = step + 1 >= split.len();
+                next_actions.push((
+                    split[step].clone(),
+                    if is_last { None } else { Some(item_id) },
+                    if is_last { 0 } else { node.active_step + 1 },
+                ));
+                // Also test coalescing the remainder of the active item in one multi-byte chunk.
+                if !is_last {
+                    let rest: Vec<u8> = split[step..].concat();
+                    next_actions.push((rest, None, 0));
+                }
+            }
+        }
+
+        for (chunk, next_item, next_step) in next_actions {
+            let mut next_wire = node.wire.clone();
+            next_wire.extend_from_slice(&chunk);
+            let mut next_chunks = node.chunks.clone();
+            next_chunks.push(chunk);
+
+            let (chunked_dec, chunked_out, chunked_err) = drain_dgram(&next_chunks);
+            let (single_dec, single_out, single_err) =
+                drain_dgram(std::slice::from_ref(&next_wire));
+
+            assert_eq!(chunked_out, single_out, "chunk-split output mismatch");
+            assert_eq!(chunked_err, single_err, "chunk-split error mismatch");
+            if chunked_err.is_none() {
+                assert_eq!(
+                    chunked_dec.at_capsule_boundary(),
+                    single_dec.at_capsule_boundary()
+                );
+                assert_eq!(chunked_dec.buffered_len(), single_dec.buffered_len());
+                assert_eq!(
+                    chunked_dec.state_kind_for_tests(),
+                    single_dec.state_kind_for_tests()
+                );
+            }
+
+            for cap in &chunked_out {
+                match cap {
+                    UdpCapsule::Payload(_) => saw_udp_payload = true,
+                    UdpCapsule::OtherContext(0x42) => saw_other_context = true,
+                    UdpCapsule::OtherContext(id) => panic!("unexpected context id {id}"),
+                }
+            }
+            match chunked_err {
+                Some(Error::DatagramTooLarge { .. }) => saw_datagram_too_large = true,
+                Some(Error::MalformedDatagram) => saw_malformed_datagram = true,
+                Some(Error::PayloadTooLarge { length }) => {
+                    assert_eq!(length, MAX_UDP_PAYLOAD + 1);
+                    saw_payload_too_large = true;
+                }
+                None => {}
+            }
+            let (tag, _, _, skip_rem) = chunked_dec.state_kind_for_tests();
+            if tag == 2 {
+                if skip_rem <= 64 {
+                    saw_skip_small = true;
+                } else {
+                    saw_skip_huge = true;
+                }
+            }
+
+            dgram_transitions += 1;
+            let key = capsule_key(&chunked_dec, chunked_err, next_item, next_step);
+            if visited.insert(key) {
+                queue.push_back(DgramNode {
+                    wire: next_wire,
+                    chunks: next_chunks,
+                    active_item: next_item,
+                    active_step: next_step,
+                    err: chunked_err,
+                });
+            }
+        }
+    }
+
+    assert!(
+        saw_udp_payload
+            && saw_other_context
+            && saw_skip_small
+            && saw_skip_huge
+            && saw_datagram_too_large
+            && saw_malformed_datagram
+            && saw_payload_too_large,
+        "Datagram BFS missed a required witness"
+    );
+    assert!(
+        visited.len() >= 30 && dgram_transitions >= 80,
+        "unexpectedly small Datagram CapsuleDecoder graph: visited={}, \
+         transitions={dgram_transitions}",
+        visited.len()
+    );
+
+    // --- Part 2: Mode::Kept(&[0x10]) (`next_kept`) ---
+    const KEPT_TYPES: &[u64] = &[0x10];
+    let max_kept_bound = usize::try_from(MAX_KEPT_VALUE).unwrap();
+
+    let kept_valid = raw_capsule(0x10, 2, &[0xDE, 0xAD]);
+    let kept_oversized = raw_capsule(0x10, MAX_KEPT_VALUE + 1, &vec![0x77u8; max_kept_bound + 1]);
+    let datagram_skipped = encode_datagram(0, &[0x01, 0x02]).to_vec();
+    let kept_unknown_huge = raw_capsule(0x22, 1_000_000_000, &[0xAA, 0xBB]);
+
+    let kept_items: Vec<(Vec<u8>, Vec<Vec<u8>>)> = vec![
+        (kept_valid.clone(), byte_chunks(&kept_valid)),
+        (
+            kept_oversized.clone(),
+            vec![
+                kept_oversized[..1].to_vec(),
+                kept_oversized[1..3].to_vec(),
+                kept_oversized[3..20].to_vec(),
+                kept_oversized[20..].to_vec(),
+            ],
+        ),
+        (datagram_skipped.clone(), byte_chunks(&datagram_skipped)),
+        (kept_unknown_huge.clone(), byte_chunks(&kept_unknown_huge)),
+    ];
+
+    let drain_kept = |chunks: &[Vec<u8>]| -> (CapsuleDecoder, Vec<(u64, Bytes)>) {
+        let mut dec = CapsuleDecoder::keeping(KEPT_TYPES);
+        let mut out = Vec::new();
+        for c in chunks {
+            dec.push(Bytes::copy_from_slice(c));
+            while let Some(item) = dec.next_kept() {
+                out.push(item);
+            }
+            assert_capsule_decoder_invariants(&dec, max_kept_bound);
+        }
+        (dec, out)
+    };
+
+    struct KeptNode {
+        wire: Vec<u8>,
+        chunks: Vec<Vec<u8>>,
+        active_item: Option<u8>,
+        active_step: u8,
+    }
+
+    let init_kept = CapsuleDecoder::keeping(KEPT_TYPES);
+    assert_capsule_decoder_invariants(&init_kept, max_kept_bound);
+    let mut kept_visited: BTreeSet<CapsuleKey> = BTreeSet::new();
+    let mut kept_queue: VecDeque<KeptNode> = VecDeque::new();
+    kept_visited.insert(capsule_key(&init_kept, None, None, 0));
+    kept_queue.push_back(KeptNode {
+        wire: Vec::new(),
+        chunks: Vec::new(),
+        active_item: None,
+        active_step: 0,
+    });
+
+    let mut saw_kept_custom = false;
+    let mut saw_kept_skip_small = false;
+    let mut saw_kept_skip_huge = false;
+    let mut kept_transitions = 0usize;
+
+    while let Some(node) = kept_queue.pop_front() {
+        let mut next_actions: Vec<(Vec<u8>, Option<u8>, u8)> = Vec::new();
+        match node.active_item {
+            None => {
+                for (idx, (whole, split)) in kept_items.iter().enumerate() {
+                    let item_id = u8::try_from(idx).unwrap();
+                    next_actions.push((whole.clone(), None, 0));
+                    if split.len() > 1 {
+                        next_actions.push((split[0].clone(), Some(item_id), 1));
+                    }
+                }
+            }
+            Some(item_id) => {
+                let split = &kept_items[usize::from(item_id)].1;
+                let step = usize::from(node.active_step);
+                let is_last = step + 1 >= split.len();
+                next_actions.push((
+                    split[step].clone(),
+                    if is_last { None } else { Some(item_id) },
+                    if is_last { 0 } else { node.active_step + 1 },
+                ));
+                if !is_last {
+                    let rest: Vec<u8> = split[step..].concat();
+                    next_actions.push((rest, None, 0));
+                }
+            }
+        }
+
+        for (chunk, next_item, next_step) in next_actions {
+            let mut next_wire = node.wire.clone();
+            next_wire.extend_from_slice(&chunk);
+            let mut next_chunks = node.chunks.clone();
+            next_chunks.push(chunk);
+
+            let (chunked_dec, chunked_out) = drain_kept(&next_chunks);
+            let (single_dec, single_out) = drain_kept(std::slice::from_ref(&next_wire));
+
+            assert_eq!(chunked_out, single_out, "Kept chunk-split output mismatch");
+            assert_eq!(
+                chunked_dec.at_capsule_boundary(),
+                single_dec.at_capsule_boundary()
+            );
+            assert_eq!(chunked_dec.buffered_len(), single_dec.buffered_len());
+            assert_eq!(
+                chunked_dec.state_kind_for_tests(),
+                single_dec.state_kind_for_tests()
+            );
+
+            for (kind, payload) in &chunked_out {
+                assert_eq!(*kind, 0x10);
+                assert_eq!(&payload[..], &[0xDE, 0xAD]);
+                saw_kept_custom = true;
+            }
+            let (tag, _, _, skip_rem) = chunked_dec.state_kind_for_tests();
+            if tag == 2 {
+                if skip_rem <= 64 {
+                    saw_kept_skip_small = true;
+                } else {
+                    saw_kept_skip_huge = true;
+                }
+            }
+
+            kept_transitions += 1;
+            let key = capsule_key(&chunked_dec, None, next_item, next_step);
+            if kept_visited.insert(key) {
+                kept_queue.push_back(KeptNode {
+                    wire: next_wire,
+                    chunks: next_chunks,
+                    active_item: next_item,
+                    active_step: next_step,
+                });
+            }
+        }
+    }
+
+    assert!(
+        saw_kept_custom && saw_kept_skip_small && saw_kept_skip_huge,
+        "Kept BFS missed a required witness"
+    );
+    assert!(
+        kept_visited.len() >= 15 && kept_transitions >= 40,
+        "unexpectedly small Kept CapsuleDecoder graph: visited={}, transitions={kept_transitions}",
+        kept_visited.len()
+    );
+}

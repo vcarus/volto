@@ -116,7 +116,7 @@ use rate::Sample;
 use record::Counted;
 pub(crate) use record::Record;
 use recovery::Recovery;
-#[cfg(kani)]
+#[cfg(any(test, kani))]
 pub(crate) use recovery::step_recovery_window;
 pub(crate) use silence::{Ended, Silence, Watch};
 #[cfg(test)]
