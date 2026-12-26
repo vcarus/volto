@@ -40,7 +40,7 @@ jobs:
   kani:
     name: kani
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install cmake and libclang
@@ -82,4 +82,4 @@ jobs:
         run: |
           set -euo pipefail
           cargo kani --lib | tee "$RUNNER_TEMP/kani.log"
-          grep -q 'Complete - 30 successfully verified harnesses, 0 failures, 30 total' "$RUNNER_TEMP/kani.log"
+          grep -q 'Complete - 32 successfully verified harnesses, 0 failures, 32 total' "$RUNNER_TEMP/kani.log"
