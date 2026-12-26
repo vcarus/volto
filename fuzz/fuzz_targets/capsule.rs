@@ -8,7 +8,10 @@
 //! Other even inputs: arbitrary bytes pushed in varying chunks and read with either `next_capsule`
 //! (bit 2 = 0) or `next_udp_capsule` (bit 2 = 1), which adds RFC 9298 §5's `MAX_UDP_PAYLOAD` rule
 //! for Context ID 0; an error ends the stream, as `handle_stream_chunk` in
-//! `src/tunnel/udp/session.rs` ends it.
+//! `src/tunnel/udp/session.rs` ends it. A reference single-chunk `CapsuleDecoder` fed the full
+//! input at once must yield the exact same capsule sequence, terminal error variant, final
+//! `at_capsule_boundary()`, and `buffered_len()`, while every post-drain `buffered_len()` stays
+//! bounded by `MAX_DATAGRAM_CAPSULE_VALUE` so huge unknown-type capsules prove O(1) memory.
 //!
 //! Odd inputs: a round trip through `next_capsule` (bit 2 = 0) or `next_udp_capsule` (bit 2 = 1).
 //! A context id and payload are cut from the input, encoded with [`capsule::encode_datagram`],
@@ -51,41 +54,146 @@ fuzz_target!(|data: &[u8]| {
     let udp_mode = mode & 4 != 0;
 
     if mode & 1 == 0 {
+        // After draining to `Ok(None)`, `CapsuleDecoder` holds either an incomplete header
+        // (< 16 bytes), a partial DATAGRAM value (<= `MAX_DATAGRAM_CAPSULE_VALUE`), or 0 bytes
+        // while skipping an unknown capsule type of any declared length.
+        let buffered_ceiling = usize::try_from(MAX_DATAGRAM_CAPSULE_VALUE).unwrap();
         let mut decoder = CapsuleDecoder::new();
         let mut chunk_len = 1 + usize::from(mode) % 16;
         // One copy of the input, sliced per chunk, as the frame target does.
         let all = Bytes::copy_from_slice(rest);
         let mut offset = 0;
-        while offset < all.len() {
-            let take = chunk_len.min(all.len() - offset);
-            let chunk = all.slice(offset..offset + take);
-            offset += take;
-            chunk_len = (chunk_len % 16) + 1;
 
-            decoder.push(chunk);
-            if udp_mode {
+        if udp_mode {
+            let mut chunked_out = Vec::new();
+            let mut chunked_err = None;
+            while offset < all.len() {
+                let take = chunk_len.min(all.len() - offset);
+                let chunk = all.slice(offset..offset + take);
+                offset += take;
+                chunk_len = (chunk_len % 16) + 1;
+
+                decoder.push(chunk);
                 loop {
                     match decoder.next_udp_capsule() {
-                        Ok(Some(UdpCapsule::Payload(payload))) => {
-                            assert!(payload.len() <= MAX_UDP_PAYLOAD);
+                        Ok(Some(capsule)) => {
+                            match &capsule {
+                                UdpCapsule::Payload(payload) => {
+                                    assert!(payload.len() <= MAX_UDP_PAYLOAD);
+                                }
+                                UdpCapsule::OtherContext(id) => {
+                                    assert_ne!(*id, 0);
+                                }
+                            }
+                            chunked_out.push(capsule);
                         }
-                        Ok(Some(UdpCapsule::OtherContext(id))) => {
-                            assert_ne!(id, 0);
+                        Ok(None) => {
+                            assert!(
+                                decoder.buffered_len() <= buffered_ceiling,
+                                "buffered_len {} exceeded ceiling {buffered_ceiling}",
+                                decoder.buffered_len()
+                            );
+                            break;
                         }
-                        Ok(None) => break,
-                        Err(_) => return,
+                        Err(err) => {
+                            chunked_err = Some(err);
+                            break;
+                        }
                     }
                 }
-            } else {
-                loop {
-                    match decoder.next_capsule() {
-                        Ok(Some(Capsule::Datagram { .. })) => continue,
-                        Ok(None) => break,
-                        Err(_) => return,
+                if chunked_err.is_some() {
+                    break;
+                }
+            }
+
+            let mut reference = CapsuleDecoder::new();
+            reference.push(all);
+            let mut ref_out = Vec::new();
+            let mut ref_err = None;
+            loop {
+                match reference.next_udp_capsule() {
+                    Ok(Some(capsule)) => ref_out.push(capsule),
+                    Ok(None) => break,
+                    Err(err) => {
+                        ref_err = Some(err);
+                        break;
                     }
                 }
             }
-            let _ = decoder.at_capsule_boundary();
+
+            assert_eq!(
+                chunked_out, ref_out,
+                "chunk-split UDP capsule output mismatch"
+            );
+            assert_eq!(
+                chunked_err, ref_err,
+                "chunk-split UDP capsule error mismatch"
+            );
+            if chunked_err.is_none() {
+                assert_eq!(
+                    decoder.at_capsule_boundary(),
+                    reference.at_capsule_boundary()
+                );
+                assert_eq!(decoder.buffered_len(), reference.buffered_len());
+                assert!(reference.buffered_len() <= buffered_ceiling);
+            }
+        } else {
+            let mut chunked_out = Vec::new();
+            let mut chunked_err = None;
+            while offset < all.len() {
+                let take = chunk_len.min(all.len() - offset);
+                let chunk = all.slice(offset..offset + take);
+                offset += take;
+                chunk_len = (chunk_len % 16) + 1;
+
+                decoder.push(chunk);
+                loop {
+                    match decoder.next_capsule() {
+                        Ok(Some(capsule)) => chunked_out.push(capsule),
+                        Ok(None) => {
+                            assert!(
+                                decoder.buffered_len() <= buffered_ceiling,
+                                "buffered_len {} exceeded ceiling {buffered_ceiling}",
+                                decoder.buffered_len()
+                            );
+                            break;
+                        }
+                        Err(err) => {
+                            chunked_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if chunked_err.is_some() {
+                    break;
+                }
+            }
+
+            let mut reference = CapsuleDecoder::new();
+            reference.push(all);
+            let mut ref_out = Vec::new();
+            let mut ref_err = None;
+            loop {
+                match reference.next_capsule() {
+                    Ok(Some(capsule)) => ref_out.push(capsule),
+                    Ok(None) => break,
+                    Err(err) => {
+                        ref_err = Some(err);
+                        break;
+                    }
+                }
+            }
+
+            assert_eq!(chunked_out, ref_out, "chunk-split capsule output mismatch");
+            assert_eq!(chunked_err, ref_err, "chunk-split capsule error mismatch");
+            if chunked_err.is_none() {
+                assert_eq!(
+                    decoder.at_capsule_boundary(),
+                    reference.at_capsule_boundary()
+                );
+                assert_eq!(decoder.buffered_len(), reference.buffered_len());
+                assert!(reference.buffered_len() <= buffered_ceiling);
+            }
         }
         return;
     }
