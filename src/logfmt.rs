@@ -112,9 +112,59 @@ pub fn bounded_bytes(token: &[u8]) -> Cow<'_, str> {
 /// assert!(!escaped_bytes(b"a\nb").contains('\n'));
 /// ```
 pub fn escaped_bytes(token: &[u8]) -> String {
-    // `Debug` for `Cow<str>` forwards to the `str`'s, which is the quoted,
-    // control-character-escaping spelling tracing gives a `str` field.
-    format!("{:?}", bounded_bytes(token))
+    use std::fmt::Write as _;
+
+    let truncated = token.len() > MAX_TOKEN;
+    let slice = if truncated {
+        &token[..MAX_TOKEN]
+    } else {
+        token
+    };
+
+    // Decode `slice` without heap allocation: valid UTF-8 borrows directly, and invalid UTF-8
+    // replaces each invalid sequence with U+FFFD (3 bytes) inside a 96-byte stack buffer.
+    let mut stack = [0u8; MAX_TOKEN * 3];
+    let head = match std::str::from_utf8(slice) {
+        Ok(valid) => valid,
+        Err(_) => {
+            let mut written = 0;
+            for chunk in slice.utf8_chunks() {
+                let valid = chunk.valid().as_bytes();
+                stack[written..written + valid.len()].copy_from_slice(valid);
+                written += valid.len();
+                if !chunk.invalid().is_empty() {
+                    const REPLACEMENT: &[u8] = "\u{fffd}".as_bytes();
+                    stack[written..written + REPLACEMENT.len()].copy_from_slice(REPLACEMENT);
+                    written += REPLACEMENT.len();
+                }
+            }
+            std::str::from_utf8(&stack[..written]).unwrap_or_default()
+        }
+    };
+
+    // One pre-sized allocation for the quoted `Debug` form and optional truncation suffix.
+    let suffix_cap = if truncated { 48 } else { 0 };
+    let mut out = String::with_capacity(head.len() + 2 + suffix_cap);
+    // `Debug` for `str` produces the quoted, control-character-escaping spelling tracing gives a
+    // `str` field.
+    let _ = write!(&mut out, "{head:?}");
+    if truncated {
+        // The truncation suffix is pure ASCII, so inserting it before the closing quote matches
+        // `format!("{:?}", bounded_bytes(token))` byte for byte.
+        out.pop();
+        let _ = write!(&mut out, "... <truncated from {} bytes>\"", token.len());
+    }
+    out
+}
+
+/// Escapes a peer-written QUIC close reason phrase, avoiding heap allocation for the common empty
+/// reason phrase.
+fn peer_reason(reason: &[u8]) -> bytes::Bytes {
+    if reason.is_empty() {
+        bytes::Bytes::from_static(b"\"\"")
+    } else {
+        escaped_bytes(reason).into()
+    }
 }
 
 /// The same error, with any reason phrase the peer wrote passed through [`escaped_bytes`].
@@ -130,13 +180,13 @@ pub(crate) fn peer_error(error: quicapi::ConnectionError) -> quicapi::Connection
     match error {
         quicapi::ConnectionError::ConnectionClosed(close) => {
             quicapi::ConnectionError::ConnectionClosed(quicapi::ConnectionClose {
-                reason: escaped_bytes(&close.reason).into(),
+                reason: peer_reason(&close.reason),
                 ..close
             })
         }
         quicapi::ConnectionError::ApplicationClosed(close) => {
             quicapi::ConnectionError::ApplicationClosed(quicapi::ApplicationClose {
-                reason: escaped_bytes(&close.reason).into(),
+                reason: peer_reason(&close.reason),
                 ..close
             })
         }
