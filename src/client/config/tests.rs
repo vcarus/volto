@@ -755,3 +755,119 @@ fn missing_surge_cli_warns_for_hostname_address() {
     );
     assert_eq!(loaded.diagnostics.warnings, loaded.config.warnings);
 }
+
+#[test]
+fn startup_stamp_changed_keys_detects_every_non_log_field_without_exposing_secrets() {
+    let load = |text: &str| Loaded::parse(Path::new("bauta.toml"), text).expect("valid config");
+    let obf_key = crate::config::tests::OBFUSCATION_KEY;
+    let base_text = file(
+        &format!("datapath = \"socket\"\nobfuscation_key = \"{obf_key}\""),
+        "",
+    );
+    let base = load(&base_text).stamp;
+    assert!(base.matches(&load(&base_text).stamp));
+    assert!(base.changed_keys(&load(&base_text).stamp).is_empty());
+
+    // Changing only [log].level produces no changed startup keys.
+    let log_only = load(&base_text.replace("level = \"debug\"", "level = \"warn\"")).stamp;
+    assert!(base.matches(&log_only));
+    assert!(base.changed_keys(&log_only).is_empty());
+
+    // server.address
+    let diff_addr = load(&base_text.replace("192.0.2.1:443", "192.0.2.2:443")).stamp;
+    assert_eq!(base.changed_keys(&diff_addr), vec!["server.address"]);
+
+    // server.socks5_proxy added while server.address stays the same
+    let with_proxy = load(&base_text.replace(
+        "[server]\n",
+        "[server]\nsocks5_proxy = \"127.0.0.1:1089\"\n",
+    ))
+    .stamp;
+    assert_eq!(base.changed_keys(&with_proxy), vec!["server.socks5_proxy"]);
+    let diff_proxy = load(&base_text.replace(
+        "[server]\n",
+        "[server]\nsocks5_proxy = \"127.0.0.1:1090\"\n",
+    ))
+    .stamp;
+    assert_eq!(
+        with_proxy.changed_keys(&diff_proxy),
+        vec!["server.socks5_proxy"]
+    );
+
+    // server.sni
+    let diff_sni = load(&base_text.replace("proxy.example.com", "other.example.com")).stamp;
+    assert_eq!(base.changed_keys(&diff_sni), vec!["server.sni"]);
+
+    // server.certificate_pin
+    let other_fp = FINGERPRINT.replacen("00", "FF", 1);
+    let diff_pin = load(&base_text.replace(FINGERPRINT, &other_fp)).stamp;
+    assert_eq!(base.changed_keys(&diff_pin), vec!["server.certificate_pin"]);
+
+    // server.ech_config
+    let with_ech = load(&base_text.replace(
+        "[server]\n",
+        &format!("[server]\nech_config = \"{}\"\n", ech_config()),
+    ))
+    .stamp;
+    assert_eq!(base.changed_keys(&with_ech), vec!["server.ech_config"]);
+
+    // server.obfuscation_key (constant-time, no secret value in output)
+    let without_obf =
+        load(&base_text.replace(&format!("obfuscation_key = \"{obf_key}\"\n"), "")).stamp;
+    let obf_changed = base.changed_keys(&without_obf);
+    assert_eq!(obf_changed, vec!["server.obfuscation_key"]);
+    assert!(!obf_changed.join(",").contains(obf_key));
+
+    // server.fec
+    let with_fec = load(&base_text.replace("[server]\n", "[server]\nfec = true\n")).stamp;
+    assert_eq!(base.changed_keys(&with_fec), vec!["server.fec"]);
+
+    // server.initial_rtt_ms
+    let diff_rtt = load(&base_text.replace("[server]\n", "[server]\ninitial_rtt_ms = 150\n")).stamp;
+    assert_eq!(base.changed_keys(&diff_rtt), vec!["server.initial_rtt_ms"]);
+
+    // auth (constant-time, no secret value in output)
+    let diff_pass =
+        load(&base_text.replace("password = \"s3cret\"", "password = \"other-pw\"")).stamp;
+    let auth_changed = base.changed_keys(&diff_pass);
+    assert_eq!(auth_changed, vec!["auth"]);
+    assert!(!auth_changed.join(",").contains("s3cret"));
+    assert!(!auth_changed.join(",").contains("other-pw"));
+
+    // socks5.listen
+    let diff_listen = load(&base_text.replace("127.0.0.1:1080", "127.0.0.1:1081")).stamp;
+    assert_eq!(base.changed_keys(&diff_listen), vec!["socks5.listen"]);
+
+    // Multiple fields changed at once
+    let multi = load(
+        &base_text
+            .replace("proxy.example.com", "other.example.com")
+            .replace("127.0.0.1:1080", "127.0.0.1:1081"),
+    )
+    .stamp;
+    assert_eq!(
+        base.changed_keys(&multi),
+        vec!["server.sni", "socks5.listen"]
+    );
+    assert!(!base.matches(&multi));
+
+    #[cfg(target_os = "macos")]
+    {
+        let diff_datapath =
+            load(&base_text.replace("datapath = \"socket\"", "datapath = \"network-framework\""))
+                .stamp;
+        assert_eq!(base.changed_keys(&diff_datapath), vec!["server.datapath"]);
+
+        let name_a = load(&file_at(
+            "proxy.example.com:443",
+            "[surge]\ncli = \"/opt/surge-a\"\n",
+        ))
+        .stamp;
+        let name_b = load(&file_at(
+            "proxy.example.com:443",
+            "[surge]\ncli = \"/opt/surge-b\"\n",
+        ))
+        .stamp;
+        assert_eq!(name_a.changed_keys(&name_b), vec!["surge.cli"]);
+    }
+}

@@ -206,8 +206,12 @@ pub struct StartupStamp {
 }
 
 impl StartupStamp {
-    /// Returns `true` when every setting outside `[log]` matches `other`.
-    pub fn matches(&self, other: &Self) -> bool {
+    /// Returns the configuration key names outside `[log]` that differ between `self` and `other`,
+    /// without exposing secret values.
+    ///
+    /// Both `obfuscation_key` and `credentials` are compared in constant time via
+    /// `aws_lc_rs::constant_time::verify_slices_are_equal`.
+    pub fn changed_keys(&self, other: &Self) -> Vec<&'static str> {
         let obf_equal = match (&self.obfuscation_key, &other.obfuscation_key) {
             (None, None) => true,
             (Some(a), Some(b)) => {
@@ -220,15 +224,87 @@ impl StartupStamp {
             &other.credentials,
         )
         .is_ok();
-        self.server == other.server
-            && self.sni == other.sni
-            && self.certificate_pin == other.certificate_pin
-            && self.ech_config == other.ech_config
-            && self.datapath == other.datapath
-            && obf_equal
-            && self.fec == other.fec
-            && self.initial_rtt == other.initial_rtt
-            && creds_equal
-            && self.listen == other.listen
+
+        let mut changed = Vec::new();
+        if self.server != other.server {
+            match (&self.server, &other.server) {
+                (
+                    Address::Name {
+                        name: n1,
+                        port: p1,
+                        cli: c1,
+                    },
+                    Address::Name {
+                        name: n2,
+                        port: p2,
+                        cli: c2,
+                    },
+                ) => {
+                    if n1 != n2 || p1 != p2 {
+                        changed.push("server.address");
+                    }
+                    if c1 != c2 {
+                        changed.push("surge.cli");
+                    }
+                }
+                (
+                    Address::Proxied {
+                        target: t1,
+                        proxy: p1,
+                    },
+                    Address::Proxied {
+                        target: t2,
+                        proxy: p2,
+                    },
+                ) => {
+                    if t1 != t2 {
+                        changed.push("server.address");
+                    }
+                    if p1 != p2 {
+                        changed.push("server.socks5_proxy");
+                    }
+                }
+                (Address::Proxied { .. }, _) | (_, Address::Proxied { .. }) => {
+                    if self.server.to_string() != other.server.to_string() {
+                        changed.push("server.address");
+                    }
+                    changed.push("server.socks5_proxy");
+                }
+                _ => changed.push("server.address"),
+            }
+        }
+        if self.sni != other.sni {
+            changed.push("server.sni");
+        }
+        if self.certificate_pin != other.certificate_pin {
+            changed.push("server.certificate_pin");
+        }
+        if self.ech_config != other.ech_config {
+            changed.push("server.ech_config");
+        }
+        if self.datapath != other.datapath {
+            changed.push("server.datapath");
+        }
+        if !obf_equal {
+            changed.push("server.obfuscation_key");
+        }
+        if self.fec != other.fec {
+            changed.push("server.fec");
+        }
+        if self.initial_rtt != other.initial_rtt {
+            changed.push("server.initial_rtt_ms");
+        }
+        if !creds_equal {
+            changed.push("auth");
+        }
+        if self.listen != other.listen {
+            changed.push("socks5.listen");
+        }
+        changed
+    }
+
+    /// Returns `true` when every setting outside `[log]` matches `other`.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.changed_keys(other).is_empty()
     }
 }

@@ -393,7 +393,7 @@ const ACCOUNTED: &[Accounted] = &[
         level: Level::Warn,
         message: "settings outside [log] changed, and SIGHUP reloads log.level alone; \
                   send SIGUSR1 or restart bauta to apply other changes",
-        fields: &["log_id"],
+        fields: &["log_id", "changed"],
         bound: Bound::Lifecycle,
         reason: "At most one per successful bauta SIGHUP reload when any setting outside \
                  [log] differs from startup.",

@@ -55,10 +55,16 @@ pub(super) async fn watch_for_reload(
                 for warning in &reloaded.config.warnings {
                     warn!(target: "volto::bauta", log_id = "f2t6j8r3", "{warning}");
                 }
-                if !startup.matches(&reloaded.stamp) {
+                volto::config::copy_hidden_warnings(
+                    &reloaded.config.warnings,
+                    tracing::enabled!(target: "volto::bauta", tracing::Level::WARN),
+                );
+                let changed = startup.changed_keys(&reloaded.stamp);
+                if !changed.is_empty() {
                     warn!(
                         target: "volto::bauta",
                         log_id = "g5y1z4s8",
+                        changed = %changed.join(", "),
                         "settings outside [log] changed, and SIGHUP reloads log.level alone; \
                          send SIGUSR1 or restart bauta to apply other changes"
                     );
