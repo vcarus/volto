@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tracing::debug;
 
-use super::{Unreachable, timed};
+use super::Unreachable;
 
 /// How long the walk waits after it starts an attempt before it starts the next address beside it
 /// (D128).
@@ -96,7 +96,7 @@ pub(crate) struct Walk<T> {
     pub(crate) silent: Vec<std::net::SocketAddr>,
 }
 
-/// One address the walk has started and not yet heard from.
+/// One overflow address the walk has started beside another and not yet heard from.
 struct Attempt<F> {
     address: std::net::SocketAddr,
     /// When it started, for the line written if another attempt answers first.
@@ -104,24 +104,58 @@ struct Attempt<F> {
     dial: std::pin::Pin<Box<F>>,
 }
 
-/// The first attempt of `in_flight` that has finished, taken in the order they started, with its
-/// index and what it gave.
+/// Which in-flight slot finished first.
+enum Finished {
+    /// The stack-pinned primary attempt (strictly older than every entry in `overflow`).
+    Primary,
+    /// An overflow attempt at this index in `overflow`.
+    Overflow(usize),
+}
+
+/// One event from the walk's wait step.
+enum Step<T> {
+    Answered(Finished, std::io::Result<T>),
+    Timer,
+    Later(Vec<std::net::SocketAddr>),
+}
+
+/// The first in-flight attempt that has finished, taken in the order they started, with its slot
+/// and result.
 ///
-/// The order is what makes two attempts that answer at one instant go to the one that started
-/// first, which is the one resolution put first.
+/// `primary` is only populated when `overflow` is empty, so whenever `primary` is `Some` it
+/// started strictly before every entry in `overflow`. Polling `primary` before `overflow`
+/// therefore preserves exact start-order tie-breaking when two attempts finish at one instant.
 fn answered<F, T>(
-    in_flight: &mut [Attempt<F>],
+    primary: std::pin::Pin<&mut Option<F>>,
+    overflow: &mut [Attempt<F>],
     cx: &mut std::task::Context<'_>,
-) -> std::task::Poll<(usize, std::io::Result<T>)>
+) -> std::task::Poll<(Finished, std::io::Result<T>)>
 where
     F: std::future::Future<Output = std::io::Result<T>>,
 {
-    for (index, attempt) in in_flight.iter_mut().enumerate() {
+    if let Some(dial) = primary.as_pin_mut()
+        && let std::task::Poll::Ready(result) = dial.poll(cx)
+    {
+        return std::task::Poll::Ready((Finished::Primary, result));
+    }
+    for (index, attempt) in overflow.iter_mut().enumerate() {
         if let std::task::Poll::Ready(result) = attempt.dial.as_mut().poll(cx) {
-            return std::task::Poll::Ready((index, result));
+            return std::task::Poll::Ready((Finished::Overflow(index), result));
         }
     }
     std::task::Poll::Pending
+}
+
+/// Initializes or resets the walk's single reused timer to `at`.
+fn reset_timer(
+    mut timer: std::pin::Pin<&mut Option<tokio::time::Sleep>>,
+    at: tokio::time::Instant,
+) {
+    if let Some(sleep) = timer.as_mut().as_pin_mut() {
+        sleep.reset(at);
+    } else {
+        timer.set(Some(tokio::time::sleep_until(at)));
+    }
 }
 
 /// Dials `first` in order, then the other family's addresses that `later` gives, starting each
@@ -192,7 +226,7 @@ where
 ///
 /// [`Quota`]: super::Quota
 pub(crate) async fn first_reachable_then<T, D, F, L, S, G, R>(
-    first: Vec<std::net::SocketAddr>,
+    mut addresses: Vec<std::net::SocketAddr>,
     later: Option<Later<L>>,
     budget: Option<Duration>,
     dial: D,
@@ -211,24 +245,32 @@ where
 
     // Taken once, before the first attempt: every address draws on the same budget.
     let deadline = budget.map(|budget| Instant::now() + budget);
-    let mut addresses = first;
     // The remembered addresses this walk has moved and reported.
     let mut moved = Vec::new();
     hold_back(&mut addresses, &remembered, &mut moved);
-    let mut later = later.map(|later| Later {
-        started: later.started,
-        addresses: Box::pin(later.addresses),
-    });
+    // Stack-pin `later`'s future directly instead of `Box::pin(later.addresses)` so hostname
+    // tunnels avoid a per-tunnel heap allocation.
+    let mut later_started = later.as_ref().map(|later| later.started);
+    let later_addresses = later.map(|later| later.addresses);
+    tokio::pin!(later_addresses);
     let mut waited = Duration::ZERO;
     let mut last = None;
     // The first address not started yet. Each address is started once, so this is also the number
     // of attempts.
     let mut next = 0;
-    // In the order they started.
-    let mut in_flight: Vec<Attempt<F>> =
-        Vec::with_capacity(addresses.len().min(MAX_ATTEMPTS_IN_FLIGHT));
+    // Slot 0 is stack-pinned to eliminate `Box::pin` and `Vec` allocations on the common
+    // single-attempt path. `primary` is populated only while `overflow` is empty, preserving exact
+    // start-order priority across `[primary, overflow...]`. Storing the index into `addresses`
+    // (immutable once `< next`) instead of a 32-byte `SocketAddr` keeps the future frame compact.
+    let mut primary_meta: Option<(usize, Instant)> = None;
+    let primary_dial: Option<F> = None;
+    tokio::pin!(primary_dial);
+    let mut overflow: Vec<Attempt<F>> = Vec::new();
     // One slot per attempt in flight beyond the first, at every await below.
     let mut spares: Vec<G> = Vec::new();
+    // Single lazily initialized timer reused for both deadline and stagger waits.
+    let wake_timer: Option<tokio::time::Sleep> = None;
+    tokio::pin!(wake_timer);
     // When the next address is due to start beside the attempts in flight.
     let mut due = Instant::now();
 
@@ -240,70 +282,145 @@ where
             break;
         }
 
+        let total_in_flight = usize::from(primary_meta.is_some()) + overflow.len();
         if next < addresses.len()
-            && in_flight.len() < MAX_ATTEMPTS_IN_FLIGHT
-            && (in_flight.is_empty() || now >= due)
+            && total_in_flight < MAX_ATTEMPTS_IN_FLIGHT
+            && (total_in_flight == 0 || now >= due)
         {
             // An attempt alone needs no spare slot, because the tunnel's own slot covers it. One
             // beside others needs one, which may be the slot of an attempt that has just failed.
-            let room = in_flight.is_empty()
-                || spares.len() >= in_flight.len()
+            let room = total_in_flight == 0
+                || spares.len() >= total_in_flight
                 || spare().map(|slot| spares.push(slot)).is_some();
             due = now + CONNECT_ATTEMPT_DELAY;
             if room {
-                let address = addresses[next];
+                let addr_index = next;
+                let address = addresses[addr_index];
                 next += 1;
                 // An attempt on an address that recently did not answer holds the next address back
                 // for the shorter delay only (D134).
                 if remembered(address).is_some() {
                     due = now + REMEMBERED_ATTEMPT_DELAY;
                 }
-                in_flight.push(Attempt {
-                    address,
-                    began: now,
-                    dial: Box::pin(dial(address)),
-                });
+                if primary_meta.is_none() && overflow.is_empty() {
+                    primary_meta = Some((addr_index, now));
+                    primary_dial.set(Some(dial(address)));
+                } else {
+                    overflow.push(Attempt {
+                        address,
+                        began: now,
+                        dial: Box::pin(dial(address)),
+                    });
+                }
                 continue;
             }
         }
         // The slots the attempts in flight no longer need go back now.
-        spares.truncate(in_flight.len().saturating_sub(1));
+        spares.truncate(total_in_flight.saturating_sub(1));
 
-        if in_flight.is_empty() {
+        if total_in_flight == 0 {
             // Every known address has failed. What is left is the other family, and nothing else is
             // in flight while the walk waits.
-            let Some(mut pending) = later.take() else {
+            if later_started.take().is_none() {
                 break;
-            };
-            let (found, took) = timed(async {
-                match deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline, pending.addresses.as_mut())
-                        .await
-                        .unwrap_or_default(),
-                    None => pending.addresses.as_mut().await,
+            }
+            let wait_started = Instant::now();
+            if let Some(at) = deadline {
+                reset_timer(wake_timer.as_mut(), at);
+            }
+            let found = std::future::poll_fn(|cx| {
+                if let Some(pending) = later_addresses.as_mut().as_pin_mut()
+                    && let std::task::Poll::Ready(found) = pending.poll(cx)
+                {
+                    return std::task::Poll::Ready(found);
                 }
+                if deadline.is_some()
+                    && let Some(sleep) = wake_timer.as_mut().as_pin_mut()
+                    && sleep.poll(cx).is_ready()
+                {
+                    return std::task::Poll::Ready(Vec::new());
+                }
+                std::task::Poll::Pending
             })
             .await;
-            waited += took;
+            later_addresses.set(None);
+            waited += wait_started.elapsed();
             addresses.extend(found);
             hold_back(&mut addresses[next..], &remembered, &mut moved);
             continue;
         }
 
-        let beside = later
-            .as_ref()
-            .is_some_and(|later| later.started || next == addresses.len());
-        let more = next < addresses.len() && in_flight.len() < MAX_ATTEMPTS_IN_FLIGHT;
-        tokio::select! {
-            biased;
-            (index, result) = std::future::poll_fn(|cx| answered(&mut in_flight, cx)) => {
-                let attempt = in_flight.remove(index);
+        let beside = later_started.is_some_and(|started| started || next == addresses.len());
+        let more = next < addresses.len() && total_in_flight < MAX_ATTEMPTS_IN_FLIGHT;
+        let next_wake = match (deadline, more.then_some(due)) {
+            (Some(d), Some(s)) => Some(d.min(s)),
+            (Some(d), None) => Some(d),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+        if let Some(at) = next_wake {
+            reset_timer(wake_timer.as_mut(), at);
+        }
+        let wake_is_deadline = deadline.is_some_and(|d| next_wake == Some(d));
+
+        let step = std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready((which, result)) =
+                answered(primary_dial.as_mut(), &mut overflow, cx)
+            {
+                return std::task::Poll::Ready(Step::Answered(which, result));
+            }
+            if wake_is_deadline
+                && let Some(sleep) = wake_timer.as_mut().as_pin_mut()
+                && sleep.poll(cx).is_ready()
+            {
+                return std::task::Poll::Ready(Step::Timer);
+            }
+            if beside
+                && let Some(pending) = later_addresses.as_mut().as_pin_mut()
+                && let std::task::Poll::Ready(found) = pending.poll(cx)
+            {
+                return std::task::Poll::Ready(Step::Later(found));
+            }
+            if next_wake.is_some()
+                && !wake_is_deadline
+                && let Some(sleep) = wake_timer.as_mut().as_pin_mut()
+                && sleep.poll(cx).is_ready()
+            {
+                return std::task::Poll::Ready(Step::Timer);
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+
+        match step {
+            Step::Answered(which, result) => {
+                let address = match which {
+                    Finished::Primary => {
+                        primary_dial.set(None);
+                        let (addr_index, _) = primary_meta
+                            .take()
+                            .expect("primary_meta is Some whenever primary_dial is Some");
+                        addresses[addr_index]
+                    }
+                    Finished::Overflow(index) => overflow.remove(index).address,
+                };
                 match result {
                     Ok(reached) => {
-                        let answered = attempt.address;
-                        drop(attempt);
                         let mut silent = Vec::new();
-                        for other in in_flight.drain(..) {
+                        if let Some((other_index, other_began)) = primary_meta.take() {
+                            primary_dial.set(None);
+                            let other_addr = addresses[other_index];
+                            let after = other_began.elapsed();
+                            debug!(
+                                address = %other_addr,
+                                after_ms = after.as_millis(),
+                                "target address had not answered when another did"
+                            );
+                            if after >= CONNECT_ATTEMPT_DELAY {
+                                silent.push(other_addr);
+                            }
+                        }
+                        for other in overflow.drain(..) {
                             let after = other.began.elapsed();
                             debug!(
                                 address = %other.address,
@@ -319,32 +436,27 @@ where
                             waited,
                             addresses,
                             attempts: next,
-                            reached: Some(answered),
+                            reached: Some(address),
                             silent,
                         };
                     }
                     Err(error) => {
-                        debug!(address = %attempt.address, %error, "{failed}");
+                        debug!(%address, %error, "{failed}");
                         last = Some(Unreachable {
-                            next_hop: Some(attempt.address),
+                            next_hop: Some(address),
                             error,
                         });
                         due = Instant::now();
                     }
                 }
             }
-            () = expiry(deadline) => {}
-            found = async {
-                match later.as_mut() {
-                    Some(pending) => pending.addresses.as_mut().await,
-                    None => std::future::pending().await,
-                }
-            }, if beside => {
-                later = None;
+            Step::Timer => {}
+            Step::Later(found) => {
+                later_started = None;
+                later_addresses.set(None);
                 addresses.extend(found);
                 hold_back(&mut addresses[next..], &remembered, &mut moved);
             }
-            () = tokio::time::sleep_until(due), if more => {}
         }
     }
 
@@ -353,7 +465,23 @@ where
     // before the deadline had no more time to answer than one overtaken that soon, so it is not
     // remembered either.
     let mut silent = Vec::new();
-    for attempt in in_flight.drain(..) {
+    if let Some((addr_index, began)) = primary_meta.take() {
+        primary_dial.set(None);
+        let address = addresses[addr_index];
+        if began.elapsed() >= CONNECT_ATTEMPT_DELAY {
+            silent.push(address);
+        }
+        let error = std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the connect budget expired before the target answered",
+        );
+        debug!(%address, %error, "{failed}");
+        last = Some(Unreachable {
+            next_hop: Some(address),
+            error,
+        });
+    }
+    for attempt in overflow.drain(..) {
         if attempt.began.elapsed() >= CONNECT_ATTEMPT_DELAY {
             silent.push(attempt.address);
         }
@@ -449,14 +577,6 @@ pub(crate) fn no_spare_slot() -> Option<std::convert::Infallible> {
 /// about an address says nothing about UDP to it, so a session keeps resolution order.
 pub(crate) fn nothing_remembered(_: std::net::SocketAddr) -> Option<Duration> {
     None
-}
-
-/// Waits until `at`, or for ever when it is `None`.
-async fn expiry(at: Option<tokio::time::Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
 }
 
 /// The other family's addresses that pass the destination policy, for a tunnel's walk to add to its

@@ -1389,3 +1389,26 @@ fn hold_back_queries_remembered_at_most_once_per_address() {
     assert_eq!(count.get(), 3);
     assert_eq!(all, vec![at("192.0.2.1"), at("192.0.2.2"), at("192.0.2.3")]);
 }
+
+/// `first_reachable_then` sits inside `establish` inside `Box::pin(serve(...))`, so its future
+/// frame must stay compact even with stack-pinned primary attempt, `later`, and reused timer.
+#[test]
+fn first_reachable_then_future_stays_compact() {
+    let fut = first_reachable_then(
+        vec![at("192.0.2.1")],
+        Some(Later {
+            started: true,
+            addresses: std::future::ready(Vec::new()),
+        }),
+        Some(Duration::from_secs(10)),
+        |_addr| std::future::ready(Ok::<(), std::io::Error>(())),
+        || Some(()),
+        nothing_remembered,
+        "connect failed",
+    );
+    let size = std::mem::size_of_val(&fut);
+    assert!(
+        size <= 640,
+        "first_reachable_then future grew to {size} bytes (limit 640)"
+    );
+}
