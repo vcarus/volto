@@ -19,6 +19,7 @@ use crate::names::root_relative;
 use crate::tunnel::udp::budget::{
     CONNECTION_UNANSWERED_MULTIPLIER, DatagramRoom, QUEUED_DATAGRAM_COST, Unanswered,
 };
+use crate::tunnel::{JUDGED_CONNECTION_SPECIFIC_FIELDS, first_connection_specific, parse_host};
 use crate::varint::{
     TypeLength, VARINT_MAX, VARINT_MAX_LEN, peek_varint, put_varint, take_from, varint_len,
     varint_len_of_first,
@@ -578,4 +579,61 @@ fn proof_h3_seal_header_room_and_names_root_relative() {
     assert_eq!(root_relative("."), "");
     assert_eq!(root_relative("a"), "a");
     assert_eq!(root_relative(""), "");
+}
+
+/// Proves over all 256 `u8` bitmasks that `tunnel::first_connection_specific` matches
+/// `JUDGED_CONNECTION_SPECIFIC_FIELDS` precedence (with `0` and high bits `4..8` alone yielding
+/// `None`), and proves over all symbolic `0..=6`-byte colon-free ASCII slices that
+/// `tunnel::parse_host` never panics, rejects empty / `[` / `]` / `%` / non-reg-name bytes, and
+/// accepts iff every byte is RFC 3986 `unreserved` or `sub-delims`, returning the exact input
+/// slice (D169).
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_tunnel_request_connection_specific_precedence_and_reg_name_host() {
+    // 1. `first_connection_specific` over all 256 `u8` masks.
+    let mask: u8 = kani::any();
+    let expected = if mask & 0x01 != 0 {
+        Some(JUDGED_CONNECTION_SPECIFIC_FIELDS[0])
+    } else if mask & 0x02 != 0 {
+        Some(JUDGED_CONNECTION_SPECIFIC_FIELDS[1])
+    } else if mask & 0x04 != 0 {
+        Some(JUDGED_CONNECTION_SPECIFIC_FIELDS[2])
+    } else if mask & 0x08 != 0 {
+        Some(JUDGED_CONNECTION_SPECIFIC_FIELDS[3])
+    } else {
+        None
+    };
+    assert_eq!(first_connection_specific(mask), expected);
+
+    // 2. `parse_host` over all `0..=6`-byte colon-free ASCII slices (zero heap allocation).
+    let raw: [u8; 6] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+    let mut i = 0;
+    let mut all_reg_name = len > 0;
+    while i < len {
+        let byte = raw[i];
+        kani::assume(byte < 0x80 && byte != b':');
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        let is_sub_delim = matches!(
+            byte,
+            b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+        );
+        if !(is_unreserved || is_sub_delim) {
+            all_reg_name = false;
+        }
+        i += 1;
+    }
+
+    let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
+    match parse_host(text) {
+        Ok(accepted) => {
+            assert!(all_reg_name);
+            assert_eq!(accepted, text);
+        }
+        Err(_) => {
+            assert!(!all_reg_name);
+        }
+    }
 }

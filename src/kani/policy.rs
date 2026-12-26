@@ -1,8 +1,9 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use crate::auth::{Denied, basic_token};
-use crate::h3api::SettingsInlineSeen;
+use crate::h3api::{SettingsInlineSeen, Status};
 use crate::policy::{Policy, is_dns_blackhole, routed_form, v4_mask, v6_mask};
+use crate::tunnel::ProxyError;
 use crate::tunnel::admit::own_address_probes_array;
 
 /// Proves over symbolic IPv4/IPv6 addresses and prefix lengths that:
@@ -368,5 +369,66 @@ fn proof_auth_basic_token_and_h3_settings_inline_seen() {
                 Some(ids[3] != ids[0] && ids[3] != ids[1] && ids[3] != ids[2])
             );
         }
+    }
+}
+
+/// Proves over all 9 `ProxyError` variants that `recommended_status()` is always a 4xx/5xx error
+/// status (`403`/`500`/`502`/`503`/`504`), `discloses_next_hop()` is strictly `false` for all 6
+/// non-hop, policy, internal, and DNS variants (D89 SSRF / internal-DNS non-disclosure), and
+/// `field_value()` starts with `"volto; error="` and contains printable ASCII only (D89, D169).
+#[kani::proof]
+#[kani::unwind(64)]
+fn proof_proxy_error_status_and_next_hop_non_disclosure() {
+    let idx: u8 = kani::any();
+    kani::assume(idx < 9);
+    let err = match idx {
+        0 => ProxyError::DnsError,
+        1 => ProxyError::DnsTimeout,
+        2 => ProxyError::DestinationIpProhibited,
+        3 => ProxyError::DestinationUnavailable,
+        4 => ProxyError::ConnectionRefused,
+        5 => ProxyError::ConnectionTimeout,
+        6 => ProxyError::ProxyInternalError,
+        7 => ProxyError::ConnectionLimitReached,
+        _ => ProxyError::HttpRequestDenied,
+    };
+
+    let status = err.recommended_status();
+    assert!(matches!(
+        status,
+        Status::FORBIDDEN
+            | Status::INTERNAL_SERVER_ERROR
+            | Status::BAD_GATEWAY
+            | Status::SERVICE_UNAVAILABLE
+            | Status::GATEWAY_TIMEOUT
+    ));
+    let status_bytes = status.as_str().as_bytes();
+    assert!(status_bytes[0] == b'4' || status_bytes[0] == b'5');
+
+    let discloses = err.discloses_next_hop();
+    match err {
+        ProxyError::DnsError
+        | ProxyError::DnsTimeout
+        | ProxyError::DestinationIpProhibited
+        | ProxyError::ProxyInternalError
+        | ProxyError::ConnectionLimitReached
+        | ProxyError::HttpRequestDenied => {
+            assert!(!discloses);
+        }
+        ProxyError::DestinationUnavailable
+        | ProxyError::ConnectionRefused
+        | ProxyError::ConnectionTimeout => {
+            assert!(discloses);
+        }
+    }
+
+    let value = err.field_value().as_bytes();
+    let prefix = b"volto; error=";
+    assert!(value.len() > prefix.len());
+    assert_eq!(&value[..prefix.len()], prefix);
+    let mut i = 0;
+    while i < value.len() {
+        assert!((0x20..=0x7e).contains(&value[i]));
+        i += 1;
     }
 }

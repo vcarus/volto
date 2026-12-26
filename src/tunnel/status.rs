@@ -120,7 +120,7 @@ impl ProxyError {
     ///
     /// RFC 9209 §2 shape: an identifier for this proxy, then parameters. Kept as static strings so
     /// building a refusal cannot itself fail.
-    const fn field_value(self) -> &'static str {
+    pub(crate) const fn field_value(self) -> &'static str {
         match self {
             Self::DnsError => "volto; error=dns_error",
             Self::DnsTimeout => "volto; error=dns_timeout",
@@ -170,7 +170,7 @@ impl ProxyError {
     ///   failed before the first packet, so naming the address would be reporting a hop that was
     ///   never tried, and would hand a client this server's resolution of a name it never reached
     ///   (D89).
-    fn discloses_next_hop(self) -> bool {
+    pub(crate) fn discloses_next_hop(self) -> bool {
         matches!(
             self,
             Self::ConnectionRefused | Self::ConnectionTimeout | Self::DestinationUnavailable

@@ -68,7 +68,7 @@ pub fn connection_specific_field(req: &Request) -> Option<&'static str> {
 
 /// The four names of [`CONNECTION_SPECIFIC_FIELDS`] this module judges, in the exact order they
 /// appear there so multi-field precedence matches [`CONNECTION_SPECIFIC_FIELDS`].
-const JUDGED_CONNECTION_SPECIFIC_FIELDS: [&str; 4] = [
+pub(crate) const JUDGED_CONNECTION_SPECIFIC_FIELDS: [&str; 4] = [
     "proxy-connection",
     "keep-alive",
     "transfer-encoding",
@@ -229,7 +229,26 @@ pub(crate) fn parse_host(host: &str) -> Result<&str, &'static str> {
     if literal.contains(['[', ']']) {
         return Err("stray bracket in host");
     }
-    let reg_name = |byte: u8| byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&byte);
+    let reg_name = |byte: u8| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            )
+    };
     if !literal.bytes().all(reg_name) {
         return Err("host is not a registered name or an IP address");
     }
