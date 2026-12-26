@@ -10,7 +10,7 @@ use bytes::{Bytes, BytesMut};
 
 use crate::capsule::CapsuleDecoder;
 use crate::h3api::DATA_HEADER_ROOM;
-use crate::varint::{len_u64, put_varint, take_varint, varint_len};
+use crate::varint::{len_u64, peek_varint, put_varint, varint_len};
 
 /// The `:protocol` of the request that opens the stream.
 pub(crate) const PROTOCOL: &str = "volto-fec";
@@ -70,10 +70,27 @@ pub(crate) struct Ceiling {
     pub(crate) rate: u32,
 }
 
+/// Reads one QUIC varint from the front of `slice` without heap allocation, advancing it in place.
+fn take_varint_slice(slice: &mut &[u8]) -> Option<u64> {
+    let (value, length) = peek_varint(slice)?;
+    *slice = &slice[length..];
+    Some(value)
+}
+
 impl Message {
-    /// The message as a capsule behind [`DATA_HEADER_ROOM`] bytes of room, as
-    /// `Writer::send_data_in_place` takes it.
-    pub(crate) fn encode(self) -> BytesMut {
+    /// Maximum wire length of any encoded [`Message`] capsule (4-byte type + 1-byte length + up to
+    /// 17 bytes of varint fields, bounded safely at 48 bytes).
+    pub(crate) const MAX_CAPSULE_LEN: usize = 48;
+
+    /// Encodes the capsule (type, length, and varint fields) straight into `out` without heap
+    /// allocation, returning the number of bytes written (D150, D169).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `out` is shorter than the encoded capsule or if a `Flow` field exceeds
+    /// [`crate::varint::VARINT_MAX`].
+    pub(crate) fn encode_capsule_into(self, mut out: &mut [u8]) -> usize {
+        let start_len = out.len();
         let mut buf = [0u64; 4];
         let (capsule_type, count) = match self {
             Self::Flow {
@@ -121,28 +138,36 @@ impl Message {
             }
         };
         let fields = &buf[..count];
-        let length: usize = fields.iter().map(|&field| varint_len(field)).sum();
-        let len_field = len_u64(length);
-        let total = DATA_HEADER_ROOM + varint_len(capsule_type) + varint_len(len_field) + length;
-        let mut block = BytesMut::with_capacity(total);
-        block.resize(DATA_HEADER_ROOM, 0);
-        put_varint(&mut block, capsule_type);
-        put_varint(&mut block, len_field);
+        let mut length = 0usize;
         for &field in fields {
-            put_varint(&mut block, field);
+            length += varint_len(field);
         }
+        put_varint(&mut out, capsule_type);
+        put_varint(&mut out, len_u64(length));
+        for &field in fields {
+            put_varint(&mut out, field);
+        }
+        start_len - out.len()
+    }
+
+    /// The message as a capsule behind [`DATA_HEADER_ROOM`] bytes of room, as
+    /// `Writer::send_data_in_place` takes it.
+    pub(crate) fn encode(self) -> BytesMut {
+        let mut scratch = [0u8; Self::MAX_CAPSULE_LEN];
+        let written = self.encode_capsule_into(&mut scratch);
+        let mut block = BytesMut::with_capacity(DATA_HEADER_ROOM + written);
+        block.resize(DATA_HEADER_ROOM, 0);
+        block.extend_from_slice(&scratch[..written]);
         block
     }
 
-    /// The message a capsule of `capsule_type` with `value` carries, or `None` for a value too
-    /// short for its fields or carrying an unknown framing code: a FLOW needs its number and its
-    /// salt, and a REPORT that ends after its count or after the depth has no ceiling.
-    pub(crate) fn decode(capsule_type: u64, mut value: Bytes) -> Option<Self> {
-        let first = take_varint(&mut value)?;
+    /// Zero-heap slice decoder backing [`Self::decode`] (D150, D169).
+    pub(crate) fn decode_slice(capsule_type: u64, mut value: &[u8]) -> Option<Self> {
+        let first = take_varint_slice(&mut value)?;
         match capsule_type {
             FLOW => {
-                let salt = take_varint(&mut value)?;
-                let dormant = take_varint(&mut value).is_some_and(|flags| flags & 1 != 0);
+                let salt = take_varint_slice(&mut value)?;
+                let dormant = take_varint_slice(&mut value).is_some_and(|flags| flags & 1 != 0);
                 Some(Self::Flow {
                     number: first,
                     salt,
@@ -152,15 +177,14 @@ impl Message {
             REPORT => {
                 let repairs = u8::try_from(first.min(u64::from(crate::fec::MOST))).ok()?;
                 let saturated = |field: u64| u32::try_from(field).unwrap_or(u32::MAX);
-                let ceiling =
-                    take_varint(&mut value)
-                        .zip(take_varint(&mut value))
-                        .map(|(depth, rate)| Ceiling {
-                            depth: saturated(depth),
-                            rate: saturated(rate),
-                        });
+                let ceiling = take_varint_slice(&mut value)
+                    .zip(take_varint_slice(&mut value))
+                    .map(|(depth, rate)| Ceiling {
+                        depth: saturated(depth),
+                        rate: saturated(rate),
+                    });
                 let dormant = ceiling.is_some()
-                    && take_varint(&mut value).is_some_and(|flags| flags & 1 != 0);
+                    && take_varint_slice(&mut value).is_some_and(|flags| flags & 1 != 0);
                 Some(Self::Report {
                     repairs,
                     ceiling,
@@ -177,6 +201,86 @@ impl Message {
                 Some(Self::Framing(framing))
             }
             _ => None,
+        }
+    }
+
+    /// The message a capsule of `capsule_type` with `value` carries, or `None` for a value too
+    /// short for its fields or carrying an unknown framing code: a FLOW needs its number and its
+    /// salt, and a REPORT that ends after its count or after the depth has no ceiling.
+    pub(crate) fn decode(capsule_type: u64, value: Bytes) -> Option<Self> {
+        Self::decode_slice(capsule_type, &value)
+    }
+}
+
+#[cfg(kani)]
+impl Ceiling {
+    /// Capsule type identifiers `(FLOW, REPORT, FRAMING)` for Kani proofs (D150, D169).
+    pub(crate) const fn kani_capsule_types() -> (u64, u64, u64) {
+        (FLOW, REPORT, FRAMING)
+    }
+
+    /// Encodes a `Message::Flow` into `out` via [`Message::encode_capsule_into`] (D150, D169).
+    pub(crate) fn kani_encode_flow(number: u64, salt: u64, dormant: bool, out: &mut [u8]) -> usize {
+        Message::Flow {
+            number,
+            salt,
+            dormant,
+        }
+        .encode_capsule_into(out)
+    }
+
+    /// Encodes a `Message::Report` into `out` via [`Message::encode_capsule_into`] (D150, D169).
+    pub(crate) fn kani_encode_report(
+        repairs: u8,
+        ceiling: Option<Self>,
+        dormant: bool,
+        out: &mut [u8],
+    ) -> usize {
+        Message::Report {
+            repairs,
+            ceiling,
+            dormant,
+        }
+        .encode_capsule_into(out)
+    }
+
+    /// Encodes a `Message::Framing` (`0 = Paused`, `1 = Wake`, `2 = Ready`) into `out` via
+    /// [`Message::encode_capsule_into`] (D150, D169).
+    pub(crate) fn kani_encode_framing(code: u8, out: &mut [u8]) -> usize {
+        let framing = match code {
+            0 => Framing::Paused,
+            1 => Framing::Wake,
+            _ => Framing::Ready,
+        };
+        Message::Framing(framing).encode_capsule_into(out)
+    }
+
+    /// Decodes a capsule value slice via [`Message::decode_slice`] into a flat tuple
+    /// `(tag, a, b, ceiling, dormant)` where `tag` is `0` (`Flow`), `1` (`Report`), or `2`
+    /// (`Framing`) (D150, D169).
+    pub(crate) fn kani_decode_slice(
+        capsule_type: u64,
+        value: &[u8],
+    ) -> Option<(u8, u64, u64, Option<Self>, bool)> {
+        match Message::decode_slice(capsule_type, value)? {
+            Message::Flow {
+                number,
+                salt,
+                dormant,
+            } => Some((0, number, salt, None, dormant)),
+            Message::Report {
+                repairs,
+                ceiling,
+                dormant,
+            } => Some((1, u64::from(repairs), 0, ceiling, dormant)),
+            Message::Framing(framing) => {
+                let code = match framing {
+                    Framing::Paused => 0,
+                    Framing::Wake => 1,
+                    Framing::Ready => 2,
+                };
+                Some((2, code, 0, None, false))
+            }
         }
     }
 }

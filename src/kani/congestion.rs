@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use crate::congestion::{
     Arrivals, CWND_GAIN_PERMILLE, DeliveryRate, FAILED_WINDOW, GAIN_FLOOR_PERMILLE, Gain,
-    INITIAL_WINDOW, LowSamples, MIN_WINDOW_PACKETS, Startup, cap_for, guarded_window, share_ppm,
-    step_recovery_window,
+    INITIAL_WINDOW, LowSamples, MIN_WINDOW_PACKETS, Silence, Startup, cap_for, guarded_window,
+    share_ppm, step_recovery_window,
 };
 
 /// Proves that `congestion::cap_for` never panics or overflows, always respects the floor bounds
@@ -491,4 +491,62 @@ fn proof_guarded_window_release_and_arrivals_saturation() {
     arrivals.on_ack(t2, corners[s2], corners[r2]);
     arrivals.on_ack(t3, corners[s3], corners[r3]);
     let _ = arrivals.silent(corners[r3]);
+}
+
+/// Proves over all symbolic 64-bit `(bytes_in_flight, silence_bytes_in_flight, window, mtu)`
+/// inputs with zero heap allocation or loops that `Silence::counted_in_flight` saturates cleanly,
+/// `Silence::is_full_window` never overflows near `u64::MAX`, monotonicity in `in_flight` and
+/// `mtu` and anti-monotonicity in `window` hold, and silence probes cannot self-sustain fullness
+/// once organic in-flight drops below `window - FULL_SLACK * mtu` (D158, D169).
+#[kani::proof]
+#[kani::unwind(2)]
+fn proof_silence_is_full_and_counted_in_flight_bounds() {
+    let bytes_in_flight: u64 = kani::any();
+    let silence_bytes_in_flight: u64 = kani::any();
+    let window: u64 = kani::any();
+    let mtu: u64 = kani::any();
+
+    let organic = Silence::counted_in_flight(bytes_in_flight, silence_bytes_in_flight);
+    assert_eq!(
+        organic,
+        bytes_in_flight.saturating_sub(silence_bytes_in_flight)
+    );
+    assert!(organic <= bytes_in_flight);
+    if silence_bytes_in_flight >= bytes_in_flight {
+        assert_eq!(organic, 0);
+    }
+
+    let slack = Silence::FULL_SLACK_PACKETS.saturating_mul(mtu);
+    let full_organic = Silence::is_full_window(organic, window, mtu);
+    assert_eq!(full_organic, organic.saturating_add(slack) >= window);
+
+    // Subtracting silence probes can never make a non-full window appear full, and organic bytes
+    // strictly below `window - FULL_SLACK * mtu` always clear fullness even if `bytes_in_flight`
+    // (including silence probes) exceeds `window`.
+    let full_total = Silence::is_full_window(bytes_in_flight, window, mtu);
+    if !full_total {
+        assert!(!full_organic);
+    }
+    if window > slack && organic < window - slack {
+        assert!(!full_organic);
+    }
+
+    // Monotonicity in `in_flight` and `mtu`, anti-monotonicity in `window`.
+    let higher_in_flight: u64 = kani::any();
+    kani::assume(higher_in_flight >= organic);
+    if full_organic {
+        assert!(Silence::is_full_window(higher_in_flight, window, mtu));
+    }
+
+    let higher_window: u64 = kani::any();
+    kani::assume(higher_window >= window);
+    if Silence::is_full_window(organic, higher_window, mtu) {
+        assert!(full_organic);
+    }
+
+    let higher_mtu: u64 = kani::any();
+    kani::assume(higher_mtu >= mtu);
+    if full_organic {
+        assert!(Silence::is_full_window(organic, window, higher_mtu));
+    }
 }

@@ -607,6 +607,27 @@ impl Silence {
         self.update(self.last, window, mtu);
     }
 
+    /// Slack packets added to `in_flight` when testing whether the congestion window is full
+    /// (D158, D169).
+    #[cfg(kani)]
+    pub(crate) const FULL_SLACK_PACKETS: u64 = FULL_SLACK;
+
+    /// Organic bytes in flight after subtracting `silence_bytes_in_flight` probes sent past the
+    /// window so silence probes cannot self-sustain a full-window signal (D158, D169).
+    #[cfg(kani)]
+    pub(crate) const fn counted_in_flight(
+        bytes_in_flight: u64,
+        silence_bytes_in_flight: u64,
+    ) -> u64 {
+        bytes_in_flight.saturating_sub(silence_bytes_in_flight)
+    }
+
+    /// Pure window-fullness predicate matching [`is_full`] (D158, D169).
+    #[cfg(kani)]
+    pub(crate) const fn is_full_window(in_flight: u64, window: u64, mtu: u64) -> bool {
+        is_full(in_flight, window, mtu)
+    }
+
     /// Current sends past the window in this silence, for formal model checks (D169).
     #[cfg(test)]
     pub(crate) fn sends(&self) -> u64 {
@@ -649,7 +670,7 @@ impl Silence {
 
 /// Whether `in_flight` as the controller counts it fills `window`; see "Whether the window is
 /// full".
-fn is_full(in_flight: u64, window: u64, mtu: u64) -> bool {
+const fn is_full(in_flight: u64, window: u64, mtu: u64) -> bool {
     in_flight.saturating_add(FULL_SLACK.saturating_mul(mtu)) >= window
 }
 
