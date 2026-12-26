@@ -29,7 +29,8 @@ use super::{client, connection};
 mod established;
 pub use established::PeerSettings;
 pub(super) use established::{
-    Established, PEER_CONNECT_PROTOCOL, PEER_DATAGRAMS, PEER_FEC, PEER_SESSION, guarded,
+    Established, PEER_CONNECT_PROTOCOL, PEER_DATAGRAMS, PEER_FEC, PEER_SESSION, PEER_SETTINGS_READ,
+    guarded,
 };
 
 /// Control stream (RFC 9114 §6.2.1).
@@ -117,8 +118,9 @@ pub(crate) struct Shared {
     /// Private extensions this endpoint sends in its SETTINGS frame (`super::settings`).
     pub(super) extensions: Extensions,
     /// Bitmask of the peer's advertised SETTINGS (`PEER_DATAGRAMS`, `PEER_CONNECT_PROTOCOL`,
-    /// `PEER_FEC`, `PEER_SESSION`). Its own `Arc` because every [`PeerSettings`] holds it; written
-    /// once on SETTINGS arrival so readers never observe a half-published frame.
+    /// `PEER_FEC`, `PEER_SESSION`, `PEER_SETTINGS_READ`). Its own `Arc` because every
+    /// [`PeerSettings`] holds it; written once on SETTINGS arrival so readers never observe a
+    /// half-published frame.
     pub(super) peer_flags: Arc<AtomicU8>,
     /// Client-side latch set once a 2xx response arrives while both ends advertised
     /// `SETTING_VOLTO_SESSION = 1`, proving the server has authenticated this connection (D139).
@@ -129,9 +131,8 @@ pub(crate) struct Shared {
     /// here (`super::control`). A watch, so that the client half can hand out receivers
     /// ([`super::client::ClientConnection::goaway`]).
     peer_goaway: watch::Sender<Option<u64>>,
-    /// Whether the peer's SETTINGS frame has been read, whatever it said.
-    ///
-    /// A watch and not a second flag, because a request waits on it ([`PeerSettings::read`]).
+    /// Wakes tasks waiting in [`PeerSettings::read`] once the peer's SETTINGS frame has been read.
+    /// Non-blocking [`PeerSettings::is_read`] reads `PEER_SETTINGS_READ` from `peer_flags` instead.
     settings_read: watch::Sender<bool>,
     /// What this connection may hold in half-received frames at once (D77).
     ///
@@ -202,7 +203,7 @@ impl Shared {
     /// Records the peer's SETTINGS: whether they enabled HTTP Datagrams, extended CONNECT, forward
     /// error correction and session authentication, and then that the frame has been read.
     pub(super) fn settings_arrived(&self, settings: &Settings) {
-        let mut flags = 0;
+        let mut flags = PEER_SETTINGS_READ;
         if settings.datagrams {
             flags |= PEER_DATAGRAMS;
         }
@@ -216,7 +217,7 @@ impl Shared {
             flags |= PEER_SESSION;
         }
         self.peer_flags.store(flags, Ordering::Release);
-        // After the flags, so a request this wakes reads them as the frame set them.
+        // After the Release store so tasks woken by `wait_for` observe the published flags.
         self.settings_read.send_replace(true);
     }
 
@@ -656,5 +657,66 @@ mod tests {
         };
         assert_eq!(close.error_code.into_inner(), 0x100);
         assert_eq!(&close.reason[..], b"draining");
+    }
+
+    /// `Shared::settings_arrived` publishes `PEER_SETTINGS_READ` in the same `Release` store as
+    /// the capability bits before waking `PeerSettings::read` waiters, and test helpers that build
+    /// already-read views set `PEER_SETTINGS_READ` as well.
+    #[tokio::test]
+    async fn peer_settings_is_read_publishes_atomically_with_capabilities_and_agrees_with_read() {
+        let shared = Shared::default();
+        let now = tokio::time::Instant::now();
+        let deadline = now.checked_add(Duration::from_secs(5)).unwrap_or(now);
+        let peer = shared.peer_settings(deadline);
+
+        assert!(!peer.is_read());
+        assert!(!peer.datagrams());
+        assert!(!peer.connect_protocol());
+        assert!(!peer.fec());
+        assert!(!peer.session_auth());
+
+        let waiter_peer = peer.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_peer.read().await;
+            (
+                waiter_peer.is_read(),
+                waiter_peer.datagrams(),
+                waiter_peer.connect_protocol(),
+                waiter_peer.fec(),
+                waiter_peer.session_auth(),
+            )
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        shared.settings_arrived(&Settings {
+            datagrams: true,
+            connect_protocol: 1,
+            fec: true,
+            session: true,
+        });
+
+        assert!(peer.is_read());
+        assert!(peer.datagrams());
+        assert!(peer.connect_protocol());
+        assert!(peer.fec());
+        assert!(peer.session_auth());
+
+        let observed = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("settings_arrived must wake PeerSettings::read")
+            .expect("waiter task must not panic");
+        assert_eq!(observed, (true, true, true, true, true));
+
+        // Already-read test helpers must agree with `is_read()`.
+        let helper = PeerSettings::for_tests(true);
+        assert!(helper.is_read());
+        assert!(helper.datagrams());
+        assert!(!helper.session_auth());
+
+        let session_helper = PeerSettings::for_tests_with(false, true);
+        assert!(session_helper.is_read());
+        assert!(!session_helper.datagrams());
+        assert!(session_helper.session_auth());
     }
 }

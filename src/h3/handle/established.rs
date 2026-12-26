@@ -29,6 +29,7 @@ pub(in crate::h3) const PEER_DATAGRAMS: u8 = 1 << 0;
 pub(in crate::h3) const PEER_CONNECT_PROTOCOL: u8 = 1 << 1;
 pub(in crate::h3) const PEER_FEC: u8 = 1 << 2;
 pub(in crate::h3) const PEER_SESSION: u8 = 1 << 3;
+pub(in crate::h3) const PEER_SETTINGS_READ: u8 = 1 << 4;
 
 /// What the peer's SETTINGS say about HTTP Datagrams and extended CONNECT, and whether the frame
 /// has been read.
@@ -39,7 +40,7 @@ pub(in crate::h3) const PEER_SESSION: u8 = 1 << 3;
 #[derive(Clone, Debug)]
 pub struct PeerSettings {
     /// Bitmask of the peer's advertised SETTINGS (`PEER_DATAGRAMS`, `PEER_CONNECT_PROTOCOL`,
-    /// `PEER_FEC`, `PEER_SESSION`), shared with [`Shared::peer_flags`].
+    /// `PEER_FEC`, `PEER_SESSION`, `PEER_SETTINGS_READ`), shared with [`Shared::peer_flags`].
     pub(super) flags: Arc<AtomicU8>,
     /// True once the peer's SETTINGS frame has been read, whatever it said.
     pub(super) read: watch::Receiver<bool>,
@@ -94,8 +95,11 @@ impl PeerSettings {
     }
 
     /// Whether the peer's SETTINGS frame has already been read, without waiting.
+    ///
+    /// Reads `PEER_SETTINGS_READ` from the shared atomic bitmask instead of locking the `watch`
+    /// receiver, so per-request capability checks and [`Self::read`]'s fast path stay lock-free.
     pub(crate) fn is_read(&self) -> bool {
-        *self.read.borrow()
+        self.flags.load(Ordering::Acquire) & PEER_SETTINGS_READ != 0
     }
 
     /// Waits until the peer's SETTINGS frame has been read, or until the connection's bound on that
@@ -139,7 +143,7 @@ impl PeerSettings {
     #[cfg(test)]
     pub(crate) fn for_tests_with(datagrams: bool, session: bool) -> Self {
         let (_, read) = watch::channel(true);
-        let mut flags = 0;
+        let mut flags = PEER_SETTINGS_READ;
         if datagrams {
             flags |= PEER_DATAGRAMS;
         }
@@ -509,7 +513,7 @@ mod tests {
             .checked_sub(Duration::from_secs(60))
             .unwrap_or_else(tokio::time::Instant::now);
         let settings = PeerSettings {
-            flags: Arc::new(AtomicU8::new(PEER_DATAGRAMS)),
+            flags: Arc::new(AtomicU8::new(PEER_DATAGRAMS | PEER_SETTINGS_READ)),
             read,
             wait_until: past,
         };
