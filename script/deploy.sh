@@ -388,7 +388,11 @@ acquire_lock() {
 signature_is_valid() {
     local signer="$1" sums="$2" sig="$3" allowed status=0
 
-    allowed="$(mktemp)"
+    if [ -n "${TMP:-}" ]; then
+        allowed="$(mktemp "$TMP/allowed-signers.XXXXXX")"
+    else
+        allowed="$(mktemp)"
+    fi
     printf 'release namespaces="%s" %s\n' "$SIGN_NAMESPACE" "$signer" >"$allowed"
     ssh-keygen -Y verify -f "$allowed" -I release -n "$SIGN_NAMESPACE" \
         -s "$sig" <"$sums" >/dev/null 2>&1 || status=$?

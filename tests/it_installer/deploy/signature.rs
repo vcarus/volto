@@ -590,3 +590,105 @@ fn verifying_a_signature_takes_no_other_option() {
         stderr_of(&output)
     );
 }
+
+/// `signature_is_valid` places its temporary `allowed-signers` file inside `$TMP` when `$TMP` is
+/// set so the `EXIT` `cleanup` trap reaps it on signals or `ERR`, and falls back to `mktemp` in
+/// `TMPDIR` without touching the working directory when `$TMP` is unset.
+#[test]
+fn signature_is_valid_scopes_allowed_signers_under_tmp_when_set() {
+    let dir = scratch_tree("deploy", "allowed-signers-scope", &[]);
+    let stubs = dir.join("stubs");
+    let work_tmp = dir.join("work-tmp");
+    let fallback_tmp = dir.join("fallback-tmp");
+    let cwd = dir.join("cwd");
+    for path in [&stubs, &work_tmp, &fallback_tmp, &cwd] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let seen = dir.join("seen-allowed-path");
+    let sums = dir.join("SHA256SUMS");
+    let sig = dir.join("SHA256SUMS.sig");
+    fs::write(&sums, "0123abcd  volto.tar.gz\n").unwrap();
+    fs::write(&sig, "stub-sig\n").unwrap();
+
+    // Stub `ssh-keygen` to record the `-f <allowed>` argument it receives.
+    write_executable(
+        &stubs.join("ssh-keygen"),
+        &format!(
+            "#!/bin/sh\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+                 if [ \"$1\" = -f ]; then\n\
+                     printf '%s\\n' \"$2\" >\"{}\"\n\
+                     exit 0\n\
+                 fi\n\
+                 shift\n\
+             done\n\
+             exit 1\n",
+            seen.display()
+        ),
+    );
+
+    let func = shell_function_body("script/deploy.sh", "signature_is_valid");
+    let script = format!(
+        "set -euo pipefail\nSIGN_NAMESPACE=volto-release\n{func}\n}}\n\
+         signature_is_valid 'ssh-ed25519 AAAA' \"$1\" \"$2\"\n"
+    );
+
+    // With TMP set, the temporary file must be created inside $TMP and cleaned up on return.
+    let mut cmd = Command::new(real_tool("bash"));
+    cmd.current_dir(&cwd)
+        .stdin(Stdio::null())
+        .env("PATH", path_with_stubs(&stubs))
+        .env("TMP", &work_tmp)
+        .env("TMPDIR", &fallback_tmp)
+        .args(["-c", &script, "deploy-test"])
+        .arg(&sums)
+        .arg(&sig);
+    let output = run_within_deadline(&mut cmd);
+    assert!(
+        output.status.success(),
+        "signature_is_valid with TMP set failed: {}",
+        stderr_of(&output)
+    );
+    let scoped = fs::read_to_string(&seen).unwrap();
+    let scoped = scoped.trim();
+    assert!(
+        scoped.starts_with(&format!("{}/allowed-signers.", work_tmp.display())),
+        "expected allowed-signers inside $TMP, got {scoped}"
+    );
+    assert!(
+        !Path::new(scoped).exists(),
+        "temporary allowed-signers file must be removed after verify: {scoped}"
+    );
+
+    // With TMP unset, `mktemp` must still succeed in TMPDIR and leave `cwd` empty.
+    let mut cmd = Command::new(real_tool("bash"));
+    cmd.current_dir(&cwd)
+        .stdin(Stdio::null())
+        .env("PATH", path_with_stubs(&stubs))
+        .env_remove("TMP")
+        .env("TMPDIR", &fallback_tmp)
+        .args(["-c", &script, "deploy-test"])
+        .arg(&sums)
+        .arg(&sig);
+    let output = run_within_deadline(&mut cmd);
+    assert!(
+        output.status.success(),
+        "signature_is_valid with TMP unset failed: {}",
+        stderr_of(&output)
+    );
+    let fallback = fs::read_to_string(&seen).unwrap();
+    let fallback = fallback.trim();
+    assert!(
+        fallback.starts_with(&fallback_tmp.display().to_string()),
+        "expected fallback mktemp inside TMPDIR, got {fallback}"
+    );
+    assert!(
+        !Path::new(fallback).exists(),
+        "fallback temporary allowed-signers file must be removed after verify: {fallback}"
+    );
+    assert_eq!(
+        fs::read_dir(&cwd).unwrap().count(),
+        0,
+        "signature_is_valid must never create files in the working directory"
+    );
+}
