@@ -34,13 +34,15 @@ use std::net::SocketAddr;
 use libfuzzer_sys::fuzz_target;
 use volto::client::socks5::{
     Address, Command, Host, HostRef, MAX_DOMAIN, MAX_HANDSHAKE, MAX_REPLY, greeting, method_reply,
-    parse_reply, put_udp_header, reply, request, udp_header, udp_header_ref,
+    parse_reply, put_udp_header, reply, reply_buf, request, udp_associate_request,
+    udp_associate_request_buf, udp_header, udp_header_ref,
 };
 
 fuzz_target!(|data: &[u8]| {
     handshake(data);
     proxy_response(data);
     datagram(data);
+    udp_associate_roundtrip(data);
 });
 
 /// Reads `data` as a connection: a greeting, then a request on what follows.
@@ -49,11 +51,53 @@ fn handshake(data: &[u8]) {
         return;
     };
     let rest = &data[read..];
-    if let Some(Ok((Command::Connect(address), length))) =
-        first_answer(rest, read, request, |&(_, length)| length)
-    {
-        // After the version, the command and the reserved byte.
-        check(&address, &rest[3..length]);
+    match first_answer(rest, read, request, |&(_, length)| length) {
+        Some(Ok((Command::Connect(address), length))) => {
+            // After the version, the command and the reserved byte.
+            check(&address, &rest[3..length]);
+        }
+        Some(Ok((Command::UdpAssociate, length))) => {
+            assert_eq!(rest[0], 5);
+            assert_eq!(rest[1], 3);
+            match rest[3] {
+                1 => assert_eq!(length, 10, "IPv4 UDP ASSOCIATE must be 10 bytes"),
+                4 => assert_eq!(length, 22, "IPv6 UDP ASSOCIATE must be 22 bytes"),
+                3 => {
+                    let name_len = usize::from(rest[4]);
+                    assert!(
+                        (1..=MAX_DOMAIN).contains(&name_len),
+                        "domain length out of bounds: {name_len}"
+                    );
+                    assert_eq!(length, 7 + name_len);
+                }
+                atyp => unreachable!("request() accepted unsupported ATYP {atyp}"),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Verifies `udp_associate_request_buf` stack/heap parity and exact round-trip through
+/// `socks5::request`, including with arbitrary trailing bytes appended.
+fn udp_associate_roundtrip(trailing: &[u8]) {
+    for ipv6 in [false, true] {
+        let expected_len = if ipv6 { 22 } else { 10 };
+        let stack = udp_associate_request_buf(ipv6);
+        let heap = udp_associate_request(ipv6);
+        assert_eq!(stack.as_slice().len(), expected_len);
+        assert_eq!(stack.as_slice(), heap.as_slice());
+        assert_eq!(
+            request(stack.as_slice()),
+            Ok(Some((Command::UdpAssociate, expected_len)))
+        );
+
+        let mut with_trailing = Vec::with_capacity(expected_len + trailing.len());
+        with_trailing.extend_from_slice(stack.as_slice());
+        with_trailing.extend_from_slice(trailing);
+        assert_eq!(
+            request(&with_trailing),
+            Ok(Some((Command::UdpAssociate, expected_len)))
+        );
     }
 }
 
@@ -74,6 +118,20 @@ fn proxy_response(data: &[u8]) {
             Ok(Some((bound, length))) => {
                 assert_eq!(*length, end, "a reply is complete at its last byte");
                 check(bound, &rest[3..*length]);
+                if let Host::Ip(ip) = &bound.host {
+                    let addr = SocketAddr::new(*ip, bound.port);
+                    let expected_len = match addr {
+                        SocketAddr::V4(_) => 10,
+                        SocketAddr::V6(_) => 22,
+                    };
+                    let stack = reply_buf(0, addr);
+                    assert_eq!(stack.as_slice().len(), expected_len);
+                    assert_eq!(stack.as_slice(), reply(0, addr).as_slice());
+                    assert_eq!(
+                        parse_reply(stack.as_slice()),
+                        Ok(Some((bound.clone(), expected_len)))
+                    );
+                }
             }
             Err(_) => {}
         }
@@ -146,8 +204,23 @@ fn datagram(data: &[u8]) {
     if let Host::Ip(ip) = &address.host {
         // The first reserved byte, which the parser does not read, is the code.
         let code = data[0];
-        let sent = reply(code, SocketAddr::new(*ip, address.port));
+        let addr = SocketAddr::new(*ip, address.port);
+        let expected_len = match addr {
+            SocketAddr::V4(_) => 10,
+            SocketAddr::V6(_) => 22,
+        };
+        let sent = reply(code, addr);
+        let stack = reply_buf(code, addr);
+        assert_eq!(stack.as_slice().len(), expected_len);
+        assert_eq!(stack.as_slice(), sent.as_slice());
+        assert_eq!(sent[0], 5);
         assert_eq!(sent[1..], [&[code, 0][..], &header[3..]].concat());
+        if code == 0 {
+            assert_eq!(
+                parse_reply(stack.as_slice()),
+                Ok(Some((address.clone(), expected_len)))
+            );
+        }
     }
 
     written.extend_from_slice(payload);
