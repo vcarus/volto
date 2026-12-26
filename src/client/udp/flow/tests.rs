@@ -91,6 +91,51 @@ fn template_path_matches_reference_and_pre_sizes_capacity() {
 }
 
 #[test]
+fn encoded_template_host_len_matches_percent_encoder() {
+    for host in [
+        "",
+        "AZaz09-._~",
+        "dns.example.test",
+        "::1",
+        "2001:db8::1",
+        "a/b c%d:e",
+        "café.example",
+    ] {
+        let encoded = crate::percent::encode_template_host(host).to_string();
+        assert_eq!(encoded_template_host_len(host), encoded.len(), "{host:?}");
+    }
+}
+
+#[test]
+fn port_digits_and_template_path_capacity_match_at_decimal_boundaries() {
+    let cases = [
+        (1u16, 1usize),
+        (9, 1),
+        (10, 2),
+        (99, 2),
+        (100, 3),
+        (999, 3),
+        (1000, 4),
+        (9999, 4),
+        (10000, 5),
+        (65535, 5),
+    ];
+    for (port, expected_digits) in cases {
+        assert_eq!(port_digits(port), expected_digits, "port {port}");
+        let target = Address {
+            host: Host::Name("example.test".into()),
+            port,
+        };
+        let path = template_path(&target).expect("valid target");
+        assert_eq!(
+            path.capacity(),
+            path.len(),
+            "exact capacity for port {port}"
+        );
+    }
+}
+
+#[test]
 fn the_request_fields_carry_the_credentials_and_the_capsule_protocol() {
     let mut credentials = Fields::new();
     credentials.append("proxy-authorization", FieldValue::from_static("Basic eDp5"));

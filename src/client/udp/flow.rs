@@ -90,7 +90,7 @@ fn encoded_template_host_len(host: &str) -> usize {
             )
         })
         .count();
-    host.len() + escaped * 2
+    host.len().saturating_add(escaped.saturating_mul(2))
 }
 
 /// Decimal digit count of a nonzero `u16` port (`1..=65535`).
@@ -137,11 +137,12 @@ fn template_path(target: &Address) -> Option<String> {
         }
         Host::Ip(ip) => format_ip_stack(*ip, &mut ip_buf)?,
     };
-    let cap = WELL_KNOWN_PREFIX.len()
-        + encoded_template_host_len(host)
-        + 1
-        + port_digits(target.port)
-        + 1;
+    let cap = WELL_KNOWN_PREFIX
+        .len()
+        .saturating_add(encoded_template_host_len(host))
+        .saturating_add(1)
+        .saturating_add(port_digits(target.port))
+        .saturating_add(1);
     let mut out = String::with_capacity(cap);
     out.push_str(WELL_KNOWN_PREFIX);
     let _ = write!(
