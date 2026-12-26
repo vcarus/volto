@@ -4,7 +4,10 @@ use super::*;
 ///
 /// Installed as the subscriber's `MakeWriter` by the test binaries that assert on log output.
 #[derive(Clone, Default)]
-pub struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+pub struct SharedBuffer {
+    buffer: Arc<Mutex<Vec<u8>>>,
+    notify: Arc<tokio::sync::Notify>,
+}
 
 impl SharedBuffer {
     /// The buffer of the process-wide subscriber, which the first call installs at `filter`.
@@ -42,7 +45,7 @@ impl SharedBuffer {
 
     /// Everything logged so far.
     pub fn contents(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().expect("buffer lock")).into_owned()
+        String::from_utf8_lossy(&self.buffer.lock().expect("buffer lock")).into_owned()
     }
 
     /// How much has been logged so far, as an offset for [`Self::since`].
@@ -51,12 +54,12 @@ impl SharedBuffer {
     /// is what stops a scenario from being satisfied by an earlier scenario's line: two of them
     /// may close for the same reason.
     pub fn mark(&self) -> usize {
-        self.0.lock().expect("buffer lock").len()
+        self.buffer.lock().expect("buffer lock").len()
     }
 
     /// Everything logged after `mark`.
     pub fn since(&self, mark: usize) -> String {
-        let buffer = self.0.lock().expect("buffer lock");
+        let buffer = self.buffer.lock().expect("buffer lock");
         String::from_utf8_lossy(&buffer[mark.min(buffer.len())..]).into_owned()
     }
 
@@ -69,25 +72,64 @@ impl SharedBuffer {
             .collect()
     }
 
-    /// Waits for a line logged after `mark` containing every one of `needles`.
-    ///
-    /// Polled rather than slept through: the server logs from its own task, so the line lands some
-    /// unpredictable moment after the client sees a result.
-    pub async fn wait_for_line(&self, mark: usize, needles: &[&str]) -> String {
+    /// Waits for a line logged after `mark` satisfying `matches`, returning `None` on timeout.
+    async fn wait_for_matching_line(
+        &self,
+        mark: usize,
+        mut matches: impl FnMut(&str) -> bool,
+    ) -> Option<String> {
         let deadline = Instant::now() + TIMEOUT;
+        let mut cursor = mark;
 
         loop {
-            if let Some(line) = self.lines_since(mark, needles).into_iter().next() {
-                return line;
+            // Register the waiter before locking the buffer so a write arriving between our scan
+            // and the await cannot be missed.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let found = {
+                let buffer = self.buffer.lock().expect("buffer lock");
+                let start = cursor.min(buffer.len());
+                let slice = &buffer[start..];
+                // Advance only past the last newline so a line split across two writes is rescanned
+                // once complete.
+                if let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') {
+                    cursor = start + last_nl + 1;
+                }
+                String::from_utf8_lossy(slice)
+                    .lines()
+                    .find(|line| matches(line))
+                    .map(str::to_owned)
+            };
+            if let Some(line) = found {
+                return Some(line);
             }
 
-            assert!(
-                Instant::now() < deadline,
+            if tokio::time::timeout_at(deadline.into(), notified)
+                .await
+                .is_err()
+            {
+                return None;
+            }
+        }
+    }
+
+    /// Waits for a line logged after `mark` containing every one of `needles`.
+    ///
+    /// Woken on each write rather than slept through: the server logs from its own task, so the
+    /// line lands some unpredictable moment after the client sees a result.
+    pub async fn wait_for_line(&self, mark: usize, needles: &[&str]) -> String {
+        self.wait_for_matching_line(mark, |line| {
+            needles.iter().all(|needle| line.contains(needle))
+        })
+        .await
+        .unwrap_or_else(|| {
+            panic!(
                 "no line containing {needles:?} within {TIMEOUT:?}; log was:\n{}",
                 self.since(mark)
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+            )
+        })
     }
 
     /// Waits for a line logged after `mark` that contains every one of `needles` and was written
@@ -106,25 +148,17 @@ impl SharedBuffer {
         needles: &[&str],
     ) -> String {
         let local = local.to_string();
-        let deadline = Instant::now() + TIMEOUT;
-
-        loop {
-            if let Some(line) = self
-                .own_lines_since(mark, &local, needles)
-                .into_iter()
-                .next()
-            {
-                return line;
-            }
-
-            assert!(
-                Instant::now() < deadline,
+        self.wait_for_matching_line(mark, |line| {
+            needles.iter().all(|needle| line.contains(needle)) && is_own(line, &local)
+        })
+        .await
+        .unwrap_or_else(|| {
+            panic!(
                 "no line with remote={local} containing {needles:?} within {TIMEOUT:?}; log \
                  was:\n{}",
                 self.since(mark)
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+            )
+        })
     }
 
     /// The lines logged after `mark` that contain every one of `needles` and were written for the
@@ -180,25 +214,17 @@ pub fn field_text<'a>(line: &'a str, name: &str) -> &'a str {
 /// which tracing writes quoted, such as `reason="idle"`, comes back with its quotes, and one with a
 /// space inside its quotes is cut at that space.
 pub fn maybe_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-    let key = format!("{name}=");
-    line.match_indices(&key)
-        .find(|(at, _)| {
-            line[..*at]
-                .chars()
-                .next_back()
-                .is_none_or(char::is_whitespace)
-        })
-        .map(|(at, _)| {
-            line[at + key.len()..]
-                .split(char::is_whitespace)
-                .next()
-                .unwrap_or("")
-        })
+    line.split_whitespace()
+        .find_map(|token| token.strip_prefix(name)?.strip_prefix('='))
 }
 
 impl std::io::Write for SharedBuffer {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("buffer lock").extend_from_slice(buf);
+        let mut buffer = self.buffer.lock().expect("buffer lock");
+        buffer.extend_from_slice(buf);
+        drop(buffer);
+        // Wake waiters after releasing the lock so woken tasks do not immediately contend on it.
+        self.notify.notify_waiters();
         Ok(buf.len())
     }
 

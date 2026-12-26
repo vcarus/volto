@@ -91,13 +91,10 @@ pub async fn udp_answers_on(
 
     let deadline = Instant::now() + patience;
     let mut heard = Vec::new();
+    let mut buffer = vec![0u8; usize::from(u16::MAX)];
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        let mut buffer = vec![0u8; usize::from(u16::MAX)];
         match tokio::time::timeout(left, socket.recv(&mut buffer)).await {
-            Ok(Ok(read)) => {
-                buffer.truncate(read);
-                heard.push(buffer);
-            }
+            Ok(Ok(read)) => heard.push(buffer[..read].to_vec()),
             Ok(Err(error)) => panic!("the probing socket failed: {error}"),
             Err(_elapsed) => break,
         }
