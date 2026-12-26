@@ -255,12 +255,13 @@ fn kept(
     port: u16,
     family: Option<Family>,
 ) -> Vec<SocketAddr> {
-    let mut addresses: Vec<SocketAddr> = Vec::new();
     let mut counts = [0usize; 2];
     let target_total = match family {
         Some(_) => MAX_ADDRESSES_PER_FAMILY,
         None => 2 * MAX_ADDRESSES_PER_FAMILY,
     };
+    let mut addresses: Vec<SocketAddr> =
+        Vec::with_capacity(answers.size_hint().0.min(target_total));
     for mut address in answers.filter_map(Result::ok) {
         address.set_port(port);
         let slot = usize::from(address.is_ipv6());
@@ -502,7 +503,7 @@ impl ConnectionResolver {
     /// this connection's burst permits are in use. Never the reserved slot, and never by waiting: a
     /// lookup that may not be needed must not take the slot that the next name's lookup waits for.
     fn spare(&self) -> Option<LookupSlot> {
-        if BURST_LOOKUPS - self.burst.available_permits() >= SPARE_BURST_IN_USE {
+        if BURST_LOOKUPS.saturating_sub(self.burst.available_permits()) >= SPARE_BURST_IN_USE {
             return None;
         }
         let burst = self.burst.clone().try_acquire_owned().ok()?;

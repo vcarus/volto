@@ -429,23 +429,33 @@ pub(crate) struct FailedSetups {
     millis: AtomicU64,
 }
 
+/// Adds `delta` to `counter`, clamping at `u64::MAX` instead of wrapping on long-lived connections.
+fn saturating_fetch_add(counter: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        Some(n.saturating_add(delta))
+    });
+}
+
 impl FailedSetups {
     /// Counts a lookup that failed or ran out of its budget after `waited`.
     pub(crate) fn resolve(&self, waited: Duration) {
-        self.resolves.fetch_add(1, Ordering::Relaxed);
+        saturating_fetch_add(&self.resolves, 1);
         self.wait(waited);
     }
 
     /// Counts a target none of whose addresses was reached. `waited` is the lookup plus the walk
     /// over the addresses, when there was one.
     pub(crate) fn connect(&self, waited: Duration) {
-        self.connects.fetch_add(1, Ordering::Relaxed);
+        saturating_fetch_add(&self.connects, 1);
         self.wait(waited);
     }
 
     fn wait(&self, waited: Duration) {
         let millis = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
-        self.millis.fetch_add(millis, Ordering::Relaxed);
+        saturating_fetch_add(&self.millis, millis);
     }
 
     /// How many lookups failed, how many targets could not be reached, and how long those setups
@@ -639,6 +649,33 @@ impl AuthFailures {
             self.anonymous,
             self.spent,
         )
+    }
+}
+
+#[cfg(test)]
+mod failed_setups_tests {
+    use super::*;
+
+    /// All three counters saturate at `u64::MAX` instead of wrapping to zero.
+    #[test]
+    fn failed_setups_counters_saturate_at_u64_max() {
+        let setups = FailedSetups {
+            resolves: AtomicU64::new(u64::MAX - 1),
+            connects: AtomicU64::new(u64::MAX - 1),
+            millis: AtomicU64::new(u64::MAX - 5),
+        };
+
+        setups.resolve(Duration::from_millis(10));
+        assert_eq!(setups.read(), (u64::MAX, u64::MAX - 1, u64::MAX));
+
+        setups.resolve(Duration::MAX);
+        assert_eq!(setups.read(), (u64::MAX, u64::MAX - 1, u64::MAX));
+
+        setups.connect(Duration::from_millis(10));
+        assert_eq!(setups.read(), (u64::MAX, u64::MAX, u64::MAX));
+
+        setups.connect(Duration::MAX);
+        assert_eq!(setups.read(), (u64::MAX, u64::MAX, u64::MAX));
     }
 }
 
