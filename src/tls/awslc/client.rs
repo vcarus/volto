@@ -415,7 +415,7 @@ impl crypto::ClientConfig for ClientConfig {
     ) -> Result<Box<dyn crypto::Session>, ConnectError> {
         let version = Version::from_wire(version).ok_or(ConnectError::UnsupportedVersion)?;
         let name = sni(server_name)?;
-        let mut encoded = Vec::new();
+        let mut encoded = Vec::with_capacity(128);
         params.write(&mut encoded);
         match Session::client(self, version, name.as_deref(), &encoded) {
             Ok(session) => Ok(Box::new(session)),
@@ -546,6 +546,9 @@ pub(super) unsafe extern "C" fn check_pin(
 ///
 /// `ssl` must be a valid SSL in a handshake, and `alert` writable.
 unsafe fn compare_pin(ssl: *mut sys::SSL, alert: *mut u8) -> sys::ssl_verify_result_t {
+    if alert.is_null() {
+        return sys::ssl_verify_result_t_ssl_verify_invalid;
+    }
     // SAFETY: `ssl` is the SSL being handshaken (see `shared`).
     let Some(shared) = (unsafe { shared(ssl) }) else {
         return sys::ssl_verify_result_t_ssl_verify_invalid;
@@ -567,7 +570,7 @@ unsafe fn compare_pin(ssl: *mut sys::SSL, alert: *mut u8) -> sys::ssl_verify_res
          differs from the configured fingerprint"
             .to_owned(),
     );
-    // SAFETY: AWS-LC passes a writable alert slot.
+    // SAFETY: `alert` was checked non-null above and AWS-LC passes a writable alert slot.
     unsafe { *alert = ALERT_BAD_CERTIFICATE };
     sys::ssl_verify_result_t_ssl_verify_invalid
 }

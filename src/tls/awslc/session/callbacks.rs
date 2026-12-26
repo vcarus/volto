@@ -2,6 +2,7 @@
 //! the session.
 
 use std::ffi::{CStr, c_char, c_int};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use aws_lc_sys as sys;
@@ -70,9 +71,38 @@ pub(in super::super) struct Shared {
     /// On a client, the SHA-256 fingerprint the certificate callback checks the server's leaf
     /// against, copied from the configuration. `None` on a server.
     pub(in super::super) pinned: Option<[u8; 32]>,
+}
+
+/// Per-session ex_data payload combining a lock-free panic latch with the mutex-guarded [`Shared`]
+/// state so `Session` can reject panicked sessions without acquiring the mutex.
+#[derive(Default)]
+pub(in super::super) struct SessionShared {
     /// Set when a callback panicked on this session (`boundary::guarded`), and never cleared. The
     /// session then fails every call that would report success or hand quinn bytes or keys.
-    pub(in super::super) panicked: bool,
+    panicked: AtomicBool,
+    state: Mutex<Shared>,
+}
+
+impl SessionShared {
+    pub(in super::super) fn new(shared: Shared) -> Self {
+        Self {
+            panicked: AtomicBool::new(false),
+            state: Mutex::new(shared),
+        }
+    }
+
+    pub(in super::super) fn mark_panicked(&self) {
+        self.panicked.store(true, Ordering::Release);
+    }
+
+    pub(in super::super) fn panicked(&self) -> bool {
+        self.panicked.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn is_poisoned(&self) -> bool {
+        self.state.is_poisoned()
+    }
 }
 
 pub(super) static QUIC_METHOD: sys::SSL_QUIC_METHOD = sys::SSL_QUIC_METHOD {
@@ -83,32 +113,31 @@ pub(super) static QUIC_METHOD: sys::SSL_QUIC_METHOD = sys::SSL_QUIC_METHOD {
     send_alert: Some(on_send_alert),
 };
 
-/// The `Shared` an SSL's ex_data points at.
+/// The [`SessionShared`] an SSL's ex_data points at.
 ///
 /// # Safety
 ///
 /// `ssl` must be a valid SSL. When it was made by [`start`], its ex_data slot holds the address of
-/// that session's `Shared`, which lives as long as the SSL does. Every session is made through
-/// `start`: a server's by [`Session::new`], and a client's by `Session::client`. Any other SSL's
-/// slot is null.
-pub(in super::super) unsafe fn shared<'a>(ssl: *const sys::SSL) -> Option<&'a Mutex<Shared>> {
-    // Without an index no session was made, so no SSL holds a `Shared`.
+/// that session's `SessionShared`, which lives as long as the SSL does. Every session is made
+/// through `start`: a server's by [`Session::new`], and a client's by `Session::client`. Any other
+/// SSL's slot is null.
+pub(in super::super) unsafe fn shared<'a>(ssl: *const sys::SSL) -> Option<&'a SessionShared> {
+    // Without an index no session was made, so no SSL holds a `SessionShared`.
     let index = *SESSION_INDEX.get()?;
     // SAFETY: per the function contract, `ssl` is valid.
     let ptr = unsafe { sys::SSL_get_ex_data(ssl, index) };
-    // SAFETY: a non-null value is the address of the session's `Shared`, valid for the SSL's life;
-    // only shared references are ever made from it.
-    unsafe { ptr.cast::<Mutex<Shared>>().as_ref() }
+    // SAFETY: a non-null value is the address of the session's `SessionShared` behind `Arc`, valid
+    // for the SSL's life; only shared references are ever made from it.
+    unsafe { ptr.cast::<SessionShared>().as_ref() }
 }
 
-/// Locks a `Shared`, taking it over from a panicked holder.
+/// Locks a [`SessionShared`]'s inner [`Shared`], taking it over from a panicked holder.
 ///
 /// Only a callback holds the lock while it can panic, and the boundary then marks the session
-/// failed (`Shared::panicked`), after which nothing else in `Shared` reaches quinn. So a value the
-/// panic left half written is never handed on, and the lock is still taken to write and read the
-/// mark.
-pub(in super::super) fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
+/// failed (`SessionShared::mark_panicked`), after which nothing else in `Shared` reaches quinn. So
+/// a value the panic left half written is never handed on.
+pub(in super::super) fn lock(shared: &SessionShared) -> MutexGuard<'_, Shared> {
+    shared.state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The two secret callbacks' shared body.
@@ -134,7 +163,11 @@ unsafe fn store_secret(
         shared.failure = Some(format!("a secret for an unknown level {level}"));
         return 0;
     };
-    // SAFETY: `cipher` is the negotiated cipher, a static AWS-LC table entry.
+    if cipher.is_null() {
+        shared.failure = Some("missing cipher in traffic secret callback".to_owned());
+        return 0;
+    }
+    // SAFETY: `cipher` is non-null and is the negotiated cipher, a static AWS-LC table entry.
     let id = unsafe { sys::SSL_CIPHER_get_protocol_id(cipher) };
     let Some(suite) = Suite::from_protocol_id(id) else {
         shared.failure = Some(format!(
@@ -142,9 +175,16 @@ unsafe fn store_secret(
         ));
         return 0;
     };
-    // SAFETY: AWS-LC passes `secret_len` readable bytes at `secret`, valid for the duration of the
-    // callback; they are copied out here.
-    let raw = unsafe { std::slice::from_raw_parts(secret, secret_len) };
+    let raw = if secret_len == 0 {
+        &[][..]
+    } else if secret.is_null() {
+        shared.failure = Some("null secret pointer with non-zero length".to_owned());
+        return 0;
+    } else {
+        // SAFETY: `secret` is non-null and AWS-LC passes `secret_len` readable bytes valid for the
+        // duration of the callback; they are copied out here.
+        unsafe { std::slice::from_raw_parts(secret, secret_len) }
+    };
     let Some(secret) = Secret::new(suite, raw) else {
         shared.failure = Some(format!(
             "traffic secret length {secret_len} exceeds 48 bytes"
@@ -234,9 +274,15 @@ unsafe fn queue(
     let Some(level) = Level::from_ffi(level) else {
         return 0;
     };
-    // SAFETY: AWS-LC passes `len` readable bytes at `data` for the callback's duration; they are
-    // copied into the level's queue. The queue holds this endpoint's own handshake flight, which is
-    // bounded by what this side writes.
+    if len == 0 {
+        return 1;
+    }
+    if data.is_null() {
+        return 0;
+    }
+    // SAFETY: `data` is non-null and AWS-LC passes `len` readable bytes for the callback's
+    // duration; they are copied into the level's queue. The queue holds this endpoint's own
+    // handshake flight, which is bounded by what this side writes.
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
     lock(shared).out[level.index()].extend_from_slice(bytes);
     1
@@ -290,6 +336,9 @@ pub(in super::super) unsafe extern "C" fn on_keylog(ssl: *const sys::SSL, line: 
             let Some(keylog) = lock(shared).keylog.clone() else {
                 return;
             };
+            if line.is_null() {
+                return;
+            }
             keylog.write(CStr::from_ptr(line).to_bytes());
         });
     }

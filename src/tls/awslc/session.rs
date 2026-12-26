@@ -5,7 +5,7 @@ mod callbacks;
 
 use std::any::Any;
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, MutexGuard};
 
 use anyhow::Result;
 use aws_lc_sys as sys;
@@ -24,7 +24,7 @@ use crate::quicapi::crypto::{
     TransportParameters,
 };
 use callbacks::QUIC_METHOD;
-pub(super) use callbacks::{Level, Shared, lock, on_keylog, shared};
+pub(super) use callbacks::{Level, SessionShared, Shared, lock, on_keylog, shared};
 
 /// The configuration a session was made from, which also says the side it runs as. The session
 /// holds it so that the SSL_CTX and the callback data its SSL uses live at least as long as the
@@ -40,7 +40,7 @@ pub(super) struct Session {
     // and `origin` (whose SSL_CTX and callback data it uses) are still alive. `SSL_free` calls none
     // of the callbacks either way.
     pub(super) ssl: Ssl,
-    pub(super) shared: Arc<Mutex<Shared>>,
+    pub(super) shared: Arc<SessionShared>,
     origin: Origin,
     version: Version,
     /// The highest level whose keys quinn holds.
@@ -112,7 +112,7 @@ pub(super) fn start(
     // SAFETY: `ctx` is a configured SSL_CTX; SSL_new takes its own reference to it and returns a
     // new owned SSL or null.
     let ssl = unsafe { Ssl::from_ptr(sys::SSL_new(ctx.as_ptr()), "SSL_new") }?;
-    let shared = Arc::new(Mutex::new(shared));
+    let shared = Arc::new(SessionShared::new(shared));
     // SAFETY: `ssl` is fresh and owned here. The QUIC method table is a static; AWS-LC copies the
     // transport parameters. `index` is not negative (`session_index`), so `SSL_set_ex_data` does
     // not abort. The ex_data value is the address of the `Shared` allocation, which the `Session`
@@ -194,7 +194,7 @@ impl Session {
 
     /// Whether a callback panicked on this session (`boundary`).
     pub(super) fn panicked(&self) -> bool {
-        self.lock().panicked
+        self.shared.panicked()
     }
 
     /// [`panic_error`] once a callback panicked on this session.
@@ -207,12 +207,13 @@ impl Session {
 
     /// The transport error for a failed AWS-LC call: [`panic_error`] when a callback panicked.
     fn failure(&self, what: &str) -> TransportError {
+        if self.panicked() {
+            ffi::clear_errors();
+            return panic_error();
+        }
         let errors = ffi::error_stack();
         let (alert, failure) = {
             let shared = self.lock();
-            if shared.panicked {
-                return panic_error();
-            }
             (shared.alert, shared.failure.clone())
         };
         let failure = failure.or_else(|| self.ech_rejection(alert));
@@ -488,14 +489,10 @@ impl crypto::Session for Session {
 
         // A panic in a callback whose return libssl does not read, or an alert with a call that
         // still succeeded. QUIC carries no warning alerts, so any alert ends the connection.
-        let (panicked, alert) = {
-            let shared = self.lock();
-            (shared.panicked, shared.alert)
-        };
-        if panicked {
+        if self.panicked() {
             return Err(panic_error());
         }
-        if let Some(alert) = alert {
+        if let Some(alert) = self.lock().alert {
             return Err(tls_error(alert, "TLS alert"));
         }
 
@@ -550,10 +547,10 @@ impl crypto::Session for Session {
     /// (`do_complete_second_flight`). That Finished is handed over here with the 1-RTT keys, and it
     /// belongs to the Handshake space, as the comment on the queue says.
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
-        let mut shared = self.lock();
-        if shared.panicked {
+        if self.panicked() {
             return None;
         }
+        let mut shared = self.lock();
         // Bytes at this level belong to the space whose keys quinn holds, even in the call that
         // returns the next level's keys: quinn reads `highest_space` before it upgrades
         // (`Connection::write_crypto`). quinn passes an empty buffer on every call, so the queue's

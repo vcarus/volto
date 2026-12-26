@@ -12,9 +12,9 @@
 //!
 //! Each callback runs its body through [`guarded`], inside `std::panic::catch_unwind`. On a panic
 //! the callback returns the value AWS-LC reads as failure for that callback, and the session of the
-//! SSL is marked failed (`Shared::panicked`). libssl then ends the handshake through its own error
-//! path, as it does for any refusal of a callback. No unwind crosses a frame of libssl, so its
-//! state and the context's are what they are after an ordinary failed handshake.
+//! SSL is marked failed (`SessionShared::mark_panicked`). libssl then ends the handshake through
+//! its own error path, as it does for any refusal of a callback. No unwind crosses a frame of
+//! libssl, so its state and the context's are what they are after an ordinary failed handshake.
 //!
 //! The values, and the sentence of AWS-LC's `ssl.h` each rests on:
 //!
@@ -74,18 +74,18 @@
 //!
 //! Each callback runs once per handshake message or secret, never per packet. On the path without
 //! a panic it pays the `catch_unwind`, a call with an unwind landing pad, and nothing more. The
-//! session's reads of the mark take the lock of `Shared`, uncontended, in `do_handshake`,
-//! `read_handshake`, `write_handshake`, `transport_parameters` and `export_keying_material`;
-//! `write_handshake` and the end of `read_handshake` already held that lock. quinn-proto calls
-//! `read_handshake` per CRYPTO frame and `write_handshake` per packet of the Initial and Handshake
-//! spaces (`read_crypto`, `process_early_payload`), and neither for a 1-RTT packet without a CRYPTO
-//! frame.
+//! session's reads of the mark are a single lock-free `Acquire` load on `SessionShared::panicked`
+//! in `do_handshake`, `read_handshake`, `write_handshake`, `transport_parameters`, `failure`, and
+//! `export_keying_material`, and setting the mark on panic is a lock-free `Release` store.
+//! quinn-proto calls `read_handshake` per CRYPTO frame and `write_handshake` per packet of the
+//! Initial and Handshake spaces (`read_crypto`, `process_early_payload`), and neither for a 1-RTT
+//! packet without a CRYPTO frame.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use aws_lc_sys as sys;
 
-use super::session::{lock, shared};
+use super::session::shared;
 use super::{ALERT_INTERNAL_ERROR, tls_error};
 use crate::quicapi::crypto::TransportError;
 
@@ -158,7 +158,7 @@ pub(super) unsafe fn guarded<R>(
         // SAFETY: per the function contract. Without a session there is nothing to mark, and the
         // callback still returns `failed`.
         if let Some(shared) = unsafe { shared(ssl) } {
-            lock(shared).panicked = true;
+            shared.mark_panicked();
         }
         failed
     })

@@ -329,10 +329,17 @@ unsafe fn choose_alpn(
     let Ok(input_len) = usize::try_from(input_len) else {
         return sys::SSL_TLSEXT_ERR_ALERT_FATAL;
     };
-    // SAFETY: AWS-LC passes the client's protocol list, `input_len` bytes, valid for the call.
-    // libssl has already checked that it is a well-formed list (`ssl_is_valid_alpn_list`); it is
-    // parsed again here with bounds checks anyway.
-    let offered = unsafe { std::slice::from_raw_parts(input, input_len) };
+    if out.is_null() || out_len.is_null() || (input_len > 0 && input.is_null()) {
+        return sys::SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    let offered = if input_len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: `input` is non-null and AWS-LC passes the client's protocol list, `input_len`
+        // bytes, valid for the call. libssl has already checked that it is a well-formed list
+        // (`ssl_is_valid_alpn_list`); it is parsed again here with bounds checks anyway.
+        unsafe { std::slice::from_raw_parts(input, input_len) }
+    };
     for ours in &data.alpn {
         let mut list = hello::Reader::new(offered);
         while let Some(len) = list.u8() {
@@ -403,12 +410,17 @@ unsafe extern "C" fn judge_client_hello(
 ///
 /// As for [`judge_client_hello`].
 unsafe fn judge(ssl: *mut sys::SSL, alert: *mut c_int, arg: *mut c_void) -> c_int {
+    if alert.is_null() {
+        return sys::SSL_CLIENT_HELLO_ERROR;
+    }
     // SAFETY: `arg` is the registered `CtxData`, alive as in `select_alpn`.
     let Some(data) = (unsafe { arg.cast::<CtxData>().as_ref() }) else {
         return sys::SSL_CLIENT_HELLO_ERROR;
     };
-    // SAFETY: `ssl` is the SSL being handshaken; both getters only read it.
-    let (name, ech_accepted) = unsafe { (server_name(ssl), sys::SSL_ech_accepted(ssl) == 1) };
+    // SAFETY: `ssl` is the SSL being handshaken; both getters only read it, and nothing mutates
+    // `ssl` while `name` is borrowed.
+    let (name, ech_accepted) =
+        unsafe { (server_dns_name_str(ssl), sys::SSL_ech_accepted(ssl) == 1) };
     // SAFETY: as above. `SSL_client_hello_get0_ext` only looks the extension up in the ClientHello
     // libssl holds for this handshake, and with null out-pointers it writes nothing.
     let ech_offered = unsafe {
@@ -425,13 +437,13 @@ unsafe fn judge(ssl: *mut sys::SSL, alert: *mut c_int, arg: *mut c_void) -> c_in
             require_ech = data.require_ech,
             "TLS: refused a ClientHello whose ECH was not accepted"
         );
-        // SAFETY: AWS-LC passes a writable alert slot.
+        // SAFETY: `alert` was checked non-null above and AWS-LC passes a writable alert slot.
         unsafe { *alert = ALERT_HANDSHAKE_FAILURE };
         return sys::SSL_CLIENT_HELLO_ERROR;
     }
-    let admitted = data.names.is_empty() || name.as_deref().is_some_and(|n| data.names.accepts(n));
+    let admitted = data.names.is_empty() || name.is_some_and(|n| data.names.accepts(n));
     debug!(
-        name = %crate::logfmt::or_dash(name.as_deref()),
+        name = %crate::logfmt::or_dash(name),
         ech_accepted,
         admitted,
         "TLS: the second SNI gate judged the ClientHello"
@@ -439,10 +451,29 @@ unsafe fn judge(ssl: *mut sys::SSL, alert: *mut c_int, arg: *mut c_void) -> c_in
     if admitted {
         sys::SSL_CLIENT_HELLO_SUCCESS
     } else {
-        // SAFETY: AWS-LC passes a writable alert slot.
+        // SAFETY: `alert` was checked non-null above and AWS-LC passes a writable alert slot.
         unsafe { *alert = ALERT_UNRECOGNIZED_NAME };
         sys::SSL_CLIENT_HELLO_ERROR
     }
+}
+
+/// Borrows the client's requested SNI directly from `ssl` without heap allocation, validated by
+/// [`crate::names::host_name`] and stripped of any single trailing root dot.
+///
+/// # Safety
+///
+/// `ssl` must be a valid SSL, and nothing may mutate `ssl`'s servername buffer while the returned
+/// `&str` is live.
+unsafe fn server_dns_name_str<'a>(ssl: *const sys::SSL) -> Option<&'a str> {
+    // SAFETY: per the contract. AWS-LC returns null or a NUL-terminated string owned by the SSL.
+    let name = unsafe { sys::SSL_get_servername(ssl, sys::TLSEXT_NAMETYPE_host_name) };
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: `name` is non-null and NUL-terminated for the borrow's lifetime.
+    let raw = unsafe { CStr::from_ptr(name) }.to_str().ok()?;
+    crate::names::host_name(raw)?;
+    Some(crate::names::root_relative(raw))
 }
 
 /// The server name the client asked for, if it is a DNS name.
@@ -457,16 +488,8 @@ unsafe fn judge(ssl: *mut sys::SSL, alert: *mut c_int, arg: *mut c_void) -> c_in
 ///
 /// `ssl` must be a valid SSL.
 pub(super) unsafe fn server_name(ssl: *const sys::SSL) -> Option<String> {
-    // SAFETY: per the contract. AWS-LC returns null or a NUL-terminated string owned by the SSL,
-    // which is copied before anything else touches the SSL.
-    let raw = unsafe {
-        let name = sys::SSL_get_servername(ssl, sys::TLSEXT_NAMETYPE_host_name);
-        if name.is_null() {
-            return None;
-        }
-        CStr::from_ptr(name).to_str().ok()?.to_owned()
-    };
-    dns_name(&raw)
+    // SAFETY: per the contract; the returned string is owned before anything else touches `ssl`.
+    unsafe { server_dns_name_str(ssl) }.map(str::to_owned)
 }
 
 /// `raw` if it is a DNS name by the rustls-pki-types `DnsName` rule (`names::host_name`).

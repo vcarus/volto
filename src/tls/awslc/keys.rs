@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::OnceLock;
+
 use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::hkdf;
 use bytes::BytesMut;
@@ -174,6 +176,7 @@ impl hkdf::KeyType for Len {
 
 /// HKDF-Expand-Label from RFC 8446 §7.1 with an empty context, which is the only form RFC 9001
 /// uses.
+#[cfg(test)]
 fn expand_label(alg: hkdf::Algorithm, secret: &[u8], label: &[u8], out: &mut [u8]) {
     let prk = hkdf::Prk::new_less_safe(alg, secret);
     expand_label_prk(&prk, label, out);
@@ -222,12 +225,21 @@ impl Secret {
         &self.bytes[..usize::from(self.len)]
     }
 
+    /// Builds the HKDF PRK for this secret once so callers deriving multiple labels reuse it.
+    fn prk(&self) -> hkdf::Prk {
+        hkdf::Prk::new_less_safe(self.suite.hkdf(), self.as_bytes())
+    }
+
     fn packet_key(&self) -> AeadPacketKey {
+        self.packet_key_from_prk(&self.prk())
+    }
+
+    fn packet_key_from_prk(&self, prk: &hkdf::Prk) -> AeadPacketKey {
         let mut buf = Zeroizing::new([0u8; MAX_KEY_LEN]);
         let key = &mut buf[..self.suite.key_len()];
-        expand_label(self.suite.hkdf(), self.as_bytes(), b"quic key", key);
+        expand_label_prk(prk, b"quic key", key);
         let mut iv = [0u8; 12];
-        expand_label(self.suite.hkdf(), self.as_bytes(), b"quic iv", &mut iv);
+        expand_label_prk(prk, b"quic iv", &mut iv);
         AeadPacketKey {
             key: LessSafeKey::new(
                 UnboundKey::new(self.suite.aead(), key).expect("key length matches the suite"),
@@ -237,10 +249,15 @@ impl Secret {
         }
     }
 
+    #[cfg(test)]
     fn header_key(&self) -> AeadHeaderKey {
+        self.header_key_from_prk(&self.prk())
+    }
+
+    fn header_key_from_prk(&self, prk: &hkdf::Prk) -> AeadHeaderKey {
         let mut buf = Zeroizing::new([0u8; MAX_KEY_LEN]);
         let hp = &mut buf[..self.suite.key_len()];
-        expand_label(self.suite.hkdf(), self.as_bytes(), b"quic hp", hp);
+        expand_label_prk(prk, b"quic hp", hp);
         AeadHeaderKey(
             aead::quic::HeaderProtectionKey::new(self.suite.header(), hp)
                 .expect("key length matches the suite"),
@@ -251,12 +268,7 @@ impl Secret {
     pub(super) fn updated(&self) -> Self {
         let mut bytes = Zeroizing::new([0u8; MAX_SECRET_LEN]);
         let len = usize::from(self.len);
-        expand_label(
-            self.suite.hkdf(),
-            self.as_bytes(),
-            b"quic ku",
-            &mut bytes[..len],
-        );
+        expand_label_prk(&self.prk(), b"quic ku", &mut bytes[..len]);
         Self {
             suite: self.suite,
             bytes,
@@ -268,12 +280,17 @@ impl Secret {
 /// quinn's `Keys` for one packet number space, from the local (write) and the remote (read) secret
 /// of that space.
 pub(super) fn keys(local: &Secret, remote: &Secret) -> Keys {
+    let local_prk = local.prk();
+    let remote_prk = remote.prk();
     Keys {
         header: KeyPair {
-            local: Box::new(local.header_key()),
-            remote: Box::new(remote.header_key()),
+            local: Box::new(local.header_key_from_prk(&local_prk)),
+            remote: Box::new(remote.header_key_from_prk(&remote_prk)),
         },
-        packet: packet_keys(local, remote),
+        packet: KeyPair {
+            local: Box::new(local.packet_key_from_prk(&local_prk)),
+            remote: Box::new(remote.packet_key_from_prk(&remote_prk)),
+        },
     }
 }
 
@@ -324,9 +341,10 @@ pub(crate) struct ClientInitialKeys {
 /// a derivation on every first packet, before any peer is known.
 pub(crate) fn client_initial_keys(version: Version, dst_cid: &[u8]) -> ClientInitialKeys {
     let client = initial_secret(&initial_prk(version, dst_cid), b"client in");
+    let prk = client.prk();
     ClientInitialKeys {
-        header: client.header_key(),
-        packet: client.packet_key(),
+        header: client.header_key_from_prk(&prk),
+        packet: client.packet_key_from_prk(&prk),
     }
 }
 
@@ -339,31 +357,65 @@ pub(super) fn initial_keys(version: Version, dst_cid: &[u8], side: Side) -> Keys
     }
 }
 
+/// Maximum Retry pseudo-packet size assembled on the stack before falling back to a heap `Vec`.
+const RETRY_STACK_BUF: usize = 256;
+
+/// Returns the cached static AES-128-GCM Retry integrity key for `version`.
+fn retry_key(version: Version) -> &'static LessSafeKey {
+    static V1: OnceLock<LessSafeKey> = OnceLock::new();
+    static DRAFT: OnceLock<LessSafeKey> = OnceLock::new();
+    let slot = match version {
+        Version::V1 => &V1,
+        Version::Draft => &DRAFT,
+    };
+    slot.get_or_init(|| {
+        let (key, _) = version.retry_key_and_nonce();
+        LessSafeKey::new(
+            UnboundKey::new(&aead::AES_128_GCM, key).expect("a 16-byte AES-128-GCM key"),
+        )
+    })
+}
+
 /// The Retry Integrity Tag over a Retry pseudo-packet (RFC 9001 §5.8).
 pub(super) fn retry_tag(version: Version, orig_dst_cid: &[u8], parts: &[&[u8]]) -> [u8; 16] {
-    let (key, nonce) = version.retry_key_and_nonce();
+    let (_, nonce) = version.retry_key_and_nonce();
     let payload_len: usize = parts.iter().map(|part| part.len()).sum();
-    let mut pseudo = Vec::with_capacity(1 + orig_dst_cid.len() + payload_len);
+    let total_len = 1 + orig_dst_cid.len() + payload_len;
     // A connection ID is at most 20 bytes (RFC 9000 §17.2), which quinn's `ConnectionId` enforces,
     // so its length fits a byte.
-    pseudo.push(u8::try_from(orig_dst_cid.len()).expect("a connection ID is at most 20 bytes"));
-    pseudo.extend_from_slice(orig_dst_cid);
-    for part in parts {
-        pseudo.extend_from_slice(part);
+    let cid_len = u8::try_from(orig_dst_cid.len()).expect("a connection ID is at most 20 bytes");
+    let seal = |aad: &[u8]| {
+        let tag = retry_key(version)
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(*nonce),
+                Aad::from(aad),
+                &mut [],
+            )
+            .expect("sealing an empty plaintext cannot fail");
+        let mut out = [0u8; 16];
+        out.copy_from_slice(tag.as_ref());
+        out
+    };
+    if total_len <= RETRY_STACK_BUF {
+        let mut stack = [0u8; RETRY_STACK_BUF];
+        stack[0] = cid_len;
+        let mut pos = 1;
+        stack[pos..pos + orig_dst_cid.len()].copy_from_slice(orig_dst_cid);
+        pos += orig_dst_cid.len();
+        for part in parts {
+            stack[pos..pos + part.len()].copy_from_slice(part);
+            pos += part.len();
+        }
+        seal(&stack[..pos])
+    } else {
+        let mut pseudo = Vec::with_capacity(total_len);
+        pseudo.push(cid_len);
+        pseudo.extend_from_slice(orig_dst_cid);
+        for part in parts {
+            pseudo.extend_from_slice(part);
+        }
+        seal(&pseudo)
     }
-    let key = LessSafeKey::new(
-        UnboundKey::new(&aead::AES_128_GCM, key).expect("a 16-byte AES-128-GCM key"),
-    );
-    let tag = key
-        .seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(*nonce),
-            Aad::from(&pseudo[..]),
-            &mut [],
-        )
-        .expect("sealing an empty plaintext cannot fail");
-    let mut out = [0u8; 16];
-    out.copy_from_slice(tag.as_ref());
-    out
 }
 
 /// A packet protection key: an AEAD key and the IV it is nonced from.
@@ -683,6 +735,31 @@ mod tests {
             hex("ff000000010008f067a5502a4262b574 6f6b656e04a265ba2eff4d829058fb3f 0f2496ba");
         let (body, tag) = retry.split_at(retry.len() - 16);
         assert_eq!(retry_tag(Version::V1, &hex(CID), &[body])[..], tag[..]);
+        // Exercises both the stack buffer (<= RETRY_STACK_BUF) and heap fallback (> RETRY_STACK_BUF)
+        // paths for V1 and Draft against direct AES-128-GCM sealing.
+        let cid = hex(CID);
+        for version in [Version::V1, Version::Draft] {
+            for len in [RETRY_STACK_BUF - cid.len() - 1, RETRY_STACK_BUF + 32] {
+                let body = vec![0x5a; len];
+                let got = retry_tag(version, &cid, &[&body[..16], &body[16..]]);
+                let (key_bytes, nonce) = version.retry_key_and_nonce();
+                let mut aad = Vec::with_capacity(1 + cid.len() + len);
+                aad.push(u8::try_from(cid.len()).expect("cid len"));
+                aad.extend_from_slice(&cid);
+                aad.extend_from_slice(&body);
+                let key = LessSafeKey::new(
+                    UnboundKey::new(&aead::AES_128_GCM, key_bytes).expect("16-byte key"),
+                );
+                let want = key
+                    .seal_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(*nonce),
+                        Aad::from(&aad[..]),
+                        &mut [],
+                    )
+                    .expect("seal");
+                assert_eq!(got.as_slice(), want.as_ref(), "{version:?} len={len}");
+            }
+        }
     }
 
     /// A.5: the ChaCha20-Poly1305 short header packet, and the "quic ku" secret, which is the key
