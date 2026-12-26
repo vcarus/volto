@@ -28,40 +28,78 @@ pub(super) struct Recovery {
     last_loss: Instant,
 }
 
+/// Pure stack-only recovery window transition used by [`Bbr::update_recovery`]: given the prior
+/// recovery window (if any), batch `in_flight`/`acked`/`lost`/`mtu`, and whether any packet sent
+/// after `began` or `last_loss` was acknowledged, returns `Some((next_window, refresh_last_loss))`
+/// when recovery stays or becomes active, or `None` when outside or exiting recovery.
+pub(crate) fn step_recovery_window(
+    prev_window: Option<u64>,
+    in_flight: u64,
+    acked: u64,
+    lost: u64,
+    mtu: u64,
+    acked_after_began: bool,
+    acked_after_last_loss: bool,
+) -> Option<(u64, bool)> {
+    let held = in_flight
+        .saturating_add(acked)
+        .max(MIN_WINDOW_PACKETS.saturating_mul(mtu));
+    match prev_window {
+        None if lost == 0 => None,
+        None => Some((held, true)),
+        Some(_) if lost == 0 && acked_after_last_loss => None,
+        Some(window) => {
+            let grown = if acked_after_began { acked } else { 0 };
+            let next = window.saturating_sub(lost).saturating_add(grown).max(held);
+            Some((next, lost > 0))
+        }
+    }
+}
+
 impl Bbr {
     /// Applies the losses and acknowledgements of the ACK batch that has just ended to the recovery
     /// window. Returns whether the recovery changed.
     pub(super) fn update_recovery(&mut self, now: Instant, in_flight: u64) -> bool {
         let lost = std::mem::take(&mut self.lost);
         let acked = std::mem::take(&mut self.acked);
-        let held = in_flight
-            .saturating_add(acked)
-            .max(MIN_WINDOW_PACKETS.saturating_mul(self.mtu));
-        let acked_after = |at: Instant| self.rate.acked_sent_after(at);
-        match self.recovery {
-            None if lost == 0 => return false,
+        let (prev_window, acked_after_began, acked_after_last_loss) = match self.recovery {
+            None => (None, false, false),
+            Some(r) => (
+                Some(r.window),
+                self.rate.acked_sent_after(r.began),
+                self.rate.acked_sent_after(r.last_loss),
+            ),
+        };
+        match step_recovery_window(
+            prev_window,
+            in_flight,
+            acked,
+            lost,
+            self.mtu,
+            acked_after_began,
+            acked_after_last_loss,
+        ) {
+            None if self.recovery.is_none() => false,
             None => {
-                self.recovery = Some(Recovery {
-                    window: held,
-                    began: now,
-                    last_loss: now,
-                });
+                self.recovery = None;
+                true
             }
-            Some(r) if lost == 0 && acked_after(r.last_loss) => self.recovery = None,
-            Some(r) => {
-                let grown = if acked_after(r.began) { acked } else { 0 };
-                self.recovery = Some(Recovery {
-                    window: r
-                        .window
-                        .saturating_sub(lost)
-                        .saturating_add(grown)
-                        .max(held),
-                    last_loss: if lost > 0 { now } else { r.last_loss },
-                    ..r
+            Some((window, refresh_last_loss)) => {
+                self.recovery = Some(match self.recovery {
+                    None => Recovery {
+                        window,
+                        began: now,
+                        last_loss: now,
+                    },
+                    Some(r) => Recovery {
+                        window,
+                        last_loss: if refresh_last_loss { now } else { r.last_loss },
+                        ..r
+                    },
                 });
+                true
             }
         }
-        true
     }
 }
 

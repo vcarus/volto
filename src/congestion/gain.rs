@@ -125,7 +125,7 @@ const FIRST_BACKOFF: u16 = 16;
 const FIRST_HOLD: u16 = 16;
 
 /// The longest wait between two trials, in loss windows.
-const MAX_WAIT: u16 = 256;
+pub(crate) const MAX_WAIT: u16 = 256;
 
 /// A lowered gain is given up when the bandwidth estimate is below this many percent of the highest
 /// one since the gain was last 1.25.
@@ -468,6 +468,59 @@ fn lowered(permille: u64) -> Gain {
         permille,
         reference: ESTIMATE,
         ..settled()
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GainSnapshot {
+    pub(crate) permille: u64,
+    pub(crate) floor: u64,
+    pub(crate) trial: Option<(u64, u8)>,
+    pub(crate) down_wait: u16,
+    pub(crate) backoff: u16,
+    pub(crate) up_wait: u16,
+    pub(crate) hold: u16,
+    pub(crate) floor_wait: u16,
+}
+
+#[cfg(test)]
+impl Gain {
+    /// Exposes internal state for Tier-1 formal BFS model checking (D169).
+    pub(crate) fn state_for_tests(&self) -> GainSnapshot {
+        GainSnapshot {
+            permille: self.permille,
+            floor: self.floor,
+            trial: self.trial.map(|t| (t.from, t.windows)),
+            down_wait: self.down_wait,
+            backoff: self.backoff,
+            up_wait: self.up_wait,
+            hold: self.hold,
+            floor_wait: self.floor_wait,
+        }
+    }
+
+    /// Runs `on_interval` for Tier-1 formal BFS model checking (D169).
+    pub(crate) fn step_interval_for_tests(
+        &mut self,
+        bytes: (u64, u64),
+        probing: bool,
+        app_limited: bool,
+        estimate: u64,
+        packets: u64,
+        base_ppm: u64,
+    ) -> bool {
+        self.on_interval(bytes, probing, app_limited, estimate, packets, base_ppm)
+    }
+
+    /// Runs `on_window` directly for Tier-1 formal BFS model checking (D169).
+    pub(crate) fn step_window_for_tests(
+        &mut self,
+        loss_ppm: u64,
+        estimate: u64,
+        limited: bool,
+    ) -> bool {
+        self.on_window(loss_ppm, estimate, limited)
     }
 }
 

@@ -10,6 +10,9 @@ pub(crate) mod drivers;
 pub(crate) mod fec;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod nw;
+#[cfg(kani)]
+pub(crate) mod obfuscation;
+#[cfg(not(kani))]
 mod obfuscation;
 mod received;
 mod reload;

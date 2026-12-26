@@ -7,7 +7,7 @@ use crate::gate::{DCID_LENGTH_OFFSET, LONG_HEADER_FORM, QUIC_V1};
 use crate::quicapi::ConnectionId;
 
 /// The bytes at the end of a datagram that are the IV of its mask.
-pub(super) const IV_LEN: usize = 16;
+pub(crate) const IV_LEN: usize = 16;
 
 /// The bytes at the start of a datagram's body that the mask always covers, and all it covers after
 /// a short header: two AES blocks.
@@ -66,7 +66,7 @@ impl Keys {
 
 /// The bytes the mask changes and the IV they are masked under, or `None` for a datagram of
 /// [`IV_LEN`] bytes or fewer.
-pub(super) fn split(datagram: &mut [u8]) -> Option<(&mut [u8], [u8; IV_LEN])> {
+pub(crate) fn split(datagram: &mut [u8]) -> Option<(&mut [u8], [u8; IV_LEN])> {
     let body = datagram
         .len()
         .checked_sub(IV_LEN)
@@ -76,7 +76,7 @@ pub(super) fn split(datagram: &mut [u8]) -> Option<(&mut [u8], [u8; IV_LEN])> {
 }
 
 /// Whether `datagram` starts with a long header.
-pub(super) fn is_long(datagram: &[u8]) -> bool {
+pub(crate) fn is_long(datagram: &[u8]) -> bool {
     datagram
         .first()
         .is_some_and(|first| first & LONG_HEADER_FORM != 0)
@@ -89,7 +89,7 @@ pub(super) fn is_long(datagram: &[u8]) -> bool {
 /// bytes (`ctr128_inc`, and `CRYPTO_ctr128_encrypt_ctr32` with `ctr96_inc` for the carry out of the
 /// low 32 bits, in `crypto/fipsmodule/modes/ctr.c`). The keystream after the head is therefore the
 /// keystream of the IV plus [`HEAD_BLOCKS`], modulo 2^128.
-pub(super) fn past_head(iv: [u8; IV_LEN]) -> [u8; IV_LEN] {
+pub(crate) fn past_head(iv: [u8; IV_LEN]) -> [u8; IV_LEN] {
     u128::from_be_bytes(iv)
         .wrapping_add(HEAD_BLOCKS)
         .to_be_bytes()
@@ -97,7 +97,7 @@ pub(super) fn past_head(iv: [u8; IV_LEN]) -> [u8; IV_LEN] {
 
 /// The kind of a datagram's first packet that the layer reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Header {
+pub(crate) enum Header {
     /// A long header of QUIC version 1.
     LongV1,
     /// A short header.
@@ -109,7 +109,7 @@ pub(super) enum Header {
 ///
 /// A short header does not say how long its connection ID is, so the ID is read as the length both
 /// ends' generators use.
-pub(super) fn header(datagram: &[u8]) -> Option<(Header, Option<ConnectionId>)> {
+pub(crate) fn header(datagram: &[u8]) -> Option<(Header, Option<ConnectionId>)> {
     let first = *datagram.first()?;
     let (header, id) = if first & LONG_HEADER_FORM == 0 {
         (Header::Short, datagram.get(1..1 + CID_LEN))

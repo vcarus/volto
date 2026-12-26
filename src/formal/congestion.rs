@@ -1,7 +1,10 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::congestion::{SENDS_PER_SILENCE, SILENCE, Silence, Startup};
+use crate::congestion::{
+    BaseLoss, CWND_GAIN_PERMILLE, Closed, EMPTY_PROBES, GAIN_FLOOR_PERMILLE, GAIN_MAX_WAIT, Gain,
+    READINGS, SENDS_PER_SILENCE, SILENCE, Silence, Startup,
+};
 
 // ---------------------------------------------------------------------------
 // 8. congestion::silence::Silence + Watch ticket conservation (D158, D169)
@@ -577,6 +580,467 @@ fn model_check_startup_exit_and_restart_liveness() {
     assert!(
         visited.len() >= 200 && transitions >= 5_000,
         "unexpectedly small Startup graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. congestion::gain::Gain bounds, trial/backoff/hold, floor ratchet, guard (D117, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GainKey {
+    permille: u64,
+    floor: u64,
+    trial_dir: u8, // 0 = none, 1 = lower, 2 = higher
+    backoff: u16,
+    hold: u16,
+    down_zero: bool,
+    up_zero: bool,
+    floor_zero: bool,
+}
+
+fn gain_key(g: &Gain) -> GainKey {
+    let s = g.state_for_tests();
+    let trial_dir = match s.trial {
+        None => 0,
+        Some((from, _)) if s.permille < from => 1,
+        Some(_) => 2,
+    };
+    GainKey {
+        permille: s.permille,
+        floor: s.floor,
+        trial_dir,
+        backoff: s.backoff,
+        hold: s.hold,
+        down_zero: s.down_wait == 0,
+        up_zero: s.up_wait == 0,
+        floor_zero: s.floor_wait == 0,
+    }
+}
+
+fn assert_gain_invariants(g: &Gain) {
+    let s = g.state_for_tests();
+    assert!(
+        (GAIN_FLOOR_PERMILLE..=CWND_GAIN_PERMILLE).contains(&s.permille),
+        "permille out of bounds: {}",
+        s.permille
+    );
+    assert!(
+        (GAIN_FLOOR_PERMILLE..=CWND_GAIN_PERMILLE).contains(&s.floor),
+        "floor out of bounds: {}",
+        s.floor
+    );
+    assert!(
+        s.backoff <= GAIN_MAX_WAIT,
+        "backoff exceeded MAX_WAIT: {}",
+        s.backoff
+    );
+    assert!(
+        s.hold <= GAIN_MAX_WAIT,
+        "hold exceeded MAX_WAIT: {}",
+        s.hold
+    );
+    assert!(
+        s.down_wait <= GAIN_MAX_WAIT,
+        "down_wait exceeded MAX_WAIT: {}",
+        s.down_wait
+    );
+    assert!(
+        s.up_wait <= GAIN_MAX_WAIT,
+        "up_wait exceeded MAX_WAIT: {}",
+        s.up_wait
+    );
+    assert!(
+        s.floor_wait <= GAIN_MAX_WAIT,
+        "floor_wait exceeded MAX_WAIT: {}",
+        s.floor_wait
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GainOp {
+    /// Four 16% loss windows at nominal estimate to start a lower trial (1250 -> 1050) when ready.
+    StartLower,
+    /// Two skipped windows plus four 0%-loss windows to pass and keep a lower trial.
+    KeepLowerTrial,
+    /// Two skipped windows plus one high-loss window to fail and refuse a lower trial.
+    RefuseLowerTrial,
+    /// Advance `down_wait` to zero with clean non-limited windows.
+    DrainDownWait,
+    /// Advance `up_wait` to zero with clean non-limited windows to trigger a higher trial.
+    TriggerHigherTrial,
+    /// Keep a higher trial with a clean non-limited window.
+    KeepHigherTrial,
+    /// Refuse a higher trial with a high-loss window.
+    RefuseHigherTrial,
+    /// Drop estimate below 75% of reference to fire the rate guard and ratchet the floor.
+    FireGuard,
+    /// Advance `floor_wait` to zero so a raised floor steps down by 50 per mille.
+    DecayFloor,
+    /// Run 32 empty intervals to trigger the slow-window timeout reset to 1250.
+    SlowWindowTimeout,
+}
+
+/// Exhaustively explores quantized `Gain` transitions (lower/higher trial completion, rank
+/// improvement vs degradation, backoff/hold doubling up to `MAX_WAIT`, guard firing and floor
+/// ratchet/decay, and slow-window timeout reset), proving `GAIN_FLOOR_PERMILLE <= permille <=
+/// CWND_GAIN_PERMILLE`, `GAIN_FLOOR_PERMILLE <= floor <= CWND_GAIN_PERMILLE`, and
+/// `backoff`/`hold <= MAX_WAIT` across every reachable state (D117, D169).
+#[test]
+fn model_check_gain_state_machine_bounds_and_guard() {
+    const NOMINAL_EST: u64 = 10_000_000;
+    const GUARD_EST: u64 = 7_000_000;
+
+    let mut init = Gain::default();
+    // Settle initial startup intervals via clean intervals.
+    for _ in 0..8 {
+        assert!(!init.step_interval_for_tests((1_000, 0), false, false, NOMINAL_EST, 1_000, 0));
+    }
+    assert_gain_invariants(&init);
+
+    let mut visited: BTreeSet<GainKey> = BTreeSet::new();
+    let mut queue: VecDeque<Gain> = VecDeque::new();
+    visited.insert(gain_key(&init));
+    queue.push_back(init);
+
+    let mut saw_lower_kept = false;
+    let mut saw_backoff_cap = false;
+    let mut saw_hold_cap = false;
+    let mut saw_guard_fired = false;
+    let mut saw_floor_decayed = false;
+    let mut saw_slow_reset = false;
+    let mut transitions = 0usize;
+
+    while let Some(state) = queue.pop_front() {
+        let s = state.state_for_tests();
+        if s.backoff == GAIN_MAX_WAIT {
+            saw_backoff_cap = true;
+        }
+        if s.hold == GAIN_MAX_WAIT {
+            saw_hold_cap = true;
+        }
+
+        let mut ops = Vec::new();
+        match s.trial {
+            None => {
+                if s.down_wait > 0 {
+                    ops.push(GainOp::DrainDownWait);
+                } else if s.permille > s.floor {
+                    ops.push(GainOp::StartLower);
+                }
+                if s.permille < CWND_GAIN_PERMILLE {
+                    if s.up_wait > 0 {
+                        ops.push(GainOp::TriggerHigherTrial);
+                    }
+                    ops.push(GainOp::FireGuard);
+                    ops.push(GainOp::SlowWindowTimeout);
+                }
+                if s.floor > GAIN_FLOOR_PERMILLE && s.floor_wait > 0 {
+                    ops.push(GainOp::DecayFloor);
+                }
+            }
+            Some((from, _)) if s.permille < from => {
+                ops.push(GainOp::KeepLowerTrial);
+                ops.push(GainOp::RefuseLowerTrial);
+                ops.push(GainOp::FireGuard);
+                ops.push(GainOp::SlowWindowTimeout);
+            }
+            Some(_) => {
+                ops.push(GainOp::KeepHigherTrial);
+                ops.push(GainOp::RefuseHigherTrial);
+                if s.permille < CWND_GAIN_PERMILLE {
+                    ops.push(GainOp::FireGuard);
+                }
+                ops.push(GainOp::SlowWindowTimeout);
+            }
+        }
+
+        for op in ops {
+            let mut next = state;
+            let before_floor = s.floor;
+            let before_permille = s.permille;
+            match op {
+                GainOp::StartLower => {
+                    for _ in 0..4 {
+                        next.step_window_for_tests(160_000, NOMINAL_EST, false);
+                        assert_gain_invariants(&next);
+                    }
+                }
+                GainOp::KeepLowerTrial => {
+                    for _ in 0..6 {
+                        next.step_window_for_tests(0, NOMINAL_EST, false);
+                        assert_gain_invariants(&next);
+                    }
+                    let ns = next.state_for_tests();
+                    if ns.permille < CWND_GAIN_PERMILLE && ns.trial.is_none() {
+                        saw_lower_kept = true;
+                    }
+                }
+                GainOp::RefuseLowerTrial => {
+                    for _ in 0..3 {
+                        next.step_window_for_tests(200_000, NOMINAL_EST, false);
+                        assert_gain_invariants(&next);
+                    }
+                }
+                GainOp::DrainDownWait => {
+                    for _ in 0..s.down_wait {
+                        next.step_window_for_tests(0, NOMINAL_EST, true);
+                        assert_gain_invariants(&next);
+                    }
+                }
+                GainOp::TriggerHigherTrial => {
+                    for _ in 0..s.up_wait {
+                        next.step_window_for_tests(0, NOMINAL_EST, false);
+                        assert_gain_invariants(&next);
+                    }
+                }
+                GainOp::KeepHigherTrial => {
+                    next.step_window_for_tests(0, NOMINAL_EST, false);
+                    assert_gain_invariants(&next);
+                }
+                GainOp::RefuseHigherTrial => {
+                    next.step_window_for_tests(300_000, NOMINAL_EST, false);
+                    assert_gain_invariants(&next);
+                }
+                GainOp::FireGuard => {
+                    if next.step_window_for_tests(0, GUARD_EST, false) {
+                        saw_guard_fired = true;
+                        assert_eq!(next.state_for_tests().permille, CWND_GAIN_PERMILLE);
+                    }
+                    assert_gain_invariants(&next);
+                }
+                GainOp::DecayFloor => {
+                    for _ in 0..s.floor_wait {
+                        next.step_window_for_tests(0, NOMINAL_EST, true);
+                        assert_gain_invariants(&next);
+                    }
+                    if next.state_for_tests().floor < before_floor {
+                        saw_floor_decayed = true;
+                    }
+                }
+                GainOp::SlowWindowTimeout => {
+                    // Drain any settle intervals first, then feed 32 tiny intervals below packets.
+                    for _ in 0..40 {
+                        next.step_interval_for_tests(
+                            (1, 0),
+                            false,
+                            false,
+                            NOMINAL_EST,
+                            1_000_000,
+                            0,
+                        );
+                        assert_gain_invariants(&next);
+                    }
+                    if before_permille < CWND_GAIN_PERMILLE
+                        && next.state_for_tests().permille == CWND_GAIN_PERMILLE
+                    {
+                        saw_slow_reset = true;
+                    }
+                }
+            }
+            transitions += 1;
+            if visited.insert(gain_key(&next)) {
+                queue.push_back(next);
+            }
+        }
+    }
+
+    assert!(saw_lower_kept, "BFS must reach a kept lower gain");
+    assert!(saw_backoff_cap, "BFS must reach backoff == MAX_WAIT");
+    assert!(saw_hold_cap, "BFS must reach hold == MAX_WAIT");
+    assert!(saw_guard_fired, "BFS must reach guard firing");
+    assert!(saw_floor_decayed, "BFS must reach raised floor decaying");
+    assert!(saw_slow_reset, "BFS must reach slow-window timeout reset");
+    assert!(
+        visited.len() >= 40 && transitions >= 150,
+        "unexpectedly small Gain graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 11. congestion::base_loss::BaseLoss ring, carry, and clearing (D117, D150, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct BaseLossKey {
+    len: usize,
+    next: usize,
+    readings: [u64; READINGS],
+    empty: u8,
+    carry: (u64, u64),
+}
+
+fn base_loss_key(b: &BaseLoss) -> BaseLossKey {
+    let (len, next, readings, empty, carry, _) = b.state_for_tests();
+    BaseLossKey {
+        len,
+        next,
+        readings,
+        empty,
+        carry,
+    }
+}
+
+fn assert_base_loss_invariants(b: &BaseLoss) {
+    let (len, next, _, empty, _, open) = b.state_for_tests();
+    assert!(!open, "probe must be closed after each step");
+    assert!(
+        b.ppm_for_tests() <= b.bound_ppm_for_tests(),
+        "ppm {} exceeded bound {}",
+        b.ppm_for_tests(),
+        b.bound_ppm_for_tests()
+    );
+    assert!(len <= READINGS, "len {len} exceeded READINGS");
+    assert!(next < READINGS, "next {next} out of range");
+    assert!(
+        empty < EMPTY_PROBES,
+        "empty {empty} reached EMPTY_PROBES without clearing"
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BaseLossOp {
+    KeptLow,
+    KeptAboveBound,
+    Short,
+    DroppedOutage,
+    Unverified,
+    Cleared,
+    ClearUnprotected,
+}
+
+/// Exhaustively explores quantized `BaseLoss` probe lifecycles (`Kept`, `Short` carry
+/// accumulation, `Dropped` on `>= OUTAGE_PPM`, `Unverified`, `Cleared`, `EMPTY_PROBES` streak
+/// clearing, and `clear_unprotected` D150 handoff), asserting `ppm() <= bound_ppm()`,
+/// `len <= READINGS`, `next < READINGS`, `empty < EMPTY_PROBES`, and full reset on `Cleared` /
+/// `clear_unprotected` (D117, D150, D169).
+#[test]
+fn model_check_base_loss_ring_carry_and_clearing() {
+    const LEAST: u64 = 100;
+
+    let init = BaseLoss::default();
+    assert_base_loss_invariants(&init);
+
+    let mut visited: BTreeSet<BaseLossKey> = BTreeSet::new();
+    let mut queue: VecDeque<BaseLoss> = VecDeque::new();
+    visited.insert(base_loss_key(&init));
+    queue.push_back(init);
+
+    let mut saw_kept = false;
+    let mut saw_short_carry = false;
+    let mut saw_short_cleared = false;
+    let mut saw_dropped = false;
+    let mut saw_unverified = false;
+    let mut saw_cleared = false;
+    let mut saw_unprotected = false;
+    let mut transitions = 0usize;
+
+    let ops = [
+        BaseLossOp::KeptLow,
+        BaseLossOp::KeptAboveBound,
+        BaseLossOp::Short,
+        BaseLossOp::DroppedOutage,
+        BaseLossOp::Unverified,
+        BaseLossOp::Cleared,
+        BaseLossOp::ClearUnprotected,
+    ];
+
+    while let Some(state) = queue.pop_front() {
+        for op in ops {
+            let mut next = state;
+            match op {
+                BaseLossOp::KeptLow => {
+                    // before: 200 acked, probe: 80 acked + 20 lost (ratio 0.4 <= 0.75, 20% loss).
+                    let closed = next.run_probe_for_tests(200, 0, 80, 20, LEAST);
+                    assert!(matches!(closed, Closed::Kept { .. }));
+                    saw_kept = true;
+                }
+                BaseLossOp::KeptAboveBound => {
+                    // before: 200 acked, probe: 50 acked + 50 lost (50% loss > BOUND_PPM, < OUTAGE).
+                    let closed = next.run_probe_for_tests(200, 0, 50, 50, LEAST);
+                    assert!(matches!(closed, Closed::Kept { .. }));
+                    assert!(next.ppm_for_tests() <= next.bound_ppm_for_tests());
+                    saw_kept = true;
+                }
+                BaseLossOp::Short => {
+                    // before: 200 acked, probe: 40 acked + 10 lost (50 bytes < LEAST = 100).
+                    let closed = next.run_probe_for_tests(200, 0, 40, 10, LEAST);
+                    match closed {
+                        Closed::Short { cleared, .. } => {
+                            saw_short_carry = true;
+                            if cleared {
+                                saw_short_cleared = true;
+                                assert_eq!(next.state_for_tests().0, 0);
+                                assert_eq!(next.state_for_tests().4, (0, 0));
+                            }
+                        }
+                        Closed::Kept { .. } => {
+                            // Second short probe completed the carry into a Kept reading.
+                            assert_eq!(next.state_for_tests().4, (0, 0));
+                        }
+                        other => panic!("unexpected Short outcome: {other:?}"),
+                    }
+                }
+                BaseLossOp::DroppedOutage => {
+                    // before: 200 acked, probe: 10 acked + 90 lost (90% loss >= OUTAGE_PPM).
+                    let closed = next.run_probe_for_tests(200, 0, 10, 90, LEAST);
+                    assert!(matches!(closed, Closed::Dropped { .. }));
+                    saw_dropped = true;
+                }
+                BaseLossOp::Unverified => {
+                    // before: 100 acked, probe: 100 acked (ratio 1.0, sent_ratio 1.0 > 0.75).
+                    let before_state = next.state_for_tests();
+                    let closed = next.run_probe_for_tests(100, 0, 100, 0, LEAST);
+                    assert!(matches!(closed, Closed::Unverified { .. }));
+                    assert_eq!(next.state_for_tests(), before_state);
+                    saw_unverified = true;
+                }
+                BaseLossOp::Cleared => {
+                    // before: 100 acked + 100 lost (200 sent), probe: 100 acked + 0 lost
+                    // (arrival ratio 1.0 > 0.75, sent ratio 0.5 <= 0.75 -> Cleared).
+                    let closed = next.run_probe_for_tests(100, 100, 100, 0, LEAST);
+                    assert!(matches!(closed, Closed::Cleared { .. }));
+                    assert_eq!(
+                        next.state_for_tests(),
+                        (0, 0, next.state_for_tests().2, 0, (0, 0), false)
+                    );
+                    assert_eq!(next.ppm_for_tests(), 0);
+                    saw_cleared = true;
+                }
+                BaseLossOp::ClearUnprotected => {
+                    next.clear_unprotected_for_tests();
+                    assert_eq!(next.state_for_tests().0, 0);
+                    assert_eq!(next.state_for_tests().1, 0);
+                    assert_eq!(next.state_for_tests().3, 0);
+                    assert_eq!(next.state_for_tests().4, (0, 0));
+                    assert!(!next.state_for_tests().5);
+                    assert_eq!(next.ppm_for_tests(), 0);
+                    saw_unprotected = true;
+                }
+            }
+            assert_base_loss_invariants(&next);
+            transitions += 1;
+            if visited.insert(base_loss_key(&next)) {
+                queue.push_back(next);
+            }
+        }
+    }
+
+    assert!(saw_kept, "BFS must reach Kept");
+    assert!(saw_short_carry, "BFS must reach Short carry");
+    assert!(
+        saw_short_cleared,
+        "BFS must reach EMPTY_PROBES clearing on Short"
+    );
+    assert!(saw_dropped, "BFS must reach Dropped outage");
+    assert!(saw_unverified, "BFS must reach Unverified");
+    assert!(saw_cleared, "BFS must reach Cleared");
+    assert!(saw_unprotected, "BFS must reach clear_unprotected");
+    assert!(
+        visited.len() >= 100 && transitions >= 700,
+        "unexpectedly small BaseLoss graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }

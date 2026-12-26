@@ -82,15 +82,19 @@ mod startup;
 #[cfg(test)]
 mod test_support;
 
-#[cfg(test)]
-use base_loss::Closed;
+#[cfg(not(test))]
+use base_loss::BaseLoss;
+use base_loss::READING_PACKETS;
 #[cfg(kani)]
 pub(crate) use base_loss::share_ppm;
-use base_loss::{BaseLoss, READING_PACKETS};
+#[cfg(test)]
+pub(crate) use base_loss::{BaseLoss, Closed, EMPTY_PROBES, READINGS};
 pub use fuzzing::Driven;
 pub(crate) use gain::Gain;
+#[cfg(test)]
+pub(crate) use gain::MAX_WAIT as GAIN_MAX_WAIT;
 use gain::WINDOW_PACKETS;
-#[cfg(kani)]
+#[cfg(any(test, kani))]
 pub(crate) use gain::{CWND_GAIN_PERMILLE, GAIN_FLOOR_PERMILLE};
 pub(crate) use guard::Guarded;
 use min_rtt::Probe;
@@ -106,6 +110,8 @@ use rate::Sample;
 use record::Counted;
 pub(crate) use record::Record;
 use recovery::Recovery;
+#[cfg(kani)]
+pub(crate) use recovery::step_recovery_window;
 pub(crate) use silence::{Ended, Silence, Watch};
 #[cfg(test)]
 pub(crate) use silence::{SENDS_PER_SILENCE, SILENCE};

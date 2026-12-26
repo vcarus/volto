@@ -97,6 +97,9 @@
 //! through the FEC layer before it is unmasked.
 
 mod first;
+#[cfg(kani)]
+pub(crate) mod mask;
+#[cfg(not(kani))]
 mod mask;
 mod seam;
 

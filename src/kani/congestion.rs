@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::congestion::{
     Arrivals, CWND_GAIN_PERMILLE, DeliveryRate, GAIN_FLOOR_PERMILLE, Gain, INITIAL_WINDOW,
-    LowSamples, MIN_WINDOW_PACKETS, Startup, cap_for, share_ppm,
+    LowSamples, MIN_WINDOW_PACKETS, Startup, cap_for, share_ppm, step_recovery_window,
 };
 
 /// Proves that `congestion::cap_for` never panics or overflows, always respects the floor bounds
@@ -406,4 +406,44 @@ fn proof_congestion_startup_no_overflow_and_restart_bounds() {
     assert!(restart.ended);
     restart.on_interval(r3, false, 0, 0);
     assert!(!restart.ended);
+}
+
+/// Proves over all 2^320 `(in_flight, acked, lost, mtu, prev_window)` 64-bit inputs and recovery
+/// flags with zero heap allocation or symbolic division that `step_recovery_window` never panics
+/// or overflows, stays `None` when `!had_recovery && lost == 0`, exits to `None` whenever
+/// `had_recovery && lost == 0 && acked_after_last_loss`, and enforces both
+/// `window >= MIN_WINDOW_PACKETS.saturating_mul(mtu)` and `window >= in_flight.saturating_add(acked)`
+/// whenever `Some` is returned (D117, D169).
+#[kani::proof]
+fn proof_congestion_recovery_window_floor_and_exit() {
+    let in_flight: u64 = kani::any();
+    let acked: u64 = kani::any();
+    let lost: u64 = kani::any();
+    let mtu: u64 = kani::any();
+    let prev_window: u64 = kani::any();
+    let had_recovery: bool = kani::any();
+    let acked_after_began: bool = kani::any();
+    let acked_after_last_loss: bool = kani::any();
+
+    let prev = had_recovery.then_some(prev_window);
+    let result = step_recovery_window(
+        prev,
+        in_flight,
+        acked,
+        lost,
+        mtu,
+        acked_after_began,
+        acked_after_last_loss,
+    );
+
+    if !had_recovery && lost == 0 {
+        assert!(result.is_none());
+    } else if had_recovery && lost == 0 && acked_after_last_loss {
+        assert!(result.is_none());
+    } else {
+        let (window, refresh_last_loss) = result.expect("recovery must be active");
+        assert!(window >= MIN_WINDOW_PACKETS.saturating_mul(mtu));
+        assert!(window >= in_flight.saturating_add(acked));
+        assert_eq!(refresh_last_loss, !had_recovery || lost > 0);
+    }
 }

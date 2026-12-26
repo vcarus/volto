@@ -92,7 +92,7 @@ use std::time::{Duration, Instant};
 use super::min_rtt::PROBE_TIME;
 
 /// How many readings the base loss is the lowest of. Our own value.
-pub(super) const READINGS: usize = 4;
+pub(crate) const READINGS: usize = 4;
 
 /// The fewest packets of the current MTU a reading must have counted to be kept. Our own value. A
 /// reading of 100 packets at a quarter lost has a standard error of about 0.04.
@@ -108,7 +108,7 @@ const CLOSE_RTTS: u32 = 2;
 /// carried bytes are cleared and the base loss is zero until a new reading. Our own value. On a
 /// path where four probes together count under [`READING_PACKETS`], a base loss once read would
 /// otherwise last for the whole connection.
-const EMPTY_PROBES: u8 = 4;
+pub(crate) const EMPTY_PROBES: u8 = 4;
 
 /// The highest base loss the window covers, in parts per million: 40 percent, where the window is
 /// 1.83 times what it is without loss. Our own value.
@@ -145,7 +145,7 @@ pub(crate) fn share_ppm(acked: u64, lost: u64, least: u64) -> Option<u64> {
 
 /// The readings of the base loss and the one in progress; see the [module documentation](super).
 #[derive(Debug, Clone, Copy)]
-pub(super) struct BaseLoss {
+pub(crate) struct BaseLoss {
     /// The latest readings in parts per million, oldest overwritten first.
     readings: [u64; READINGS],
     /// How many of them there are.
@@ -191,7 +191,7 @@ impl Default for BaseLoss {
 
 /// What [`BaseLoss::close`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Closed {
+pub(crate) enum Closed {
     /// No reading was due to close.
     No,
     /// A reading completed and was kept. `ratio_ppm` is the probe's arrival rate over the arrival
@@ -511,6 +511,66 @@ impl BaseLoss {
     /// How many readings there are, where the next one goes, and the ring.
     pub(super) fn readings(&self) -> (usize, usize, [u64; READINGS]) {
         (self.len, self.next, self.readings)
+    }
+
+    /// Exposes internal state for Tier-1 formal BFS model checking (D169).
+    pub(crate) fn state_for_tests(&self) -> (usize, usize, [u64; READINGS], u8, (u64, u64), bool) {
+        (
+            self.len,
+            self.next,
+            self.readings,
+            self.empty,
+            self.carry,
+            self.open(),
+        )
+    }
+
+    /// Runs one complete probe lifecycle and returns its [`Closed`] verdict for Tier-1 formal BFS
+    /// model checking (D169).
+    pub(crate) fn run_probe_for_tests(
+        &mut self,
+        before_acked: u64,
+        before_lost: u64,
+        probe_acked: u64,
+        probe_lost: u64,
+        least: u64,
+    ) -> Closed {
+        let t0 = Instant::now();
+        let span = Duration::from_millis(200);
+        let srtt = Duration::from_millis(50);
+        self.enter(t0, span);
+        if before_acked > 0 {
+            self.on_ack(t0 - Duration::from_millis(100), before_acked);
+        }
+        if before_lost > 0 {
+            self.on_loss(t0 - Duration::from_millis(100), before_lost);
+        }
+        let from = t0 + Duration::from_millis(10);
+        self.begin(from);
+        self.span_ends(from + span);
+        if probe_acked > 0 {
+            self.on_ack(from + Duration::from_millis(50), probe_acked);
+        }
+        if probe_lost > 0 {
+            self.on_loss(from + Duration::from_millis(50), probe_lost);
+        }
+        self.probe_ended(from + span);
+        self.close(from + span + srtt * CLOSE_RTTS, srtt, least)
+    }
+
+    /// Calls `ppm` for Tier-1 formal BFS model checking (D169).
+    pub(crate) fn ppm_for_tests(&self) -> u64 {
+        self.ppm()
+    }
+
+    /// Calls `bound_ppm` for Tier-1 formal BFS model checking (D169).
+    pub(crate) fn bound_ppm_for_tests(&self) -> u64 {
+        self.bound_ppm()
+    }
+
+    /// Calls `clear_unprotected` for Tier-1 formal BFS model checking (D169).
+    pub(crate) fn clear_unprotected_for_tests(&mut self) {
+        self.clear_unprotected();
     }
 }
 

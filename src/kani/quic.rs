@@ -4,6 +4,10 @@ use crate::config::keep_alive_valid;
 use crate::gate::hold::alike::expand;
 use crate::gate::initial::{InitialHeader, fragment_range, words, zero_run};
 use crate::hello::MAX_INITIAL_FLIGHT;
+use crate::quic::obfuscation::mask::{
+    Header as MaskHeader, IV_LEN as MASK_IV_LEN, header as mask_header, is_long as mask_is_long,
+    past_head as mask_past_head, split as mask_split,
+};
 use crate::quic::unauthenticated::{
     BudgetTrip, Received, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
     UNAUTHENTICATED_RECEIVE_TOTAL, budget_trip,
@@ -312,4 +316,67 @@ fn proof_fd_budget_no_overflow() {
     let exact = u128::from(max_connections.max(1)) * u128::from(max_targets_per_conn)
         + u128::from(FD_HEADROOM);
     assert_eq!(u128::from(budget), exact);
+}
+
+/// Proves over all symbolic 32-byte datagram slices (`len <= 32`) and 16-byte IVs with zero heap
+/// allocation or symbolic division that `obfuscation::mask::{split, is_long, past_head, header}`
+/// are panic-free and match their exact wire specifications (D142, D169).
+#[kani::proof]
+fn proof_obfuscation_mask_header_and_split_in_bounds() {
+    let raw: [u8; 32] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 32);
+    let iv: [u8; MASK_IV_LEN] = kani::any();
+
+    // 1. `is_long` checks the high bit of byte 0 iff non-empty.
+    assert_eq!(mask_is_long(&raw[..len]), len > 0 && (raw[0] & 0x80) != 0);
+
+    // 2. `past_head` adds 2 to the 128-bit big-endian IV modulo 2^128.
+    assert_eq!(
+        mask_past_head(iv),
+        u128::from_be_bytes(iv).wrapping_add(2).to_be_bytes()
+    );
+
+    // 3. `split` returns None iff len <= IV_LEN; otherwise partitions body and 16-byte tail.
+    let mut buf = raw;
+    match mask_split(&mut buf[..len]) {
+        None => assert!(len <= MASK_IV_LEN),
+        Some((body, tail)) => {
+            assert!(len > MASK_IV_LEN);
+            assert_eq!(body.len(), len - MASK_IV_LEN);
+            assert_eq!(&tail[..], &raw[len - MASK_IV_LEN..len]);
+        }
+    }
+
+    // 4. `header` extracts Some(8-byte cid) iff Short with len >= 9 or LongV1 with version == 1,
+    // dcid_len == 8, and len >= 14.
+    let got = mask_header(&raw[..len]);
+    if len == 0 {
+        assert!(got.is_none());
+    } else if (raw[0] & 0x80) == 0 {
+        let (kind, cid) = got.expect("non-empty short header");
+        assert_eq!(kind, MaskHeader::Short);
+        if len >= 9 {
+            let cid = cid.expect("short header >= 9 bytes has 8-byte cid");
+            assert_eq!(cid.len(), 8);
+            assert_eq!(&cid[..], &raw[1..9]);
+        } else {
+            assert!(cid.is_none());
+        }
+    } else {
+        let is_v1 = len >= 5 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0 && raw[4] == 1;
+        if !is_v1 {
+            assert!(got.is_none());
+        } else {
+            let (kind, cid) = got.expect("v1 long header");
+            assert_eq!(kind, MaskHeader::LongV1);
+            if len >= 14 && raw[5] == 8 {
+                let cid = cid.expect("v1 long header with dcid_len == 8 and len >= 14");
+                assert_eq!(cid.len(), 8);
+                assert_eq!(&cid[..], &raw[6..14]);
+            } else {
+                assert!(cid.is_none());
+            }
+        }
+    }
 }
