@@ -111,22 +111,26 @@ fuzz_target!(|data: &[u8]| {
 
     let verdict = authenticator.authenticate(&fields);
 
-    // A pass names a user that was configured, never one assembled out of the request: mixing one
-    // user's name with another's password must not pass. So a pass needs an offered user-id and
-    // password that are, together, one configured user's pair, and that user's name is the one
-    // returned.
-    if let Ok(Some(username)) = verdict {
-        let offered = offered_pairs(&fields);
-        assert!(
-            users.iter().any(|user| {
-                user.username == username
-                    && offered.iter().any(|(id, password)| {
-                        id == user.username.as_bytes() && password == user.password.as_bytes()
-                    })
-            }),
-            "{username:?} passed without any offered pair matching a configured one"
-        );
+    // Bidirectional equivalence against an independent strict RFC 4648 §4 + RFC 7617 reference
+    // oracle: `Ok(None)` iff `users` is empty, `Ok(Some(user))` iff the oracle accepts the same
+    // configured user in `Proxy-Authorization`-before-`Authorization` precedence order, and on
+    // refusal exact `denials.charged() == ref_charged`.
+    let ref_verdict = reference_authenticate(&users, &fields);
+    match (&verdict, ref_verdict) {
+        (Ok(actual), Ok(expected)) => assert_eq!(
+            *actual, expected,
+            "Authenticator::authenticate verdict diverged from strict RFC 4648/7617 oracle"
+        ),
+        (Err(denials), Err(ref_charged)) => assert_eq!(
+            denials.charged(),
+            ref_charged,
+            "Authenticator::authenticate charge diverged from strict RFC 4648/7617 oracle"
+        ),
+        (actual, expected) => panic!(
+            "Authenticator::authenticate verdict {actual:?} diverged from strict RFC 4648/7617 oracle {expected:?}"
+        ),
     }
+
     if users.is_empty() {
         assert_eq!(
             verdict,
@@ -228,6 +232,49 @@ fn round_trip(input: &[u8]) {
         );
     }
 
+    // Boundary round-trips crossing `base64::STACK_DECODE_CAP` (256 bytes): decoded
+    // `user:password` lengths of 255 (stack path), 256 (heap fallback), and 260 (heap fallback
+    // with padding) across both `Proxy-Authorization` and `Authorization`.
+    let fill_byte = input.first().map_or(b'a', |b| b'a' + (b % 25));
+    let fill_char = char::from(fill_byte);
+    let wrong_char = if fill_byte == b'z' {
+        'a'
+    } else {
+        char::from(fill_byte + 1)
+    };
+    for decoded_len in [255usize, 256, 260] {
+        let pass_len = decoded_len - user.username.len() - 1;
+        let boundary_password: String = std::iter::repeat_n(fill_char, pass_len).collect();
+        let mut wrong_boundary = boundary_password.clone();
+        wrong_boundary.pop();
+        wrong_boundary.push(wrong_char);
+        let boundary_auth = Authenticator::new(&Auth {
+            users: vec![User {
+                username: user.username.clone(),
+                password: boundary_password.clone(),
+            }],
+        });
+        for field_name in CREDENTIAL_FIELDS {
+            assert_eq!(
+                boundary_auth.authenticate(&basic_on(
+                    field_name,
+                    &user.username,
+                    &boundary_password
+                )),
+                Ok(Some(user.username.as_str())),
+                "boundary length {decoded_len} must be accepted on {field_name}"
+            );
+            let denials = boundary_auth
+                .authenticate(&basic_on(field_name, &user.username, &wrong_boundary))
+                .expect_err("wrong boundary password must be rejected");
+            assert_eq!(
+                denials.charged(),
+                1,
+                "single wrong boundary credential must charge one failure"
+            );
+        }
+    }
+
     let Some(other) = users.get(1) else {
         return;
     };
@@ -274,49 +321,83 @@ fn dual_basic(first: (&str, &str, &str), second: (&str, &str, &str)) -> Fields {
     fields
 }
 
-/// Every user-id and password pair the credential fields of `fields` offer.
-///
-/// Decoded here rather than through `auth.rs`, so a pass is judged by a reader that is not the one
-/// under test. It is more lenient than the server's: it ignores the base64 framing rules the server
-/// enforces, and keeps every value whose scheme is `Basic`. For any value the server accepts it
-/// produces the same pair, so a pass the server grants always has its pair in this list.
-fn offered_pairs(fields: &Fields) -> Vec<(Vec<u8>, Vec<u8>)> {
-    fields
-        .iter()
-        .filter(|(name, _)| CREDENTIAL_FIELDS.contains(name))
-        .filter_map(|(_, value)| {
-            let (scheme, token) = value.to_str()?.split_once(' ')?;
-            if !scheme.eq_ignore_ascii_case("basic") {
-                return None;
+/// Independent strict RFC 4648 §4 + RFC 7617 Basic-auth reference oracle matching
+/// [`Authenticator::authenticate`] precedence (`Proxy-Authorization` before `Authorization`) and
+/// refusal charge count.
+fn reference_authenticate<'a>(
+    users: &'a [User],
+    fields: &Fields,
+) -> Result<Option<&'a str>, usize> {
+    if users.is_empty() {
+        return Ok(None);
+    }
+
+    let mut charged = 0usize;
+    for field_name in CREDENTIAL_FIELDS {
+        for value in fields.get_all(field_name) {
+            if let Some((uid, pwd)) = decode_strict_basic(value)
+                && let Some(matched) = users.iter().find(|user| {
+                    user.username.as_bytes() == uid.as_slice()
+                        && user.password.as_bytes() == pwd.as_slice()
+                })
+            {
+                return Ok(Some(matched.username.as_str()));
             }
-            let decoded = decode_base64_leniently(token.trim_start_matches(' '));
-            let colon = decoded.iter().position(|byte| *byte == b':')?;
-            Some((decoded[..colon].to_vec(), decoded[colon + 1..].to_vec()))
-        })
-        .collect()
-}
-
-/// Standard base64 (RFC 4648 §4) without its framing rules: the alphabet is read up to the first
-/// `=` or the first byte outside it, and every whole octet of the bits read so far is kept.
-fn decode_base64_leniently(token: &str) -> Vec<u8> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    let mut out = Vec::new();
-    let mut bits: u32 = 0;
-    let mut held = 0;
-    for byte in token.bytes() {
-        let Some(sextet) = ALPHABET.iter().position(|letter| *letter == byte) else {
-            break;
-        };
-        bits = (bits << 6) | sextet as u32;
-        held += 6;
-        if held >= 8 {
-            held -= 8;
-            out.push((bits >> held) as u8);
-            bits &= (1 << held) - 1;
+            charged += 1;
         }
     }
-    out
+
+    if charged == 0 { Err(1) } else { Err(charged) }
+}
+
+/// Parses one `Basic <base64>` credential value using strict RFC 4648 §4 framing and RFC 7617 §2
+/// first-colon splitting.
+fn decode_strict_basic(value: &FieldValue) -> Option<(Vec<u8>, Vec<u8>)> {
+    let text = value.to_str()?;
+    let (scheme, rest) = text.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let token = rest.trim_start_matches(' ');
+    let decoded = decode_base64_strict(token.as_bytes())?;
+    let colon = decoded.iter().position(|&byte| byte == b':')?;
+    Some((decoded[..colon].to_vec(), decoded[colon + 1..].to_vec()))
+}
+
+/// Strict standard base64 decoder (RFC 4648 §4): non-empty multiple of four, strict 64-char
+/// alphabet, at most two trailing `=` padding bytes in the final quantum only, and unused low bits
+/// in a padded quantum ignored.
+fn decode_base64_strict(input: &[u8]) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    if input.is_empty() || !input.len().is_multiple_of(4) {
+        return None;
+    }
+
+    let quanta = input.len() / 4;
+    let mut out = Vec::with_capacity(quanta * 3);
+    for (idx, chunk) in input.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == quanta;
+        let pad = if is_last {
+            match chunk {
+                [_, _, b'=', b'='] => 2,
+                [_, _, _, b'='] => 1,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let sig = 4 - pad;
+        let mut bits: u32 = 0;
+        for &byte in &chunk[..sig] {
+            let sextet = ALPHABET.iter().position(|&letter| letter == byte)?;
+            bits = (bits << 6) | sextet as u32;
+        }
+        bits <<= 6 * pad;
+        let group = bits.to_be_bytes();
+        out.extend_from_slice(&group[1..1 + (3 - pad)]);
+    }
+    Some(out)
 }
 
 /// Cuts up to `count` users out of the input, each a user-id and a password.
