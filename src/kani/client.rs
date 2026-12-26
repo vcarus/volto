@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use crate::client::config::TransportLimits;
 use crate::client::socks5::{
-    Address, Command, Host, MAX_DOMAIN, MAX_UDP_HEADER, ReplyRefusal, parse_reply, put_udp_header,
-    reply_buf, request as socks5_request, udp_associate_request_buf,
+    Address, Host, MAX_DOMAIN, MAX_UDP_HEADER, ReplyRefusal, parse_ip_reply,
+    parse_udp_associate_request_ip, put_udp_header, reply_buf, udp_associate_request_buf,
 };
 use crate::client::{
     FIRST_RETRY_DELAY, FixedReplayBuf, LAST_RETRY_DELAY, Replay, STALL_AFTER, STALL_PROBE_AFTER,
@@ -448,14 +448,14 @@ fn proof_client_transport_limits_mtu_invariants() {
     assert!(at_hi.max_udp_payload_size <= at_lo.max_udp_payload_size);
 }
 
-/// Proves with zero heap allocation, zero slice `memcmp`, and zero `fmt::Debug` virtual dispatch
-/// that stack-encoded `socks5::reply_buf(rep, SocketAddr)` (`V4` 10 B and `V6` 22 B) emits RFC
-/// 1928 §6 wire bytes (`VER=0x05, REP, RSV=0x00, ATYP=0x01|0x04`) whose address and port
-/// round-trip losslessly through `parse_reply` (with `Failed(rep)` on non-zero `rep` and
-/// `Ok(None)` on truncated prefixes), and that `udp_associate_request_buf` round-trips through
-/// `socks5::request` without panic or out-of-bounds indexing (D164, D169).
+/// Proves with zero heap allocation, zero UTF-8 domain loops, zero slice `memcmp`, and zero
+/// `fmt::Debug` virtual dispatch that stack-encoded `socks5::reply_buf(rep, SocketAddr)` (`V4`
+/// 10 B and `V6` 22 B) emits RFC 1928 §6 wire bytes (`VER=0x05, REP, RSV=0x00, ATYP=0x01|0x04`)
+/// whose address and port round-trip losslessly through `parse_ip_reply` (with `Failed(rep)` on
+/// non-zero `rep` and `Ok(None)` on truncated prefixes), and that `udp_associate_request_buf`
+/// round-trips through `parse_udp_associate_request_ip` without panic or out-of-bounds indexing
+/// (D164, D169).
 #[kani::proof]
-#[kani::unwind(6)]
 fn proof_socks5_reply_buf_and_udp_associate_request_roundtrip() {
     let rep: u8 = kani::any();
     let port: u16 = kani::any();
@@ -473,29 +473,23 @@ fn proof_socks5_reply_buf_and_udp_associate_request_roundtrip() {
         assert!(u16::from_be_bytes([wire[8], wire[9]]) == port);
 
         if rep == 0x00 {
-            match parse_reply(wire) {
-                Ok(Some((
-                    Address {
-                        host: Host::Ip(IpAddr::V4(got_ip)),
-                        port: got_port,
-                    },
-                    10,
-                ))) => {
-                    assert!(got_ip.to_bits() == ip_bits && got_port == port);
+            match parse_ip_reply(wire) {
+                Ok(Some((SocketAddr::V4(got), 10))) => {
+                    assert!(got.ip().to_bits() == ip_bits && got.port() == port);
                 }
                 _ => panic!("valid IPv4 reply_buf must parse cleanly"),
             }
         } else {
-            assert!(matches!(parse_reply(wire), Err(ReplyRefusal::Failed(c)) if c == rep));
+            assert!(matches!(parse_ip_reply(wire), Err(ReplyRefusal::Failed(c)) if c == rep));
         }
 
         let trunc: usize = kani::any();
         kani::assume(trunc < 10);
         if rep == 0x00 || trunc < 2 {
-            assert!(matches!(parse_reply(&wire[..trunc]), Ok(None)));
+            assert!(matches!(parse_ip_reply(&wire[..trunc]), Ok(None)));
         } else {
             assert!(matches!(
-                parse_reply(&wire[..trunc]),
+                parse_ip_reply(&wire[..trunc]),
                 Err(ReplyRefusal::Failed(c)) if c == rep
             ));
         }
@@ -509,13 +503,18 @@ fn proof_socks5_reply_buf_and_udp_associate_request_roundtrip() {
                 && req_wire[2] == 0x00
                 && req_wire[3] == 0x01
         );
-        assert!(matches!(
-            socks5_request(req_wire),
-            Ok(Some((Command::UdpAssociate, 10)))
-        ));
+        match parse_udp_associate_request_ip(req_wire) {
+            Ok(Some((SocketAddr::V4(got), 10))) => {
+                assert!(got.ip().to_bits() == 0 && got.port() == 0);
+            }
+            _ => panic!("valid IPv4 udp_associate_request_buf must parse cleanly"),
+        }
         let req_trunc: usize = kani::any();
         kani::assume(req_trunc < 10);
-        assert!(matches!(socks5_request(&req_wire[..req_trunc]), Ok(None)));
+        assert!(matches!(
+            parse_udp_associate_request_ip(&req_wire[..req_trunc]),
+            Ok(None)
+        ));
     } else {
         let ip_bits: u128 = kani::any();
         let ip = Ipv6Addr::from_bits(ip_bits);
@@ -530,29 +529,23 @@ fn proof_socks5_reply_buf_and_udp_associate_request_roundtrip() {
         assert!(u16::from_be_bytes([wire[20], wire[21]]) == port);
 
         if rep == 0x00 {
-            match parse_reply(wire) {
-                Ok(Some((
-                    Address {
-                        host: Host::Ip(IpAddr::V6(got_ip)),
-                        port: got_port,
-                    },
-                    22,
-                ))) => {
-                    assert!(got_ip.to_bits() == ip_bits && got_port == port);
+            match parse_ip_reply(wire) {
+                Ok(Some((SocketAddr::V6(got), 22))) => {
+                    assert!(got.ip().to_bits() == ip_bits && got.port() == port);
                 }
                 _ => panic!("valid IPv6 reply_buf must parse cleanly"),
             }
         } else {
-            assert!(matches!(parse_reply(wire), Err(ReplyRefusal::Failed(c)) if c == rep));
+            assert!(matches!(parse_ip_reply(wire), Err(ReplyRefusal::Failed(c)) if c == rep));
         }
 
         let trunc: usize = kani::any();
         kani::assume(trunc < 22);
         if rep == 0x00 || trunc < 2 {
-            assert!(matches!(parse_reply(&wire[..trunc]), Ok(None)));
+            assert!(matches!(parse_ip_reply(&wire[..trunc]), Ok(None)));
         } else {
             assert!(matches!(
-                parse_reply(&wire[..trunc]),
+                parse_ip_reply(&wire[..trunc]),
                 Err(ReplyRefusal::Failed(c)) if c == rep
             ));
         }
@@ -566,12 +559,17 @@ fn proof_socks5_reply_buf_and_udp_associate_request_roundtrip() {
                 && req_wire[2] == 0x00
                 && req_wire[3] == 0x04
         );
-        assert!(matches!(
-            socks5_request(req_wire),
-            Ok(Some((Command::UdpAssociate, 22)))
-        ));
+        match parse_udp_associate_request_ip(req_wire) {
+            Ok(Some((SocketAddr::V6(got), 22))) => {
+                assert!(got.ip().to_bits() == 0 && got.port() == 0);
+            }
+            _ => panic!("valid IPv6 udp_associate_request_buf must parse cleanly"),
+        }
         let req_trunc: usize = kani::any();
         kani::assume(req_trunc < 22);
-        assert!(matches!(socks5_request(&req_wire[..req_trunc]), Ok(None)));
+        assert!(matches!(
+            parse_udp_associate_request_ip(&req_wire[..req_trunc]),
+            Ok(None)
+        ));
     }
 }

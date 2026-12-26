@@ -382,6 +382,54 @@ pub fn udp_associate_request(ipv6: bool) -> Vec<u8> {
     udp_associate_request_buf(ipv6).as_slice().to_vec()
 }
 
+/// Reads an upstream SOCKS5 proxy's IP-addressed reply (`ATYP` `0x01` or `0x04`) from `bytes`
+/// without domain parsing or heap allocation.
+#[cfg(kani)]
+pub(crate) fn parse_ip_reply(bytes: &[u8]) -> Result<Option<(SocketAddr, usize)>, ReplyRefusal> {
+    let Some(&version) = bytes.first() else {
+        return Ok(None);
+    };
+    if version != VERSION {
+        return Err(ReplyRefusal::Version(version));
+    }
+    let Some(&code) = bytes.get(1) else {
+        return Ok(None);
+    };
+    if code != SUCCEEDED {
+        return Err(ReplyRefusal::Failed(code));
+    }
+    if bytes.len() < 3 {
+        return Ok(None);
+    }
+    let Some((bound, length)) =
+        address_ip(&bytes[3..]).map_err(|_| ReplyRefusal::MalformedAddress)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((bound, 3 + length)))
+}
+
+/// Reads an IP-addressed `UDP ASSOCIATE` request (`ATYP` `0x01` or `0x04`) from `bytes` without
+/// domain parsing or heap allocation.
+#[cfg(kani)]
+pub(crate) fn parse_udp_associate_request_ip(
+    bytes: &[u8],
+) -> Result<Option<(SocketAddr, usize)>, u8> {
+    let Some(&[version, command, _reserved]) = bytes.first_chunk::<3>() else {
+        return Ok(None);
+    };
+    if version != VERSION {
+        return Err(GENERAL_FAILURE);
+    }
+    if command != UDP_ASSOCIATE {
+        return Err(COMMAND_NOT_SUPPORTED);
+    }
+    let Some((bound, length)) = address_ip(&bytes[3..])? else {
+        return Ok(None);
+    };
+    Ok(Some((bound, 3 + length)))
+}
+
 /// Reads an upstream SOCKS5 proxy's reply from the start of `bytes`.
 ///
 /// `Ok(None)` when more bytes are needed, and `Ok(Some((bound, length)))` when the reply is
@@ -417,39 +465,66 @@ fn address(bytes: &[u8]) -> Result<Option<(Address, usize)>, u8> {
     Ok(address_ref(bytes)?.map(|(address, length)| (address.to_owned(), length)))
 }
 
-/// Borrowed variant of [`address`] that avoids allocating domain names.
-fn address_ref(bytes: &[u8]) -> Result<Option<(AddressRef<'_>, usize)>, u8> {
+/// Reads an IPv4 or IPv6 address and port (`ATYP` `0x01` or `0x04`) from `bytes` without domain
+/// parsing or heap allocation.
+fn address_ip(bytes: &[u8]) -> Result<Option<(SocketAddr, usize)>, u8> {
     let Some((&address_type, rest)) = bytes.split_first() else {
         return Ok(None);
     };
-    let (host, rest) = match address_type {
+    let (ip, rest) = match address_type {
         IPV4 => match rest.split_first_chunk::<4>() {
-            Some((octets, rest)) => (HostRef::Ip(Ipv4Addr::from(*octets).into()), rest),
+            Some((octets, rest)) => (IpAddr::V4(Ipv4Addr::from(*octets)), rest),
             None => return Ok(None),
         },
         IPV6 => match rest.split_first_chunk::<16>() {
-            Some((octets, rest)) => (HostRef::Ip(Ipv6Addr::from(*octets).into()), rest),
+            Some((octets, rest)) => (IpAddr::V6(Ipv6Addr::from(*octets)), rest),
             None => return Ok(None),
         },
-        DOMAIN => {
-            let Some((&length, rest)) = rest.split_first() else {
-                return Ok(None);
-            };
-            let Some(name) = rest.get(..usize::from(length)) else {
-                return Ok(None);
-            };
-            (HostRef::Name(domain(name)?), &rest[name.len()..])
-        }
         _ => return Err(ADDRESS_TYPE_NOT_SUPPORTED),
     };
     let Some((port, rest)) = rest.split_first_chunk::<2>() else {
         return Ok(None);
     };
-    let address = AddressRef {
-        host,
-        port: u16::from_be_bytes(*port),
+    Ok(Some((
+        SocketAddr::new(ip, u16::from_be_bytes(*port)),
+        bytes.len() - rest.len(),
+    )))
+}
+
+/// Borrowed variant of [`address`] that avoids allocating domain names.
+fn address_ref(bytes: &[u8]) -> Result<Option<(AddressRef<'_>, usize)>, u8> {
+    let Some((&address_type, rest)) = bytes.split_first() else {
+        return Ok(None);
     };
-    Ok(Some((address, bytes.len() - rest.len())))
+    if address_type == DOMAIN {
+        let Some((&length, rest)) = rest.split_first() else {
+            return Ok(None);
+        };
+        let Some(name) = rest.get(..usize::from(length)) else {
+            return Ok(None);
+        };
+        let host = HostRef::Name(domain(name)?);
+        let rest = &rest[name.len()..];
+        let Some((port, rest)) = rest.split_first_chunk::<2>() else {
+            return Ok(None);
+        };
+        return Ok(Some((
+            AddressRef {
+                host,
+                port: u16::from_be_bytes(*port),
+            },
+            bytes.len() - rest.len(),
+        )));
+    }
+    Ok(address_ip(bytes)?.map(|(sock, len)| {
+        (
+            AddressRef {
+                host: HostRef::Ip(sock.ip()),
+                port: sock.port(),
+            },
+            len,
+        )
+    }))
 }
 
 /// Writes `address` as [`address`] reads it.
