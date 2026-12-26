@@ -4,6 +4,7 @@ use std::time::Duration;
 use super::peer;
 use crate::client::{SleepHeard, sleep_closing_points};
 use crate::conn::request::{SessionBranch, session_branch};
+use crate::gate::{Dropped, Refusal};
 use crate::quic::clocks::{ClockPoint, SLEEP_IN_A_SILENCE, TickReading};
 use crate::quic::drivers::Driver;
 use crate::quic::roster::{Registration, Roster};
@@ -11,7 +12,8 @@ use crate::quic::unauthenticated::{
     AuthGate, MarkOutcome, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
     UnauthenticatedTotal,
 };
-use crate::quic::{CLIENT_IDLE_TIMEOUT, Gap, Stamps};
+use crate::quic::{CLIENT_IDLE_TIMEOUT, Gap, Refusals, Stamps};
+use crate::quicapi;
 
 // ---------------------------------------------------------------------------
 // 1. AuthGate + Share + UnauthenticatedTotal accounting conservation
@@ -843,4 +845,202 @@ fn assert_stamp_spec(
     } else {
         assert_eq!(after.gap(), prev_gap);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Refusals interval deltas and cumulative total conservation (D100, D168, D169)
+// ---------------------------------------------------------------------------
+
+const REFUSAL_MAX_PER_CAT: u8 = 2;
+const REFUSAL_MAX_INTERVALS: u8 = 3;
+
+/// Three representative refusal classes spanning the obfuscation mask (`0`), SNI/ECH gate (`2`),
+/// and TLS handshake (`9`) counters in [`Refusals`].
+const REFUSAL_ACTIVE_SLOTS: [usize; 3] = [0, 2, 9];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RefusalSpec {
+    totals: [u8; 3],
+    last: [u8; 3],
+    intervals: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RefusalOp {
+    Inc(usize),
+    Snapshot,
+    TakeInterval,
+}
+
+fn step_refusal_spec(mut s: RefusalSpec, op: RefusalOp) -> RefusalSpec {
+    match op {
+        RefusalOp::Inc(cat) => {
+            s.totals[cat] += 1;
+        }
+        RefusalOp::Snapshot => {}
+        RefusalOp::TakeInterval => {
+            s.last = s.totals;
+            s.intervals += 1;
+        }
+    }
+    s
+}
+
+fn replay_refusal_trace(trace: &[RefusalOp], expected: &RefusalSpec) {
+    let refusals = Refusals::default();
+    let crypto_err = quicapi::ConnectionError::TransportError(quicapi::crypto::TransportError {
+        code: quicapi::TransportErrorCode::crypto(40),
+        frame: None,
+        reason: String::new(),
+    });
+
+    let mut prev_snap = [0u64; Refusals::CLASS_COUNT];
+    let mut sum_deltas = [0u64; Refusals::CLASS_COUNT];
+    let mut spec = RefusalSpec {
+        totals: [0; 3],
+        last: [0; 3],
+        intervals: 0,
+    };
+
+    for &op in trace {
+        let before = spec;
+        spec = step_refusal_spec(spec, op);
+        match op {
+            RefusalOp::Inc(0) => refusals.record_mask_time(),
+            RefusalOp::Inc(1) => refusals.record_gate_drop(&Dropped::EchRequired),
+            RefusalOp::Inc(2) => refusals.record_handshake_failed(&crypto_err),
+            RefusalOp::Inc(_) => unreachable!(),
+            RefusalOp::Snapshot => {}
+            RefusalOp::TakeInterval => {
+                let deltas = refusals.take_interval_deltas();
+                for (slot, &delta) in deltas.iter().enumerate() {
+                    if let Some(cat) = REFUSAL_ACTIVE_SLOTS.iter().position(|&s| s == slot) {
+                        assert_eq!(
+                            delta,
+                            u64::from(before.totals[cat] - before.last[cat]),
+                            "interval delta mismatch for active slot {slot}"
+                        );
+                    } else {
+                        assert_eq!(delta, 0, "untouched refusal slot {slot} must stay zero");
+                    }
+                    sum_deltas[slot] += delta;
+                }
+            }
+        }
+
+        let snap = refusals.snapshot();
+        for slot in 0..Refusals::CLASS_COUNT {
+            assert!(
+                snap[slot] >= prev_snap[slot],
+                "cumulative refusal counter {slot} decreased"
+            );
+            if let Some(cat) = REFUSAL_ACTIVE_SLOTS.iter().position(|&s| s == slot) {
+                assert_eq!(snap[slot], u64::from(spec.totals[cat]));
+            } else {
+                assert_eq!(snap[slot], 0);
+            }
+        }
+        prev_snap = snap;
+    }
+
+    assert_eq!(&spec, expected);
+
+    // Drain any remaining un-summarised activity and verify exact conservation across all 12 slots.
+    let tail = refusals.take_interval_deltas();
+    for slot in 0..Refusals::CLASS_COUNT {
+        sum_deltas[slot] += tail[slot];
+    }
+    let final_snap = refusals.snapshot();
+    assert_eq!(
+        sum_deltas, final_snap,
+        "sum of interval deltas must equal final cumulative snapshot"
+    );
+    assert_eq!(
+        sum_deltas.iter().sum::<u64>(),
+        final_snap.iter().sum::<u64>(),
+        "aggregate interval delta total must conserve cumulative total"
+    );
+    assert_eq!(
+        refusals.take_interval_deltas(),
+        [0u64; Refusals::CLASS_COUNT],
+        "quiet interval immediately after drain must report zero deltas"
+    );
+}
+
+/// Exhaustively explores multi-interval increments, snapshots, and `take_interval_deltas` calls
+/// over [`Refusals`] (D100, D168, D169), proving:
+/// - every cumulative counter in `snapshot()` is monotonically non-decreasing;
+/// - interval delta reads never underflow and return exact per-class differences since the prior
+///   interval (and all zeros across quiet intervals);
+/// - `sum(interval_deltas) == final_totals` holds identically across all 12 refusal classes;
+/// - every `record_*` entry point increments exactly one mutually exclusive slot.
+#[test]
+fn model_check_refusals_interval_deltas_and_total_conservation() {
+    // 1. Direct slot-exclusivity check across all 12 refusal classes.
+    let all = Refusals::default();
+    let crypto_err = quicapi::ConnectionError::TransportError(quicapi::crypto::TransportError {
+        code: quicapi::TransportErrorCode::crypto(112),
+        frame: None,
+        reason: String::new(),
+    });
+    all.record_mask_time();
+    all.record_mask_other();
+    all.record_gate_drop(&Dropped::EchRequired);
+    all.record_gate_drop(&Dropped::EchNotOpened);
+    all.record_gate_refusal(&Refusal::OtherName(b"wrong.example".to_vec()));
+    all.record_gate_drop(&Dropped::Replayed);
+    all.record_gate_refusal(&Refusal::Anonymous);
+    all.record_full_refused();
+    all.record_handshake_failed(&quicapi::application_closed(0, "peer"));
+    all.record_handshake_failed(&crypto_err);
+    all.record_handshake_failed(&quicapi::ConnectionError::Reset);
+    all.record_handshake_timeout();
+    let snap = all.snapshot();
+    assert_eq!(snap, [1u64; Refusals::CLASS_COUNT]);
+    assert_eq!(all.take_interval_deltas(), [1u64; Refusals::CLASS_COUNT]);
+    assert_eq!(all.take_interval_deltas(), [0u64; Refusals::CLASS_COUNT]);
+
+    // 2. Exhaustive BFS over multi-interval increments, snapshots, and interval drains.
+    let init = RefusalSpec {
+        totals: [0; 3],
+        last: [0; 3],
+        intervals: 0,
+    };
+    let mut visited: BTreeSet<RefusalSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(RefusalSpec, Vec<RefusalOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_refusal_trace(&trace, &state);
+        let mut ops = Vec::with_capacity(5);
+        for (cat, &total) in state.totals.iter().enumerate() {
+            if total < REFUSAL_MAX_PER_CAT {
+                ops.push(RefusalOp::Inc(cat));
+            }
+        }
+        ops.push(RefusalOp::Snapshot);
+        if state.intervals < REFUSAL_MAX_INTERVALS {
+            ops.push(RefusalOp::TakeInterval);
+        }
+
+        for op in ops {
+            let next = step_refusal_spec(state, op);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            } else {
+                replay_refusal_trace(&next_trace, &next);
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 150 && transitions >= 600,
+        "unexpectedly small Refusals graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
 }

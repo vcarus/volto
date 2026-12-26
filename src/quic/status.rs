@@ -61,19 +61,23 @@ pub(crate) struct Refusals {
 }
 
 impl Refusals {
+    /// Number of mutually exclusive refusal classes tracked by [`Refusals`].
+    #[cfg(test)]
+    pub(crate) const CLASS_COUNT: usize = CLASS_COUNT;
+
     /// Increments the counter for one refusal class.
     fn inc(&self, class: usize) {
         self.counters[class].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records a masked first Initial refused because its timestamp was outside the clock window.
-    pub(super) fn record_mask_time(&self) {
+    pub(crate) fn record_mask_time(&self) {
         self.inc(MASK_TIME);
     }
 
     /// Records a masked first Initial refused for any reason other than clock skew (bad length,
     /// invalid HMAC tag, replayed tail, or full tail table).
-    pub(super) fn record_mask_other(&self) {
+    pub(crate) fn record_mask_other(&self) {
         self.inc(MASK_OTHER);
     }
 
@@ -114,14 +118,14 @@ impl Refusals {
     }
 
     /// Records a connection refused at `limits.max_connections`.
-    pub(super) fn record_full_refused(&self) {
+    pub(crate) fn record_full_refused(&self) {
         self.inc(FULL_REFUSED);
     }
 
     /// Records a QUIC or TLS handshake that ended with an error, split into peer-sent non-TLS
     /// closes, TLS cryptographic alerts (`CRYPTO_ERROR`), and all other transport or local errors
     /// (D168).
-    pub(super) fn record_handshake_failed(&self, error: &quicapi::ConnectionError) {
+    pub(crate) fn record_handshake_failed(&self, error: &quicapi::ConnectionError) {
         let class = match error {
             quicapi::ConnectionError::ApplicationClosed(_) => HANDSHAKE_PEER,
             quicapi::ConnectionError::ConnectionClosed(close) => {
@@ -145,29 +149,32 @@ impl Refusals {
     }
 
     /// Records a QUIC handshake that did not complete within the handshake deadline.
-    pub(super) fn record_handshake_timeout(&self) {
+    pub(crate) fn record_handshake_timeout(&self) {
         self.inc(HANDSHAKE_TIMEOUT);
     }
 
     /// Returns a relaxed snapshot of every cumulative refusal counter in class order.
-    pub(super) fn snapshot(&self) -> [u64; CLASS_COUNT] {
+    pub(crate) fn snapshot(&self) -> [u64; CLASS_COUNT] {
         std::array::from_fn(|index| self.counters[index].load(Ordering::Relaxed))
+    }
+
+    /// Computes per-class deltas since the previous summary and advances `last_summarised`.
+    pub(crate) fn take_interval_deltas(&self) -> [u64; CLASS_COUNT] {
+        let current = self.snapshot();
+        let mut last = self
+            .last_summarised
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let deltas: [u64; CLASS_COUNT] =
+            std::array::from_fn(|index| current[index].saturating_sub(last[index]));
+        *last = current;
+        deltas
     }
 
     /// Logs one `info` summary of the refusals recorded since the last call, or nothing when every
     /// delta is zero.
     pub(super) fn summarise_interval(&self) {
-        let current = self.snapshot();
-        let deltas = {
-            let mut last = self
-                .last_summarised
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let deltas: [u64; CLASS_COUNT] =
-                std::array::from_fn(|index| current[index].saturating_sub(last[index]));
-            *last = current;
-            deltas
-        };
+        let deltas = self.take_interval_deltas();
         let total: u64 = deltas.iter().copied().fold(0u64, u64::saturating_add);
         if total == 0 {
             return;

@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::peer;
@@ -7,6 +9,7 @@ use crate::auth::Authenticator;
 use crate::config::{
     FilterRefusal, filter_refusal, normalise_filter, parse_targets, static_directives, target_level,
 };
+use crate::net::AddressProber;
 use crate::subscriber::Budget;
 use crate::tunnel::udp::budget::{
     CONNECTION_UNANSWERED_MULTIPLIER, DatagramRoom, QUEUED_DATAGRAM_COST, Unanswered,
@@ -1798,5 +1801,331 @@ fn model_check_capsule_decoder_state_transitions() {
         kept_visited.len() >= 15 && kept_transitions >= 40,
         "unexpectedly small Kept CapsuleDecoder graph: visited={}, transitions={kept_transitions}",
         kept_visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. AddressProber slot reuse and error classification (D89, D112, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ProberFamily {
+    V4,
+    V6,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SlotState {
+    Empty,
+    CachedFresh,
+    CachedReused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ProberSpec {
+    v4: SlotState,
+    v6: SlotState,
+    batch: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ProbeOutcome {
+    OpenAfNoSupport,
+    OpenMFile,
+    BindOk,
+    BindAddrNotAvail,
+    BindInval,
+    BindNoDev,
+    BindAddrInUse,
+    BindConnRefused,
+    BindNetUnreach,
+    BindHostUnreach,
+    BindInProgress,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ProberOp {
+    Probe(ProberFamily, ProbeOutcome),
+    NewBatch,
+}
+
+struct FakeProbeFd {
+    id: u32,
+    family: ProberFamily,
+    live: Rc<Cell<usize>>,
+}
+
+impl FakeProbeFd {
+    fn open(id: u32, family: ProberFamily, live: &Rc<Cell<usize>>) -> Self {
+        live.set(live.get() + 1);
+        Self {
+            id,
+            family,
+            live: Rc::clone(live),
+        }
+    }
+}
+
+impl Drop for FakeProbeFd {
+    fn drop(&mut self) {
+        let current = self.live.get();
+        assert!(current > 0, "FakeProbeFd underflowed live descriptor count");
+        self.live.set(current - 1);
+    }
+}
+
+fn step_prober_spec(mut s: ProberSpec, op: ProberOp) -> ProberSpec {
+    match op {
+        ProberOp::NewBatch => {
+            s.v4 = SlotState::Empty;
+            s.v6 = SlotState::Empty;
+            s.batch = (s.batch + 1).min(1);
+            s
+        }
+        ProberOp::Probe(family, outcome) => {
+            let slot = match family {
+                ProberFamily::V4 => &mut s.v4,
+                ProberFamily::V6 => &mut s.v6,
+            };
+            let had_cached = *slot != SlotState::Empty;
+            *slot = match outcome {
+                ProbeOutcome::OpenAfNoSupport | ProbeOutcome::OpenMFile if !had_cached => {
+                    SlotState::Empty
+                }
+                // If a cached socket was already present, `open` is skipped and `bind` runs on the
+                // cached fd; model open-only error ops as `EADDRNOTAVAIL` only when `open` runs.
+                ProbeOutcome::OpenAfNoSupport | ProbeOutcome::OpenMFile => SlotState::Empty,
+                ProbeOutcome::BindAddrNotAvail => {
+                    if had_cached {
+                        SlotState::CachedReused
+                    } else {
+                        SlotState::CachedFresh
+                    }
+                }
+                ProbeOutcome::BindOk
+                | ProbeOutcome::BindInval
+                | ProbeOutcome::BindNoDev
+                | ProbeOutcome::BindAddrInUse
+                | ProbeOutcome::BindConnRefused
+                | ProbeOutcome::BindNetUnreach
+                | ProbeOutcome::BindHostUnreach
+                | ProbeOutcome::BindInProgress => SlotState::Empty,
+            };
+            s
+        }
+    }
+}
+
+fn replay_prober_trace(trace: &[ProberOp], expected: &ProberSpec) {
+    use rustix::io::Errno;
+
+    let live = Rc::new(Cell::new(0usize));
+    let mut v4_slot: Option<FakeProbeFd> = None;
+    let mut v6_slot: Option<FakeProbeFd> = None;
+    let mut next_id = 1u32;
+    let mut spec = ProberSpec {
+        v4: SlotState::Empty,
+        v6: SlotState::Empty,
+        batch: 0,
+    };
+
+    for &op in trace {
+        let before = spec;
+        spec = step_prober_spec(spec, op);
+        match op {
+            ProberOp::NewBatch => {
+                v4_slot = None;
+                v6_slot = None;
+                assert_eq!(
+                    live.get(),
+                    0,
+                    "batch reset must close every held probe descriptor"
+                );
+            }
+            ProberOp::Probe(family, outcome) => {
+                let (slot, before_slot) = match family {
+                    ProberFamily::V4 => (&mut v4_slot, before.v4),
+                    ProberFamily::V6 => (&mut v6_slot, before.v6),
+                };
+                let prev_id = slot.as_ref().map(|fd| fd.id);
+                let mut open_called = false;
+                let mut bind_fd_id = None;
+                let mut bind_fd_family = None;
+
+                let res = AddressProber::holds_with_slot_for_tests(
+                    slot,
+                    || {
+                        open_called = true;
+                        match outcome {
+                            ProbeOutcome::OpenAfNoSupport => Err(Errno::AFNOSUPPORT.into()),
+                            ProbeOutcome::OpenMFile => Err(Errno::MFILE.into()),
+                            _ => {
+                                let id = next_id;
+                                next_id += 1;
+                                Ok(FakeProbeFd::open(id, family, &live))
+                            }
+                        }
+                    },
+                    |fd| {
+                        bind_fd_id = Some(fd.id);
+                        bind_fd_family = Some(fd.family);
+                        match outcome {
+                            ProbeOutcome::BindOk => Ok(()),
+                            ProbeOutcome::BindAddrNotAvail => Err(Errno::ADDRNOTAVAIL.into()),
+                            ProbeOutcome::BindInval => Err(Errno::INVAL.into()),
+                            ProbeOutcome::BindNoDev => Err(Errno::NODEV.into()),
+                            ProbeOutcome::BindAddrInUse => Err(Errno::ADDRINUSE.into()),
+                            ProbeOutcome::BindConnRefused => Err(Errno::CONNREFUSED.into()),
+                            ProbeOutcome::BindNetUnreach => Err(Errno::NETUNREACH.into()),
+                            ProbeOutcome::BindHostUnreach => Err(Errno::HOSTUNREACH.into()),
+                            ProbeOutcome::BindInProgress => Err(Errno::INPROGRESS.into()),
+                            ProbeOutcome::OpenAfNoSupport => Err(Errno::AFNOSUPPORT.into()),
+                            ProbeOutcome::OpenMFile => Err(Errno::MFILE.into()),
+                        }
+                    },
+                );
+
+                // `open` runs iff the family's slot was empty before the probe.
+                assert_eq!(open_called, before_slot == SlotState::Empty);
+                if let Some(prev) = prev_id {
+                    assert_eq!(
+                        bind_fd_id,
+                        Some(prev),
+                        "cached unbound descriptor must be reused in place"
+                    );
+                }
+                if let Some(bound_family) = bind_fd_family {
+                    assert_eq!(
+                        bound_family, family,
+                        "V4 and V6 probe slots must never cross-contaminate"
+                    );
+                }
+
+                // Exact error classification: only address-specific refusals answer `Ok(false)`,
+                // `Ok(())` answers `Ok(true)`, and every resource or unexpected errno fails closed
+                // as `Err`.
+                match outcome {
+                    ProbeOutcome::BindOk => assert!(res.expect("held")),
+                    ProbeOutcome::BindAddrNotAvail
+                    | ProbeOutcome::BindInval
+                    | ProbeOutcome::BindNoDev
+                    | ProbeOutcome::OpenAfNoSupport => assert!(!res.expect("not held")),
+                    ProbeOutcome::OpenMFile => {
+                        assert_eq!(
+                            Errno::from_io_error(&res.expect_err("EMFILE fails closed")),
+                            Some(Errno::MFILE)
+                        );
+                    }
+                    ProbeOutcome::BindAddrInUse => {
+                        assert_eq!(
+                            Errno::from_io_error(&res.expect_err("EADDRINUSE fails closed")),
+                            Some(Errno::ADDRINUSE)
+                        );
+                    }
+                    ProbeOutcome::BindConnRefused => {
+                        assert_eq!(
+                            Errno::from_io_error(&res.expect_err("ECONNREFUSED fails closed")),
+                            Some(Errno::CONNREFUSED)
+                        );
+                    }
+                    ProbeOutcome::BindNetUnreach => {
+                        assert_eq!(
+                            Errno::from_io_error(&res.expect_err("ENETUNREACH fails closed")),
+                            Some(Errno::NETUNREACH)
+                        );
+                    }
+                    ProbeOutcome::BindHostUnreach => {
+                        assert_eq!(
+                            Errno::from_io_error(&res.expect_err("EHOSTUNREACH fails closed")),
+                            Some(Errno::HOSTUNREACH)
+                        );
+                    }
+                    ProbeOutcome::BindInProgress => {
+                        assert_eq!(
+                            Errno::from_io_error(&res.expect_err("EINPROGRESS fails closed")),
+                            Some(Errno::INPROGRESS)
+                        );
+                    }
+                }
+            }
+        }
+
+        // Bounded descriptor and slot invariants at every step.
+        assert_eq!(v4_slot.is_some(), spec.v4 != SlotState::Empty);
+        assert_eq!(v6_slot.is_some(), spec.v6 != SlotState::Empty);
+        let expected_live = usize::from(v4_slot.is_some()) + usize::from(v6_slot.is_some());
+        assert_eq!(live.get(), expected_live);
+        assert!(live.get() <= 2, "at most one descriptor per address family");
+    }
+
+    assert_eq!(&spec, expected);
+    drop(v4_slot);
+    drop(v6_slot);
+    assert_eq!(live.get(), 0, "dropping prober must close all descriptors");
+}
+
+/// Exhaustively explores [`AddressProber`] slot allocation, reuse, discard, and error
+/// classification across dual-family (`V4`/`V6`) batches (D89, D112, D169), proving:
+/// - at most one unbound descriptor per address family (`<= 2` live fds total) is ever held;
+/// - `EADDRNOTAVAIL` retains the unbound descriptor for in-place reuse while `Ok(())` (bound) and
+///   every other error (`EINVAL`, `ENODEV`, `EAFNOSUPPORT`, `EADDRINUSE`, `EMFILE`, `ECONNREFUSED`,
+///   `ENETUNREACH`, `EHOSTUNREACH`, `EINPROGRESS`) discard it immediately;
+/// - only `EADDRNOTAVAIL`, `EAFNOSUPPORT`, `EINVAL`, and `ENODEV` answer `Ok(false)` while
+///   resource and unexpected errors fail closed as `Err`;
+/// - starting a new batch closes all held descriptors with zero stale slot bleed across batches.
+#[test]
+fn model_check_address_prober_slot_reuse_and_error_classification() {
+    const OUTCOMES: [ProbeOutcome; 11] = [
+        ProbeOutcome::OpenAfNoSupport,
+        ProbeOutcome::OpenMFile,
+        ProbeOutcome::BindOk,
+        ProbeOutcome::BindAddrNotAvail,
+        ProbeOutcome::BindInval,
+        ProbeOutcome::BindNoDev,
+        ProbeOutcome::BindAddrInUse,
+        ProbeOutcome::BindConnRefused,
+        ProbeOutcome::BindNetUnreach,
+        ProbeOutcome::BindHostUnreach,
+        ProbeOutcome::BindInProgress,
+    ];
+
+    let init = ProberSpec {
+        v4: SlotState::Empty,
+        v6: SlotState::Empty,
+        batch: 0,
+    };
+    let mut visited: BTreeSet<ProberSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(ProberSpec, Vec<ProberOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_prober_trace(&trace, &state);
+        let mut ops = Vec::with_capacity(OUTCOMES.len() * 2 + 1);
+        for family in [ProberFamily::V4, ProberFamily::V6] {
+            for outcome in OUTCOMES {
+                ops.push(ProberOp::Probe(family, outcome));
+            }
+        }
+        ops.push(ProberOp::NewBatch);
+
+        for op in ops {
+            let next = step_prober_spec(state, op);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            } else {
+                replay_prober_trace(&next_trace, &next);
+            }
+        }
+    }
+
+    assert_eq!(visited.len(), 18, "3 V4 states x 3 V6 states x 2 batches");
+    assert!(
+        transitions >= 400,
+        "unexpectedly small AddressProber transition count: {transitions}"
     );
 }

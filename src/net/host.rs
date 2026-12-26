@@ -83,6 +83,17 @@ impl AddressProber {
     pub(crate) fn holds(&mut self, address: SocketAddr) -> io::Result<bool> {
         bind_answer(probe(address).map(drop))
     }
+
+    /// Exposes [`holds_with_slot`] for exhaustive formal model checks over simulated dual-family
+    /// probe slots without allocating kernel sockets (D169).
+    #[cfg(test)]
+    pub(crate) fn holds_with_slot_for_tests<S>(
+        slot: &mut Option<S>,
+        open: impl FnOnce() -> io::Result<S>,
+        bind: impl FnOnce(&S) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        holds_with_slot(slot, open, bind)
+    }
 }
 
 /// Runs one slot-reusing probe step on Linux, routing both socket creation and `bind` errors
