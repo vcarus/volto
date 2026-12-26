@@ -9,7 +9,7 @@ use crate::config::IpFamilyPreference;
 use crate::h3api::{Fields, Stream};
 use crate::policy;
 
-use super::resolve::{ask_other, resolve_within};
+use super::resolve::{ask_other, resolve_within_from};
 use super::{Context, ProxyError, ResolveFailure, accept_then_close, refuse_because, timed};
 
 /// A target [`admit_target`] let through.
@@ -170,7 +170,7 @@ fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr
 /// * The port rule needs no address, so it is applied before the resolver is asked anything: a
 ///   denied port cannot be used to make the proxy run lookups.
 /// * Resolution is explicit, rather than left to the connect call, so the addresses are visible to
-///   the policy below. [`resolve_within`] bounds it and asks for the families in the preferred
+///   the policy below. [`resolve_within_from`] bounds it and asks for the families in the preferred
 ///   order. A resolver failure is not the client's fault (decision D9), so it is a 502 with the RFC
 ///   9209 reason rather than a 400, and a resolver that never answered is a 504 `dns_timeout`
 ///   instead.
@@ -178,7 +178,7 @@ fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr
 ///   rebinding onto loopback gains nothing. What survives that filter is then asked
 ///   [`is_the_proxys_own`]. When no address of the preferred family survives, the other family is
 ///   read and filtered before anything is decided, so what follows is judged on both families
-///   together ([`judge`]).
+///   together ([`judge_from`]).
 ///
 /// A target whose every address is the unspecified one is accepted and closed on the spot
 /// ([`accept_then_close`], decision D49). A target with no address left to dial, one of which the
@@ -192,6 +192,7 @@ fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr
 pub(crate) async fn admit_target(
     host: &str,
     port: u16,
+    started: tokio::time::Instant,
     ctx: &Context,
     stream: &mut Stream,
     accepted_fields: impl FnOnce() -> Fields,
@@ -204,10 +205,11 @@ pub(crate) async fn admit_target(
         return None;
     }
 
-    let judged = judge(
+    let judged = judge_from(
         host,
         port,
         &ctx.resolver,
+        started,
         ctx.connect_timeout,
         ctx.ip_family_preference,
         |addresses| usable_addresses(ctx, stream_id, host, port, addresses),
@@ -382,7 +384,7 @@ pub(crate) fn usable_addresses(
     usable
 }
 
-/// What [`judge`] decided about a target.
+/// What [`judge_from`] decided about a target.
 #[derive(Debug)]
 pub(super) enum Judged {
     /// The tunnel may dial it.
@@ -405,18 +407,25 @@ pub(super) enum Judged {
 /// one list: the other family's usable addresses if it has any, and otherwise the blackhole or
 /// refusal judged on both families together. The other family's lookup failing here counts as no
 /// address, inside the resolution budget.
-pub(super) async fn judge(
+pub(super) async fn judge_from(
     host: &str,
     port: u16,
     resolver: &crate::net::ConnectionResolver,
+    started: tokio::time::Instant,
     budget: Option<Duration>,
     family: IpFamilyPreference,
     usable: impl Fn(&[std::net::SocketAddr]) -> Usable,
 ) -> Judged {
-    let (resolved, mut resolve) = timed(resolve_within(host, port, resolver, budget, family)).await;
-    let resolved = match resolved {
+    let resolved = match resolve_within_from(host, port, resolver, started, budget, family).await {
         Ok(resolved) => resolved,
-        Err(failure) => return Judged::Unresolved(failure, resolve),
+        Err(failure) => return Judged::Unresolved(failure, started.elapsed()),
+    };
+    // IP literals ask no resolver; skip reading the clock so literal setup pays zero extra
+    // clock_gettime calls.
+    let mut resolve = if resolved.literal {
+        Duration::ZERO
+    } else {
+        started.elapsed()
     };
 
     let first = usable(&resolved.addresses);
@@ -458,6 +467,28 @@ pub(super) async fn judge(
     } else {
         Judged::Prohibited(addresses)
     }
+}
+
+/// Test convenience wrapper around [`judge_from`] anchoring on `Instant::now`.
+#[cfg(test)]
+pub(super) async fn judge(
+    host: &str,
+    port: u16,
+    resolver: &crate::net::ConnectionResolver,
+    budget: Option<Duration>,
+    family: IpFamilyPreference,
+    usable: impl Fn(&[std::net::SocketAddr]) -> Usable,
+) -> Judged {
+    judge_from(
+        host,
+        port,
+        resolver,
+        tokio::time::Instant::now(),
+        budget,
+        family,
+        usable,
+    )
+    .await
 }
 
 #[cfg(test)]

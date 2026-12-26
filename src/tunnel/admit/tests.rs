@@ -513,3 +513,53 @@ fn sift_keeps_the_scope_and_rewrites_only_a_mapped_address() {
     };
     assert_eq!(kept.scope_id(), 7);
 }
+
+/// IP literals report `resolve == Duration::ZERO` even when time elapsed since `started`, while
+/// hostname lookups anchor both their deadline and elapsed `resolve` duration on `started`.
+#[tokio::test(start_paused = true)]
+async fn judge_from_reports_zero_for_literals_and_anchors_hostnames_on_started() {
+    let allow_all = |addresses: &[SocketAddr]| Usable {
+        addresses: addresses.to_vec(),
+        ..Usable::default()
+    };
+
+    let lab = Lab::new(
+        Answer::Addresses(ms(25), vec!["192.0.2.1"]),
+        Answer::Never,
+        Answer::Never,
+    );
+    let started = tokio::time::Instant::now();
+    tokio::time::advance(ms(15)).await;
+
+    let literal = judge_from(
+        "192.0.2.1",
+        443,
+        &lab.resolver,
+        started,
+        Some(ms(100)),
+        IpFamilyPreference::Ipv4,
+        allow_all,
+    )
+    .await;
+    let Judged::Admitted(literal) = literal else {
+        panic!("expected admitted literal, got {literal:?}");
+    };
+    assert_eq!(literal.resolve, Duration::ZERO);
+    assert!(literal.deadline.is_none());
+
+    let host = judge_from(
+        "example.test",
+        443,
+        &lab.resolver,
+        started,
+        Some(ms(100)),
+        IpFamilyPreference::Ipv4,
+        allow_all,
+    )
+    .await;
+    let Judged::Admitted(host) = host else {
+        panic!("expected admitted host, got {host:?}");
+    };
+    assert_eq!(host.deadline, Some(started + ms(100)));
+    assert_eq!(host.resolve, ms(40));
+}

@@ -114,7 +114,7 @@ where
         later,
         resolve,
         ..
-    } = tunnel::admit_target(host, port, ctx, stream, Fields::new).await?;
+    } = tunnel::admit_target(host, port, started, ctx, stream, Fields::new).await?;
     let later = later.map(|other| {
         tunnel::later_addresses(other, &ctx.resolver, None, |addresses| {
             tunnel::usable_addresses(ctx, stream_id, host, port, addresses).addresses

@@ -7,7 +7,7 @@ use crate::config::IpFamilyPreference;
 
 use super::ResolveFailure;
 
-/// What [`resolve_within`] found.
+/// What [`resolve_within_from`] found.
 #[derive(Debug)]
 pub(crate) struct Resolved {
     /// The preferred family's addresses, or the other family's when the preferred one gave none.
@@ -17,6 +17,8 @@ pub(crate) struct Resolved {
     pub(crate) other: Option<crate::net::OtherFamily>,
     /// When the budget runs out, or `None` when there is none.
     pub(crate) deadline: Option<tokio::time::Instant>,
+    /// Whether `host` was parsed directly as an IP literal without consulting the resolver.
+    pub(crate) literal: bool,
 }
 
 /// Resolves `host`/`port`, giving the resolver at most `budget` and asking for the families in the
@@ -42,19 +44,26 @@ pub(crate) struct Resolved {
 /// first of the two that is not "no address in this family", the preferred family's first.
 ///
 /// With `system` this is one lookup of both families, in the resolver's order.
-pub(crate) async fn resolve_within(
+pub(crate) async fn resolve_within_from(
     host: &str,
     port: u16,
     resolver: &crate::net::ConnectionResolver,
+    started: tokio::time::Instant,
     budget: Option<Duration>,
     family: IpFamilyPreference,
 ) -> Result<Resolved, ResolveFailure> {
-    let limit = budget.map(|budget| {
-        (
-            saturating_deadline(tokio::time::Instant::now(), budget),
-            budget,
-        )
-    });
+    // Check IP literals before computing any deadline so literal targets incur zero clock reads
+    // and never touch the resolver under any address-family preference.
+    if let Some(address) = crate::net::literal(host, port) {
+        return Ok(Resolved {
+            addresses: vec![address],
+            other: None,
+            deadline: None,
+            literal: true,
+        });
+    }
+
+    let limit = budget.map(|budget| (saturating_deadline(started, budget), budget));
     let deadline = limit.map(|(deadline, _)| deadline);
 
     let Some(preferred) = crate::net::Family::preferred(family) else {
@@ -63,16 +72,9 @@ pub(crate) async fn resolve_within(
             addresses,
             other: None,
             deadline,
+            literal: false,
         });
     };
-
-    if let Some(address) = crate::net::literal(host, port) {
-        return Ok(Resolved {
-            addresses: vec![address],
-            other: None,
-            deadline,
-        });
-    }
 
     let mut other = crate::net::OtherFamily::new(host, port, preferred.other());
     let first = until_deadline(
@@ -86,6 +88,7 @@ pub(crate) async fn resolve_within(
                 addresses,
                 other: Some(other),
                 deadline,
+                literal: false,
             });
         }
         Err(failure) => failure,
@@ -96,9 +99,30 @@ pub(crate) async fn resolve_within(
             addresses,
             other: None,
             deadline,
+            literal: false,
         }),
         Err(second_failure) => Err(reported(first_failure, second_failure)),
     }
+}
+
+/// Test convenience wrapper around [`resolve_within_from`] anchoring the budget on `Instant::now`.
+#[cfg(test)]
+pub(crate) async fn resolve_within(
+    host: &str,
+    port: u16,
+    resolver: &crate::net::ConnectionResolver,
+    budget: Option<Duration>,
+    family: IpFamilyPreference,
+) -> Result<Resolved, ResolveFailure> {
+    resolve_within_from(
+        host,
+        port,
+        resolver,
+        tokio::time::Instant::now(),
+        budget,
+        family,
+    )
+    .await
 }
 
 /// The failure reported when both families failed: the first of the two that is not "no address in
@@ -133,8 +157,8 @@ pub(super) async fn ask_other(
 /// `None` waits for as long as the lookup takes.
 ///
 /// A deadline rather than a budget, so that two lookups can share one. Apart from
-/// [`resolve_within`] so the budget can be tested against a lookup that never answers, which no
-/// real resolver can be made to do on demand.
+/// [`resolve_within_from`] so the budget can be tested against a lookup that never answers, which
+/// no real resolver can be made to do on demand.
 async fn until_deadline<F>(
     lookup: F,
     limit: Option<(tokio::time::Instant, Duration)>,
@@ -379,5 +403,47 @@ mod tests {
 
         assert_eq!(resolved.addresses, vec![at("2001:db8::1")]);
         assert_eq!(lab.now(), ms(5_000));
+    }
+
+    /// Hostname lookup deadlines anchor on the caller's `started` timestamp, and IP literals mark
+    /// `literal: true` with no deadline under every family preference.
+    #[tokio::test(start_paused = true)]
+    async fn resolve_within_from_anchors_deadline_on_started_and_marks_literals() {
+        let lab = Lab::new(Answer::Never, Answer::Never, Answer::Never);
+        let started = tokio::time::Instant::now();
+        tokio::time::advance(ms(40)).await;
+
+        for preference in [
+            IpFamilyPreference::Ipv4,
+            IpFamilyPreference::Ipv6,
+            IpFamilyPreference::System,
+        ] {
+            let resolved = resolve_within_from(
+                "192.0.2.1",
+                443,
+                &lab.resolver,
+                started,
+                Some(ms(100)),
+                preference,
+            )
+            .await
+            .expect("literal resolves");
+            assert!(resolved.literal, "{preference:?}");
+            assert!(resolved.deadline.is_none(), "{preference:?}");
+        }
+
+        // With 40 ms already elapsed since `started`, a 100 ms budget expires at t = 100 ms.
+        let failure = resolve_within_from(
+            "example.test",
+            443,
+            &lab.resolver,
+            started,
+            Some(ms(100)),
+            IpFamilyPreference::Ipv4,
+        )
+        .await
+        .expect_err("unresolved name times out at started + budget");
+        assert_matches!(failure, ResolveFailure::TimedOut(budget) if budget == ms(100));
+        assert_eq!(lab.now(), ms(100));
     }
 }

@@ -99,7 +99,7 @@ where
         later,
         deadline,
         resolve,
-    } = tunnel::admit_target(&host, port, ctx, stream, capsule_fields).await?;
+    } = tunnel::admit_target(&host, port, started, ctx, stream, capsule_fields).await?;
     // The other family is read only once every address of the first one has failed to connect, and
     // inside what is left of the resolution budget.
     let later = later.map(|other| {
