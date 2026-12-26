@@ -255,7 +255,7 @@ Include `subjectAltName` even for fictional internal names because TLS clients i
 
 `server.ml_dsa_cert` and `server.ml_dsa_key` configure an optional post-quantum ML-DSA certificate chain alongside `server.cert`. Clients offering classical signature algorithms (Surge, sing-box) continue receiving `server.cert` unchanged; only a client offering ML-DSA exclusively (`bauta` with `server.ml_dsa_certificate_sha256`) receives the ML-DSA chain.
 
-Generate a 10-year self-signed ML-DSA pair using volto's built-in AWS-LC generator (`--algorithm` accepts `ml-dsa-87` by default, `ml-dsa-65` or `ml-dsa-44`; `--ml-dsa` runs this automatically on first install):
+Generate a 10-year self-signed ML-DSA pair using volto's built-in AWS-LC generator (`--algorithm` accepts `ml-dsa-87` by default, `ml-dsa-65` or `ml-dsa-44`, and `--days` sets validity length from the default `3650`; `--ml-dsa` runs this automatically on first install):
 
 ```sh
 sudo volto ml-dsa-keygen --name volto.internal \
@@ -278,7 +278,7 @@ sudo chgrp volto /etc/volto/ech.pem
 sudo chmod 0640 /etc/volto/ech.pem
 ```
 
-`ech-keygen` prints the base64 ECHConfigList (`volto ech-config /etc/volto/ech.pem` prints it again later). Set `ech_key = "/etc/volto/ech.pem"` under `[server]` and run `systemctl reload volto`; the reload log reports `ech=true`, `ech_config_id` and `ech_public_name`.
+`ech-keygen` prints the base64 ECHConfigList (`volto ech-config /etc/volto/ech.pem` prints it again later, and `volto ech-config --details /etc/volto/ech.pem` also writes decoded `config_id`, `public_name`, `maximum_name_length`, and KEM/KDF/AEAD cipher suites to stderr). Set `ech_key = "/etc/volto/ech.pem"` under `[server]` and run `systemctl reload volto`; the reload log reports `ech=true`, `ech_config_id` and `ech_public_name`.
 
 Choose an unremarkable `public_name` unrelated to the server, keep it **out** of `[security].expected_sni` (which checks only the decrypted inner SNI; see [Encrypted Client Hello](configuration.md#encrypted-client-hello)), and treat the ECHConfigList as a secret credential. In Surge, add `ech-config=AEX+DQBB…` to the `masque` policy line; in sing-box, populate `tls.ech.config` ([sing-box](#sing-box)).
 
@@ -432,7 +432,7 @@ Send `SIGUSR1` (`systemctl kill -s USR1 volto`) to inspect live endpoint state w
 journalctl -u volto --since -1m | grep log_id=p6n3v8t4
 ```
 
-For a redacted configuration and host limit snapshot, run `volto --diagnostics --config /etc/volto/config.toml` ([Collecting a support bundle](configuration.md#collecting-a-support-bundle)).
+For a redacted configuration, static X.509/key-pair and ECH preflight summary, derived-budget breakdown, and host limit snapshot, run `volto --diagnostics --config /etc/volto/config.toml` ([Collecting a support bundle](configuration.md#collecting-a-support-bundle)).
 
 ### The watchdog
 
