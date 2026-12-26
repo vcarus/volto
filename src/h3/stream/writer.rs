@@ -51,7 +51,7 @@ impl Drop for ResetOnDrop<'_> {
     }
 }
 
-/// Pre-encoded HTTP/3 HEADERS frames for the five hot constant responses.
+/// Pre-encoded HTTP/3 HEADERS frames for constant server responses and refusals.
 ///
 /// Each constant matches [`headers_frame`] byte-for-byte (verified by unit test), skipping the
 /// 256-byte `BytesMut` allocation and the 99-entry static-table scan on the hot path.
@@ -61,16 +61,52 @@ const HEADERS_200_CAPSULE: &[u8] = &[
     b'r', b'o', b't', b'o', b'c', b'o', b'l', 0x02, b'?', b'1',
 ];
 const HEADERS_400: &[u8] = &[0x01, 0x04, 0x00, 0x00, 0xff, 0x04];
-const HEADERS_501: &[u8] = &[0x01, 0x08, 0x00, 0x00, 0x5f, 0x09, 0x03, b'5', b'0', b'1'];
+const HEADERS_403_DESTINATION_IP_PROHIBITED: &[u8] = &[
+    0x01, 0x39, 0x00, 0x00, 0xff, 0x05, 0x27, 0x05, b'p', b'r', b'o', b'x', b'y', b'-', b's', b't',
+    b'a', b't', b'u', b's', 0x26, b'v', b'o', b'l', b't', b'o', b';', b' ', b'e', b'r', b'r', b'o',
+    b'r', b'=', b'd', b'e', b's', b't', b'i', b'n', b'a', b't', b'i', b'o', b'n', b'_', b'i', b'p',
+    b'_', b'p', b'r', b'o', b'h', b'i', b'b', b'i', b't', b'e', b'd',
+];
+const HEADERS_403_HTTP_REQUEST_DENIED: &[u8] = &[
+    0x01, 0x33, 0x00, 0x00, 0xff, 0x05, 0x27, 0x05, b'p', b'r', b'o', b'x', b'y', b'-', b's', b't',
+    b'a', b't', b'u', b's', 0x20, b'v', b'o', b'l', b't', b'o', b';', b' ', b'e', b'r', b'r', b'o',
+    b'r', b'=', b'h', b't', b't', b'p', b'_', b'r', b'e', b'q', b'u', b'e', b's', b't', b'_', b'd',
+    b'e', b'n', b'i', b'e', b'd',
+];
 const HEADERS_407_BASIC: &[u8] = &[
     0x01, 0x30, 0x00, 0x00, 0x5f, 0x09, 0x03, b'4', b'0', b'7', 0x27, 0x0b, b'p', b'r', b'o', b'x',
     b'y', b'-', b'a', b'u', b't', b'h', b'e', b'n', b't', b'i', b'c', b'a', b't', b'e', 0x13, b'B',
     b'a', b's', b'i', b'c', b' ', b'r', b'e', b'a', b'l', b'm', b'=', b'"', b'p', b'r', b'o', b'x',
     b'y', b'"',
 ];
+const HEADERS_431: &[u8] = &[0x01, 0x08, 0x00, 0x00, 0x5f, 0x09, 0x03, b'4', b'3', b'1'];
+const HEADERS_500_PROXY_INTERNAL_ERROR: &[u8] = &[
+    0x01, 0x34, 0x00, 0x00, 0xff, 0x08, 0x27, 0x05, b'p', b'r', b'o', b'x', b'y', b'-', b's', b't',
+    b'a', b't', b'u', b's', 0x21, b'v', b'o', b'l', b't', b'o', b';', b' ', b'e', b'r', b'r', b'o',
+    b'r', b'=', b'p', b'r', b'o', b'x', b'y', b'_', b'i', b'n', b't', b'e', b'r', b'n', b'a', b'l',
+    b'_', b'e', b'r', b'r', b'o', b'r',
+];
+const HEADERS_501: &[u8] = &[0x01, 0x08, 0x00, 0x00, 0x5f, 0x09, 0x03, b'5', b'0', b'1'];
+const HEADERS_502_DNS_ERROR: &[u8] = &[
+    0x01, 0x2d, 0x00, 0x00, 0x5f, 0x09, 0x03, b'5', b'0', b'2', 0x27, 0x05, b'p', b'r', b'o', b'x',
+    b'y', b'-', b's', b't', b'a', b't', b'u', b's', 0x16, b'v', b'o', b'l', b't', b'o', b';', b' ',
+    b'e', b'r', b'r', b'o', b'r', b'=', b'd', b'n', b's', b'_', b'e', b'r', b'r', b'o', b'r',
+];
+const HEADERS_503_CONNECTION_LIMIT_REACHED: &[u8] = &[
+    0x01, 0x37, 0x00, 0x00, 0xdc, 0x27, 0x05, b'p', b'r', b'o', b'x', b'y', b'-', b's', b't', b'a',
+    b't', b'u', b's', 0x25, b'v', b'o', b'l', b't', b'o', b';', b' ', b'e', b'r', b'r', b'o', b'r',
+    b'=', b'c', b'o', b'n', b'n', b'e', b'c', b't', b'i', b'o', b'n', b'_', b'l', b'i', b'm', b'i',
+    b't', b'_', b'r', b'e', b'a', b'c', b'h', b'e', b'd',
+];
+const HEADERS_504_DNS_TIMEOUT: &[u8] = &[
+    0x01, 0x2f, 0x00, 0x00, 0x5f, 0x09, 0x03, b'5', b'0', b'4', 0x27, 0x05, b'p', b'r', b'o', b'x',
+    b'y', b'-', b's', b't', b'a', b't', b'u', b's', 0x18, b'v', b'o', b'l', b't', b'o', b';', b' ',
+    b'e', b'r', b'r', b'o', b'r', b'=', b'd', b'n', b's', b'_', b't', b'i', b'm', b'e', b'o', b'u',
+    b't',
+];
 
-/// Returns a pre-encoded `Bytes::from_static` HTTP/3 HEADERS frame for the five hot constant
-/// responses, or `None` for any other `(status, fields)` combination.
+/// Returns a pre-encoded `Bytes::from_static` HTTP/3 HEADERS frame for constant server responses
+/// and refusals, or `None` for any other `(status, fields)` combination.
 pub(super) fn static_response_frame(status: Status, fields: &Fields) -> Option<Bytes> {
     match (status, fields.len(), fields.iter().next()) {
         (Status::OK, 0, None) => Some(Bytes::from_static(HEADERS_200)),
@@ -78,11 +114,41 @@ pub(super) fn static_response_frame(status: Status, fields: &Fields) -> Option<B
             Some(Bytes::from_static(HEADERS_200_CAPSULE))
         }
         (Status::BAD_REQUEST, 0, None) => Some(Bytes::from_static(HEADERS_400)),
-        (Status::NOT_IMPLEMENTED, 0, None) => Some(Bytes::from_static(HEADERS_501)),
+        (Status::FORBIDDEN, 1, Some(("proxy-status", value))) => match value.as_bytes() {
+            b"volto; error=destination_ip_prohibited" => {
+                Some(Bytes::from_static(HEADERS_403_DESTINATION_IP_PROHIBITED))
+            }
+            b"volto; error=http_request_denied" => {
+                Some(Bytes::from_static(HEADERS_403_HTTP_REQUEST_DENIED))
+            }
+            _ => None,
+        },
         (Status::PROXY_AUTHENTICATION_REQUIRED, 1, Some(("proxy-authenticate", value)))
             if value.as_bytes() == b"Basic realm=\"proxy\"" =>
         {
             Some(Bytes::from_static(HEADERS_407_BASIC))
+        }
+        (Status::REQUEST_HEADER_FIELDS_TOO_LARGE, 0, None) => Some(Bytes::from_static(HEADERS_431)),
+        (Status::INTERNAL_SERVER_ERROR, 1, Some(("proxy-status", value)))
+            if value.as_bytes() == b"volto; error=proxy_internal_error" =>
+        {
+            Some(Bytes::from_static(HEADERS_500_PROXY_INTERNAL_ERROR))
+        }
+        (Status::NOT_IMPLEMENTED, 0, None) => Some(Bytes::from_static(HEADERS_501)),
+        (Status::BAD_GATEWAY, 1, Some(("proxy-status", value)))
+            if value.as_bytes() == b"volto; error=dns_error" =>
+        {
+            Some(Bytes::from_static(HEADERS_502_DNS_ERROR))
+        }
+        (Status::SERVICE_UNAVAILABLE, 1, Some(("proxy-status", value)))
+            if value.as_bytes() == b"volto; error=connection_limit_reached" =>
+        {
+            Some(Bytes::from_static(HEADERS_503_CONNECTION_LIMIT_REACHED))
+        }
+        (Status::GATEWAY_TIMEOUT, 1, Some(("proxy-status", value)))
+            if value.as_bytes() == b"volto; error=dns_timeout" =>
+        {
+            Some(Bytes::from_static(HEADERS_504_DNS_TIMEOUT))
         }
         _ => None,
     }
@@ -303,14 +369,39 @@ mod tests {
 
     #[test]
     fn static_response_frames_match_dynamic_encoder_byte_for_byte() {
-        let cases: [(Status, &[(&str, &str)]); 5] = [
+        let cases: [(Status, &[(&str, &str)]); 12] = [
             (Status::OK, &[]),
             (Status::OK, &[("capsule-protocol", "?1")]),
             (Status::BAD_REQUEST, &[]),
-            (Status::NOT_IMPLEMENTED, &[]),
+            (
+                Status::FORBIDDEN,
+                &[("proxy-status", "volto; error=destination_ip_prohibited")],
+            ),
+            (
+                Status::FORBIDDEN,
+                &[("proxy-status", "volto; error=http_request_denied")],
+            ),
             (
                 Status::PROXY_AUTHENTICATION_REQUIRED,
                 &[("proxy-authenticate", "Basic realm=\"proxy\"")],
+            ),
+            (Status::REQUEST_HEADER_FIELDS_TOO_LARGE, &[]),
+            (
+                Status::INTERNAL_SERVER_ERROR,
+                &[("proxy-status", "volto; error=proxy_internal_error")],
+            ),
+            (Status::NOT_IMPLEMENTED, &[]),
+            (
+                Status::BAD_GATEWAY,
+                &[("proxy-status", "volto; error=dns_error")],
+            ),
+            (
+                Status::SERVICE_UNAVAILABLE,
+                &[("proxy-status", "volto; error=connection_limit_reached")],
+            ),
+            (
+                Status::GATEWAY_TIMEOUT,
+                &[("proxy-status", "volto; error=dns_timeout")],
             ),
         ];
 
@@ -331,8 +422,15 @@ mod tests {
             assert_eq!(fast, encoded, "mismatch for {status} {pairs:?}");
         }
 
-        // Non-matching status or extra fields fall back to the dynamic encoder.
+        // Non-matching status, dynamic next-hop values, or extra fields fall back to the dynamic
+        // encoder.
         assert!(static_response_frame(Status::FORBIDDEN, &Fields::new()).is_none());
+        let mut dynamic_hop = Fields::new();
+        dynamic_hop.append(
+            "proxy-status",
+            FieldValue::from_static("volto; error=connection_refused; next-hop=\"192.0.2.1:443\""),
+        );
+        assert!(static_response_frame(Status::BAD_GATEWAY, &dynamic_hop).is_none());
         let mut two = Fields::new();
         two.append("capsule-protocol", FieldValue::from_static("?1"));
         two.append("x-other", FieldValue::from_static("1"));
