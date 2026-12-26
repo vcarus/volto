@@ -4,7 +4,7 @@
 //!
 //! Initial keys derive from values on the wire, so the Initial bytes here are what any sender on
 //! the path can forge. The Handshake and 1-RTT bytes are what the server the client reached can
-//! send. The first input byte, modulo 8, picks a mode:
+//! send. The first input byte, modulo 10, picks a mode:
 //!
 //! * 0 and 1: arbitrary bytes at the Initial level, cut into fuzzer-chosen chunks, into a client
 //!   without and with ECH.
@@ -17,6 +17,10 @@
 //! * 6: a real ServerHello, then arbitrary bytes at the Handshake level.
 //! * 7: a completed handshake with the server, then arbitrary bytes at the 1-RTT level, where
 //!   post-handshake messages belong.
+//! * 8: single-algorithm ML-DSA-44 pin with randomized ClientHello padding against the plain
+//!   server, with fuzzer-chosen bytes flipped in the server's flight.
+//! * 9: classical pin with ECH and randomized ClientHello padding against the ECH server, with
+//!   fuzzer-chosen bytes flipped in the server's flight.
 //!
 //! The server answers each input's own ClientHello: a client draws fresh key shares for every
 //! session, and a flight completes only the handshake whose ClientHello it answers. The bytes are
@@ -35,7 +39,9 @@
 use std::sync::{Arc, OnceLock};
 
 use libfuzzer_sys::fuzz_target;
-use volto::tls::{ClientConfig, ClientSettings, ProbeSession, ServerConfig, probe_client_config};
+use volto::tls::{
+    ClientConfig, ClientSettings, MlDsaAlgorithm, ProbeSession, ServerConfig, probe_client_config,
+};
 
 #[path = "tls/common.rs"]
 mod common;
@@ -49,6 +55,8 @@ struct Case {
     pinned: Vec<u8>,
     /// Whether the server sends this client the pinned leaf.
     served_the_pin: bool,
+    /// Whether this client profile configures ECH and requires ECH acceptance on completion.
+    ech: bool,
 }
 
 /// The SHA-256 of `der`, which is what a client pins, from rustls's hash.
@@ -60,32 +68,36 @@ fn fingerprint(der: &[u8]) -> [u8; 32] {
     hash.as_ref().try_into().expect("32 bytes")
 }
 
-/// The cases of modes 2 to 5, in mode order. Modes 0 and 6 use the client of mode 2, and mode 1
-/// the client of mode 4.
-fn cases() -> &'static [Case; 4] {
-    static CASES: OnceLock<[Case; 4]> = OnceLock::new();
+/// The cases of modes 2 to 5 and 8 to 9. Modes 0 and 6 use the client of mode 2, and mode 1 the
+/// client of mode 4.
+fn cases() -> &'static [Case; 6] {
+    static CASES: OnceLock<[Case; 6]> = OnceLock::new();
     CASES.get_or_init(|| {
         let servers = Servers::new();
         let (leaf, ml_dsa_leaf) = (der(CERT), der(ML_DSA_CERT));
-        let case = |settings, server: &Arc<ServerConfig>, pinned: &Vec<u8>, served_the_pin| Case {
-            config: probe_client_config(settings).expect("a client config"),
-            server: server.clone(),
-            pinned: pinned.clone(),
-            served_the_pin,
-        };
+        let case =
+            |settings, server: &Arc<ServerConfig>, pinned: &Vec<u8>, served_the_pin, ech| Case {
+                config: probe_client_config(settings).expect("a client config"),
+                server: server.clone(),
+                pinned: pinned.clone(),
+                served_the_pin,
+                ech,
+            };
         let classical = ClientSettings::new(fingerprint(&leaf));
         let cases = [
-            case(classical.clone(), &servers.plain, &leaf, true),
+            case(classical.clone(), &servers.plain, &leaf, true, false),
             case(
                 ClientSettings::ml_dsa(fingerprint(&ml_dsa_leaf)),
                 &servers.plain,
                 &ml_dsa_leaf,
                 true,
+                false,
             ),
             case(
-                classical.with_ech(servers.ech_list.clone()),
+                classical.clone().with_ech(servers.ech_list.clone()),
                 &servers.ech,
                 &leaf,
+                true,
                 true,
             ),
             case(
@@ -93,6 +105,24 @@ fn cases() -> &'static [Case; 4] {
                 &servers.plain,
                 &ml_dsa_leaf,
                 false,
+                false,
+            ),
+            case(
+                ClientSettings::ml_dsa_with(MlDsaAlgorithm::MlDsa44, fingerprint(&ml_dsa_leaf))
+                    .with_randomized_hello_padding(),
+                &servers.plain,
+                &ml_dsa_leaf,
+                true,
+                false,
+            ),
+            case(
+                classical
+                    .with_ech(servers.ech_list.clone())
+                    .with_randomized_hello_padding(),
+                &servers.ech,
+                &leaf,
+                true,
+                true,
             ),
         ];
         // `handshake` asserts the outcome of a flight with no byte flipped.
@@ -111,32 +141,63 @@ fn client(case: &Case) -> (Checked, Vec<u8>) {
     let Ok([(0, hello)]) = <[_; 1]>::try_from(session.write()) else {
         panic!("a client's first flight is one ClientHello at the Initial level");
     };
+    assert!(
+        !session.panicked(),
+        "a TLS callback panicked while writing ClientHello"
+    );
     (Checked::new(session), hello)
 }
 
 /// What the server of `case` answers `hello` with: the ServerHello at the Initial level, then the
-/// rest of its flight at the Handshake level.
-fn flight(case: &Case, hello: &[u8]) -> [Vec<u8>; 2] {
-    let (ok, out) = Checked::server(&case.server).step(hello);
+/// rest of its flight at the Handshake level, together with the client's decoded transport
+/// parameters.
+fn flight(case: &Case, hello: &[u8]) -> ([Vec<u8>; 2], Vec<u8>) {
+    let mut server = Checked::server(&case.server);
+    let (ok, out) = server.step(hello);
     assert!(ok, "the server reads the client's ClientHello");
+    assert!(!server.session.panicked(), "a server TLS callback panicked");
+    if case.ech {
+        assert!(
+            server.session.ech_accepted(),
+            "the ECH server must accept ECH on a real ECH ClientHello"
+        );
+    }
+    let peer_params = server
+        .session
+        .transport_parameters()
+        .expect("the server must decode the client's transport parameters");
     let Ok([(0, initial), (2, handshake)]) = <[_; 2]>::try_from(out) else {
         panic!("the server answers at the Initial level and then the Handshake level");
     };
-    [initial, handshake]
+    ([initial, handshake], peer_params)
 }
 
-/// Modes 2 to 5: the server's real flight for a fresh client of `case`, with the flips in `rest`,
-/// level by level into the client.
+/// Modes 2 to 5 and 8 to 9: the server's real flight for a fresh client of `case`, with the flips
+/// in `rest`, level by level into the client.
 fn handshake(case: &Case, rest: &[u8]) {
     let (mut client, hello) = client(case);
-    let [initial, handshake] = flight(case, &hello);
+    let ([initial, handshake], server_peer_params) = flight(case, &hello);
     let real = [initial.as_slice(), &handshake].concat();
     let read = mutated(&real, rest);
     let (initial, handshake) = read.split_at(initial.len());
     if client.step(initial).0 {
         client.step(handshake);
     }
+    assert!(!client.session.panicked(), "a client TLS callback panicked");
     check_pin(case, &client, &read);
+    if !client.session.is_handshaking() {
+        if case.ech {
+            assert!(
+                client.session.ech_accepted(),
+                "an ECH client must only complete when ECH was accepted"
+            );
+        }
+        assert_eq!(
+            client.session.transport_parameters().as_deref(),
+            Some(server_peer_params.as_slice()),
+            "peer transport parameters must round-trip identically"
+        );
+    }
     if read == real {
         assert_eq!(
             !client.session.is_handshaking(),
@@ -150,7 +211,7 @@ fn handshake(case: &Case, rest: &[u8]) {
 /// Handshake level.
 fn after_server_hello(case: &Case, rest: &[u8]) {
     let (mut client, hello) = client(case);
-    let [server_hello, _] = flight(case, &hello);
+    let ([server_hello, _], _) = flight(case, &hello);
     assert!(
         client.step(&server_hello).0 && client.session.level() == 2,
         "a real ServerHello moves the client to Handshake"
@@ -163,7 +224,7 @@ fn after_server_hello(case: &Case, rest: &[u8]) {
 /// Mode 7: a completed handshake with the server, then `rest` in chunks at the 1-RTT level.
 fn after_handshake(case: &Case, rest: &[u8]) {
     let (mut client, hello) = client(case);
-    let [initial, handshake] = flight(case, &hello);
+    let ([initial, handshake], server_peer_params) = flight(case, &hello);
     assert!(
         client.step(&initial).0 && client.session.level() == 2,
         "a real ServerHello moves the client to Handshake"
@@ -173,6 +234,11 @@ fn after_handshake(case: &Case, rest: &[u8]) {
             && !client.session.is_handshaking()
             && client.session.level() == 3,
         "a real server flight completes the handshake at 1-RTT"
+    );
+    assert_eq!(
+        client.session.transport_parameters().as_deref(),
+        Some(server_peer_params.as_slice()),
+        "peer transport parameters must round-trip identically"
     );
     let (sizes, payload) = split(rest);
     chunked(&mut client, sizes, payload);
@@ -220,7 +286,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let cases = cases();
-    match mode % 8 {
+    match mode % 10 {
         mode @ (0 | 1) => {
             let case = &cases[if mode == 0 { 0 } else { 2 }];
             let (mut client, _) = client(case);
@@ -230,6 +296,8 @@ fuzz_target!(|data: &[u8]| {
         }
         6 => after_server_hello(&cases[0], rest),
         7 => after_handshake(&cases[0], rest),
+        8 => handshake(&cases[4], rest),
+        9 => handshake(&cases[5], rest),
         mode => handshake(&cases[usize::from(mode - 2)], rest),
     }
 });
