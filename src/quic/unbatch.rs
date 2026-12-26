@@ -97,8 +97,8 @@ impl<const SLOTS: usize> Held<SLOTS> {
         inner: &dyn AsyncUdpSocket,
         slot: usize,
     ) -> Poll<io::Result<()>> {
-        self.entry = (slot * inner.max_receive_segments()).max(1);
-        let needed = self.entry * SLOTS;
+        self.entry = slot.saturating_mul(inner.max_receive_segments()).max(1);
+        let needed = self.entry.saturating_mul(SLOTS);
         // Grow monotonically so temporary smaller caller slots do not shrink and re-zero the
         // backing buffer on the next larger receive.
         if self.buffers.len() < needed {
@@ -133,7 +133,7 @@ impl<const SLOTS: usize> Held<SLOTS> {
         let mut handed = 0;
         while handed < room && self.holds() {
             let meta = self.metas[self.next];
-            let start = self.next * self.entry;
+            let start = self.next.saturating_mul(self.entry);
             let received = &self.buffers[start..start + meta.len.min(self.entry)];
             let rest = &received[self.offset.min(received.len())..];
             let stride = if meta.stride == 0 {

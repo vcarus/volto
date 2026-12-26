@@ -160,7 +160,7 @@ where
     .await;
     // A wait for the other family's lookup with no attempt in flight is lookup time, so it moves
     // from `connect_ms` to `resolve_ms`.
-    let resolve = resolve + walk.waited;
+    let resolve = resolve.saturating_add(walk.waited);
     let connect = walked.saturating_sub(walk.waited);
     let allowed = walk.addresses;
     let attempts = walk.attempts;
@@ -169,7 +169,7 @@ where
         Err(failure) => {
             // Counted and logged the same in both orders: the failed setup and the time the client
             // waited for its answer.
-            ctx.failed_setups.connect(resolve + connect);
+            ctx.failed_setups.connect(resolve.saturating_add(connect));
             debug!(
                 remote = %ctx.remote,
                 stream_id,

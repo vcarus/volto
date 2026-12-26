@@ -121,7 +121,7 @@ where
     )
     .await;
     // The wait for the other family is lookup time, as on the TCP path.
-    let resolve = resolve + walk.waited;
+    let resolve = resolve.saturating_add(walk.waited);
     let allowed = walk.addresses;
     let socket = match walk.result {
         Ok(socket) => socket,
