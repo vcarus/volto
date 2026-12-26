@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 /// Where an association hears that another association took the permit of one of its flows: the key
@@ -29,8 +28,8 @@ pub(crate) type Owner = UnboundedSender<u64>;
 
 /// The permits of the link's UDP flows, and the record of each open flow.
 pub(crate) struct Permits {
-    /// The permits no flow holds.
-    free: Arc<Semaphore>,
+    /// Maximum number of open flows allowed across every association at once.
+    capacity: usize,
     records: Mutex<Records>,
     /// The origin of the times the records hold.
     origin: Instant,
@@ -46,7 +45,6 @@ struct Records {
 
 /// What the link knows of one open flow.
 struct Record {
-    permit: OwnedSemaphorePermit,
     /// Nanoseconds from [`Permits::origin`] to the flow's last use.
     used: Arc<AtomicU64>,
     /// The association the flow belongs to.
@@ -65,7 +63,7 @@ impl Permits {
     /// `count` permits, all free.
     pub(crate) fn new(count: usize) -> Self {
         Self {
-            free: Arc::new(Semaphore::new(count)),
+            capacity: count,
             records: Mutex::default(),
             origin: Instant::now(),
         }
@@ -73,8 +71,11 @@ impl Permits {
 
     /// A free permit for a flow of `owner` opened `now`, or `None` when every permit is held.
     pub(crate) fn free(self: &Arc<Self>, owner: &Owner, now: Instant) -> Option<Permit> {
-        let permit = self.free.clone().try_acquire_owned().ok()?;
-        Some(self.record(&mut self.lock(), permit, owner, now))
+        let mut records = self.lock();
+        if records.open.len() >= self.capacity {
+            return None;
+        }
+        Some(self.record(&mut records, owner, now))
     }
 
     /// The permit of the flow used longest ago over every association, for a flow of `owner` opened
@@ -94,13 +95,13 @@ impl Permits {
         // An association that has ended has dropped its receiver, and every permit of its flows
         // with it, so a failed send leaves nothing behind.
         let _ = taken.owner.send(oldest);
-        Some(self.record(&mut records, taken.permit, owner, now))
+        Some(self.record(&mut records, owner, now))
     }
 
     /// The permits no flow holds.
     #[cfg(test)]
     pub(crate) fn available(&self) -> usize {
-        self.free.available_permits()
+        self.capacity.saturating_sub(self.lock().open.len())
     }
 
     /// Number of live flow records currently holding a permit, for model checking (D169).
@@ -109,21 +110,14 @@ impl Permits {
         self.lock().open.len()
     }
 
-    /// Records a flow of `owner` opened `now` that holds `permit`.
-    fn record(
-        self: &Arc<Self>,
-        records: &mut Records,
-        permit: OwnedSemaphorePermit,
-        owner: &Owner,
-        now: Instant,
-    ) -> Permit {
+    /// Records a flow of `owner` opened `now` under the permits lock.
+    fn record(self: &Arc<Self>, records: &mut Records, owner: &Owner, now: Instant) -> Permit {
         let key = records.next;
-        records.next += 1;
+        records.next = records.next.wrapping_add(1);
         let used = Arc::new(AtomicU64::new(self.since_origin(now)));
         records.open.insert(
             key,
             Record {
-                permit,
                 used: used.clone(),
                 owner: owner.clone(),
             },
@@ -177,9 +171,7 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        // The permit goes back to the semaphore after the lock is let go.
-        let record = self.permits.lock().open.remove(&self.key);
-        drop(record);
+        self.permits.lock().open.remove(&self.key);
     }
 }
 
@@ -238,5 +230,15 @@ mod tests {
             permits.take_oldest(&third, start).is_none(),
             "no flow holds a permit"
         );
+    }
+
+    #[tokio::test]
+    async fn zero_capacity_grants_no_permits_and_takes_none() {
+        let start = Instant::now();
+        let permits = Arc::new(Permits::new(0));
+        let (owner, _evictions) = mpsc::unbounded_channel();
+        assert_eq!(permits.available(), 0);
+        assert!(permits.free(&owner, start).is_none());
+        assert!(permits.take_oldest(&owner, start).is_none());
     }
 }
