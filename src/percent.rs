@@ -62,33 +62,43 @@ fn is_unreserved(byte: u8) -> bool {
     )
 }
 
+/// Writes `input` into `out` with every byte outside RFC 3986's unreserved set percent-encoded in
+/// uppercase hexadecimal.
+///
+/// Factored as a monomorphic `fmt::Write` helper so [`TemplateHost::fmt`] and the `#[cfg(kani)]`
+/// stack-sink harness execute the exact same loop without routing symbolic execution through
+/// `core::fmt::write` or `&mut dyn fmt::Write` virtual dispatch.
+fn write_template_host<W: fmt::Write>(input: &str, out: &mut W) -> fmt::Result {
+    const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = input.as_bytes();
+    let mut run_start = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if is_unreserved(byte) {
+            continue;
+        }
+        if run_start < i {
+            // Every byte in `run_start..i` is ASCII unreserved, so both endpoints lie on UTF-8
+            // char boundaries in `input`.
+            out.write_str(&input[run_start..i])?;
+        }
+        let escaped = [
+            b'%',
+            UPPER_HEX[usize::from(byte >> 4)],
+            UPPER_HEX[usize::from(byte & 0x0f)],
+        ];
+        let text = std::str::from_utf8(&escaped).map_err(|_| fmt::Error)?;
+        out.write_str(text)?;
+        run_start = i + 1;
+    }
+    if run_start < bytes.len() {
+        out.write_str(&input[run_start..])?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for TemplateHost<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
-        let bytes = self.0.as_bytes();
-        let mut run_start = 0;
-        for (i, &byte) in bytes.iter().enumerate() {
-            if is_unreserved(byte) {
-                continue;
-            }
-            if run_start < i {
-                // Every byte in `run_start..i` is ASCII unreserved, so both endpoints lie on UTF-8
-                // char boundaries in `self.0`.
-                f.write_str(&self.0[run_start..i])?;
-            }
-            let escaped = [
-                b'%',
-                UPPER_HEX[usize::from(byte >> 4)],
-                UPPER_HEX[usize::from(byte & 0x0f)],
-            ];
-            let text = std::str::from_utf8(&escaped).map_err(|_| fmt::Error)?;
-            f.write_str(text)?;
-            run_start = i + 1;
-        }
-        if run_start < bytes.len() {
-            f.write_str(&self.0[run_start..])?;
-        }
-        Ok(())
+        write_template_host(self.0, f)
     }
 }
 
@@ -104,11 +114,11 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 #[cfg(kani)]
 mod kani_proofs {
-    use std::fmt::{self, Write as _};
+    use std::fmt;
 
-    use super::{encode_template_host, hex_value, is_unreserved};
+    use super::{hex_value, is_unreserved, write_template_host};
 
-    /// Zero-heap stack `fmt::Write` sink for proving `TemplateHost::fmt` without allocating.
+    /// Zero-heap stack `fmt::Write` sink for proving `write_template_host` without allocating.
     struct StackSink {
         buf: [u8; 12],
         len: usize,
@@ -131,7 +141,7 @@ mod kani_proofs {
     }
 
     /// Proves with zero heap allocation over all symbolic `0..=3`-byte ASCII slices (`< 8` bytes)
-    /// that `encode_template_host` emits at most `3 * input.len()` bytes consisting strictly of
+    /// that `write_template_host` emits at most `3 * input.len()` bytes consisting strictly of
     /// RFC 3986 §2.3 unreserved characters and uppercase `%XX` escapes for reserved bytes, and
     /// that decoding those tokens recovers the exact original input bytes (D169).
     #[kani::proof]
@@ -147,7 +157,7 @@ mod kani_proofs {
             buf: [0u8; 12],
             len: 0,
         };
-        write!(&mut sink, "{}", encode_template_host(input)).expect("fits 12-byte stack sink");
+        write_template_host(input, &mut sink).expect("fits 12-byte stack sink");
 
         assert!(sink.len <= 3 * len);
 

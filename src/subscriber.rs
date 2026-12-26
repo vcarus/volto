@@ -29,7 +29,7 @@ pub(crate) use budget::Budget;
 #[cfg(not(test))]
 use budget::Budget;
 use budget::WithinBudget;
-pub(crate) use budget::exempt_if_authenticated;
+pub(crate) use budget::{exempt_if_authenticated, sum_withheld};
 pub use budget::{BEFORE_AUTHENTICATION, WithheldLines};
 use third_party::{CountedFields, Sampled, ThirdPartyLines};
 

@@ -12,6 +12,7 @@ use crate::quic::obfuscation::mask::{
     past_head as mask_past_head, split as mask_split,
 };
 use crate::quic::roster::{pack_counts, unpack_counts};
+use crate::subscriber::sum_withheld;
 use crate::quic::unauthenticated::{
     BudgetTrip, Received, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
     UNAUTHENTICATED_RECEIVE_TOTAL, budget_trip,
@@ -648,9 +649,10 @@ fn proof_h3_drop_counts_total_and_client_initial_mtu_clamp() {
 
 /// Proves with zero heap allocation that:
 /// - `quic::roster::{pack_counts, unpack_counts}` is an exact bijection over all 2^64 `(u32, u32)`
-///   `(living, closing)` pairs with zero cross-field bleed and saturating clamping above `u32::MAX`;
-/// - saturating 5-counter `[u64; 5]` summation (`WithheldLines::summarise_at`) is overflow-free,
-///   component-wise monotonic, and exact whenever the `u128` sum is `<= u64::MAX` (D169).
+///   `(living, closing)` pairs with zero cross-field bleed and saturating clamping above
+///   `u32::MAX`;
+/// - `subscriber::sum_withheld` (`WithheldLines::summarise_at`) is overflow-free, component-wise
+///   monotonic, and exact whenever the `u128` sum is `<= u64::MAX` (D169).
 #[kani::proof]
 #[kani::unwind(8)]
 fn proof_roster_packed_counts_and_withheld_saturating_sum() {
@@ -697,9 +699,9 @@ fn proof_roster_packed_counts_and_withheld_saturating_sum() {
         (large_living.min(max_u32), large_closing.min(max_u32))
     );
 
-    // Saturating 5-counter fold matches exact u128 arithmetic up to `u64::MAX` and is monotonic.
+    // `sum_withheld` matches exact u128 arithmetic up to `u64::MAX` and is monotonic.
     let a: [u64; 5] = kani::any();
-    let total_a = a.into_iter().fold(0u64, u64::saturating_add);
+    let total_a = sum_withheld(&a);
     let exact = u128::from(a[0])
         + u128::from(a[1])
         + u128::from(a[2])
@@ -713,6 +715,6 @@ fn proof_roster_packed_counts_and_withheld_saturating_sum() {
 
     let b: [u64; 5] = kani::any();
     kani::assume(a[0] <= b[0] && a[1] <= b[1] && a[2] <= b[2] && a[3] <= b[3] && a[4] <= b[4]);
-    let total_b = b.into_iter().fold(0u64, u64::saturating_add);
+    let total_b = sum_withheld(&b);
     assert!(total_a <= total_b);
 }
