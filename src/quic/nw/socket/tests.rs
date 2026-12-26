@@ -724,8 +724,8 @@ fn model_check_nw_socket_send_state_lifecycle_and_drain_conservation() {
     });
     let ready_path = || path("en0", "192.0.2.1:5000");
 
-    // Pass 1: low-queue (`0..=2`), in-flight headroom near `IN_FLIGHT` (`IN_FLIGHT - 2..=IN_FLIGHT`),
-    // and full `0..=FAILED_DRAINS` failure streak accounting.
+    // Pass 1: low-queue (`0..=2`), in-flight headroom near `IN_FLIGHT`
+    // (`IN_FLIGHT - 2..=IN_FLIGHT`), and full `0..=FAILED_DRAINS` failure streak accounting.
     const BASE_IN_FLIGHT: usize = IN_FLIGHT - 2;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
