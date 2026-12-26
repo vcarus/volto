@@ -49,7 +49,12 @@ pub(crate) async fn resolve_within(
     budget: Option<Duration>,
     family: IpFamilyPreference,
 ) -> Result<Resolved, ResolveFailure> {
-    let limit = budget.map(|budget| (tokio::time::Instant::now() + budget, budget));
+    let limit = budget.map(|budget| {
+        (
+            saturating_deadline(tokio::time::Instant::now(), budget),
+            budget,
+        )
+    });
     let deadline = limit.map(|(deadline, _)| deadline);
 
     let Some(preferred) = crate::net::Family::preferred(family) else {
@@ -146,6 +151,21 @@ where
     };
 
     resolved.map_err(ResolveFailure::Failed)
+}
+
+/// Adds `budget` to `now`, halving `budget` on `Instant` overflow so extreme durations clamp to a
+/// far-future deadline rather than panicking.
+fn saturating_deadline(now: tokio::time::Instant, mut budget: Duration) -> tokio::time::Instant {
+    if let Some(target) = now.checked_add(budget) {
+        return target;
+    }
+    while !budget.is_zero() {
+        budget /= 2;
+        if let Some(target) = now.checked_add(budget) {
+            return target;
+        }
+    }
+    now
 }
 
 #[cfg(test)]

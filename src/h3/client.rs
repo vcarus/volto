@@ -71,7 +71,7 @@ impl ClientConnection {
         dropped_datagrams: Arc<super::router::DatagramDrops>,
         extensions: Extensions,
     ) -> Result<Self, ConnectionError> {
-        let settings_wait_until = tokio::time::Instant::now() + within;
+        let settings_wait_until = saturating_deadline(tokio::time::Instant::now(), within);
 
         let core = Established::start(
             quic,
@@ -471,7 +471,7 @@ impl DatagramSender {
     /// or when the path's datagram size fell in between. That datagram is lost, as UDP may lose it,
     /// and the request learns of an ended connection from its stream.
     pub(crate) fn send(&self, payload: UdpPayloadBuf) -> Result<(), UdpPayloadBuf> {
-        let len = self.prefix_len + payload.payload().len();
+        let len = self.prefix_len.saturating_add(payload.payload().len());
         let limit = self.limit.load(Ordering::Relaxed);
         if limit == 0 {
             return Err(payload);
@@ -613,6 +613,21 @@ async fn read_response(frames: &mut FrameReader) -> Result<(Status, Fields), fra
             }
         }
     }
+}
+
+/// Adds `within` to `now`, halving `within` on `Instant` overflow so extreme durations clamp to a
+/// far-future deadline rather than panicking.
+fn saturating_deadline(now: tokio::time::Instant, mut within: Duration) -> tokio::time::Instant {
+    if let Some(target) = now.checked_add(within) {
+        return target;
+    }
+    while !within.is_zero() {
+        within /= 2;
+        if let Some(target) = now.checked_add(within) {
+            return target;
+        }
+    }
+    now
 }
 
 #[cfg(test)]

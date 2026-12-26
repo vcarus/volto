@@ -74,6 +74,7 @@ impl<'a> Session<'a> {
         let stream_id = stream.id();
         let quarter_stream_id = datagram::quarter_stream_id(stream_id);
         let (writer, reader) = stream.split();
+        let now = tokio::time::Instant::now();
         Session {
             stream_id,
             quarter_stream_id,
@@ -92,12 +93,12 @@ impl<'a> Session<'a> {
                 .quic
                 .max_datagram_size()
                 .map(|limit| DatagramPath::new(stream_id, quarter_stream_id, limit)),
-            deadline: tokio::time::Instant::now() + ctx.stall_budget,
+            deadline: saturating_deadline(now, ctx.stall_budget),
             record: Record {
                 remote: ctx.remote,
                 stream_id,
                 quarter_stream_id,
-                started: tokio::time::Instant::now(),
+                started: now,
                 to_target: Count::default(),
                 to_client: Count::default(),
                 ended: None,
@@ -388,7 +389,7 @@ impl<'a> Session<'a> {
     /// answering at all is the target consenting to the conversation. A client payload the
     /// unanswered budget drops counts for nothing, because the budget exists to doubt that consent.
     fn touch(&mut self) {
-        self.deadline = tokio::time::Instant::now() + self.ctx.stall_budget;
+        self.deadline = saturating_deadline(tokio::time::Instant::now(), self.ctx.stall_budget);
     }
 
     /// Ends the session on a context-0 payload of `length` bytes from the client, more than a UDP
@@ -532,8 +533,10 @@ impl<'a> Session<'a> {
         // stream instead of finishing it. Reusing `run`'s pinned `idle` avoids allocating a new
         // timer per capsule; `before_deadline` reconciles `idle` with `self.deadline` on the next
         // wait.
-        idle.as_mut()
-            .reset(tokio::time::Instant::now() + self.ctx.stall_budget);
+        idle.as_mut().reset(saturating_deadline(
+            tokio::time::Instant::now(),
+            self.ctx.stall_budget,
+        ));
         let sent = self.writer.send_data_in_place(frame);
         let outcome = tokio::select! {
             biased;
@@ -666,6 +669,24 @@ impl<'a> Session<'a> {
             }
         }
     }
+}
+
+/// Adds `budget` to `now`, halving `budget` on `Instant` overflow so extreme durations clamp to a
+/// far-future deadline rather than panicking.
+fn saturating_deadline(
+    now: tokio::time::Instant,
+    mut budget: std::time::Duration,
+) -> tokio::time::Instant {
+    if let Some(target) = now.checked_add(budget) {
+        return target;
+    }
+    while !budget.is_zero() {
+        budget /= 2;
+        if let Some(target) = now.checked_add(budget) {
+            return target;
+        }
+    }
+    now
 }
 
 #[cfg(test)]

@@ -181,7 +181,8 @@ impl Reader {
                 // Bytes are waiting in quinn, so a read cannot wait on this stream and nothing will
                 // wake it. Look again shortly.
                 Ok(true) => {
-                    let deadline = tokio::time::Instant::now() + Self::RESET_PEEK_INTERVAL;
+                    let now = tokio::time::Instant::now();
+                    let deadline = now.checked_add(Self::RESET_PEEK_INTERVAL).unwrap_or(now);
                     if let Some(active) = sleep.as_mut().as_pin_mut() {
                         active.reset(deadline);
                     } else {
