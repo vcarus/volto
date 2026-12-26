@@ -457,3 +457,115 @@ async fn download_skips_batch_allocation_for_single_chunk_and_coalesces_multi_ch
     link.close();
     serving.abort();
 }
+
+/// `prepare_initial_upload` frames attempt 1 (`first_early`) while leaving `replay` recording,
+/// frames attempt 2 from `replay` and releases the retry buffer immediately before any network
+/// await, and handles empty and over-cap initial payloads.
+#[test]
+fn prepare_initial_upload_releases_retry_buffer_and_preserves_recording() {
+    let mut replay = Replay::with_cap(b"hello", 16);
+    let (block1, len1) =
+        prepare_initial_upload(Some(Box::from(&b"hello"[..])), &mut replay).expect("attempt 1");
+    assert_eq!(len1, 5);
+    assert_eq!(&block1[..DATA_HEADER_ROOM], &[0u8; DATA_HEADER_ROOM]);
+    assert_eq!(&block1[DATA_HEADER_ROOM..], b"hello");
+    assert_eq!(
+        replay.held_len(),
+        5,
+        "attempt 1 must keep replay recording until answered or retried"
+    );
+
+    replay.keep_unanswered(b"-world");
+    assert_eq!(replay.held_len(), 11);
+    assert!(replay.try_retry(), "first retry transition succeeds");
+
+    let (block2, len2) = prepare_initial_upload(None, &mut replay).expect("attempt 2");
+    assert_eq!(len2, 11);
+    assert_eq!(&block2[..DATA_HEADER_ROOM], &[0u8; DATA_HEADER_ROOM]);
+    assert_eq!(&block2[DATA_HEADER_ROOM..], b"hello-world");
+    assert_eq!(
+        replay.held_len(),
+        0,
+        "retry buffer must be released immediately after framing"
+    );
+    assert!(!replay.try_retry(), "second retry must be refused");
+
+    let mut empty = Replay::with_cap(b"", 16);
+    assert!(prepare_initial_upload(Some(Box::new([])), &mut empty).is_none());
+
+    let mut over_cap = Replay::with_cap(b"toolong", 4);
+    assert_eq!(over_cap.held_len(), 0);
+    let (block3, len3) =
+        prepare_initial_upload(Some(Box::from(&b"toolong"[..])), &mut over_cap).expect("over cap");
+    assert_eq!(len3, 7);
+    assert_eq!(&block3[DATA_HEADER_ROOM..], b"toolong");
+    assert!(!over_cap.try_retry());
+}
+
+/// A single `H3_REQUEST_REJECTED` retry after both `early` and post-early client bytes replays the
+/// full payload in order on the replacement connection.
+#[tokio::test]
+async fn retry_after_rejection_replays_early_and_post_early_bytes_in_order() {
+    let (link, mut accepted, serving) = served_link();
+    let mut connection = link.connection().await.expect("a first connection");
+    let mut first_half = next_half(&mut accepted).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a listener");
+    let activity = Activity::new();
+
+    let mut app = TcpStream::connect(listener.local_addr().expect("its address"))
+        .await
+        .expect("the local client's socket");
+    let (mut local, _) = listener.accept().await.expect("the local socket");
+    app.write_all(b" world").await.expect("post-early write");
+    app.shutdown().await.expect("the local client's EOF");
+
+    let mut tunnel = Tunnel::new(&activity);
+    let carry = tunnel.carry(
+        &mut connection,
+        &link,
+        "example.com:443",
+        &mut local,
+        Box::from(&b"hello"[..]),
+    );
+    let serve = async {
+        let rejected_req = first_half.accept().await.expect("first request");
+        let (_, stream) = rejected_req.resolve().await.expect("first CONNECT");
+        let (mut w, mut r) = stream.split();
+        let mut first_seen = Vec::new();
+        while let Some(chunk) = r.recv_data().await.expect("read first attempt") {
+            first_seen.extend_from_slice(&chunk);
+            if first_seen.len() >= b"hello world".len() {
+                break;
+            }
+        }
+        assert_eq!(first_seen, b"hello world");
+        w.reset(Code::H3_REQUEST_REJECTED);
+        r.stop_receiving(Code::H3_REQUEST_REJECTED);
+        first_half.shutdown().await.expect("send GOAWAY");
+
+        let mut second_half = next_half(&mut accepted).await;
+        let req = second_half.accept().await.expect("retried request");
+        let (_, mut stream) = req.resolve().await.expect("retried CONNECT");
+        stream
+            .respond_within(Status::OK, Fields::new())
+            .await
+            .expect("200 OK");
+        let (mut writer, mut reader) = stream.split();
+        let mut got = Vec::new();
+        while let Some(chunk) = reader.recv_data().await.expect("read body") {
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, b"hello world");
+        writer.finish().expect("finish response");
+        (second_half, reader)
+    };
+    let (carried, (_second_half, _reader)) =
+        tokio::time::timeout(TIMEOUT, async { tokio::join!(carry, serve) })
+            .await
+            .expect("retry completes");
+    assert!(carried.is_ok(), "{}", Outcome(&carried));
+    assert_eq!(tunnel.sent.bytes, b"hello world".len());
+
+    link.close();
+    serving.abort();
+}

@@ -437,18 +437,29 @@ impl<B: ReplayStorage> Replay<B> {
     }
 }
 
-/// Sends `bytes`, if there are any, as one DATA frame.
-async fn send(writer: &mut Writer, bytes: &[u8]) -> Result<(), Failure> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    let mut block = BytesMut::with_capacity(DATA_HEADER_ROOM + bytes.len());
+/// Builds one `DATA` frame buffer for `bytes` with [`DATA_HEADER_ROOM`] leading zero bytes so
+/// `writer.send_data_in_place` can seal the frame header in place.
+fn frame_data_block(bytes: &[u8]) -> BytesMut {
+    let mut block = BytesMut::with_capacity(bytes.len().saturating_add(DATA_HEADER_ROOM));
     block.resize(DATA_HEADER_ROOM, 0);
     block.extend_from_slice(bytes);
-    writer
-        .send_data_in_place(block)
-        .await
-        .map_err(Failure::Stream)
+    block
+}
+
+/// Frames any initial upload bytes from `first_early` (attempt 1) or `replay` (attempt 2) into a
+/// `DATA` frame buffer, then drops `first_early` and any `Retrying` buffer immediately so
+/// duplicate buffers are not held across a flow-control-blocked network await.
+fn prepare_initial_upload(
+    first_early: Option<Box<[u8]>>,
+    replay: &mut Replay,
+) -> Option<(BytesMut, usize)> {
+    let framed = {
+        let initial = first_early.as_deref().unwrap_or_else(|| replay.initial());
+        (!initial.is_empty()).then(|| (frame_data_block(initial), initial.len()))
+    };
+    drop(first_early);
+    replay.finish_retry();
+    framed
 }
 
 /// Sends the CONNECT for `authority` on `connection`.
@@ -521,15 +532,13 @@ async fn upload(
     answered: &AtomicBool,
     sent: &mut Relayed<'_>,
 ) -> Result<(), Failure> {
-    {
-        let initial = first_early.as_deref().unwrap_or_else(|| replay.initial());
-        if !initial.is_empty() {
-            send(writer, initial).await?;
-            sent.add(initial.len());
-        }
+    if let Some((block, len)) = prepare_initial_upload(first_early, replay) {
+        writer
+            .send_data_in_place(block)
+            .await
+            .map_err(Failure::Stream)?;
+        sent.add(len);
     }
-    drop(first_early);
-    replay.finish_retry();
     let mut block = BytesMut::new();
     let mut allocated = false;
     loop {
