@@ -4,7 +4,6 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Buf as _, BufMut as _, BytesMut};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tracing::debug;
@@ -35,24 +34,30 @@ pub(super) async fn serve(mut local: TcpStream, link: Arc<Link>, activity: Arc<A
         };
     match command {
         Command::Connect(target) => {
-            tcp::run(local, &target.to_string(), &early, &link, &activity).await;
+            let authority = target.to_string();
+            tcp::run(local, &authority, early, &link, &activity).await;
         }
         // Bytes after the request mean nothing to an association.
-        Command::UdpAssociate => udp::run(local, link, activity).await,
+        Command::UdpAssociate => {
+            drop(early);
+            udp::run(local, link, activity).await;
+        }
     }
 }
 
 /// Reads the greeting and the request, and answers the greeting.
 ///
-/// Returns the command and the bytes that came after the request, or `None` for a client that was
-/// refused and answered. At most [`socks5::MAX_HANDSHAKE`] bytes are held at once. The greeting's
-/// bytes are let go once it is answered, so the greeting and the request together may take more.
-async fn read_request(local: &mut TcpStream) -> io::Result<Option<(Command, BytesMut)>> {
-    let mut bytes = BytesMut::with_capacity(socks5::MAX_HANDSHAKE);
+/// Returns the command and any bytes that came after a `CONNECT` request (allocating nothing on
+/// the heap when no trailing bytes coalesced), or `None` for a client that was refused and
+/// answered. At most [`socks5::MAX_HANDSHAKE`] bytes are held at once on this future's stack,
+/// which is dropped before the long-lived relay begins.
+async fn read_request(local: &mut TcpStream) -> io::Result<Option<(Command, Box<[u8]>)>> {
+    let mut buf = [0u8; socks5::MAX_HANDSHAKE];
+    let mut filled = 0;
     let greeting = loop {
-        match socks5::greeting(&bytes) {
+        match socks5::greeting(&buf[..filled]) {
             Ok(Some(length)) => break length,
-            Ok(None) => read_more(local, &mut bytes).await?,
+            Ok(None) => read_more(local, &mut buf, &mut filled).await?,
             Err(GreetingRefusal::Version) => return Ok(None),
             Err(GreetingRefusal::NoAcceptableMethod) => {
                 local.write_all(&socks5::METHOD_REFUSED).await?;
@@ -61,15 +66,19 @@ async fn read_request(local: &mut TcpStream) -> io::Result<Option<(Command, Byte
         }
     };
     local.write_all(&socks5::METHOD_ACCEPTED).await?;
-    bytes.advance(greeting);
+    buf.copy_within(greeting..filled, 0);
+    filled -= greeting;
 
     loop {
-        match socks5::request(&bytes) {
+        match socks5::request(&buf[..filled]) {
             Ok(Some((command, length))) => {
-                bytes.advance(length);
-                return Ok(Some((command, bytes)));
+                let early: Box<[u8]> = match command {
+                    Command::Connect(_) => Box::from(&buf[length..filled]),
+                    Command::UdpAssociate => Box::new([]),
+                };
+                return Ok(Some((command, early)));
             }
-            Ok(None) => read_more(local, &mut bytes).await?,
+            Ok(None) => read_more(local, &mut buf, &mut filled).await?,
             Err(code) => {
                 local
                     .write_all(&socks5::reply(code, socks5::NO_ADDRESS))
@@ -80,14 +89,20 @@ async fn read_request(local: &mut TcpStream) -> io::Result<Option<(Command, Byte
     }
 }
 
-/// Appends what one read gives to `bytes`, keeping it within [`socks5::MAX_HANDSHAKE`].
+/// Appends what one read gives to `buf`, keeping it within [`socks5::MAX_HANDSHAKE`].
 ///
 /// A message that is incomplete is shorter than its largest form, so the room left is never zero
 /// when this is called. An EOF is an error: the client left before its request was complete.
-async fn read_more(local: &mut TcpStream, bytes: &mut BytesMut) -> io::Result<()> {
-    let room = socks5::MAX_HANDSHAKE.saturating_sub(bytes.len());
-    match local.read_buf(&mut (&mut *bytes).limit(room)).await? {
+async fn read_more(
+    local: &mut TcpStream,
+    buf: &mut [u8; socks5::MAX_HANDSHAKE],
+    filled: &mut usize,
+) -> io::Result<()> {
+    match local.read(&mut buf[*filled..]).await? {
         0 => Err(io::ErrorKind::UnexpectedEof.into()),
-        _ => Ok(()),
+        read => {
+            *filled += read;
+            Ok(())
+        }
     }
 }

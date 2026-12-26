@@ -297,7 +297,7 @@ unsafe extern "C" fn recv_end<H: Handler>(ctx: *mut c_void) {
 /// # Safety
 ///
 /// `ctx` is the pointer [`Flow::open`] passed to the shim, and `release` has not run. With a ready
-/// event, `path` points at a path that lives for the call.
+/// event, `path` is null or points at a path that lives for the call.
 unsafe extern "C" fn event<H: Handler>(
     ctx: *mut c_void,
     event: c_int,
@@ -305,13 +305,18 @@ unsafe extern "C" fn event<H: Handler>(
     code: c_int,
     path: *const ffi::Path,
 ) -> c_int {
-    // SAFETY: the shim passes its `ctx` before `release`, and passes a valid `path` with every
-    // ready event that lives for the call.
+    // SAFETY: the shim passes its `ctx` before `release`, and when `path` is non-null on a ready
+    // event it points at a valid `ffi::Path` for the duration of this call.
     unsafe {
         guarded_with_handler::<H, c_int>(ctx, 0, |h| {
             let error = Error::from_raw(domain, code);
             let event = match event {
-                ffi::READY => Event::Ready(path_from(&*path)),
+                ffi::READY => {
+                    let Some(path) = path.as_ref() else {
+                        return 0;
+                    };
+                    Event::Ready(path_from(path))
+                }
                 ffi::WAITING => Event::Waiting(error),
                 ffi::FAILED => Event::Failed(error),
                 ffi::VIABLE => Event::Viable(true),
@@ -370,19 +375,18 @@ unsafe extern "C" fn release<H: Handler>(ctx: *mut c_void) {
 }
 
 fn path_from(raw: &ffi::Path) -> Path {
-    let text = |bytes: &[u8]| {
+    fn text(bytes: &[u8]) -> &str {
         CStr::from_bytes_until_nul(bytes)
             .ok()
             .and_then(|s| s.to_str().ok())
             .unwrap_or_default()
-            .to_owned()
-    };
+    }
     let local = text(&raw.local_ip)
         .parse::<IpAddr>()
         .ok()
         .map(|ip| SocketAddr::new(ip, raw.local_port));
     Path {
-        interface: text(&raw.interface),
+        interface: text(&raw.interface).to_owned(),
         local,
         max_datagram: usize::try_from(raw.max_datagram).unwrap_or(usize::MAX),
     }
@@ -424,6 +428,20 @@ mod tests {
         // SAFETY: as above.
         unsafe { release::<Received>(ctx) };
         assert_eq!(*handler.0.lock().unwrap(), [Vec::<u8>::new()]);
+    }
+
+    /// A `READY` event carrying a null `path` pointer returns `0` cleanly without dereferencing
+    /// the pointer or invoking `Handler::event`.
+    #[test]
+    fn ready_event_with_null_path_returns_zero() {
+        let handler = Arc::new(Received::default());
+        let ctx = Arc::into_raw(handler).cast_mut().cast();
+        // SAFETY: `ctx` holds a live handler reference released below, and a null `path` is
+        // guarded defensively by `event`.
+        let ret = unsafe { event::<Received>(ctx, ffi::READY, 0, 0, std::ptr::null()) };
+        assert_eq!(ret, 0);
+        // SAFETY: as above.
+        unsafe { release::<Received>(ctx) };
     }
 
     #[test]

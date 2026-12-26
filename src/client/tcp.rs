@@ -62,7 +62,7 @@ const WRITE_BATCH_BYTES: usize = 256 * 1024;
 pub(super) async fn run(
     mut local: TcpStream,
     authority: &str,
-    early: &[u8],
+    early: Box<[u8]>,
     link: &Link,
     activity: &Activity,
 ) {
@@ -202,10 +202,10 @@ impl<'a> Tunnel<'a> {
         link: &Link,
         authority: &str,
         local: &mut TcpStream,
-        early: &[u8],
+        early: Box<[u8]>,
     ) -> Result<(), Failure> {
         let (mut read, mut write) = local.split();
-        let mut replay = Replay::new(early);
+        let mut replay = Replay::new(&early);
         let mut first_early = Some(early);
         loop {
             let (mut writer, pending) = send_connect(connection, link, authority)
@@ -478,16 +478,19 @@ async fn send_connect(
 async fn upload(
     local: &mut ReadHalf<'_>,
     writer: &mut Writer,
-    first_early: Option<&[u8]>,
+    first_early: Option<Box<[u8]>>,
     replay: &mut Replay,
     answered: &AtomicBool,
     sent: &mut Relayed<'_>,
 ) -> Result<(), Failure> {
-    let initial = first_early.unwrap_or_else(|| replay.initial());
-    if !initial.is_empty() {
-        send(writer, initial).await?;
-        sent.add(initial.len());
+    {
+        let initial = first_early.as_deref().unwrap_or_else(|| replay.initial());
+        if !initial.is_empty() {
+            send(writer, initial).await?;
+            sent.add(initial.len());
+        }
     }
+    drop(first_early);
     replay.finish_retry();
     let mut block = BytesMut::new();
     loop {
@@ -708,7 +711,13 @@ mod tests {
             app.shutdown().await.expect("the local client's EOF");
             let mut tunnel = Tunnel::new(&activity);
             let mut connection = connection.clone();
-            let carry = tunnel.carry(&mut connection, &link, "example.com:443", &mut local, &[]);
+            let carry = tunnel.carry(
+                &mut connection,
+                &link,
+                "example.com:443",
+                &mut local,
+                Box::new([]),
+            );
             let answer = async {
                 let request = half.accept().await.expect("a request");
                 let (_, mut stream) = request.resolve().await.expect("a CONNECT");
@@ -766,7 +775,7 @@ mod tests {
             &link,
             "example.com:443",
             &mut local,
-            b"hello",
+            Box::from(&b"hello"[..]),
         );
         let serve = async {
             let rejected_req = first_half.accept().await.expect("first request");
