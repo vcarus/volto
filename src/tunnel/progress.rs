@@ -81,7 +81,10 @@ pub(crate) async fn until_delivered(
         },
         () = async {
             bounded_from.await;
-            silent(budget, || quic.stats().frame_rx.acks).await;
+            silent(budget, || {
+                crate::congestion::stats_if_no_open_ticket(quic).map(|stats| stats.frame_rx.acks)
+            })
+            .await;
         } => Delivery::Silent,
     }
 }
@@ -93,12 +96,13 @@ pub(crate) async fn until_delivered(
 const READS_PER_BUDGET: u32 = 4;
 
 /// Resolves once a whole `budget` has passed in which the count that `acks` returns did not change,
-/// counted from the call. `acks` is a closure so that the tests can move the count by hand.
+/// counted from the call. `acks` returns `None` when an open D158 silence ticket defers reading
+/// `Connection::stats`, and is a closure so that the tests can move the count by hand.
 ///
 /// The wait sleeps until the read that last saw the count change is a whole budget old, or until
 /// the next read is due if that comes first, so a connection on which nothing arrives is cut
 /// exactly one budget after the call.
-async fn silent(budget: Duration, mut acks: impl FnMut() -> u64) {
+async fn silent(budget: Duration, mut acks: impl FnMut() -> Option<u64>) {
     let interval = budget / READS_PER_BUDGET;
     let mut last = acks();
     let mut acked_at = Instant::now();
@@ -126,10 +130,21 @@ async fn silent(budget: Duration, mut acks: impl FnMut() -> u64) {
         sleep.as_mut().await;
 
         let now = Instant::now();
-        let seen = acks();
-        if seen != last {
-            last = seen;
-            acked_at = now;
+        if let Some(seen) = acks() {
+            match last {
+                Some(prev) if prev != seen => {
+                    last = Some(seen);
+                    acked_at = now;
+                }
+                // Seeding `last` after an initial `None` without resetting `acked_at` preserves
+                // the `budget` liveness bound on a dead peer if open D158 silence tickets defer
+                // early reads; a live peer still has the remaining intervals in `budget` to move
+                // `seen` and refresh `acked_at` (D158).
+                None => {
+                    last = Some(seen);
+                }
+                _ => {}
+            }
         }
         if now.saturating_duration_since(acked_at) >= budget {
             return;
@@ -166,14 +181,14 @@ mod tests {
     fn acks(
         moving: impl Fn(Instant) -> bool,
         last_move: &Cell<Option<Instant>>,
-    ) -> impl FnMut() -> u64 {
+    ) -> impl FnMut() -> Option<u64> {
         let mut count = 0;
         move || {
             if moving(Instant::now()) {
                 count += 1;
                 last_move.set(Some(Instant::now()));
             }
-            count
+            Some(count)
         }
     }
 
@@ -263,6 +278,74 @@ mod tests {
         assert!(
             tokio::time::timeout(BUDGET, wait).await.is_err(),
             "a Duration::MAX silence budget must not overflow or end early"
+        );
+    }
+
+    /// Deferred `None` readings from open D158 silence tickets neither reset `acked_at` nor block
+    /// `silent` from expiring at `budget` on a dead peer.
+    #[tokio::test(start_paused = true)]
+    async fn deferred_none_readings_still_expire_at_budget() {
+        assert_eq!(time_to_end(silent(BUDGET, || None)).await, BUDGET);
+
+        let mut polls = 0u32;
+        let seeded_flat = time_to_end(silent(BUDGET, || {
+            polls += 1;
+            if polls == 1 { None } else { Some(7) }
+        }))
+        .await;
+        assert_eq!(seeded_flat, BUDGET);
+
+        let mut polls = 0u32;
+        let interleaved_none = time_to_end(silent(BUDGET, || {
+            polls += 1;
+            if polls % 2 == 0 { None } else { Some(7) }
+        }))
+        .await;
+        assert_eq!(interleaved_none, BUDGET);
+    }
+
+    /// An initial `None` seeds `last` on the first `Some(x)` without resetting `acked_at`, and a
+    /// subsequent `Some(x + 1)` advances `acked_at` to that wake.
+    #[tokio::test(start_paused = true)]
+    async fn deferred_initial_read_advances_acked_at_on_next_change() {
+        let mut reads = [None, Some(10), Some(11)].into_iter();
+        let took = time_to_end(silent(BUDGET, || reads.next().unwrap_or(Some(11)))).await;
+        assert_eq!(took, (BUDGET / READS_PER_BUDGET) * 2 + BUDGET);
+    }
+
+    /// `until_delivered` must skip `Connection::stats` while a D158 silence ticket is open so it
+    /// does not steal the probe from quinn's transmit driver.
+    #[tokio::test]
+    async fn until_delivered_preserves_open_silence_ticket() {
+        let mut transport = quicapi::TransportConfig::default();
+        transport.congestion_controller_factory(std::sync::Arc::new(crate::congestion::BbrConfig));
+        let (client, server) = crate::quic::tests::loopback_pair(transport).await;
+        client.close(quicapi::VarInt::from_u32(0), b"");
+        server.closed().await;
+
+        let watch = crate::congestion::watch_of(&server).expect("bbr transport provides watch");
+        watch.open_ticket_for_test();
+        assert!(watch.has_open_ticket());
+
+        tokio::time::pause();
+        let wait = until_delivered(
+            std::future::pending(),
+            std::future::ready(()),
+            &server,
+            BUDGET,
+        );
+        tokio::pin!(wait);
+        assert!(poll_once(wait.as_mut()).is_none());
+        assert!(
+            watch.has_open_ticket(),
+            "initial until_delivered poll must not consume an open D158 silence ticket"
+        );
+
+        tokio::time::sleep(BUDGET).await;
+        assert!(matches!(poll_once(wait), Some(Delivery::Silent)));
+        assert!(
+            watch.has_open_ticket(),
+            "periodic until_delivered polls must not consume an open D158 silence ticket"
         );
     }
 }
