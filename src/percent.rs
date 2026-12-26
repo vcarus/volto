@@ -65,7 +65,7 @@ fn is_unreserved(byte: u8) -> bool {
 /// Writes `input` into `out` with every byte outside RFC 3986's unreserved set percent-encoded in
 /// uppercase hexadecimal.
 ///
-/// Factored as a monomorphic `fmt::Write` helper so [`TemplateHost::fmt`] and the `#[cfg(kani)]`
+/// Factored as a monomorphic `fmt::Write` helper so [`TemplateHost`] and the `#[cfg(kani)]`
 /// stack-sink harness execute the exact same loop without routing symbolic execution through
 /// `core::fmt::write` or `&mut dyn fmt::Write` virtual dispatch.
 fn write_template_host<W: fmt::Write>(input: &str, out: &mut W) -> fmt::Result {
