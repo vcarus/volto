@@ -8,9 +8,10 @@
 //! Bit 1 of the first byte picks the validator: 0 for [`build_request`], 1 for [`build_response`].
 //! Bit 0 picks how the section is built:
 //!
-//! * Even inputs (bit 0 = 0): the whole path a peer's bytes take, a field block through
-//!   [`qpack::decode`], then the validator. Only a section some encoding could have produced gets
-//!   validated.
+//! * Even inputs (bit 0 = 0): the whole path a peer's bytes take, comparing the streaming
+//!   production decoder (`build_request_from_block` / `build_response_from_block`) against the
+//!   two-pass `qpack::decode` + `build_request` / `build_response` reference path for exact
+//!   acceptance and error-precedence equivalence.
 //! * Odd inputs (bit 0 = 1): a section cut straight out of the input using dictionaries as well as
 //!   raw bytes, so the fuzzer varies pseudo-header combinations rather than QPACK encodings.
 //!
@@ -26,8 +27,8 @@ use libfuzzer_sys::fuzz_target;
 use volto::h3::MAX_FIELD_SECTION_SIZE;
 use volto::h3::message::{FieldValue, Fields, Method, Request, Status, field_name, token};
 use volto::h3::qpack::{self, Field};
-use volto::h3::request::build_request;
-use volto::h3::response::build_response;
+use volto::h3::request::{build_request, build_request_from_block};
+use volto::h3::response::{build_response, build_response_from_block};
 
 /// Names worth spelling exactly: the five pseudo-headers of RFC 9114 §4.3, the Host field §4.3.1
 /// lets stand in for `:authority`, and the fields the tunnels refuse a request for.
@@ -104,27 +105,62 @@ fuzz_target!(|data: &[u8]| {
     };
 
     if mode & 2 != 0 {
-        let section = if mode & 1 == 0 {
-            let Ok(section) = qpack::decode(rest, MAX_FIELD_SECTION_SIZE) else {
-                return;
-            };
-            section
-        } else {
-            cut_section(rest, &RESPONSE_NAMES, &RESPONSE_VALUES)
-        };
-        if let Ok((status, fields)) = build_response(section) {
+        if mode & 1 == 0 {
+            let streaming = build_response_from_block(rest, MAX_FIELD_SECTION_SIZE);
+            let two_pass = qpack::decode(rest, MAX_FIELD_SECTION_SIZE).and_then(build_response);
+            match (streaming, two_pass) {
+                (Ok((s_status, s_fields)), Ok((t_status, t_fields))) => {
+                    assert_eq!(
+                        s_status, t_status,
+                        "streaming and two-pass response status differ"
+                    );
+                    assert_fields_eq(&s_fields, &t_fields);
+                    check_response(s_status, &s_fields);
+                }
+                (Err(s_err), Err(t_err)) => {
+                    assert_eq!(
+                        s_err, t_err,
+                        "streaming and two-pass response violation differ"
+                    );
+                }
+                (Ok(_), Err(t_err)) => {
+                    panic!("streaming accepted response that two-pass rejected: {t_err}");
+                }
+                (Err(s_err), Ok(_)) => {
+                    panic!("streaming rejected response that two-pass accepted: {s_err}");
+                }
+            }
+            return;
+        }
+        if let Ok((status, fields)) =
+            build_response(cut_section(rest, &RESPONSE_NAMES, &RESPONSE_VALUES))
+        {
             check_response(status, &fields);
         }
         return;
     }
 
     if mode & 1 == 0 {
-        // The reachable path: only a section QPACK could have produced.
-        let Ok(section) = qpack::decode(rest, MAX_FIELD_SECTION_SIZE) else {
-            return;
-        };
-        if let Ok(request) = build_request(section) {
-            check(&request);
+        // The reachable path: streaming production entry point must match two-pass decode+build.
+        let streaming = build_request_from_block(rest, MAX_FIELD_SECTION_SIZE);
+        let two_pass = qpack::decode(rest, MAX_FIELD_SECTION_SIZE).and_then(build_request);
+        match (streaming, two_pass) {
+            (Ok(s_req), Ok(t_req)) => {
+                assert_requests_eq(&s_req, &t_req);
+                check(&s_req);
+            }
+            (Err(s_err), Err(t_err)) => {
+                assert_eq!(
+                    s_err, t_err,
+                    "streaming and two-pass request violation differ"
+                );
+            }
+            (Ok(_), Err(t_err)) => {
+                panic!("streaming accepted request that two-pass rejected: {t_err}");
+            }
+            (Err(s_err), Ok(_)) => {
+                panic!("streaming rejected request that two-pass accepted: {s_err}");
+            }
         }
         return;
     }
@@ -133,6 +169,26 @@ fuzz_target!(|data: &[u8]| {
         check(&request);
     }
 });
+
+/// Asserts two accepted field lists carry identical `(name, value)` lines in identical order.
+fn assert_fields_eq(a: &Fields, b: &Fields) {
+    assert_eq!(a.len(), b.len(), "field count differs");
+    for ((an, av), (bn, bv)) in a.iter().zip(b.iter()) {
+        assert_eq!(an, bn, "field name differs");
+        assert_eq!(av.as_bytes(), bv.as_bytes(), "field value differs");
+    }
+}
+
+/// Asserts two accepted requests match across all pseudo-headers and regular field lines.
+fn assert_requests_eq(a: &Request, b: &Request) {
+    assert_eq!(a.method, b.method, "request method differs");
+    assert_eq!(a.scheme, b.scheme, "request scheme differs");
+    assert_eq!(a.authority, b.authority, "request authority differs");
+    assert_eq!(a.path, b.path, "request path differs");
+    assert_eq!(a.query, b.query, "request query differs");
+    assert_eq!(a.protocol, b.protocol, "request protocol differs");
+    assert_fields_eq(&a.fields, &b.fields);
+}
 
 /// Cuts a field section out of arbitrary bytes.
 ///

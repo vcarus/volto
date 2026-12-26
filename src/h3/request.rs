@@ -136,10 +136,10 @@ impl RequestBuilder {
 /// Preserves exact RFC 9204 / RFC 9114 error precedence: even if an earlier field line triggers a
 /// stream-level `H3_MESSAGE_ERROR`, QPACK decoding continues across the remaining bytes so any
 /// connection-level `QPACK_DECOMPRESSION_FAILED` or `FieldSectionTooLarge` still wins.
-pub(in crate::h3) fn build_request_from_block(
-    block: &[u8],
-    max_section_size: u64,
-) -> Result<Request, Violation> {
+///
+/// Hidden, and public for the `request` fuzz target's streaming-versus-two-pass equivalence oracle.
+#[doc(hidden)]
+pub fn build_request_from_block(block: &[u8], max_section_size: u64) -> Result<Request, Violation> {
     let mut builder = RequestBuilder::default();
     let mut msg_err: Option<Violation> = None;
     qpack::decode_each(block, max_section_size, |field| {
