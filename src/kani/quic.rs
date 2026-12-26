@@ -1,8 +1,9 @@
 use std::io::IoSliceMut;
 
-use crate::config::keep_alive_valid;
+use crate::config::{MAX_MTU_UPPER_BOUND, MIN_INITIAL_MTU, keep_alive_valid};
 use crate::gate::hold::alike::{Numbers, expand};
 use crate::gate::initial::{InitialHeader, fragment_range, words, zero_run};
+use crate::h3api::DropCounts;
 use crate::hello::MAX_INITIAL_FLIGHT;
 use crate::logfmt::Sampler;
 use crate::net::{SHARED_LOOKUPS, blocking_pool_size, reserved_lookups};
@@ -15,8 +16,8 @@ use crate::quic::unauthenticated::{
     UNAUTHENTICATED_RECEIVE_TOTAL, budget_trip,
 };
 use crate::quic::{
-    FD_HEADROOM, Held, fd_budget, is_crypto_error, is_crypto_error_raw, received_forms,
-    socket_buffer_was_capped_with,
+    FD_HEADROOM, Held, client_limits, fd_budget, is_crypto_error, is_crypto_error_raw,
+    received_forms, socket_buffer_was_capped_with,
 };
 use crate::quicapi::TransportErrorCode;
 use crate::quicapi::udp::RecvMeta;
@@ -582,4 +583,64 @@ fn proof_dns_blocking_pool_and_received_forms_bounds() {
             }
         }
     }
+}
+
+/// Proves with zero heap allocation and zero loops that:
+/// - `DropCounts::total()` never overflows across arbitrary 5x `u64` category counts, equals
+///   `min(exact_sum, u64::MAX)`, and dominates every individual category count (D100, D168);
+/// - `client_limits(fec, proxy_overhead)` and `initial_mtu.clamp(MIN_INITIAL_MTU, upper)` honor
+///   the QUIC RFC 9000 §14 1200-byte floor and `MAX_MTU_UPPER_BOUND` ceiling across all symbolic
+///   `(fec: bool, proxy_overhead: u16, initial_mtu: u16)` inputs without panic or overflow (D169).
+#[kani::proof]
+fn proof_h3_drop_counts_total_and_client_initial_mtu_clamp() {
+    let counts = DropCounts {
+        early: kani::any(),
+        unclaimed: kani::any(),
+        ended: kani::any(),
+        queue_full: kani::any(),
+        other: kani::any(),
+    };
+    let exact = u128::from(counts.early)
+        + u128::from(counts.unclaimed)
+        + u128::from(counts.ended)
+        + u128::from(counts.queue_full)
+        + u128::from(counts.other);
+    let expected = if exact > u128::from(u64::MAX) {
+        u64::MAX
+    } else {
+        u64::try_from(exact).unwrap()
+    };
+    let total = counts.total();
+    assert_eq!(total, expected);
+    assert!(total >= counts.early);
+    assert!(total >= counts.unclaimed);
+    assert!(total >= counts.ended);
+    assert!(total >= counts.queue_full);
+    assert!(total >= counts.other);
+
+    let fec: bool = kani::any();
+    let proxy_overhead: u16 = kani::any();
+    let initial_mtu: u16 = kani::any();
+    let limits = client_limits(fec, proxy_overhead);
+    let upper = limits.mtu_upper_bound();
+    assert!(MIN_INITIAL_MTU <= limits.initial_mtu);
+    assert!(limits.initial_mtu <= upper);
+    assert!(upper <= MAX_MTU_UPPER_BOUND);
+
+    let clamped = initial_mtu.clamp(MIN_INITIAL_MTU, upper);
+    assert!(MIN_INITIAL_MTU <= clamped);
+    assert!(clamped <= upper);
+    assert!(clamped <= MAX_MTU_UPPER_BOUND);
+    if initial_mtu < MIN_INITIAL_MTU {
+        assert_eq!(clamped, MIN_INITIAL_MTU);
+    } else if initial_mtu > upper {
+        assert_eq!(clamped, upper);
+    } else {
+        assert_eq!(clamped, initial_mtu);
+    }
+
+    let without_fec = client_limits(false, proxy_overhead);
+    let with_fec = client_limits(true, proxy_overhead);
+    assert!(with_fec.initial_mtu <= without_fec.initial_mtu);
+    assert!(with_fec.mtu_upper_bound() <= without_fec.mtu_upper_bound());
 }
