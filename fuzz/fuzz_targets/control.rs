@@ -26,7 +26,7 @@
 //! and each QPACK byte gets the verdict of a model of RFC 9204 written here from the rules: with
 //! no dynamic table the encoder stream accepts only a Set Dynamic Table Capacity of zero, the
 //! decoder stream only a Stream Cancellation, and an integer runs to at most nine continuation
-//! bytes.
+//! bytes and at most `VARINT_MAX` (2^62 - 1, RFC 9204 §4.1.1).
 
 #![no_main]
 
@@ -190,7 +190,7 @@ fn decoded(client: bool, mut data: &[u8]) {
 /// The model's state between two bytes of a QPACK stream.
 enum Model {
     Instruction,
-    Integer(usize),
+    Integer { value: u128, continuation: usize },
 }
 
 /// The bytes of a QPACK stream, each checked against the model.
@@ -199,19 +199,38 @@ fn qpack(client: bool, encoder: bool, data: &[u8]) {
     let mut model = Model::Instruction;
     for &byte in data {
         let (verdict, next) = match model {
-            Model::Integer(continuation) if continuation + 1 > MAX_CONTINUATION => {
+            Model::Integer { continuation, .. } if continuation + 1 > MAX_CONTINUATION => {
                 (false, Model::Instruction)
             }
-            Model::Integer(continuation) if byte & 0x80 != 0 => {
-                (true, Model::Integer(continuation + 1))
+            Model::Integer {
+                value,
+                continuation,
+            } => {
+                let next_value = value + (u128::from(byte & 0x7f) << (7 * continuation));
+                if next_value > u128::from(VARINT_MAX) {
+                    (false, Model::Instruction)
+                } else if byte & 0x80 != 0 {
+                    (
+                        true,
+                        Model::Integer {
+                            value: next_value,
+                            continuation: continuation + 1,
+                        },
+                    )
+                } else {
+                    (true, Model::Instruction)
+                }
             }
-            Model::Integer(_) => (true, Model::Instruction),
             // Set Dynamic Table Capacity, `001` and a 5-bit prefix, of zero.
             Model::Instruction if encoder => (byte == 0x20, Model::Instruction),
             // Stream Cancellation, `01` and a 6-bit prefix, which continues when it is full.
-            Model::Instruction if byte & 0xc0 == 0x40 && byte & 0x3f == 0x3f => {
-                (true, Model::Integer(0))
-            }
+            Model::Instruction if byte & 0xc0 == 0x40 && byte & 0x3f == 0x3f => (
+                true,
+                Model::Integer {
+                    value: 63,
+                    continuation: 0,
+                },
+            ),
             Model::Instruction => (byte & 0xc0 == 0x40, Model::Instruction),
         };
         let taken = rules.qpack(encoder, byte).is_ok();
