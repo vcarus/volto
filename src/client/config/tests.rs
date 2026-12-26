@@ -626,3 +626,132 @@ fn credentials_field_values_zeroize_on_drop() {
         .expect("proxy-authorization header present");
     assert_zeroize_on_drop(auth);
 }
+
+#[test]
+fn unspecified_server_address_is_refused() {
+    for unspecified in ["0.0.0.0:443", "[::]:443", "[::ffff:0.0.0.0]:443"] {
+        let error = refusal(&file_at(unspecified, ""));
+        assert!(
+            error.contains("unspecified address"),
+            "{unspecified}: {error}"
+        );
+    }
+}
+
+#[test]
+fn empty_auth_username_or_password_is_refused() {
+    let empty_user = file("", "").replace("username = \"user1\"", "username = \"\"");
+    let error = refusal(&empty_user);
+    assert!(error.contains("auth.username must not be empty"), "{error}");
+
+    let empty_pass = file("", "").replace("password = \"s3cret\"", "password = \"\"");
+    let error = refusal(&empty_pass);
+    assert!(error.contains("auth.password must not be empty"), "{error}");
+}
+
+#[test]
+fn placeholder_password_and_overlong_username_warn_without_leaking_secrets() {
+    let placeholder_pw = crate::config::EXAMPLE_PLACEHOLDER_PASSWORD;
+    let overlong_user = "u".repeat(crate::logfmt::MAX_TOKEN + 1);
+    let text = file("", "")
+        .replace(
+            "username = \"user1\"",
+            &format!("username = \"{overlong_user}\""),
+        )
+        .replace(
+            "password = \"s3cret\"",
+            &format!("password = \"{placeholder_pw}\""),
+        );
+    let loaded = Loaded::parse(Path::new("bauta.toml"), &text).expect("valid with warnings");
+    assert_eq!(loaded.diagnostics.warnings, loaded.config.warnings);
+    assert!(
+        loaded
+            .config
+            .warnings
+            .iter()
+            .any(|w| w.contains("placeholder password") && !w.contains(placeholder_pw)),
+        "placeholder password warning must not echo password: {:?}",
+        loaded.config.warnings
+    );
+    assert!(
+        loaded
+            .config
+            .warnings
+            .iter()
+            .any(|w| w.contains("auth.username is 33 bytes long") && w.contains("32 byte")),
+        "overlong username must warn: {:?}",
+        loaded.config.warnings
+    );
+
+    // Exactly MAX_TOKEN bytes draws no length warning.
+    let exact_user = "u".repeat(crate::logfmt::MAX_TOKEN);
+    let exact = file("", "").replace(
+        "username = \"user1\"",
+        &format!("username = \"{exact_user}\""),
+    );
+    let loaded = Loaded::parse(Path::new("bauta.toml"), &exact).expect("valid");
+    assert!(
+        loaded.config.warnings.is_empty(),
+        "{:?}",
+        loaded.config.warnings
+    );
+    assert!(loaded.diagnostics.warnings.is_empty());
+}
+
+#[test]
+fn ech_public_name_matching_sni_warns_case_insensitively_with_root_dot() {
+    let ech = format!("ech_config = \"{}\"", ech_config());
+    let text = file(&ech, "").replace("sni = \"proxy.example.com\"", "sni = \"PUBLIC.EXAMPLE.\"");
+    let loaded = Loaded::parse(Path::new("bauta.toml"), &text).expect("valid with warning");
+    assert_eq!(loaded.diagnostics.warnings, loaded.config.warnings);
+    assert!(
+        loaded.config.warnings.iter().any(|w| {
+            w.contains("PUBLIC.EXAMPLE.")
+                && w.contains("public.example")
+                && w.contains("inner SNI gate")
+        }),
+        "{:?}",
+        loaded.config.warnings
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn missing_surge_cli_warns_for_hostname_address() {
+    let missing_path = "/nonexistent/volto-test-surge-cli";
+    let text = file_at(
+        "proxy.example.com:443",
+        &format!("[surge]\ncli = \"{missing_path}\"\n"),
+    );
+    let loaded = Loaded::parse(Path::new("bauta.toml"), &text).expect("valid with warning");
+    assert_eq!(loaded.diagnostics.warnings, loaded.config.warnings);
+    assert!(
+        loaded
+            .config
+            .warnings
+            .iter()
+            .any(|w| w.contains(missing_path) && w.contains("does not exist as a file")),
+        "{:?}",
+        loaded.config.warnings
+    );
+
+    // An existing file draws no missing-CLI warning.
+    let existing = std::env::temp_dir().join(format!("bauta-surge-cli-{}", std::process::id()));
+    std::fs::write(&existing, "").expect("create dummy cli");
+    let text = file_at(
+        "proxy.example.com:443",
+        &format!("[surge]\ncli = {:?}\n", existing.display().to_string()),
+    );
+    let loaded = Loaded::parse(Path::new("bauta.toml"), &text).expect("valid");
+    let _ = std::fs::remove_file(&existing);
+    assert!(
+        !loaded
+            .config
+            .warnings
+            .iter()
+            .any(|w| w.contains("does not exist as a file")),
+        "{:?}",
+        loaded.config.warnings
+    );
+    assert_eq!(loaded.diagnostics.warnings, loaded.config.warnings);
+}

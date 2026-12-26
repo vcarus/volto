@@ -441,9 +441,39 @@ impl Loaded {
 
         let fec = fec_ceiling(&server)?;
 
-        let credentials = basic_credentials(&file.auth)?;
+        let mut warnings = Vec::new();
+        let credentials = basic_credentials(&file.auth, &mut warnings)?;
 
         crate::config::validate_log_level(&file.log.level)?;
+
+        if let Some(entries) = &ech {
+            let sni_norm = crate::names::root_relative(&server.sni);
+            for entry in entries {
+                if let crate::tls::EchConfigEntry::Supported { public_name, .. } = entry
+                    && crate::names::root_relative(public_name).eq_ignore_ascii_case(sni_norm)
+                {
+                    warnings.push(format!(
+                        "server.sni = {:?} matches the ECH public_name {:?} in \
+                         server.ech_config: sending the outer ECH cover name as the encrypted \
+                         inner SNI causes volto's inner SNI gate to refuse every handshake. Set \
+                         server.sni to the inner proxy host name.",
+                        server.sni, public_name
+                    ));
+                    break;
+                }
+            }
+        }
+
+        if let Address::Name { cli, .. } = &address
+            && !cli.is_file()
+        {
+            warnings.push(format!(
+                "surge.cli = {} does not exist as a file: resolving server.address as a host \
+                 name without server.socks5_proxy invokes surge.cli on every connection attempt, \
+                 which will fail until that program is installed.",
+                cli.display()
+            ));
+        }
 
         let (address_mode, proxy_overhead, surge_cli) = match &address {
             Address::Ip(_) => ("direct_ip", 0, None),
@@ -490,7 +520,7 @@ impl Loaded {
             listen,
             surge_cli,
             log_level: file.log.level.clone(),
-            warnings: Vec::new(),
+            warnings: warnings.clone(),
         };
 
         Ok(Self {
@@ -505,7 +535,7 @@ impl Loaded {
                 credentials,
                 listen,
                 log_level: file.log.level,
-                warnings: Vec::new(),
+                warnings,
             },
             diagnostics,
             stamp,
@@ -593,6 +623,10 @@ fn parse_address(text: &str, surge: Surge, socks5_proxy: Option<SocketAddr>) -> 
             "server.address = {text:?} has port 0, which cannot reach a server"
         );
         let canonical = canonical_socket_addr(address);
+        ensure!(
+            !canonical.ip().is_unspecified(),
+            "server.address = {text:?} is an unspecified address, which cannot reach a server"
+        );
         if let Some(proxy) = socks5_proxy {
             return Ok(Address::Proxied {
                 target: super::socks5::Address {
@@ -667,13 +701,32 @@ fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
 }
 
 /// The `proxy-authorization` field of HTTP Basic (RFC 7617) for `auth`.
-fn basic_credentials(auth: &Auth) -> Result<Fields> {
+fn basic_credentials(auth: &Auth, warnings: &mut Vec<String>) -> Result<Fields> {
+    ensure!(!auth.username.is_empty(), "auth.username must not be empty");
+    ensure!(!auth.password.is_empty(), "auth.password must not be empty");
     //= https://www.rfc-editor.org/rfc/rfc7617#section-2
     //# User-ids containing colons cannot be encoded in user-pass strings.
     ensure!(
         !auth.username.contains(':'),
         "auth.username contains a colon, which HTTP Basic does not allow in a user-id"
     );
+    if auth.password == crate::config::EXAMPLE_PLACEHOLDER_PASSWORD {
+        warnings.push(
+            "auth.password still carries the placeholder password shipped in \
+             script/config.example.toml, which is published with the source; replace it with a \
+             long random secret."
+                .to_owned(),
+        );
+    }
+    if auth.username.len() > crate::logfmt::MAX_TOKEN {
+        warnings.push(format!(
+            "auth.username is {} bytes long, exceeding volto's {} byte user-id limit; volto \
+             refuses usernames longer than {} bytes, so authentication will fail.",
+            auth.username.len(),
+            crate::logfmt::MAX_TOKEN,
+            crate::logfmt::MAX_TOKEN
+        ));
+    }
     let mut raw = zeroize::Zeroizing::new(String::with_capacity(
         auth.username.len() + 1 + auth.password.len(),
     ));
