@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use crate::client::socks5::{Address, Host, MAX_DOMAIN, MAX_UDP_HEADER, put_udp_header};
 use crate::client::{
-    STALL_AFTER, STALL_PROBE_AFTER, StallInner, StallStepOutcome, mtu_overhead,
-    mtu_overhead_for_header_len,
+    FIRST_RETRY_DELAY, LAST_RETRY_DELAY, Replay, STALL_AFTER, STALL_PROBE_AFTER, StallInner,
+    StallStepOutcome, mtu_overhead, mtu_overhead_for_header_len, next_retry_delay,
+    retry_jitter_bounds,
 };
 use crate::config::{MAX_MTU_UPPER_BOUND, MIN_INITIAL_MTU};
 use crate::quic::client_limits;
@@ -148,4 +149,126 @@ fn proof_proxy_mtu_overhead_bounds() {
     assert!(limits.initial_mtu >= MIN_INITIAL_MTU);
     assert!(limits.initial_mtu <= upper);
     assert!(upper <= MAX_MTU_UPPER_BOUND);
+}
+
+/// Proves over symbolic chunk lengths `0..=12` against a bounded cap (`cap = 8`) across
+/// `Replay::with_cap`, `keep_unanswered`, `mark_answered`, and `take_for_retry` that held bytes
+/// never exceed `cap`, an oversized chunk transitions cleanly to unreplayable (freeing held
+/// bytes), `mark_answered` immediately drops held bytes and blocks further retention, and
+/// `take_for_retry` succeeds at most once before returning `None` (D169).
+#[kani::proof]
+#[kani::unwind(16)]
+fn proof_tcp_replay_cap_and_single_retry() {
+    const CAP: usize = 8;
+    let buf = [0xABu8; 12];
+
+    let early_len: usize = kani::any();
+    let chunk1_len: usize = kani::any();
+    let chunk2_len: usize = kani::any();
+    kani::assume(early_len <= 12 && chunk1_len <= 12 && chunk2_len <= 12);
+
+    let mut replay = Replay::with_cap(&buf[..early_len], CAP);
+    assert!(replay.held_len() <= CAP);
+
+    if early_len > CAP {
+        assert_eq!(replay.held_len(), 0);
+        replay.keep_unanswered(&buf[..chunk1_len]);
+        assert_eq!(replay.held_len(), 0);
+        assert!(replay.take_for_retry().is_none());
+        return;
+    }
+
+    assert_eq!(replay.held_len(), early_len);
+
+    // Branch A: server answers before any retry; held bytes drop immediately and stay zero.
+    let answered: bool = kani::any();
+    if answered {
+        replay.mark_answered();
+        assert_eq!(replay.held_len(), 0);
+        replay.keep_unanswered(&buf[..chunk1_len]);
+        assert_eq!(replay.held_len(), 0);
+        assert!(replay.take_for_retry().is_none());
+        return;
+    }
+
+    // Branch B: two unanswered chunks followed by retry attempts.
+    replay.keep_unanswered(&buf[..chunk1_len]);
+    assert!(replay.held_len() <= CAP);
+    let after1 = early_len + chunk1_len;
+    if after1 > CAP {
+        assert_eq!(replay.held_len(), 0);
+        replay.keep_unanswered(&buf[..chunk2_len]);
+        assert_eq!(replay.held_len(), 0);
+        assert!(replay.take_for_retry().is_none());
+        return;
+    }
+    assert_eq!(replay.held_len(), after1);
+
+    replay.keep_unanswered(&buf[..chunk2_len]);
+    assert!(replay.held_len() <= CAP);
+    let after2 = after1 + chunk2_len;
+    if after2 > CAP {
+        assert_eq!(replay.held_len(), 0);
+        assert!(replay.take_for_retry().is_none());
+        return;
+    }
+    assert_eq!(replay.held_len(), after2);
+
+    let first_retry = replay.take_for_retry();
+    assert!(first_retry.is_some());
+    assert_eq!(first_retry.unwrap().len(), after2);
+    assert_eq!(replay.held_len(), 0);
+    assert!(replay.take_for_retry().is_none());
+}
+
+/// Proves over symbolic failure counts and current ladder delays that `next_retry_delay` stays
+/// strictly within `FIRST_RETRY_DELAY..=LAST_RETRY_DELAY` without integer overflow and that
+/// `retry_jitter_bounds` (`60%..=100%`) never underflows or exceeds the base delay (D169).
+#[kani::proof]
+#[kani::unwind(12)]
+fn proof_link_retry_ladder_bounds() {
+    // 1. Symbolic trajectory from fresh outage across `1..=8` consecutive failures.
+    let steps: u8 = kani::any();
+    kani::assume((1..=8).contains(&steps));
+    let mut current: Option<Duration> = None;
+    let mut i = 0u8;
+    while i < steps {
+        let next = next_retry_delay(current);
+        assert!(next >= FIRST_RETRY_DELAY);
+        assert!(next <= LAST_RETRY_DELAY);
+        if let Some(prev) = current {
+            assert!(next >= prev);
+        } else {
+            assert_eq!(next, FIRST_RETRY_DELAY);
+        }
+        let (lo, hi) = retry_jitter_bounds(next);
+        assert!(lo <= hi);
+        assert_eq!(hi, next);
+        assert!(lo >= Duration::from_millis(300));
+        current = Some(next);
+        i += 1;
+    }
+    if steps >= 6 {
+        assert_eq!(current, Some(LAST_RETRY_DELAY));
+    }
+
+    // 2. Arbitrary current delay within `FIRST_RETRY_DELAY..=LAST_RETRY_DELAY` (millisecond
+    // granularity keeps the `/ 5` division small and fast for CBMC).
+    let ms: u16 = kani::any();
+    kani::assume((500..=10_000).contains(&ms));
+    let delay = Duration::from_millis(u64::from(ms));
+    let doubled = next_retry_delay(Some(delay));
+    assert!(doubled >= delay);
+    assert!(doubled <= LAST_RETRY_DELAY);
+    let (lo, hi) = retry_jitter_bounds(delay);
+    assert!(lo <= hi);
+    assert_eq!(hi, delay);
+    assert!(lo >= Duration::from_millis(300));
+    assert!(hi <= LAST_RETRY_DELAY);
+
+    // 3. Overflow freedom on extreme durations (`saturating_mul(2)` never panics).
+    let extreme_secs: u64 = kani::any();
+    kani::assume(extreme_secs >= 5);
+    let extreme = Duration::new(extreme_secs, 999_999_999);
+    assert_eq!(next_retry_delay(Some(extreme)), LAST_RETRY_DELAY);
 }

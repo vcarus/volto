@@ -205,7 +205,8 @@ impl<'a> Tunnel<'a> {
         early: &[u8],
     ) -> Result<(), Failure> {
         let (mut read, mut write) = local.split();
-        let mut replay = Replay::Recording(BytesMut::from(early));
+        let mut replay = Replay::new(early);
+        let mut first_early = Some(early);
         loop {
             let (mut writer, pending) = send_connect(connection, link, authority)
                 .await
@@ -215,6 +216,7 @@ impl<'a> Tunnel<'a> {
                 upload(
                     &mut read,
                     &mut writer,
+                    first_early.take(),
                     &mut replay,
                     &answered,
                     &mut self.sent
@@ -242,47 +244,120 @@ impl<'a> Tunnel<'a> {
 }
 
 /// Recording and single-retry state for bytes sent before the server answers a CONNECT request.
-enum Replay {
-    /// First attempt: holds `early` plus each block read before the server answers, up to
-    /// [`MAX_UNANSWERED`].
+pub(crate) struct Replay {
+    cap: usize,
+    state: ReplayState,
+}
+
+enum ReplayState {
+    /// First attempt: holds `early` plus each block read before the server answers, up to `cap`.
     Recording(BytesMut),
-    /// Recording ended (server answered or passed [`MAX_UNANSWERED`]); no retry is possible.
+    /// Recording ended (server answered or passed `cap`); no retry is possible.
     Stopped,
     /// Single retry after H3_REQUEST_REJECTED, carrying every byte recorded on the first attempt.
     Retrying(BytesMut),
 }
 
 impl Replay {
+    /// Starts recording with `early` up to [`MAX_UNANSWERED`].
+    fn new(early: &[u8]) -> Self {
+        Self::with_cap(early, MAX_UNANSWERED)
+    }
+
+    /// Starts recording with `early` up to `cap`, transitioning directly to `Stopped` if `early`
+    /// already exceeds `cap`.
+    pub(crate) fn with_cap(early: &[u8], cap: usize) -> Self {
+        let state = if early.len() > cap {
+            ReplayState::Stopped
+        } else {
+            // Under Kani, pre-allocate `cap` bytes so small bounded proofs avoid vector-doubling
+            // reallocation loops in CBMC.
+            let mut copy = if cfg!(kani) {
+                BytesMut::with_capacity(cap)
+            } else {
+                BytesMut::new()
+            };
+            copy.extend_from_slice(early);
+            ReplayState::Recording(copy)
+        };
+        Self { cap, state }
+    }
+
     /// Initial bytes to send at the start of `upload`: `early` on attempt 1, or the recorded copy
     /// on attempt 2.
     fn initial(&self) -> &[u8] {
-        match self {
-            Self::Recording(bytes) | Self::Retrying(bytes) => bytes,
-            Self::Stopped => &[],
+        match &self.state {
+            ReplayState::Recording(bytes) | ReplayState::Retrying(bytes) => bytes,
+            ReplayState::Stopped => &[],
         }
     }
 
     /// Adds `bytes`, which are about to be sent, to the copy while recording, unless the server has
-    /// `answered` or the copy would pass [`MAX_UNANSWERED`].
+    /// `answered` or the copy would pass `cap`.
     fn keep(&mut self, bytes: &[u8], answered: &AtomicBool) {
-        let Self::Recording(copy) = self else {
+        if answered.load(Relaxed) {
+            self.mark_answered();
+            return;
+        }
+        self.keep_unanswered(bytes);
+    }
+
+    /// Records `bytes` while still unanswered, transitioning to `Stopped` and freeing held bytes
+    /// if the total would exceed `cap`.
+    pub(crate) fn keep_unanswered(&mut self, bytes: &[u8]) {
+        let ReplayState::Recording(copy) = &mut self.state else {
             return;
         };
-        if answered.load(Relaxed) || copy.len() + bytes.len() > MAX_UNANSWERED {
-            *self = Self::Stopped;
+        if copy.len().saturating_add(bytes.len()) > self.cap {
+            self.state = ReplayState::Stopped;
         } else {
             copy.extend_from_slice(bytes);
         }
     }
 
+    /// Stops recording and drops any held bytes once the server has answered.
+    pub(crate) fn mark_answered(&mut self) {
+        if matches!(self.state, ReplayState::Recording(_)) {
+            self.state = ReplayState::Stopped;
+        }
+    }
+
     /// Transitions from recording to a single retry, returning whether a retry is allowed.
     fn retry(&mut self) -> bool {
-        match std::mem::replace(self, Self::Stopped) {
-            Self::Recording(copy) => {
-                *self = Self::Retrying(copy);
+        match std::mem::replace(&mut self.state, ReplayState::Stopped) {
+            ReplayState::Recording(copy) => {
+                self.state = ReplayState::Retrying(copy);
                 true
             }
-            Self::Stopped | Self::Retrying(_) => false,
+            ReplayState::Stopped | ReplayState::Retrying(_) => false,
+        }
+    }
+
+    /// Drops the retry buffer once its initial bytes have been handed to the retry upload.
+    fn finish_retry(&mut self) {
+        if matches!(self.state, ReplayState::Retrying(_)) {
+            self.state = ReplayState::Stopped;
+        }
+    }
+
+    /// Number of bytes currently held in the recording or retry buffer.
+    #[cfg(any(test, kani))]
+    pub(crate) fn held_len(&self) -> usize {
+        self.initial().len()
+    }
+
+    /// Consumes the recorded bytes for a single retry, returning `None` once already retried,
+    /// answered, or capped out.
+    #[cfg(any(test, kani))]
+    pub(crate) fn take_for_retry(&mut self) -> Option<BytesMut> {
+        if !self.retry() {
+            return None;
+        }
+        match std::mem::replace(&mut self.state, ReplayState::Stopped) {
+            ReplayState::Retrying(copy) => Some(copy),
+            ReplayState::Recording(_) | ReplayState::Stopped => {
+                unreachable!("retry() just entered Retrying")
+            }
         }
     }
 }
@@ -343,18 +418,17 @@ async fn send_connect(
 async fn upload(
     local: &mut ReadHalf<'_>,
     writer: &mut Writer,
+    first_early: Option<&[u8]>,
     replay: &mut Replay,
     answered: &AtomicBool,
     sent: &mut Relayed<'_>,
 ) -> Result<(), Failure> {
-    let initial = replay.initial();
+    let initial = first_early.unwrap_or_else(|| replay.initial());
     if !initial.is_empty() {
         send(writer, initial).await?;
         sent.add(initial.len());
     }
-    if matches!(replay, Replay::Retrying(_)) {
-        *replay = Replay::Stopped;
-    }
+    replay.finish_retry();
     let mut block = BytesMut::new();
     loop {
         ready_for_read(&mut block);
@@ -681,5 +755,31 @@ mod tests {
             Outcome(&reset).to_string(),
             "stream failed: stream reset by this client: H3_FRAME_UNEXPECTED: a frame out of place"
         );
+    }
+
+    /// `Replay` respects its cap, frees held bytes on overshoot or `mark_answered`, and yields
+    /// bytes for at most one retry.
+    #[test]
+    fn replay_enforces_cap_answer_drop_and_single_retry() {
+        let mut r = Replay::with_cap(b"abc", 8);
+        assert_eq!(r.held_len(), 3);
+        r.keep_unanswered(b"defgh");
+        assert_eq!(r.held_len(), 8);
+        let taken = r.take_for_retry().expect("first retry succeeds");
+        assert_eq!(&taken[..], b"abcdefgh");
+        assert_eq!(r.held_len(), 0);
+        assert!(r.take_for_retry().is_none(), "second retry is refused");
+
+        let mut capped = Replay::with_cap(b"1234", 8);
+        capped.keep_unanswered(b"56789");
+        assert_eq!(capped.held_len(), 0);
+        assert!(capped.take_for_retry().is_none());
+
+        let mut answered = Replay::with_cap(b"1234", 8);
+        answered.mark_answered();
+        assert_eq!(answered.held_len(), 0);
+        answered.keep_unanswered(b"56");
+        assert_eq!(answered.held_len(), 0);
+        assert!(answered.take_for_retry().is_none());
     }
 }

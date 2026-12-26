@@ -46,12 +46,16 @@ use tracing::{debug, error, info, warn};
 use config::Config;
 use link::Link;
 #[cfg(kani)]
+pub(crate) use link::{FIRST_RETRY_DELAY, LAST_RETRY_DELAY, next_retry_delay, retry_jitter_bounds};
+#[cfg(kani)]
 pub(crate) use proxy::{mtu_overhead, mtu_overhead_for_header_len};
 use quiet::Activity;
 #[cfg(any(test, kani))]
 pub(crate) use stall::{
     Inner as StallInner, STALL_AFTER, STALL_PROBE_AFTER, StepOutcome as StallStepOutcome,
 };
+#[cfg(kani)]
+pub(crate) use tcp::Replay;
 
 /// `bauta`'s own version, which follows Semantic Versioning.
 ///

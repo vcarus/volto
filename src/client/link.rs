@@ -52,9 +52,13 @@ use tokio::time::Instant;
 use tracing::{debug, error, info};
 
 pub(super) use self::state::Outage;
-use self::state::{Asker, Current, Failed, Progress, State, Step};
 #[cfg(test)]
-use self::state::{FIRST_RETRY_DELAY, LAST_RETRY_DELAY, Retry};
+use self::state::Retry;
+use self::state::{Asker, Current, Failed, Progress, State, Step};
+#[cfg(any(test, kani))]
+pub(crate) use self::state::{FIRST_RETRY_DELAY, LAST_RETRY_DELAY};
+#[cfg(kani)]
+pub(crate) use self::state::{next_retry_delay, retry_jitter_bounds};
 use super::as_client::AsClient;
 use super::config::Address;
 use super::sleep::{Silence, SleepRule};
@@ -91,6 +95,8 @@ pub(super) struct Link {
     endpoint: ClientEndpoint,
     proxy_carrier: Option<super::proxy::Proxy>,
     server: Address,
+    /// Cached formatted `server` label cloned into per-connection background tasks.
+    server_label: Arc<str>,
     sni: String,
     /// The server's authority as a UDP proxy, which every CONNECT-UDP request names: the SNI and
     /// the server's port.
@@ -163,6 +169,7 @@ impl Link {
         };
         let empty_fields = Fields::new();
         let udp_session_fields = udp::request_fields(&empty_fields);
+        let server_label = Arc::from(server.to_string());
         Self {
             endpoint,
             proxy_carrier,
@@ -173,6 +180,7 @@ impl Link {
             empty_fields,
             fec,
             server,
+            server_label,
             sni,
             state: Arc::default(),
             failures: AtomicU64::new(0),
@@ -297,8 +305,13 @@ impl Link {
                 *state = State::Idle;
                 (None, (before, Err(failed)))
             }
-            Some(Existing::Replace { stalled_previous }) => {
-                *state = State::Idle;
+            other => {
+                let stalled_previous = if let Some(Existing::Replace { stalled_previous }) = other {
+                    *state = State::Idle;
+                    stalled_previous
+                } else {
+                    None
+                };
                 if self.failures.load(Ordering::Relaxed) != failures {
                     return state.refuse(asker);
                 }
@@ -311,20 +324,6 @@ impl Link {
                 }
                 (
                     stalled_previous,
-                    ((path_events, now), self.open(state.outage(), now).await),
-                )
-            }
-            None => {
-                if self.failures.load(Ordering::Relaxed) != failures {
-                    return state.refuse(asker);
-                }
-                let path_events = self.endpoint.path_events();
-                let now = self.endpoint.received().now();
-                if state.retry_waiting(path_events, now) {
-                    return state.refuse(asker);
-                }
-                (
-                    None,
                     ((path_events, now), self.open(state.outage(), now).await),
                 )
             }
@@ -397,7 +396,7 @@ impl Link {
     fn release_after_goaway(&self, connection: &ClientConnection) {
         let mut goaway = connection.goaway();
         let state = Arc::downgrade(&self.state);
-        let server = self.server.to_string();
+        let server = self.server_label.clone();
         tokio::spawn(async move {
             // An identifier, or the sender gone: either way the connection takes no new request.
             let identifier = goaway
@@ -468,7 +467,7 @@ impl Link {
         let closer = connection.closer();
         let waker = connection.closer();
         let goaway = connection.goaway();
-        let server = self.server.to_string();
+        let server = self.server_label.clone();
         let opened = Instant::now();
         tokio::spawn(async move {
             let closed = quic.closed();

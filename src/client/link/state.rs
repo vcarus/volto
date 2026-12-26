@@ -14,11 +14,24 @@ use crate::quicapi;
 /// The wait after a failed attempt before the next one, unless a path event has come since the
 /// failed attempt began ([`crate::quic::ClientEndpoint::path_events`]), or the machine has slept
 /// since it began: then the next attempt starts at once.
-pub(super) const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
+pub(crate) const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// The longest wait between attempts. Each failure doubles the wait up to this. A success resets
 /// it, and so do a path event and a sleep.
-pub(super) const LAST_RETRY_DELAY: Duration = Duration::from_secs(10);
+pub(crate) const LAST_RETRY_DELAY: Duration = Duration::from_secs(10);
+
+/// Next clean backoff delay on the retry ladder, doubling `before` up to [`LAST_RETRY_DELAY`] or
+/// starting at [`FIRST_RETRY_DELAY`] when no prior delay held.
+pub(crate) fn next_retry_delay(before: Option<Duration>) -> Duration {
+    before.map_or(FIRST_RETRY_DELAY, |delay| {
+        delay.saturating_mul(2).min(LAST_RETRY_DELAY)
+    })
+}
+
+/// Inclusive jitter window (`60%..=100%`) for a retry backoff `delay`.
+pub(crate) fn retry_jitter_bounds(delay: Duration) -> (Duration, Duration) {
+    (delay * 3 / 5, delay)
+}
 
 /// The connection and the record of failed attempts.
 #[derive(Default)]
@@ -159,10 +172,9 @@ impl Retry {
     /// the clean doubling ladder so repeated doublings do not drift, while `at` draws uniformly
     /// from `60%..=100%` of `delay`.
     pub(super) fn after(before: Option<Self>, path_events: u64, began: Reading) -> Self {
-        let delay = before.map_or(FIRST_RETRY_DELAY, |retry| {
-            (retry.delay * 2).min(LAST_RETRY_DELAY)
-        });
-        let wait = crate::jitter::between(delay * 3 / 5, delay);
+        let delay = next_retry_delay(before.map(|retry| retry.delay));
+        let (min_wait, max_wait) = retry_jitter_bounds(delay);
+        let wait = crate::jitter::between(min_wait, max_wait);
         Self {
             at: Instant::now() + wait,
             delay,
