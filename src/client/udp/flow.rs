@@ -249,6 +249,9 @@ async fn request(
 
     let response = response.response();
     tokio::pin!(response);
+    // One pinned timer reused across every capsule write on this flow, avoiding per-packet
+    // timer-wheel registration and drop.
+    let mut capsule_sleep = std::pin::pin!(tokio::time::sleep(FLOW_TIMEOUT));
     let mut tunnel: Option<Reader> = None;
     'outer: loop {
         tokio::select! {
@@ -261,7 +264,12 @@ async fn request(
                 // "Before the response" in the module documentation says why a capsule.
                 if tunnel.is_none() {
                     if let Some(ended) = flow
-                        .send_before_response(payload.payload(), response.as_mut(), &mut tunnel)
+                        .send_before_response(
+                            payload.payload(),
+                            response.as_mut(),
+                            &mut tunnel,
+                            capsule_sleep.as_mut(),
+                        )
                         .await
                     {
                         break ended;
@@ -276,7 +284,13 @@ async fn request(
                                 match queue.try_recv() {
                                     Ok(next) => {
                                         if let Err(next) = outbound.send(next) {
-                                            if !flow.send_capsule(next.payload()).await {
+                                            if !flow
+                                                .send_capsule(
+                                                    next.payload(),
+                                                    capsule_sleep.as_mut(),
+                                                )
+                                                .await
+                                            {
                                                 break 'outer RequestEnd::Done(Outcome::Ended);
                                             }
                                             break;
@@ -291,7 +305,10 @@ async fn request(
                             }
                         }
                         Err(payload) => {
-                            if !flow.send_capsule(payload.payload()).await {
+                            if !flow
+                                .send_capsule(payload.payload(), capsule_sleep.as_mut())
+                                .await
+                            {
                                 break RequestEnd::Done(Outcome::Ended);
                             }
                         }
@@ -412,13 +429,17 @@ impl Flow {
         payload: &[u8],
         mut response: Pin<&mut R>,
         tunnel: &mut Option<Reader>,
+        mut sleep: Pin<&mut tokio::time::Sleep>,
     ) -> Option<RequestEnd>
     where
         R: Future<Output = Result<ConnectResponse, StreamError>>,
     {
         let block = capsule::udp_payload_block(payload);
+        sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + FLOW_TIMEOUT);
         let before = {
-            let write = tokio::time::timeout(FLOW_TIMEOUT, self.writer.send_data_in_place(block));
+            let write = self.writer.send_data_in_place(block);
             tokio::pin!(write);
             loop {
                 tokio::select! {
@@ -434,10 +455,10 @@ impl Flow {
                         }
                         Answer::Rejected => break Before::Rejected,
                     },
+                    () = &mut sleep => break Before::Failed { timed_out: true },
                     written = &mut write => break match written {
-                        Ok(Ok(())) => Before::Written,
-                        Ok(Err(_)) => Before::Failed { timed_out: false },
-                        Err(_elapsed) => Before::Failed { timed_out: true },
+                        Ok(()) => Before::Written,
+                        Err(_) => Before::Failed { timed_out: false },
                     },
                 }
             }
@@ -465,14 +486,14 @@ impl Flow {
     /// Sends `payload` as a DATAGRAM capsule on the request stream, and says whether the flow goes
     /// on.
     ///
-    /// The write waits on the server's flow control, so it is bounded by [`FLOW_TIMEOUT`]. A write
-    /// that does not finish in that time resets the stream, because a half-written frame may not be
-    /// followed by a FIN.
-    async fn send_capsule(&mut self, payload: &[u8]) -> bool {
+    /// The write waits on the server's flow control, so it is bounded by [`FLOW_TIMEOUT`] via the
+    /// flow's reusable pinned `sleep`. A write that does not finish in that time resets the
+    /// stream, because a half-written frame may not be followed by a FIN.
+    async fn send_capsule(&mut self, payload: &[u8], sleep: Pin<&mut tokio::time::Sleep>) -> bool {
         let block = capsule::udp_payload_block(payload);
-        match tokio::time::timeout(FLOW_TIMEOUT, self.writer.send_data_in_place(block)).await {
+        match with_flow_timeout(sleep, self.writer.send_data_in_place(block)).await {
             Ok(sent) => sent.is_ok(),
-            Err(_elapsed) => {
+            Err(()) => {
                 self.writer.reset(Code::H3_REQUEST_CANCELLED);
                 false
             }
@@ -524,6 +545,21 @@ impl Flow {
         self.writer.reset(code);
         reader.stop_receiving(code);
         false
+    }
+}
+
+/// Awaits `future` bounded by a reusable pinned `sleep` reset to [`FLOW_TIMEOUT`] from now.
+async fn with_flow_timeout<F: Future>(
+    mut sleep: Pin<&mut tokio::time::Sleep>,
+    future: F,
+) -> Result<F::Output, ()> {
+    sleep
+        .as_mut()
+        .reset(tokio::time::Instant::now() + FLOW_TIMEOUT);
+    tokio::select! {
+        biased;
+        () = &mut sleep => Err(()),
+        output = future => Ok(output),
     }
 }
 
@@ -645,5 +681,38 @@ mod tests {
         ] {
             assert!(!opens_tunnel(&status, &fields), "{status} {fields:?}");
         }
+    }
+
+    /// Reusing one pinned `Sleep` across repeated capsule writes resets its deadline each time,
+    /// and a stalled write times out at `FLOW_TIMEOUT`.
+    #[tokio::test(start_paused = true)]
+    async fn pinned_capsule_sleep_resets_deadline_and_times_out_stalled_writes() {
+        use std::time::Duration;
+
+        let mut sleep = std::pin::pin!(tokio::time::sleep(FLOW_TIMEOUT));
+
+        // First write completes near the deadline; total elapsed stays under one FLOW_TIMEOUT.
+        let near = FLOW_TIMEOUT - Duration::from_secs(1);
+        let first = with_flow_timeout(sleep.as_mut(), async {
+            tokio::time::sleep(near).await;
+            1usize
+        })
+        .await;
+        assert_eq!(first, Ok(1));
+
+        // Second write also takes `near` seconds, crossing the original deadline and proving
+        // `reset` pushed the pinned timer forward cleanly.
+        let second = with_flow_timeout(sleep.as_mut(), async {
+            tokio::time::sleep(near).await;
+            2usize
+        })
+        .await;
+        assert_eq!(second, Ok(2));
+
+        // A stalled write times out at exact `FLOW_TIMEOUT`.
+        let started = tokio::time::Instant::now();
+        let stalled = with_flow_timeout(sleep.as_mut(), std::future::pending::<()>()).await;
+        assert_eq!(stalled, Err(()));
+        assert_eq!(started.elapsed(), FLOW_TIMEOUT);
     }
 }
