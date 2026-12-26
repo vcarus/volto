@@ -88,14 +88,16 @@ static void on_receive(nwshim *s, dispatch_data_t content, nw_error_t error) {
     if (closing(s) || s->failed) return;
     if (content) {
         /* A datagram arrives as one region; the map flattens it only if not. */
-        const void *data;
-        size_t len;
+        const void *data = NULL;
+        size_t len = 0;
         dispatch_data_t map = dispatch_data_create_map(content, &data, &len);
-        s->cb.recv(s->cb.ctx, data, len);
-        dispatch_release(map);
-        if (!s->recv_end_pending) {
-            s->recv_end_pending = 1;
-            dispatch_async_f(s->q, s, recv_end_tramp);
+        if (map) {
+            s->cb.recv(s->cb.ctx, data, len);
+            dispatch_release(map);
+            if (!s->recv_end_pending) {
+                s->recv_end_pending = 1;
+                dispatch_async_f(s->q, s, recv_end_tramp);
+            }
         }
     }
     if (error)
@@ -210,6 +212,11 @@ nwshim *nwshim_open(const char *remote_ip, uint16_t remote_port, unsigned interf
     }
     nw_parameters_t params = nw_parameters_create_secure_udp(NW_PARAMETERS_DISABLE_PROTOCOL,
                                                              NW_PARAMETERS_DEFAULT_CONFIGURATION);
+    if (!params) {
+        nw_release(remote);
+        errno = ENOMEM;
+        return NULL;
+    }
     nw_parameters_set_prefer_no_proxy(params, true);
     if (interface && !require_interface_type(params, interface)) {
         int error = errno;
@@ -224,7 +231,20 @@ nwshim *nwshim_open(const char *remote_ip, uint16_t remote_port, unsigned interf
     if (!interface && !is_loopback(remote_ip))
         nw_parameters_prohibit_interface_type(params, nw_interface_type_loopback);
     nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(params);
+    if (!stack) {
+        nw_release(params);
+        nw_release(remote);
+        errno = ENOMEM;
+        return NULL;
+    }
     nw_protocol_options_t ip = nw_protocol_stack_copy_internet_protocol(stack);
+    if (!ip) {
+        nw_release(stack);
+        nw_release(params);
+        nw_release(remote);
+        errno = ENOMEM;
+        return NULL;
+    }
     nw_ip_options_set_disable_fragmentation(ip, true);
     nw_release(ip);
     nw_release(stack);
@@ -251,15 +271,23 @@ nwshim *nwshim_open(const char *remote_ip, uint16_t remote_port, unsigned interf
         errno = ENOMEM;
         return NULL;
     }
-    dispatch_set_context(s->q, s);
-    dispatch_set_finalizer_f(s->q, finalize);
-    nw_connection_set_queue(s->conn, s->q);
-
+    /* Copy recv_block before attaching the queue finalizer so an OOM failure here releases s->q
+     * without invoking finalize(s) and double-releasing cb.ctx. */
     s->recv_block = Block_copy(^(dispatch_data_t content, nw_content_context_t ctx, bool complete, nw_error_t error) {
         (void)ctx;
         (void)complete;
         on_receive(s, content, error);
     });
+    if (!s->recv_block) {
+        dispatch_release(s->q);
+        nw_release(conn);
+        free(s);
+        errno = ENOMEM;
+        return NULL;
+    }
+    dispatch_set_context(s->q, s);
+    dispatch_set_finalizer_f(s->q, finalize);
+    nw_connection_set_queue(s->conn, s->q);
     nw_connection_set_state_changed_handler(s->conn, ^(nw_connection_state_t state, nw_error_t error) {
         on_state(s, state, error);
     });
@@ -279,6 +307,7 @@ static void on_sent(nwshim *s, size_t count, nw_error_t error) {
 
 void nwshim_send(nwshim *s, const uint8_t *buf, size_t len) {
     dispatch_data_t d = dispatch_data_create(buf, len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    if (!d) return;
     /* Every datagram but the last of a drain goes without a completion. The flow sends only once it
      * is ready and has one remote address, so the replay across connection attempts that this
      * marker allows cannot occur. */
