@@ -9,9 +9,9 @@ use tokio::time::Instant;
 use crate::client::socks5::{Address, AddressRef, Host, HostRef};
 use crate::client::{
     EVENT_FLIGHT_SPACING, EVENT_FLIGHTS, FIRST_RETRY_DELAY, FlightPlan, LAST_RETRY_DELAY,
-    LinkAsker, LinkState, MAX_HANDSHAKE_FLIGHTS, SILENT_FLIGHTS_AT, STALL_AFTER,
-    STALL_PROBE_AFTER, StallInner, StallStepOutcome, UDP_FLOW_TIMEOUT, UDP_RETRY_AFTER, UdpOutcome,
-    UdpPermit, UdpPermits, UdpTable, UdpTestPermits,
+    LinkAsker, LinkState, MAX_HANDSHAKE_FLIGHTS, SILENT_FLIGHTS_AT, STALL_AFTER, STALL_PROBE_AFTER,
+    StallInner, StallStepOutcome, UDP_FLOW_TIMEOUT, UDP_RETRY_AFTER, UdpOutcome, UdpPermit,
+    UdpPermits, UdpTable, UdpTestPermits,
 };
 use crate::quic::clocks::{MEASURABLE_SLEEP, Reading};
 

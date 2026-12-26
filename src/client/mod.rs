@@ -45,13 +45,13 @@ use tracing::{debug, error, info, warn};
 
 use config::Config;
 use link::Link;
-#[cfg(any(test, kani))]
-pub(crate) use link::{FIRST_RETRY_DELAY, LAST_RETRY_DELAY};
 #[cfg(test)]
 pub(crate) use link::{
     EVENT_FLIGHT_SPACING, EVENT_FLIGHTS, FlightPlan, LinkAsker, LinkState, MAX_HANDSHAKE_FLIGHTS,
     SILENT_FLIGHTS_AT,
 };
+#[cfg(any(test, kani))]
+pub(crate) use link::{FIRST_RETRY_DELAY, LAST_RETRY_DELAY};
 #[cfg(kani)]
 pub(crate) use link::{next_retry_delay, retry_jitter_bounds};
 #[cfg(kani)]

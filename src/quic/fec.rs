@@ -247,10 +247,10 @@ use sender::RouteRef;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use sender::note_ceiling_over;
-pub(crate) use trailer::{NONCE_LEN, TRAILER_LEN};
 #[cfg(kani)]
 pub(crate) use trailer::{FLOWS as TRAILER_FLOWS, Fields as TrailerFields, Kind as TrailerKind};
 use trailer::{Fields, Kind, ParsedTrailer, read_parsed};
+pub(crate) use trailer::{NONCE_LEN, TRAILER_LEN};
 #[cfg(test)]
 use trailer::{read, verify};
 

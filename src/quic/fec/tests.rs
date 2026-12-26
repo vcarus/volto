@@ -3104,7 +3104,7 @@ async fn receive_batch_handles_interleaved_flows_and_unframed_datagrams() {
 
 #[test]
 fn segments_fit_matches_chunk_scan_and_mtu_boundaries() {
-    let buf = vec![0u8; 200];
+    let buf = [0u8; 200];
     for len in 0..=200 {
         let contents = &buf[..len];
         for largest in 0..=64 {
