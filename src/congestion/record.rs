@@ -76,7 +76,7 @@ pub(crate) struct Record {
 
 /// One sample interval that [`Record`]'s rule lets in.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Counted {
+pub(crate) struct Counted {
     /// The ACK interval.
     pub(super) length: Duration,
     /// The delivery rate in bytes per second.
@@ -195,6 +195,110 @@ impl Record {
     /// counted.
     pub(super) fn gain_mean(&self) -> Option<u64> {
         u64::try_from(self.gain.checked_div(self.window_limited.as_micros())?).ok()
+    }
+}
+
+#[cfg(test)]
+impl Counted {
+    /// Builds one counted interval sample for formal verification in `src/formal/congestion.rs`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_test(
+        length: Duration,
+        rate: u64,
+        at_floor: bool,
+        lossless: bool,
+        window: u64,
+        flight: (u64, u128),
+        min_rtt: Duration,
+        base_loss_ppm: u64,
+        gain_permille: u64,
+    ) -> Self {
+        Self {
+            length,
+            rate,
+            at_floor,
+            lossless,
+            window,
+            flight,
+            min_rtt,
+            base_loss_ppm,
+            gain_permille,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Record {
+    /// Applies one counted interval for formal verification in `src/formal/congestion.rs`.
+    pub(crate) fn count_for_test(&mut self, interval: Counted) {
+        self.count(interval);
+    }
+
+    /// Increments `silence_samples` with the same saturating arithmetic used by `Bbr`.
+    pub(crate) fn note_silence_sample_for_test(&mut self) {
+        self.silence_samples = self.silence_samples.saturating_add(1);
+    }
+
+    /// Increments `silence_sends` with the same saturating arithmetic used by `Bbr`.
+    pub(crate) fn note_silence_send_for_test(&mut self) {
+        self.silence_sends = self.silence_sends.saturating_add(1);
+    }
+
+    /// Increments `gain_guard_firings` with the same saturating arithmetic used by `Bbr`.
+    pub(crate) fn note_gain_guard_firing_for_test(&mut self) {
+        self.gain_guard_firings = self.gain_guard_firings.saturating_add(1);
+    }
+
+    pub(crate) fn window_limited_for_test(&self) -> Duration {
+        self.window_limited
+    }
+
+    pub(crate) fn floor_for_test(&self) -> Duration {
+        self.floor
+    }
+
+    pub(crate) fn floor_lossless_for_test(&self) -> Duration {
+        self.floor_lossless
+    }
+
+    pub(crate) fn peak_for_test(&self) -> u64 {
+        self.peak
+    }
+
+    pub(crate) fn flight_bytes_for_test(&self) -> u64 {
+        self.flight.0
+    }
+
+    pub(crate) fn silence_samples_for_test(&self) -> u64 {
+        self.silence_samples
+    }
+
+    pub(crate) fn silence_sends_for_test(&self) -> u64 {
+        self.silence_sends
+    }
+
+    pub(crate) fn gain_guard_firings_for_test(&self) -> u64 {
+        self.gain_guard_firings
+    }
+
+    pub(crate) fn flight_permille_for_test(&self) -> Option<u64> {
+        self.flight_permille()
+    }
+
+    pub(crate) fn turnover_permille_for_test(&self) -> Option<u64> {
+        self.turnover_permille()
+    }
+
+    pub(crate) fn base_loss_mean_for_test(&self) -> Option<u64> {
+        self.base_loss_mean()
+    }
+
+    pub(crate) fn base_loss_highest_for_test(&self) -> Option<u64> {
+        self.base_loss_highest()
+    }
+
+    pub(crate) fn gain_mean_for_test(&self) -> Option<u64> {
+        self.gain_mean()
     }
 }
 

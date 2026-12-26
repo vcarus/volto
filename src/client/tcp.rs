@@ -403,6 +403,24 @@ impl<B: ReplayStorage> Replay<B> {
         self.initial().len()
     }
 
+    /// Bytes currently staged for the initial upload of attempt 1 or retry attempt 2.
+    #[cfg(test)]
+    pub(crate) fn initial_bytes(&self) -> &[u8] {
+        self.initial()
+    }
+
+    /// Attempts the single `H3_REQUEST_REJECTED` transition from recording to retrying.
+    #[cfg(test)]
+    pub(crate) fn try_retry(&mut self) -> bool {
+        self.retry()
+    }
+
+    /// Releases the retry buffer once its bytes have been handed to the retry upload.
+    #[cfg(test)]
+    pub(crate) fn finish_retry_for_test(&mut self) {
+        self.finish_retry();
+    }
+
     /// Consumes the recorded bytes for a single retry, returning `None` once already retried,
     /// answered, or capped out.
     #[cfg(any(test, kani))]

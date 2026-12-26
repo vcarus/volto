@@ -116,6 +116,8 @@ use rate::DeliveryRate;
 pub(crate) use rate::SAMPLES as RATE_SAMPLES;
 use rate::Sample;
 use record::Counted;
+#[cfg(test)]
+pub(crate) use record::Counted as RecordCounted;
 pub(crate) use record::Record;
 use recovery::Recovery;
 #[cfg(any(test, kani))]

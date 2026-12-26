@@ -63,7 +63,7 @@ pub(crate) use sleep::{Heard as SleepHeard, closing_points as sleep_closing_poin
 pub(crate) use stall::{
     Inner as StallInner, STALL_AFTER, STALL_PROBE_AFTER, StepOutcome as StallStepOutcome,
 };
-#[cfg(kani)]
+#[cfg(any(test, kani))]
 pub(crate) use tcp::{FixedReplayBuf, Replay};
 #[cfg(test)]
 pub(crate) use udp::{

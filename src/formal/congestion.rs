@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use crate::congestion::{
     Arrivals, BaseLoss, CONFIRM_INTERVALS, CWND_GAIN_PERMILLE, Closed, DeliveryRate, EMPTY_PROBES,
     GAIN_FLOOR_PERMILLE, GAIN_MAX_WAIT, Gain, LowSamples, MIN_WINDOW_PACKETS, ProbeSchedule,
-    RATE_SAMPLES, READINGS, SENDS_PER_SILENCE, SILENCE, Silence, Startup, step_recovery_window,
+    RATE_SAMPLES, READINGS, Record, RecordCounted, SENDS_PER_SILENCE, SILENCE, Silence, Startup,
+    step_recovery_window,
 };
 
 // ---------------------------------------------------------------------------
@@ -2256,6 +2257,462 @@ fn model_check_delivery_rate_filter_and_app_limited_guard() {
     assert!(
         visited.len() >= 150 && transitions >= 1_500,
         "unexpectedly small DeliveryRate state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14. congestion::Record interval accounting, monotonicity, and means (D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RecordKey {
+    counted: u8,
+    floor: u8,
+    floor_lossless: u8,
+    nonzero_rtt_intervals: u8,
+    zero_rtt_intervals: u8,
+    silence_sends: u8,
+    gain_guard_firings: u8,
+    has_loss: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RecordOp {
+    /// Startup or ProbeRTT interval (`!was_ended || app_limited`): ignored by `Record`.
+    UncountedPhase,
+    /// Steady cruise interval above the window floor, clean (0 ppm base loss).
+    CruiseClean,
+    /// Steady cruise interval above the window floor with 50,000 ppm base loss.
+    CruiseLossy,
+    /// Steady interval at the window floor without loss.
+    FloorLossless,
+    /// Steady interval at the window floor with loss (100,000 ppm base loss).
+    FloorLossy,
+    /// Counted interval with `min_rtt == Duration::ZERO` (division-by-zero immunity).
+    ZeroMinRtt,
+    /// Counted interval with `acked == 0` (zero-byte turnover/flight immunity).
+    ZeroAcked,
+    /// Silence send past the full window (`silence.rs`).
+    SilenceSend,
+    /// Gain guard firing (`gain.rs`).
+    GainGuardFiring,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RecordReference {
+    window_limited: Duration,
+    floor: Duration,
+    floor_lossless: Duration,
+    peak: u64,
+    base_loss_peak: u64,
+    flight_bytes: u64,
+    flight_in_min_rtts: u128,
+    window_time: u128,
+    base_loss_weighted: u128,
+    gain_weighted: u128,
+    silence_sends: u64,
+    gain_guard_firings: u64,
+}
+
+fn apply_record_op(
+    record: &mut Record,
+    reference: &mut RecordReference,
+    key: &mut RecordKey,
+    op: RecordOp,
+) {
+    let apply_interval = |record: &mut Record,
+                          reference: &mut RecordReference,
+                          key: &mut RecordKey,
+                          interval: RecordCounted,
+                          length: Duration,
+                          rate: u64,
+                          at_floor: bool,
+                          lossless: bool,
+                          window: u64,
+                          flight: (u64, u128),
+                          min_rtt: Duration,
+                          base_loss_ppm: u64,
+                          gain_permille: u64| {
+        record.count_for_test(interval);
+        reference.window_limited = reference.window_limited.saturating_add(length);
+        if at_floor {
+            reference.floor = reference.floor.saturating_add(length);
+            key.floor += 1;
+            if lossless {
+                reference.floor_lossless = reference.floor_lossless.saturating_add(length);
+                key.floor_lossless += 1;
+            }
+        }
+        reference.peak = reference.peak.max(rate);
+        reference.base_loss_peak = reference.base_loss_peak.max(base_loss_ppm);
+        let micros = length.as_micros();
+        reference.base_loss_weighted = reference
+            .base_loss_weighted
+            .saturating_add(u128::from(base_loss_ppm).saturating_mul(micros));
+        reference.gain_weighted = reference
+            .gain_weighted
+            .saturating_add(u128::from(gain_permille).saturating_mul(micros));
+        let min_rtt_us = min_rtt.as_micros();
+        if let Some(in_min_rtts) = flight.1.saturating_mul(1000).checked_div(min_rtt_us) {
+            reference.flight_bytes = reference.flight_bytes.saturating_add(flight.0);
+            reference.flight_in_min_rtts = reference.flight_in_min_rtts.saturating_add(in_min_rtts);
+            let win_rtts = u128::from(window)
+                .saturating_mul(micros)
+                .saturating_mul(1000)
+                / min_rtt_us;
+            reference.window_time = reference.window_time.saturating_add(win_rtts);
+            key.nonzero_rtt_intervals += 1;
+        } else {
+            key.zero_rtt_intervals += 1;
+        }
+        if base_loss_ppm > 0 {
+            key.has_loss = true;
+        }
+        key.counted += 1;
+    };
+
+    match op {
+        RecordOp::UncountedPhase => {}
+        RecordOp::CruiseClean => {
+            let length = Duration::from_millis(100);
+            let min_rtt = Duration::from_millis(50);
+            let flight = (2_400, 2_400u128 * 60_000);
+            apply_interval(
+                record,
+                reference,
+                key,
+                RecordCounted::for_test(
+                    length, 240_000, false, true, 4_800, flight, min_rtt, 0, 1_250,
+                ),
+                length,
+                240_000,
+                false,
+                true,
+                4_800,
+                flight,
+                min_rtt,
+                0,
+                1_250,
+            );
+        }
+        RecordOp::CruiseLossy => {
+            let length = Duration::from_millis(100);
+            let min_rtt = Duration::from_millis(50);
+            let flight = (1_800, 1_800u128 * 75_000);
+            apply_interval(
+                record,
+                reference,
+                key,
+                RecordCounted::for_test(
+                    length, 180_000, false, false, 4_800, flight, min_rtt, 50_000, 1_150,
+                ),
+                length,
+                180_000,
+                false,
+                false,
+                4_800,
+                flight,
+                min_rtt,
+                50_000,
+                1_150,
+            );
+        }
+        RecordOp::FloorLossless => {
+            let length = Duration::from_millis(100);
+            let min_rtt = Duration::from_millis(50);
+            let flight = (1_200, 1_200u128 * 50_000);
+            apply_interval(
+                record,
+                reference,
+                key,
+                RecordCounted::for_test(
+                    length, 120_000, true, true, 2_400, flight, min_rtt, 0, 1_050,
+                ),
+                length,
+                120_000,
+                true,
+                true,
+                2_400,
+                flight,
+                min_rtt,
+                0,
+                1_050,
+            );
+        }
+        RecordOp::FloorLossy => {
+            let length = Duration::from_millis(100);
+            let min_rtt = Duration::from_millis(50);
+            let flight = (1_200, 1_200u128 * 80_000);
+            apply_interval(
+                record,
+                reference,
+                key,
+                RecordCounted::for_test(
+                    length, 100_000, true, false, 2_400, flight, min_rtt, 100_000, 1_050,
+                ),
+                length,
+                100_000,
+                true,
+                false,
+                2_400,
+                flight,
+                min_rtt,
+                100_000,
+                1_050,
+            );
+        }
+        RecordOp::ZeroMinRtt => {
+            let length = Duration::from_millis(50);
+            let min_rtt = Duration::ZERO;
+            let flight = (1_200, 1_200u128 * 50_000);
+            apply_interval(
+                record,
+                reference,
+                key,
+                RecordCounted::for_test(
+                    length, 150_000, false, true, 2_400, flight, min_rtt, 0, 1_250,
+                ),
+                length,
+                150_000,
+                false,
+                true,
+                2_400,
+                flight,
+                min_rtt,
+                0,
+                1_250,
+            );
+        }
+        RecordOp::ZeroAcked => {
+            let length = Duration::from_millis(50);
+            let min_rtt = Duration::from_millis(50);
+            let flight = (0, 0);
+            apply_interval(
+                record,
+                reference,
+                key,
+                RecordCounted::for_test(length, 0, false, true, 2_400, flight, min_rtt, 0, 1_250),
+                length,
+                0,
+                false,
+                true,
+                2_400,
+                flight,
+                min_rtt,
+                0,
+                1_250,
+            );
+        }
+        RecordOp::SilenceSend => {
+            record.note_silence_send_for_test();
+            reference.silence_sends += 1;
+            key.silence_sends += 1;
+        }
+        RecordOp::GainGuardFiring => {
+            record.note_gain_guard_firing_for_test();
+            reference.gain_guard_firings += 1;
+            key.gain_guard_firings += 1;
+        }
+    }
+}
+
+fn assert_record_invariants(prev: &Record, curr: &Record, reference: &RecordReference) {
+    // Monotonicity across every counter.
+    assert!(curr.window_limited_for_test() >= prev.window_limited_for_test());
+    assert!(curr.floor_for_test() >= prev.floor_for_test());
+    assert!(curr.floor_lossless_for_test() >= prev.floor_lossless_for_test());
+    assert!(curr.peak_for_test() >= prev.peak_for_test());
+    assert!(curr.flight_bytes_for_test() >= prev.flight_bytes_for_test());
+    assert!(curr.silence_samples_for_test() >= prev.silence_samples_for_test());
+    assert!(curr.silence_sends_for_test() >= prev.silence_sends_for_test());
+    assert!(curr.gain_guard_firings_for_test() >= prev.gain_guard_firings_for_test());
+
+    // Exact hierarchy and conservation against independent running sums.
+    assert!(curr.floor_lossless_for_test() <= curr.floor_for_test());
+    assert!(curr.floor_for_test() <= curr.window_limited_for_test());
+    assert_eq!(curr.window_limited_for_test(), reference.window_limited);
+    assert_eq!(curr.floor_for_test(), reference.floor);
+    assert_eq!(curr.floor_lossless_for_test(), reference.floor_lossless);
+    assert_eq!(curr.peak_for_test(), reference.peak);
+    assert_eq!(curr.flight_bytes_for_test(), reference.flight_bytes);
+    assert_eq!(curr.silence_sends_for_test(), reference.silence_sends);
+    assert_eq!(
+        curr.gain_guard_firings_for_test(),
+        reference.gain_guard_firings
+    );
+
+    // Zero-sample division-by-zero immunity and exact mean/summary formulas.
+    let expected_flight = reference
+        .flight_in_min_rtts
+        .checked_div(u128::from(reference.flight_bytes))
+        .and_then(|v| u64::try_from(v).ok());
+    let expected_turnover = reference
+        .window_time
+        .checked_div(u128::from(reference.flight_bytes))
+        .and_then(|v| u64::try_from(v).ok());
+    let expected_base_mean = reference
+        .base_loss_weighted
+        .checked_div(reference.window_limited.as_micros())
+        .and_then(|v| u64::try_from(v).ok());
+    let expected_base_high =
+        (!reference.window_limited.is_zero()).then_some(reference.base_loss_peak);
+    let expected_gain_mean = reference
+        .gain_weighted
+        .checked_div(reference.window_limited.as_micros())
+        .and_then(|v| u64::try_from(v).ok());
+
+    assert_eq!(curr.flight_permille_for_test(), expected_flight);
+    assert_eq!(curr.turnover_permille_for_test(), expected_turnover);
+    assert_eq!(curr.base_loss_mean_for_test(), expected_base_mean);
+    assert_eq!(curr.base_loss_highest_for_test(), expected_base_high);
+    assert_eq!(curr.gain_mean_for_test(), expected_gain_mean);
+
+    if let Some(gain_mean) = curr.gain_mean_for_test() {
+        assert!((GAIN_FLOOR_PERMILLE..=CWND_GAIN_PERMILLE).contains(&gain_mean));
+    }
+}
+
+/// Exhaustively explores [`Record`] across uncounted startup/probe intervals, steady cruise and
+/// floor intervals (lossless and lossy), zero-`min_rtt` and zero-ACK edge intervals,
+/// `silence_sends`, and `gain_guard_firings`, proving counter monotonicity, exact
+/// `floor_lossless <= floor <= window_limited` conservation, zero-sample division-by-zero
+/// immunity, and overflow-free saturating accounting (D169).
+#[test]
+fn model_check_congestion_record_interval_accounting_and_means() {
+    let init_key = RecordKey {
+        counted: 0,
+        floor: 0,
+        floor_lossless: 0,
+        nonzero_rtt_intervals: 0,
+        zero_rtt_intervals: 0,
+        silence_sends: 0,
+        gain_guard_firings: 0,
+        has_loss: false,
+    };
+    let init_rec = Record::default();
+    let init_ref = RecordReference::default();
+    assert_record_invariants(&init_rec, &init_rec, &init_ref);
+    assert_eq!(init_rec.flight_permille_for_test(), None);
+    assert_eq!(init_rec.turnover_permille_for_test(), None);
+    assert_eq!(init_rec.base_loss_mean_for_test(), None);
+    assert_eq!(init_rec.base_loss_highest_for_test(), None);
+    assert_eq!(init_rec.gain_mean_for_test(), None);
+
+    let mut visited: BTreeSet<RecordKey> = BTreeSet::new();
+    let mut queue: VecDeque<(RecordKey, Record, RecordReference)> = VecDeque::new();
+    visited.insert(init_key);
+    queue.push_back((init_key, init_rec, init_ref));
+
+    let mut saw_zero_min_rtt = false;
+    let mut saw_zero_acked_only = false;
+    let mut saw_floor_hierarchy = false;
+    let mut saw_silence_and_guard = false;
+    let mut transitions = 0usize;
+
+    while let Some((key, rec, reference)) = queue.pop_front() {
+        let mut ops = vec![RecordOp::UncountedPhase];
+        if key.counted < 3 {
+            ops.push(RecordOp::CruiseClean);
+            ops.push(RecordOp::CruiseLossy);
+            ops.push(RecordOp::FloorLossless);
+            ops.push(RecordOp::FloorLossy);
+            ops.push(RecordOp::ZeroMinRtt);
+            ops.push(RecordOp::ZeroAcked);
+        }
+        if key.silence_sends < 1 {
+            ops.push(RecordOp::SilenceSend);
+        }
+        if key.gain_guard_firings < 1 {
+            ops.push(RecordOp::GainGuardFiring);
+        }
+
+        for op in ops {
+            let mut next_rec = rec;
+            let mut next_ref = reference;
+            let mut next_key = key;
+            apply_record_op(&mut next_rec, &mut next_ref, &mut next_key, op);
+            assert_record_invariants(&rec, &next_rec, &next_ref);
+            transitions += 1;
+
+            if next_key.zero_rtt_intervals > 0 && next_rec.flight_bytes_for_test() == 0 {
+                saw_zero_min_rtt = true;
+                assert_eq!(next_rec.flight_permille_for_test(), None);
+                assert_eq!(next_rec.turnover_permille_for_test(), None);
+            }
+            if next_key.counted > 0
+                && next_rec.flight_bytes_for_test() == 0
+                && next_key.nonzero_rtt_intervals > 0
+            {
+                saw_zero_acked_only = true;
+                assert_eq!(next_rec.flight_permille_for_test(), None);
+                assert_eq!(next_rec.turnover_permille_for_test(), None);
+            }
+            if next_rec.floor_lossless_for_test() > Duration::ZERO
+                && next_rec.floor_lossless_for_test() < next_rec.floor_for_test()
+                && next_rec.floor_for_test() < next_rec.window_limited_for_test()
+            {
+                saw_floor_hierarchy = true;
+            }
+            if next_rec.silence_sends_for_test() > 0 && next_rec.gain_guard_firings_for_test() > 0 {
+                saw_silence_and_guard = true;
+            }
+
+            if visited.insert(next_key) {
+                queue.push_back((next_key, next_rec, next_ref));
+            }
+        }
+    }
+
+    // Extreme-value saturation boundary: huge durations, rates, and byte-microseconds saturate
+    // without panicking or dividing by zero.
+    let mut extreme = Record::default();
+    extreme.count_for_test(RecordCounted::for_test(
+        Duration::MAX,
+        u64::MAX,
+        true,
+        true,
+        u64::MAX,
+        (u64::MAX, u128::MAX),
+        Duration::from_micros(1),
+        1_000_000,
+        CWND_GAIN_PERMILLE,
+    ));
+    extreme.count_for_test(RecordCounted::for_test(
+        Duration::MAX,
+        u64::MAX,
+        true,
+        true,
+        u64::MAX,
+        (u64::MAX, u128::MAX),
+        Duration::ZERO,
+        1_000_000,
+        CWND_GAIN_PERMILLE,
+    ));
+    extreme.note_silence_sample_for_test();
+    extreme.note_silence_send_for_test();
+    extreme.note_gain_guard_firing_for_test();
+    assert_eq!(extreme.window_limited_for_test(), Duration::MAX);
+    assert_eq!(extreme.floor_for_test(), Duration::MAX);
+    assert_eq!(extreme.floor_lossless_for_test(), Duration::MAX);
+    assert_eq!(extreme.peak_for_test(), u64::MAX);
+    assert_eq!(extreme.flight_bytes_for_test(), u64::MAX);
+    assert_eq!(extreme.silence_samples_for_test(), 1);
+    assert_eq!(extreme.silence_sends_for_test(), 1);
+    assert_eq!(extreme.gain_guard_firings_for_test(), 1);
+    let _ = extreme.flight_permille_for_test();
+    let _ = extreme.turnover_permille_for_test();
+    let _ = extreme.base_loss_mean_for_test();
+    let _ = extreme.base_loss_highest_for_test();
+    let _ = extreme.gain_mean_for_test();
+
+    assert!(
+        saw_zero_min_rtt && saw_zero_acked_only && saw_floor_hierarchy && saw_silence_and_guard,
+        "Record BFS missed a required state-machine witness"
+    );
+    assert!(
+        visited.len() >= 100 && transitions >= 600,
+        "unexpectedly small Record state graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }

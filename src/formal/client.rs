@@ -8,10 +8,10 @@ use tokio::time::Instant;
 
 use crate::client::socks5::{Address, AddressRef, Host, HostRef};
 use crate::client::{
-    EVENT_FLIGHT_SPACING, EVENT_FLIGHTS, FIRST_RETRY_DELAY, FlightPlan, LAST_RETRY_DELAY,
-    LinkAsker, LinkState, MAX_HANDSHAKE_FLIGHTS, SILENT_FLIGHTS_AT, STALL_AFTER, STALL_PROBE_AFTER,
-    StallInner, StallStepOutcome, UDP_FLOW_TIMEOUT, UDP_RETRY_AFTER, UdpOutcome, UdpPermit,
-    UdpPermits, UdpTable, UdpTestPermits,
+    EVENT_FLIGHT_SPACING, EVENT_FLIGHTS, FIRST_RETRY_DELAY, FixedReplayBuf, FlightPlan,
+    LAST_RETRY_DELAY, LinkAsker, LinkState, MAX_HANDSHAKE_FLIGHTS, Replay, SILENT_FLIGHTS_AT,
+    STALL_AFTER, STALL_PROBE_AFTER, StallInner, StallStepOutcome, UDP_FLOW_TIMEOUT,
+    UDP_RETRY_AFTER, UdpOutcome, UdpPermit, UdpPermits, UdpTable, UdpTestPermits,
 };
 use crate::quic::clocks::{MEASURABLE_SLEEP, Reading};
 
@@ -1247,6 +1247,332 @@ fn model_check_udp_table_generation_and_timer_invariants() {
     assert!(
         visited.len() >= 80 && transitions >= 600,
         "unexpectedly small UdpTable state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14. client::tcp::Replay single-retry state machine & byte fidelity (D169, D170)
+// ---------------------------------------------------------------------------
+
+const REPLAY_TEST_CAP: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ReplayPhase {
+    Recording,
+    Retrying,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ReplaySpec {
+    phase: ReplayPhase,
+    /// Bytes held in the active recording or retry buffer (`0..=REPLAY_TEST_CAP`).
+    held_len: u8,
+    /// Prefix length sent by the local client on attempt 1, capped at `REPLAY_TEST_CAP + 1`.
+    sent_prefix: u8,
+    /// Whether `H3_REQUEST_REJECTED` already consumed the single allowed retry (`D170`).
+    retried: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReplayOp {
+    /// Local client sends a chunk of `0..=3` bytes before the server answers.
+    KeepChunk(u8),
+    /// Server commits the response (`200` / refusal) and releases any buffered replay bytes.
+    MarkAnswered,
+    /// Server resets with `H3_REQUEST_REJECTED` before answering; attempts `try_retry()`.
+    RejectRetry,
+    /// Retry upload hands off its staged initial bytes and drops the retry buffer.
+    FinishRetry,
+    /// Alternative single-step retry extraction via `take_for_retry()`.
+    TakeForRetry,
+}
+
+fn step_replay_spec(mut s: ReplaySpec, op: ReplayOp) -> (ReplaySpec, bool) {
+    let cap = u8::try_from(REPLAY_TEST_CAP).expect("small cap");
+    match op {
+        ReplayOp::KeepChunk(len) => {
+            if s.phase == ReplayPhase::Recording {
+                s.sent_prefix = s.sent_prefix.saturating_add(len).min(cap + 1);
+                if s.held_len.saturating_add(len) > cap {
+                    s.phase = ReplayPhase::Stopped;
+                    s.held_len = 0;
+                } else {
+                    s.held_len += len;
+                }
+            }
+            (s, false)
+        }
+        ReplayOp::MarkAnswered => {
+            if s.phase == ReplayPhase::Recording {
+                s.phase = ReplayPhase::Stopped;
+                s.held_len = 0;
+            }
+            (s, false)
+        }
+        ReplayOp::RejectRetry => match s.phase {
+            ReplayPhase::Recording => {
+                assert!(!s.retried, "retry must happen at most once");
+                s.phase = ReplayPhase::Retrying;
+                s.retried = true;
+                (s, true)
+            }
+            ReplayPhase::Retrying | ReplayPhase::Stopped => {
+                s.phase = ReplayPhase::Stopped;
+                s.held_len = 0;
+                (s, false)
+            }
+        },
+        ReplayOp::FinishRetry => {
+            if s.phase == ReplayPhase::Retrying {
+                s.phase = ReplayPhase::Stopped;
+                s.held_len = 0;
+            }
+            (s, false)
+        }
+        ReplayOp::TakeForRetry => match s.phase {
+            ReplayPhase::Recording => {
+                assert!(!s.retried, "retry must happen at most once");
+                s.phase = ReplayPhase::Stopped;
+                s.held_len = 0;
+                s.retried = true;
+                (s, true)
+            }
+            ReplayPhase::Retrying | ReplayPhase::Stopped => {
+                s.phase = ReplayPhase::Stopped;
+                s.held_len = 0;
+                (s, false)
+            }
+        },
+    }
+}
+
+fn replay_tcp_replay_trace(early_len: u8, trace: &[ReplayOp], expected: &ReplaySpec) {
+    let cap = u8::try_from(REPLAY_TEST_CAP).expect("small cap");
+    let mut next_byte = b'a';
+    let mut make_bytes = |n: u8| -> Vec<u8> {
+        let mut out = Vec::with_capacity(usize::from(n));
+        for _ in 0..n {
+            out.push(next_byte);
+            next_byte = if next_byte == b'z' {
+                b'A'
+            } else {
+                next_byte + 1
+            };
+        }
+        out
+    };
+
+    let early = make_bytes(early_len);
+    let mut vec_replay = Replay::with_cap(&early, REPLAY_TEST_CAP);
+    let mut fixed_replay =
+        Replay::<FixedReplayBuf<REPLAY_TEST_CAP>>::with_storage_cap(&early, REPLAY_TEST_CAP);
+    let mut client_prefix = early.clone();
+    let mut retries_granted = 0u8;
+
+    let mut spec = if early_len > cap {
+        ReplaySpec {
+            phase: ReplayPhase::Stopped,
+            held_len: 0,
+            sent_prefix: cap + 1,
+            retried: false,
+        }
+    } else {
+        ReplaySpec {
+            phase: ReplayPhase::Recording,
+            held_len: early_len,
+            sent_prefix: early_len,
+            retried: false,
+        }
+    };
+
+    let assert_synced = |vec_r: &Replay<Vec<u8>>,
+                         fixed_r: &Replay<FixedReplayBuf<REPLAY_TEST_CAP>>,
+                         spec: &ReplaySpec,
+                         prefix: &[u8]| {
+        let held = usize::from(spec.held_len);
+        assert_eq!(vec_r.held_len(), held);
+        assert_eq!(fixed_r.held_len(), held);
+        assert!(vec_r.held_len() <= REPLAY_TEST_CAP);
+        assert_eq!(vec_r.initial_bytes(), fixed_r.initial_bytes());
+        match spec.phase {
+            ReplayPhase::Stopped => {
+                assert_eq!(vec_r.held_len(), 0, "stopped state must release buffer");
+                assert!(vec_r.initial_bytes().is_empty());
+            }
+            ReplayPhase::Recording | ReplayPhase::Retrying => {
+                assert_eq!(
+                    vec_r.initial_bytes(),
+                    &prefix[..held],
+                    "replay buffer must match exact client byte prefix"
+                );
+            }
+        }
+    };
+
+    assert_synced(&vec_replay, &fixed_replay, &spec, &client_prefix);
+
+    for &op in trace {
+        let prev = spec;
+        let (next_spec, expect_retry) = step_replay_spec(spec, op);
+        match op {
+            ReplayOp::KeepChunk(len) => {
+                let chunk = make_bytes(len);
+                if prev.phase == ReplayPhase::Recording {
+                    client_prefix.extend_from_slice(&chunk);
+                }
+                vec_replay.keep_unanswered(&chunk);
+                fixed_replay.keep_unanswered(&chunk);
+            }
+            ReplayOp::MarkAnswered => {
+                vec_replay.mark_answered();
+                fixed_replay.mark_answered();
+            }
+            ReplayOp::RejectRetry => {
+                let got_vec = vec_replay.try_retry();
+                let got_fixed = fixed_replay.try_retry();
+                assert_eq!(got_vec, expect_retry);
+                assert_eq!(got_fixed, expect_retry);
+                if got_vec {
+                    retries_granted += 1;
+                    assert!(retries_granted <= 1, "at most one retry per tunnel");
+                }
+            }
+            ReplayOp::FinishRetry => {
+                vec_replay.finish_retry_for_test();
+                fixed_replay.finish_retry_for_test();
+            }
+            ReplayOp::TakeForRetry => {
+                let expected_taken =
+                    expect_retry.then(|| client_prefix[..usize::from(prev.held_len)].to_vec());
+                let got_vec = vec_replay.take_for_retry();
+                let got_fixed = fixed_replay.take_for_retry().map(|buf| buf.to_vec());
+                assert_eq!(got_vec, expected_taken);
+                assert_eq!(got_fixed, expected_taken);
+                if got_vec.is_some() {
+                    retries_granted += 1;
+                    assert!(retries_granted <= 1, "at most one retry per tunnel");
+                }
+            }
+        }
+        spec = next_spec;
+        assert_synced(&vec_replay, &fixed_replay, &spec, &client_prefix);
+    }
+
+    assert_eq!(&spec, expected);
+}
+
+/// Exhaustively explores [`Replay`] (both `Replay<Vec<u8>>` and stack-backed
+/// `Replay<FixedReplayBuf<4>>`) across initial `early` lengths `0..=5`, chunk reads, cap-exceeding
+/// transitions, server `200` commitment (`mark_answered`), single `H3_REQUEST_REJECTED` retry
+/// (`try_retry` / `finish_retry` and `take_for_retry`), and non-retryable rejection paths, proving
+/// exact byte-for-byte prefix fidelity, at-most-once retry, and immediate buffer release on
+/// commitment or cap overshoot (D169, D170).
+#[test]
+fn model_check_tcp_replay_state_machine_and_byte_fidelity() {
+    let cap = u8::try_from(REPLAY_TEST_CAP).expect("small cap");
+    let mut visited: BTreeSet<ReplaySpec> = BTreeSet::new();
+    let mut queue: VecDeque<(u8, ReplaySpec, Vec<ReplayOp>)> = VecDeque::new();
+
+    let mut saw_cap_overshoot_init = false;
+    let mut saw_cap_overshoot_chunk = false;
+    let mut saw_answer_release = false;
+    let mut saw_retry_success = false;
+    let mut saw_exact_cap_retry = false;
+    let mut saw_second_rejection_refused = false;
+    let mut saw_take_for_retry = false;
+
+    for early_len in 0..=(cap + 1) {
+        let init = if early_len > cap {
+            saw_cap_overshoot_init = true;
+            ReplaySpec {
+                phase: ReplayPhase::Stopped,
+                held_len: 0,
+                sent_prefix: cap + 1,
+                retried: false,
+            }
+        } else {
+            ReplaySpec {
+                phase: ReplayPhase::Recording,
+                held_len: early_len,
+                sent_prefix: early_len,
+                retried: false,
+            }
+        };
+        if visited.insert(init) {
+            queue.push_back((early_len, init, Vec::new()));
+        }
+        replay_tcp_replay_trace(early_len, &[], &init);
+    }
+
+    let ops = [
+        ReplayOp::KeepChunk(0),
+        ReplayOp::KeepChunk(1),
+        ReplayOp::KeepChunk(2),
+        ReplayOp::KeepChunk(3),
+        ReplayOp::MarkAnswered,
+        ReplayOp::RejectRetry,
+        ReplayOp::FinishRetry,
+        ReplayOp::TakeForRetry,
+    ];
+
+    let mut transitions = 0usize;
+    while let Some((early_len, state, trace)) = queue.pop_front() {
+        for op in ops {
+            let (next, granted) = step_replay_spec(state, op);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            transitions += 1;
+
+            if matches!(op, ReplayOp::KeepChunk(n) if n > 0)
+                && state.phase == ReplayPhase::Recording
+                && next.phase == ReplayPhase::Stopped
+            {
+                saw_cap_overshoot_chunk = true;
+            }
+            if matches!(op, ReplayOp::MarkAnswered)
+                && state.phase == ReplayPhase::Recording
+                && state.held_len > 0
+                && next.phase == ReplayPhase::Stopped
+            {
+                saw_answer_release = true;
+            }
+            if matches!(op, ReplayOp::RejectRetry) && granted {
+                saw_retry_success = true;
+                if next.held_len == cap {
+                    saw_exact_cap_retry = true;
+                }
+            }
+            if matches!(op, ReplayOp::RejectRetry) && !granted && state.retried {
+                saw_second_rejection_refused = true;
+            }
+            if matches!(op, ReplayOp::TakeForRetry) && granted {
+                saw_take_for_retry = true;
+            }
+
+            if visited.insert(next) {
+                replay_tcp_replay_trace(early_len, &next_trace, &next);
+                queue.push_back((early_len, next, next_trace));
+            } else {
+                replay_tcp_replay_trace(early_len, &next_trace, &next);
+            }
+        }
+    }
+
+    assert!(
+        saw_cap_overshoot_init
+            && saw_cap_overshoot_chunk
+            && saw_answer_release
+            && saw_retry_success
+            && saw_exact_cap_retry
+            && saw_second_rejection_refused
+            && saw_take_for_retry,
+        "Replay BFS missed a required state-machine witness"
+    );
+    assert!(
+        visited.len() >= 15 && transitions >= 120,
+        "unexpectedly small Replay state graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }
