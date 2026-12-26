@@ -172,6 +172,77 @@ async fn masked_connect_randomizes_initial_mtu_within_ceiling() {
     );
 }
 
+/// When `proxy_overhead` clamps `mtu_upper_bound` to `MIN_INITIAL_MTU`, `ClientEndpoint` leaves
+/// `randomized` unset so `connect` uses the default `ClientConfig` directly without rebuilding it.
+#[tokio::test]
+async fn degenerate_initial_mtu_ceiling_skips_randomized_connect() {
+    let b64 = crate::base64::encode(&[9; crate::config::OBFUSCATION_KEY_LEN]);
+    let key: crate::config::ObfuscationKey = serde::Deserialize::deserialize(
+        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&b64),
+    )
+    .expect("obfuscation key");
+
+    let (_, degenerate_tls) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let degenerate = client_endpoint(
+        None,
+        degenerate_tls,
+        Datapath::Socket,
+        Some(&key),
+        false,
+        Duration::from_millis(150),
+        500,
+    )
+    .expect("degenerate masked endpoint");
+    assert!(
+        degenerate.randomized.is_none(),
+        "degenerate 1200..=1200 ceiling must skip per-attempt ClientConfig rebuilds"
+    );
+
+    let (_, normal_tls) = crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let normal = client_endpoint(
+        None,
+        normal_tls,
+        Datapath::Socket,
+        Some(&key),
+        false,
+        Duration::from_millis(150),
+        0,
+    )
+    .expect("normal masked endpoint");
+    assert!(
+        normal.randomized.is_some(),
+        "ceiling above MIN_INITIAL_MTU must populate randomized connect parameters"
+    );
+}
+
+/// `ProxyRebinder::rebind` wraps `path_events` across `u64::MAX -> 0` without panicking.
+#[tokio::test]
+async fn proxy_rebinder_rebind_wraps_path_events_at_u64_max() {
+    let (_, client_tls) = crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let endpoint = client_endpoint(
+        None,
+        client_tls,
+        Datapath::Socket,
+        None,
+        false,
+        Duration::from_millis(150),
+        0,
+    )
+    .expect("client endpoint");
+    endpoint.path_event_counter().send_replace(u64::MAX);
+    assert_eq!(endpoint.path_events(), u64::MAX);
+
+    let rebinder = endpoint.proxy_rebinder();
+    let socket = rebinder
+        .open_udp("127.0.0.1:1080".parse().expect("loopback relay"))
+        .expect("open loopback UDP socket");
+    rebinder
+        .rebind(socket, true)
+        .expect("rebind wraps path_events without overflowing");
+    assert_eq!(endpoint.path_events(), 0);
+}
+
 /// The retarget of the plain datapath, and the socket it binds. macOS only, as a server named by a
 /// host name is.
 #[cfg(target_os = "macos")]

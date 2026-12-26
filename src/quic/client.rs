@@ -132,13 +132,18 @@ fn client_endpoint_with_options(options: ClientEndpointOptions<'_>) -> Result<Cl
         fec,
         proxy_overhead,
     )?));
-    let randomized = sockets.keys.as_ref().map(|_| RandomizedConnect {
-        base_tls: tls.clone(),
-        initial_rtt,
-        fec,
-        proxy_overhead,
-        initial_mtu_ceiling: upper_bound.min(transport::MAX_RANDOMIZED_INITIAL_MTU),
-    });
+    let initial_mtu_ceiling = upper_bound.min(transport::MAX_RANDOMIZED_INITIAL_MTU);
+    let randomized = sockets
+        .keys
+        .as_ref()
+        .filter(|_| initial_mtu_ceiling > crate::config::MIN_INITIAL_MTU)
+        .map(|_| RandomizedConnect {
+            base_tls: tls.clone(),
+            initial_rtt,
+            fec,
+            proxy_overhead,
+            initial_mtu_ceiling,
+        });
     endpoint.set_default_client_config(tls);
     let under = Under { endpoint, sockets };
     let path_events = watch::Sender::new(0);
@@ -297,7 +302,8 @@ pub(crate) struct ClientEndpoint {
     carrier: Carrier,
     /// Advanced by the Network.framework supervisor (`nw`): see [`ClientEndpoint::path_events`].
     path_events: watch::Sender<u64>,
-    /// Present when `obfuscation_key` is set, to draw a per-attempt `initial_mtu` in `connect`.
+    /// Present when `obfuscation_key` is set and `initial_mtu_ceiling > MIN_INITIAL_MTU`, to draw
+    /// a per-attempt `initial_mtu` in `connect`.
     randomized: Option<RandomizedConnect>,
 }
 
@@ -478,7 +484,8 @@ impl ProxyRebinder {
             .rebind_abstract(wrapped)
             .context("failed to move the endpoint to the SOCKS5 relay UDP socket")?;
         if notify {
-            self.path_events.send_modify(|count| *count += 1);
+            self.path_events
+                .send_modify(|count| *count = count.wrapping_add(1));
         }
         Ok(())
     }
