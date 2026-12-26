@@ -534,7 +534,7 @@ async fn an_idle_target_to_client_pump_ends_cleanly_without_target_bytes() {
     // Client stops reading before the target ever becomes readable.
     let ((writer, _reader, quic), proxied, mut target, (_client, _send, mut recv)) =
         tunnel_and_target(&[0x00, 0x00]).await;
-    let (tcp_read, _tcp_write) = proxied.into_split();
+    let (tcp_read, tcp_write) = proxied.into_split();
     let state = watch::Sender::new(State::Running);
     let carried = AtomicU64::new(0);
     recv.stop(0u32.into()).expect("stop reading");
@@ -554,7 +554,10 @@ async fn an_idle_target_to_client_pump_ends_cleanly_without_target_bytes() {
     .expect("target_to_client exits on client stop");
     assert_eq!(*state.borrow(), State::TornDown(Teardown::ClientAbort));
     assert_eq!(carried.load(Ordering::Relaxed), 0);
-    drop(_tcp_write);
+    // Match `UploadHalf::drop`: forget the write half so Tokio does not call `shutdown(SHUT_WR)`
+    // and send a FIN ahead of the `SO_LINGER=0` close (`tcp_need_reset()` excludes `FIN_WAIT_2` on
+    // Linux).
+    tcp_write.forget();
     the_target_reads_a_reset(&mut target).await;
 
     // External teardown raised before the target ever becomes readable.
