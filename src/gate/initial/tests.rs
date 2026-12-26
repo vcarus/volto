@@ -588,3 +588,110 @@ fn decrypt_rejects_short_length_initials() {
         );
     }
 }
+
+/// Builds a valid QUIC v1 Initial packet carrying `payload` and packet number `pn` sealed under
+/// `dcid`'s client Initial keys, for exercising [`open_with`] and [`coalesced_frames`].
+fn seal_initial(dcid: &[u8], pn: u8, payload: &[u8]) -> Vec<u8> {
+    let keys = crate::tls::client_initial_keys(dcid);
+    let mut header = vec![0xc0];
+    header.extend_from_slice(&QUIC_V1.to_be_bytes());
+    header.push(u8::try_from(dcid.len()).expect("short dcid"));
+    header.extend_from_slice(dcid);
+    header.push(0x00); // SCID len
+    header.push(0x00); // Token len
+    let length = u64::try_from(1 + payload.len() + keys.packet.tag_len()).expect("fits varint");
+    put_varint(&mut header, length, 2);
+    let pn_offset = header.len();
+    header.push(pn);
+
+    let mut packet = Vec::with_capacity(header.len() + payload.len() + keys.packet.tag_len());
+    packet.extend_from_slice(&header);
+    packet.extend_from_slice(payload);
+    packet.resize(packet.len() + keys.packet.tag_len(), 0);
+    keys.packet
+        .encrypt(u64::from(pn), &mut packet, header.len());
+    keys.header.encrypt(pn_offset, &mut packet);
+    packet
+}
+
+/// Standard `<= 1500` B Initials reuse the thread-local pooled allocation across calls (including
+/// after a failed-tag decryption), coalesced multi-Initial datagrams hold distinct live buffers
+/// simultaneously, and jumbo `> 2048` B Initials decrypt accurately without being retained in the
+/// pool.
+#[test]
+fn opened_frames_pool_reuses_standard_buffers_supports_coalesced_and_drops_jumbos() {
+    let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+    FRAME_POOL.with_borrow_mut(Vec::clear);
+
+    // 1. Standard Initial decrypts, returns its buffer on drop, and the next decrypt (even after a
+    //    tampered-tag failure) reuses the exact same pooled allocation.
+    let payload_a = filled(1162, 0x3c);
+    let datagram_a = seal_initial(&dcid, 0, &payload_a);
+    let header_a = InitialHeader::parse(&datagram_a).expect("header parses");
+    let first_ptr = {
+        let (_, opened) = decrypt(&datagram_a, &header_a).expect("valid Initial opens");
+        assert_eq!(&*opened.frames, payload_a.as_slice());
+        assert_eq!(opened.frames.as_ref(), payload_a.as_slice());
+        assert_eq!(opened.frames.0.capacity(), INITIAL_POOL_CAP);
+        opened.frames.0.as_ptr()
+    };
+    assert_eq!(FRAME_POOL.with_borrow(Vec::len), 1);
+
+    let mut tampered = datagram_a.clone();
+    *tampered.last_mut().expect("non-empty") ^= 0x01;
+    let tampered_header = InitialHeader::parse(&tampered).expect("header parses");
+    assert!(decrypt(&tampered, &tampered_header).is_none());
+    assert_eq!(
+        FRAME_POOL.with_borrow(Vec::len),
+        1,
+        "failed decryption must return its buffer to the pool"
+    );
+
+    let (_, reopened) = decrypt(&datagram_a, &header_a).expect("valid Initial opens");
+    assert_eq!(
+        reopened.frames.0.as_ptr(),
+        first_ptr,
+        "subsequent standard Initial must reuse the pooled buffer"
+    );
+    assert_eq!(&*reopened.frames, payload_a.as_slice());
+    drop(reopened);
+
+    // 2. Coalesced multi-Initial datagram keeps both opened buffers alive at once.
+    let payload_b = filled(320, 0x5a);
+    let mut coalesced = seal_initial(&dcid, 0, &payload_a);
+    coalesced.extend_from_slice(&seal_initial(&dcid, 1, &payload_b));
+    let first_header = InitialHeader::parse(&coalesced).expect("first header parses");
+    let (keys, first) = decrypt(&coalesced, &first_header).expect("first opens");
+    let followers =
+        coalesced_frames(&keys, &coalesced, &first_header).expect("coalesced follower opens");
+    assert_eq!(followers.len(), 1);
+    assert_eq!(&*first.frames, payload_a.as_slice());
+    assert_eq!(&*followers[0].frames, payload_b.as_slice());
+    assert_ne!(first.frames.0.as_ptr(), followers[0].frames.0.as_ptr());
+    drop(followers);
+    drop(first);
+    assert_eq!(FRAME_POOL.with_borrow(Vec::len), 2);
+
+    // 3. Jumbo `> MAX_POOLED_CAP` Initial decrypts accurately, rejects tampered tags, and is freed
+    //    instead of retained in the pool.
+    FRAME_POOL.with_borrow_mut(Vec::clear);
+    let jumbo_payload = filled(MAX_POOLED_CAP + 256, 0x77);
+    let jumbo_datagram = seal_initial(&dcid, 2, &jumbo_payload);
+    let jumbo_header = InitialHeader::parse(&jumbo_datagram).expect("jumbo header parses");
+    {
+        let (_, opened) = decrypt(&jumbo_datagram, &jumbo_header).expect("jumbo Initial opens");
+        assert_eq!(&*opened.frames, jumbo_payload.as_slice());
+        assert!(opened.frames.0.capacity() > MAX_POOLED_CAP);
+    }
+    assert_eq!(
+        FRAME_POOL.with_borrow(Vec::len),
+        0,
+        "jumbo buffer above MAX_POOLED_CAP must not be retained in the pool"
+    );
+
+    let mut tampered_jumbo = jumbo_datagram;
+    *tampered_jumbo.last_mut().expect("non-empty") ^= 0x80;
+    let tampered_jumbo_header = InitialHeader::parse(&tampered_jumbo).expect("header parses");
+    assert!(decrypt(&tampered_jumbo, &tampered_jumbo_header).is_none());
+    assert_eq!(FRAME_POOL.with_borrow(Vec::len), 0);
+}

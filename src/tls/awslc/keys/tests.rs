@@ -144,6 +144,22 @@ fn client_initial_packet_matches_appendix_a2() {
         .decrypt(2, &header, &mut body)
         .expect("the RFC's packet opens");
     assert_eq!(&body[..], &payload[..]);
+
+    // `decrypt_in_place` opens the same ciphertext without `BytesMut` and rejects a tampered tag.
+    let mut slice_body = packet[header.len()..].to_vec();
+    let plain_len = keys
+        .packet
+        .decrypt_in_place(2, &header, &mut slice_body)
+        .expect("in-place decrypt opens the RFC's packet");
+    assert_eq!(&slice_body[..plain_len], &payload[..]);
+
+    let mut tampered = packet[header.len()..].to_vec();
+    *tampered.last_mut().expect("non-empty") ^= 0x80;
+    assert!(
+        keys.packet
+            .decrypt_in_place(2, &header, &mut tampered)
+            .is_err()
+    );
 }
 
 /// A.3: the whole server Initial, sealed with the server Initial keys through the trait objects

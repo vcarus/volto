@@ -473,10 +473,8 @@ pub(super) fn judge_flight(
 
 #[cfg(test)]
 mod tests {
-    use bytes::BytesMut;
-
     use super::*;
-    use crate::gate::initial::Packet;
+    use crate::gate::initial::{OpenedFrames, Packet};
 
     fn crypto_frame(offset: u8, data: &[u8]) -> Vec<u8> {
         let mut frame = vec![0x06, offset, u8::try_from(data.len()).expect("short")];
@@ -486,7 +484,7 @@ mod tests {
 
     fn opened(frames: &[u8]) -> Opened {
         Opened {
-            frames: BytesMut::from(frames),
+            frames: OpenedFrames::from(frames),
             packet: Packet {
                 number: 0,
                 number_length: 1,

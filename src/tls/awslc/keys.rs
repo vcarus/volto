@@ -440,6 +440,20 @@ impl AeadPacketKey {
         }
         Nonce::assume_unique_for_key(nonce)
     }
+
+    /// Decrypts `payload` in place (ciphertext plus trailing AEAD tag) using `header` as
+    /// associated data and returns the plaintext length, avoiding a `BytesMut` allocation.
+    pub(crate) fn decrypt_in_place(
+        &self,
+        packet: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        self.key
+            .open_in_place(self.nonce(packet), Aad::from(header), payload)
+            .map_err(|_| CryptoError)
+            .map(|plain| plain.len())
+    }
 }
 
 impl PacketKey for AeadPacketKey {
@@ -460,11 +474,7 @@ impl PacketKey for AeadPacketKey {
         header: &[u8],
         payload: &mut BytesMut,
     ) -> Result<(), CryptoError> {
-        let plain_len = self
-            .key
-            .open_in_place(self.nonce(packet), Aad::from(header), payload.as_mut())
-            .map_err(|_| CryptoError)?
-            .len();
+        let plain_len = self.decrypt_in_place(packet, header, payload.as_mut())?;
         payload.truncate(plain_len);
         Ok(())
     }

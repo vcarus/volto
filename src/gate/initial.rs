@@ -4,9 +4,8 @@
 //! packet protection under the Initial keys, and the walk of the frames that finds the CRYPTO data.
 //! Every byte read here comes from a peer that has not authenticated.
 
-use std::ops::Range;
-
-use bytes::BytesMut;
+use std::cell::RefCell;
+use std::ops::{Deref, Range};
 
 use super::MAX_CONNECTION_ID;
 use crate::hello::MAX_INITIAL_FLIGHT;
@@ -224,10 +223,14 @@ fn open_with(keys: &ClientInitialKeys, datagram: &[u8], header: &InitialHeader) 
         return None;
     }
 
-    let mut frames = BytesMut::from(&datagram[number_end..header.packet_end]);
-    keys.packet
-        .decrypt(number, &head[..number_end], &mut frames)
+    let ciphertext = &datagram[number_end..header.packet_end];
+    // Wrap before AEAD decryption so a failed tag check still returns the buffer to `FRAME_POOL`.
+    let mut frames = OpenedFrames::take(ciphertext);
+    let plain_len = keys
+        .packet
+        .decrypt_in_place(number, &head[..number_end], &mut frames.0)
         .ok()?;
+    frames.0.truncate(plain_len);
     Some(Opened {
         frames,
         packet: Packet {
@@ -240,10 +243,83 @@ fn open_with(keys: &ClientInitialKeys, datagram: &[u8], header: &InitialHeader) 
     })
 }
 
+/// Default initial capacity of a pooled frame buffer: covers every standard-MTU QUIC Initial
+/// payload without reallocation while staying within [`MAX_POOLED_CAP`].
+const INITIAL_POOL_CAP: usize = 1500;
+
+/// Maximum buffer capacity retained in [`FRAME_POOL`] on drop; jumbo Initial payloads above this
+/// bound are freed immediately instead of pinning large buffers per worker thread.
+const MAX_POOLED_CAP: usize = 2048;
+
+/// Maximum buffers kept in [`FRAME_POOL`] per worker thread (at most 8 KiB per thread), enough to
+/// cover a first Initial plus coalesced followers without steady-state allocation.
+const MAX_POOLED_BUFS: usize = 4;
+
+thread_local! {
+    static FRAME_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Decrypted frames of an Initial packet backed by a bounded thread-local buffer pool.
+///
+/// Wrapping the buffer before AEAD decryption ensures that even failed decryptions return their
+/// buffer to [`FRAME_POOL`] on drop, avoiding steady-state heap allocations under unauthenticated
+/// Initial floods while keeping `Opened` and `Classified` small on the stack.
+pub(super) struct OpenedFrames(Vec<u8>);
+
+impl OpenedFrames {
+    fn take(ciphertext: &[u8]) -> Self {
+        let mut buf = FRAME_POOL
+            .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Vec::with_capacity(ciphertext.len().max(INITIAL_POOL_CAP)));
+        buf.clear();
+        buf.extend_from_slice(ciphertext);
+        Self(buf)
+    }
+}
+
+impl Drop for OpenedFrames {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        if buf.capacity() > 0 && buf.capacity() <= MAX_POOLED_CAP {
+            buf.clear();
+            let _ = FRAME_POOL.try_with(|pool| {
+                if let Ok(mut pool) = pool.try_borrow_mut()
+                    && pool.len() < MAX_POOLED_BUFS
+                {
+                    pool.push(buf);
+                }
+            });
+        }
+    }
+}
+
+impl Deref for OpenedFrames {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for OpenedFrames {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl From<&[u8]> for OpenedFrames {
+    fn from(frames: &[u8]) -> Self {
+        Self::take(frames)
+    }
+}
+
 /// One Initial packet the gate opened: its frames, and what the hold compares between the packets
 /// of a flight.
 pub(crate) struct Opened {
-    pub(super) frames: BytesMut,
+    pub(super) frames: OpenedFrames,
     pub(super) packet: Packet,
 }
 
