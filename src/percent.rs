@@ -5,7 +5,7 @@
 //! `target_host` on the client (`client::udp::flow`).
 
 use std::borrow::Cow;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::str::Utf8Error;
 
 /// Percent-decodes `input` and validates the result as UTF-8.
@@ -53,17 +53,40 @@ pub(crate) fn encode_template_host(input: &str) -> impl fmt::Display + '_ {
 /// Display adapter returned by [`encode_template_host`].
 struct TemplateHost<'a>(&'a str);
 
+/// Whether `byte` belongs to RFC 3986 §2.3's unreserved ASCII set (`ALPHA / DIGIT / "-" / "." /
+/// "_" / "~"`).
+fn is_unreserved(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+    )
+}
+
 impl fmt::Display for TemplateHost<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for &byte in self.0.as_bytes() {
-            if matches!(
-                byte,
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
-            ) {
-                f.write_char(char::from(byte))?;
-            } else {
-                write!(f, "%{byte:02X}")?;
+        const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let bytes = self.0.as_bytes();
+        let mut run_start = 0;
+        for (i, &byte) in bytes.iter().enumerate() {
+            if is_unreserved(byte) {
+                continue;
             }
+            if run_start < i {
+                // Every byte in `run_start..i` is ASCII unreserved, so both endpoints lie on UTF-8
+                // char boundaries in `self.0`.
+                f.write_str(&self.0[run_start..i])?;
+            }
+            let escaped = [
+                b'%',
+                UPPER_HEX[usize::from(byte >> 4)],
+                UPPER_HEX[usize::from(byte & 0x0f)],
+            ];
+            let text = std::str::from_utf8(&escaped).map_err(|_| fmt::Error)?;
+            f.write_str(text)?;
+            run_start = i + 1;
+        }
+        if run_start < bytes.len() {
+            f.write_str(&self.0[run_start..])?;
         }
         Ok(())
     }
@@ -123,6 +146,57 @@ mod tests {
         );
         assert_eq!(encode_template_host("AZaz09-._~").to_string(), "AZaz09-._~");
         assert_eq!(encode_template_host("a/b c%d").to_string(), "a%2Fb%20c%25d");
+    }
+
+    #[test]
+    fn encode_emits_pure_unreserved_hostname_in_single_write_str() {
+        struct CountingWriter {
+            out: String,
+            writes: usize,
+        }
+        impl fmt::Write for CountingWriter {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.writes += 1;
+                self.out.push_str(s);
+                Ok(())
+            }
+        }
+
+        let mut writer = CountingWriter {
+            out: String::new(),
+            writes: 0,
+        };
+        fmt::write(
+            &mut writer,
+            format_args!("{}", encode_template_host("edge-01.example_~host")),
+        )
+        .expect("format pure unreserved hostname");
+        assert_eq!(writer.out, "edge-01.example_~host");
+        assert_eq!(writer.writes, 1);
+
+        let mut empty = CountingWriter {
+            out: String::new(),
+            writes: 0,
+        };
+        fmt::write(&mut empty, format_args!("{}", encode_template_host("")))
+            .expect("format empty string");
+        assert_eq!(empty.out, "");
+        assert_eq!(empty.writes, 0);
+    }
+
+    #[test]
+    fn encode_handles_ipv6_zone_ids_adjacent_leading_trailing_and_utf8() {
+        assert_eq!(
+            encode_template_host("fe80::1%en0").to_string(),
+            "fe80%3A%3A1%25en0"
+        );
+        assert_eq!(encode_template_host("::%/").to_string(), "%3A%3A%25%2F");
+        assert_eq!(encode_template_host(":host:").to_string(), "%3Ahost%3A");
+        assert_eq!(
+            encode_template_host("café.example").to_string(),
+            "caf%C3%A9.example"
+        );
+        assert_eq!(encode_template_host("").to_string(), "");
     }
 
     proptest::proptest! {
