@@ -102,6 +102,11 @@ impl Flows {
         self.0.largest.fetch_min(largest, Ordering::Relaxed);
     }
 
+    /// The largest wire datagram ceiling currently enforced by this FEC layer.
+    pub(crate) fn largest(&self) -> usize {
+        self.0.largest.load(Ordering::Relaxed)
+    }
+
     /// The longest datagram the layer frames: one that the trailer keeps within the end's largest,
     /// and that the code takes.
     pub(in crate::quic) fn largest_source(&self) -> usize {

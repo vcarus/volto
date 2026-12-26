@@ -2135,3 +2135,62 @@ async fn drain_flushes_trailing_refusal_summary() {
         "unexpected refusal summary fields: {summary}"
     );
 }
+
+/// Raising `limits.mtu_upper_bound` across a reload while `server.fec` is enabled emits a
+/// `bg9ux69o` warning naming both bounds, while lowering it updates the FEC ceiling quietly.
+#[tokio::test]
+async fn reload_warns_when_raising_mtu_upper_bound_with_fec_enabled() {
+    let key = crate::config::tests::OBFUSCATION_KEY;
+    let bound = bound_server(&format!(
+        "obfuscation_key = {key:?}\nfec = true\n[limits]\nmtu_upper_bound = 1400\n"
+    ));
+    let handle = bound.server.reload_handle();
+
+    // Raising above 1400 cannot raise the active FEC ceiling and must warn via `bg9ux69o`.
+    bound.rewrite(&format!(
+        "obfuscation_key = {key:?}\nfec = true\n[limits]\nmtu_upper_bound = 1450\n"
+    ));
+    let raised = crate::logfmt::captured("warn", || {
+        handle.reload(&bound.config_path).expect("reload applies");
+    });
+    assert!(
+        raised.contains("log_id=\"bg9ux69o\"")
+            && raised.contains("limits.mtu_upper_bound was raised to 1450")
+            && raised.contains("1400"),
+        "expected FEC mtu_upper_bound warning on raise:\n{raised}"
+    );
+    assert_eq!(
+        bound.server.fec.as_ref().expect("fec enabled").largest(),
+        1400
+    );
+
+    // Lowering to 1350 applies cleanly with no mtu_upper_bound warning.
+    bound.rewrite(&format!(
+        "obfuscation_key = {key:?}\nfec = true\n[limits]\nmtu_upper_bound = 1350\n"
+    ));
+    let lowered = crate::logfmt::captured("warn", || {
+        handle.reload(&bound.config_path).expect("reload applies");
+    });
+    assert!(
+        !lowered.contains("limits.mtu_upper_bound"),
+        "lowering mtu_upper_bound must not warn:\n{lowered}"
+    );
+    assert_eq!(
+        bound.server.fec.as_ref().expect("fec enabled").largest(),
+        1350
+    );
+
+    // Raising back to 1400 now warns against the lowered 1350 ceiling.
+    bound.rewrite(&format!(
+        "obfuscation_key = {key:?}\nfec = true\n[limits]\nmtu_upper_bound = 1400\n"
+    ));
+    let raised_again = crate::logfmt::captured("warn", || {
+        handle.reload(&bound.config_path).expect("reload applies");
+    });
+    assert!(
+        raised_again.contains("log_id=\"bg9ux69o\"")
+            && raised_again.contains("limits.mtu_upper_bound was raised to 1400")
+            && raised_again.contains("1350"),
+        "expected FEC mtu_upper_bound warning against lowered ceiling:\n{raised_again}"
+    );
+}

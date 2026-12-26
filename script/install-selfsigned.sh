@@ -2130,6 +2130,8 @@ conf_obfuscation_key="$CONF_VALUE"
 # docs/configuration.md, Forward error correction, word for word.
 conf_bool fec
 conf_fec="$CONF_VALUE"
+conf_bool session_auth
+conf_session_auth="$CONF_VALUE"
 
 echo
 echo "==> done"
@@ -2145,6 +2147,9 @@ esac
 if [ "$conf_fec" = true ]; then
     echo "fec:         on, for a bauta that holds the obfuscation key and sets fec = true (docs/configuration.md, Forward error correction)"
     echo "             The server sends repairs only for the bursts that open within its ceiling: a bucket per connection, no deeper than 16 MB and refilled at no more than 4 MB/s, that every datagram of the protected flow drains, and that a burst's repairs drain by the bytes they take beyond the burst's own datagrams."
+fi
+if [ "$conf_session_auth" = true ]; then
+    echo "session_auth: on, for a bauta client (authenticate once per QUIC connection)"
 fi
 echo
 echo "Surge policy line (replace the address if this host is behind a relay):"
