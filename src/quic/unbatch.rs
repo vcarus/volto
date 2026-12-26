@@ -160,7 +160,7 @@ impl<const SLOTS: usize> Held<SLOTS> {
     }
 }
 
-#[cfg(kani)]
+#[cfg(any(test, kani))]
 impl<const SLOTS: usize> Held<SLOTS> {
     /// Seeds a `Held<SLOTS>` directly from pre-populated buffer bytes, entry stride, metadata, and
     /// filled slot count for bounded model checking without a socket (D169).
@@ -180,12 +180,12 @@ impl<const SLOTS: usize> Held<SLOTS> {
         }
     }
 
-    /// Exposes [`Held::holds`] to `crate::kani`.
+    /// Exposes [`Held::holds`] to `crate::formal::quic` and `crate::kani` (D169).
     pub(crate) fn holds_for_kani(&self) -> bool {
         self.holds()
     }
 
-    /// Exposes [`Held::hand_up`] to `crate::kani`.
+    /// Exposes [`Held::hand_up`] to `crate::formal::quic` and `crate::kani` (D169).
     pub(crate) fn hand_up_for_kani(
         &mut self,
         bufs: &mut [IoSliceMut<'_>],

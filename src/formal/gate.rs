@@ -7,10 +7,11 @@ use crate::gate::hold::alike::{Numbers, expand};
 use crate::gate::hold::{Arrival, Dropped, HOLD_HELLO_BYTES, HOLD_LIFETIME, HoldLimits, Memory};
 use crate::gate::initial::{Packet, Refused, Stream};
 use crate::gate::replay::Replay;
-use crate::gate::{Names, Policy, Screened};
+use crate::gate::{Expected, Names, Policy, Screened};
 use crate::hello;
 use crate::quicapi::ConnectionId;
 use crate::quicapi::udp::RecvMeta;
+use crate::tls::{EchKey, EchKeySet};
 
 // ---------------------------------------------------------------------------
 // 3. Numbers packet-number expansion & duplicate-window parity
@@ -757,5 +758,273 @@ fn model_check_gate_hold_eviction_and_byte_conservation() {
         visited.len() >= 25 && transitions >= 250,
         "unexpectedly small Hold state graph: visited={}, transitions={transitions}",
         visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. gate::policy::Expected reload & drain latching exhaustive BFS (D115, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PolicyKind {
+    Off,
+    NamesOnly,
+    EchOptional,
+    EchRequired,
+}
+
+impl PolicyKind {
+    const ALL: [Self; 4] = [
+        Self::Off,
+        Self::NamesOnly,
+        Self::EchOptional,
+        Self::EchRequired,
+    ];
+
+    const fn is_on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    const fn has_ech(self) -> bool {
+        matches!(self, Self::EchOptional | Self::EchRequired)
+    }
+
+    const fn requires_ech(self) -> bool {
+        matches!(self, Self::EchRequired)
+    }
+
+    fn build(self, ech_keys: &Arc<EchKeySet>) -> Policy {
+        match self {
+            Self::Off => Policy::new(Names::new(&[]), None, false),
+            Self::NamesOnly => {
+                Policy::new(Names::new(&["allowed.example".to_owned()]), None, false)
+            }
+            Self::EchOptional => Policy::new(
+                Names::new(&["allowed.example".to_owned()]),
+                Some(Arc::clone(ech_keys)),
+                false,
+            ),
+            Self::EchRequired => Policy::new(
+                Names::new(&["allowed.example".to_owned()]),
+                Some(Arc::clone(ech_keys)),
+                true,
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ExpectedSpec {
+    policy: PolicyKind,
+    held: bool,
+    replay_count: u8,
+    closed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ExpectedOp {
+    Reload(PolicyKind),
+    InsertHold,
+    InsertReplay,
+    Close,
+}
+
+/// Exhaustively explores [`Expected::set`] reloads across `{Off, NamesOnly, EchOptional,
+/// EchRequired}`, hold/replay insertions when ECH is active, and [`Expected::close`] drain
+/// latching using a single pre-generated [`EchKey`] outside the BFS loop (D115, D169):
+/// - `any == current().is_on()` after every initialization and reload;
+/// - `is_closed()` is strictly monotonic once [`Expected::close`] is called, even across later
+///   reloads;
+/// - reloading to a policy with `ech.is_none()` clears `hold` while preserving `replay`;
+/// - ECH-to-ECH reloads preserve both `hold` and `replay`.
+#[test]
+fn model_check_gate_expected_reload_and_drain_invariants() {
+    const ENCS: [&[u8]; 2] = [b"enc-reload-0", b"enc-reload-1"];
+
+    // Generate one ECH key once outside the BFS loop so the entire state-space check stays fast.
+    let key = Arc::new(EchKey::generate("public.example", 7, 0).expect("test ECH key"));
+    let ech_keys = Arc::new(EchKeySet::new(key));
+
+    let allowed = minimal_client_hello("allowed.example");
+    let first_half = &allowed[..allowed.len() / 2];
+    let dgram = vec![0u8; 100];
+    let base_now = Instant::now();
+    let pkt = Packet {
+        number: 0,
+        number_length: 1,
+        reserved: 0,
+        scid: 0..0,
+        token: 0..0,
+    };
+
+    let mut saw_key_removal_clear = false;
+    let mut saw_ech_to_ech_preserve = false;
+    let mut saw_reload_after_close = false;
+    let mut saw_replay_across_off_and_back = false;
+
+    let mut replay = |trace: &[ExpectedOp]| -> ExpectedSpec {
+        let expected = Expected::new(PolicyKind::Off.build(&ech_keys));
+        let mut spec = ExpectedSpec {
+            policy: PolicyKind::Off,
+            held: false,
+            replay_count: 0,
+            closed: false,
+        };
+        let mut dropped_ech_with_replay = false;
+
+        assert_eq!(
+            expected.any_for_tests(),
+            expected.current().is_on_for_tests()
+        );
+        assert!(!expected.is_closed_for_tests());
+
+        for &op in trace {
+            let prev = spec;
+            match op {
+                ExpectedOp::Reload(next_policy) => {
+                    expected.set(next_policy.build(&ech_keys));
+                    spec.policy = next_policy;
+                    if !next_policy.has_ech() {
+                        if prev.held {
+                            saw_key_removal_clear = true;
+                        }
+                        if prev.replay_count > 0 {
+                            dropped_ech_with_replay = true;
+                        }
+                        spec.held = false;
+                    } else {
+                        if prev.policy.has_ech() && prev.held && prev.replay_count > 0 {
+                            saw_ech_to_ech_preserve = true;
+                        }
+                        if dropped_ech_with_replay && prev.replay_count > 0 {
+                            // Cross-address replay must still be rejected after a key is removed
+                            // and reloaded later.
+                            assert!(
+                                !expected.admit_replay_for_tests(ENCS[0], peer(2)),
+                                "replay entry must still block cross-address replay after reload"
+                            );
+                            assert!(
+                                expected.admit_replay_for_tests(ENCS[0], peer(1)),
+                                "replay entry must still admit same-address retransmission"
+                            );
+                            saw_replay_across_off_and_back = true;
+                        }
+                    }
+                    if prev.closed {
+                        saw_reload_after_close = true;
+                    }
+                }
+                ExpectedOp::InsertHold => {
+                    assert!(spec.policy.has_ech());
+                    if !spec.held {
+                        let arrival = Arrival {
+                            now: base_now,
+                            meta: RecvMeta {
+                                addr: peer(1),
+                                ..RecvMeta::default()
+                            },
+                            datagram: &dgram,
+                            dcid: ConnectionId::new(&[0x51; 8]),
+                            first: &pkt,
+                            more: &[],
+                        };
+                        let frags: &[(u64, &[u8])] = &[(0, first_half)];
+                        let mut drops = Vec::new();
+                        let screened = expected.memory_for_tests().take(
+                            &arrival,
+                            Ok(frags),
+                            &mut |addr, why| drops.push((addr, why)),
+                        );
+                        assert_eq!(screened, Screened::Held);
+                        assert!(drops.is_empty());
+                        spec.held = true;
+                    }
+                }
+                ExpectedOp::InsertReplay => {
+                    assert!(spec.policy.has_ech());
+                    if usize::from(spec.replay_count) < ENCS.len() {
+                        let enc = ENCS[usize::from(spec.replay_count)];
+                        assert!(expected.admit_replay_for_tests(enc, peer(1)));
+                        spec.replay_count += 1;
+                    }
+                }
+                ExpectedOp::Close => {
+                    expected.close();
+                    spec.closed = true;
+                }
+            }
+
+            let cur = expected.current();
+            assert_eq!(cur.is_on_for_tests(), spec.policy.is_on());
+            assert_eq!(expected.any_for_tests(), cur.is_on_for_tests());
+            assert_eq!(cur.has_ech_for_tests(), spec.policy.has_ech());
+            assert_eq!(cur.requires_ech_for_tests(), spec.policy.requires_ech());
+            assert_eq!(expected.is_closed_for_tests(), spec.closed);
+            if prev.closed {
+                assert!(
+                    expected.is_closed_for_tests(),
+                    "Expected::close must latch monotonically"
+                );
+            }
+            let flights = expected.memory_for_tests().hold.flights();
+            let bytes = expected.memory_for_tests().hold.bytes();
+            assert_eq!(flights, usize::from(spec.held));
+            assert_eq!(bytes > 0, spec.held);
+            assert_eq!(
+                expected.replay_len_for_tests(),
+                usize::from(spec.replay_count)
+            );
+        }
+
+        spec
+    };
+
+    let init = ExpectedSpec {
+        policy: PolicyKind::Off,
+        held: false,
+        replay_count: 0,
+        closed: false,
+    };
+    let mut visited: BTreeSet<ExpectedSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(ExpectedSpec, Vec<ExpectedOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        let mut ops = Vec::with_capacity(7);
+        for policy in PolicyKind::ALL {
+            ops.push(ExpectedOp::Reload(policy));
+        }
+        if state.policy.has_ech() {
+            ops.push(ExpectedOp::InsertHold);
+            ops.push(ExpectedOp::InsertReplay);
+        }
+        ops.push(ExpectedOp::Close);
+
+        for op in ops {
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            let next = replay(&next_trace);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            }
+        }
+    }
+
+    assert_eq!(
+        visited.len(),
+        36,
+        "2 non-ECH x 1 hold x 3 replay x 2 closed + 2 ECH x 2 hold x 3 replay x 2 closed"
+    );
+    assert!(transitions >= 200);
+    assert!(
+        saw_key_removal_clear
+            && saw_ech_to_ech_preserve
+            && saw_reload_after_close
+            && saw_replay_across_off_and_back,
+        "BFS must cover key-removal clear, ECH-to-ECH preserve, post-close reload, and replay \
+         survival across key removal"
     );
 }

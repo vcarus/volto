@@ -45,6 +45,24 @@ impl Policy {
     pub(crate) fn names(&self) -> &Names {
         &self.names
     }
+
+    /// Exposes [`Policy::is_on`] to `crate::formal::gate` (D169).
+    #[cfg(test)]
+    pub(crate) fn is_on_for_tests(&self) -> bool {
+        self.is_on()
+    }
+
+    /// Whether an ECH key set is configured on this policy, for `crate::formal::gate` (D169).
+    #[cfg(test)]
+    pub(crate) fn has_ech_for_tests(&self) -> bool {
+        self.ech.is_some()
+    }
+
+    /// Whether ECH is required on this policy, for `crate::formal::gate` (D169).
+    #[cfg(test)]
+    pub(crate) fn requires_ech_for_tests(&self) -> bool {
+        self.require_ech
+    }
 }
 
 /// A policy of names alone: no ECH key, so no hold.
@@ -202,5 +220,35 @@ impl Expected {
     /// against whatever the hold then holds, and that is bounded either way.
     pub(super) fn memory(&self) -> MutexGuard<'_, Memory> {
         self.0.memory.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+impl Expected {
+    /// Exposes [`Expected::any`] to `crate::formal::gate` (D169).
+    pub(crate) fn any_for_tests(&self) -> bool {
+        self.any()
+    }
+
+    /// Exposes [`Expected::closed`] to `crate::formal::gate` (D169).
+    pub(crate) fn is_closed_for_tests(&self) -> bool {
+        self.closed()
+    }
+
+    /// Exposes the locked [`Memory`] to `crate::formal::gate` (D169).
+    pub(crate) fn memory_for_tests(&self) -> MutexGuard<'_, Memory> {
+        self.memory()
+    }
+
+    /// Inserts `enc` from `from` into the replay record under the `memory` lock and reports
+    /// whether it was admitted, for `crate::formal::gate` (D169).
+    pub(crate) fn admit_replay_for_tests(&self, enc: &[u8], from: std::net::SocketAddr) -> bool {
+        self.memory().replay.admit(enc, from)
+    }
+
+    /// Returns the number of entries currently in the replay record, for `crate::formal::gate`
+    /// (D169).
+    pub(crate) fn replay_len_for_tests(&self) -> usize {
+        self.memory().replay.len()
     }
 }

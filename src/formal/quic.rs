@@ -12,8 +12,8 @@ use crate::quic::unauthenticated::{
     AuthGate, MarkOutcome, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
     UnauthenticatedTotal,
 };
-use crate::quic::{CLIENT_IDLE_TIMEOUT, Gap, Refusals, Stamps};
-use crate::quicapi;
+use crate::quic::{CLIENT_IDLE_TIMEOUT, Gap, Held, Refusals, Stamps};
+use crate::quicapi::{self, udp::RecvMeta};
 
 // ---------------------------------------------------------------------------
 // 1. AuthGate + Share + UnauthenticatedTotal accounting conservation
@@ -1042,5 +1042,265 @@ fn model_check_refusals_interval_deltas_and_total_conservation() {
         visited.len() >= 150 && transitions >= 600,
         "unexpectedly small Refusals graph: visited={}, transitions={transitions}",
         visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. quic::unbatch::Held GRO refill and partial hand_up FIFO conservation (D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UnbatchRefill {
+    /// One slot with `stride == 0` (single 4-byte datagram).
+    OneZeroStride,
+    /// One slot with 2 coalesced datagrams and a partial tail (`len = 5, stride = 3`).
+    OnePartialTail,
+    /// One slot whose `meta.len` exceeds `entry` (`len = 8, entry = 6, stride = 4`).
+    OneLenClamp,
+    /// Two slots mixing partial-tail coalescing and `len > entry` clamping (4 datagrams total).
+    TwoMixed,
+    /// Two slots mixing a 0-byte datagram and a `stride == 0` 4-byte datagram.
+    TwoEmptyAndZeroStride,
+}
+
+impl UnbatchRefill {
+    const ALL: [Self; 5] = [
+        Self::OneZeroStride,
+        Self::OnePartialTail,
+        Self::OneLenClamp,
+        Self::TwoMixed,
+        Self::TwoEmptyAndZeroStride,
+    ];
+
+    /// Builds a `Held<2>` refill (`entry = 6`) with unique per-refill, per-slot byte payloads and
+    /// returns the matching FIFO oracle of `(source_addr, datagram_bytes)`.
+    fn build(self, seq: u8) -> (Held<2>, Vec<(SocketAddr, Vec<u8>)>) {
+        const ENTRY: usize = 6;
+        let mut buffers = vec![0u8; ENTRY * 2];
+        for (idx, byte) in buffers.iter_mut().enumerate() {
+            let i = u8::try_from(idx).expect("small buffer index");
+            *byte = seq.wrapping_mul(31).wrapping_add(i).wrapping_add(1);
+        }
+
+        let slot0_addr = peer(u16::from(seq) * 10 + 1);
+        let slot1_addr = peer(u16::from(seq) * 10 + 2);
+        let slot_meta = |addr: SocketAddr, len: usize, stride: usize| RecvMeta {
+            addr,
+            len,
+            stride,
+            ..RecvMeta::default()
+        };
+
+        let (filled, metas, expected) = match self {
+            Self::OneZeroStride => (
+                1,
+                [slot_meta(slot0_addr, 4, 0), RecvMeta::default()],
+                vec![(slot0_addr, buffers[0..4].to_vec())],
+            ),
+            Self::OnePartialTail => (
+                1,
+                [slot_meta(slot0_addr, 5, 3), RecvMeta::default()],
+                vec![
+                    (slot0_addr, buffers[0..3].to_vec()),
+                    (slot0_addr, buffers[3..5].to_vec()),
+                ],
+            ),
+            Self::OneLenClamp => (
+                1,
+                [slot_meta(slot0_addr, 8, 4), RecvMeta::default()],
+                vec![
+                    (slot0_addr, buffers[0..4].to_vec()),
+                    (slot0_addr, buffers[4..6].to_vec()),
+                ],
+            ),
+            Self::TwoMixed => (
+                2,
+                [slot_meta(slot0_addr, 5, 3), slot_meta(slot1_addr, 8, 4)],
+                vec![
+                    (slot0_addr, buffers[0..3].to_vec()),
+                    (slot0_addr, buffers[3..5].to_vec()),
+                    (slot1_addr, buffers[6..10].to_vec()),
+                    (slot1_addr, buffers[10..12].to_vec()),
+                ],
+            ),
+            Self::TwoEmptyAndZeroStride => (
+                2,
+                [slot_meta(slot0_addr, 0, 0), slot_meta(slot1_addr, 4, 0)],
+                vec![
+                    (slot0_addr, Vec::new()),
+                    (slot1_addr, buffers[6..10].to_vec()),
+                ],
+            ),
+        };
+
+        (
+            Held::<2>::from_received_for_kani(buffers, ENTRY, metas, filled),
+            expected,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UnbatchOp {
+    Refill(UnbatchRefill),
+    HandUp { batch: usize, cap: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct UnbatchStateKey {
+    refills: u8,
+    first: Option<UnbatchRefill>,
+    second: Option<UnbatchRefill>,
+    remaining: usize,
+}
+
+/// Exhaustively explores multi-step GRO refill and partial `hand_up` drain sequences on
+/// [`Held<2>`] across 1-2 filled slots, 1-2 coalesced datagrams per slot (`stride == 0`, partial
+/// tail segment, `len > entry` clamp, and 0-byte datagrams), caller batch sizes `{1, 2}`, and
+/// caller buffer caps `{2, 4}` against a pure `VecDeque<Vec<u8>>` FIFO oracle (D169):
+/// - `holds()` equals `!oracle.is_empty()` before and after every step;
+/// - every handed datagram matches the oracle head byte for byte, truncated to `buf.len()`;
+/// - `meta.len == meta.stride == handed_len` and `meta.addr` matches the originating slot.
+#[test]
+fn model_check_unbatch_held_fifo_and_truncation_conservation() {
+    const MAX_REFILLS: u8 = 2;
+    const HAND_UPS: [(usize, usize); 4] = [(1, 2), (1, 4), (2, 2), (2, 4)];
+
+    let mut saw_zero_stride = false;
+    let mut saw_partial_tail = false;
+    let mut saw_len_clamp = false;
+    let mut saw_truncation = false;
+    let mut saw_empty_dgram = false;
+    let mut saw_second_refill = false;
+    let mut saw_empty_hand_up = false;
+
+    let mut replay = |trace: &[UnbatchOp]| -> UnbatchStateKey {
+        let mut held = Held::<2>::default();
+        let mut oracle: VecDeque<(SocketAddr, Vec<u8>)> = VecDeque::new();
+        let mut refills = 0u8;
+        let mut first = None;
+        let mut second = None;
+
+        assert!(!held.holds_for_kani());
+
+        for &op in trace {
+            match op {
+                UnbatchOp::Refill(kind) => {
+                    assert!(!held.holds_for_kani(), "refill only when held is empty");
+                    assert!(oracle.is_empty());
+                    refills += 1;
+                    if refills == 1 {
+                        first = Some(kind);
+                    } else {
+                        second = Some(kind);
+                        saw_second_refill = true;
+                    }
+                    match kind {
+                        UnbatchRefill::OneZeroStride => saw_zero_stride = true,
+                        UnbatchRefill::OnePartialTail => saw_partial_tail = true,
+                        UnbatchRefill::OneLenClamp => saw_len_clamp = true,
+                        UnbatchRefill::TwoMixed => {
+                            saw_partial_tail = true;
+                            saw_len_clamp = true;
+                        }
+                        UnbatchRefill::TwoEmptyAndZeroStride => {
+                            saw_empty_dgram = true;
+                            saw_zero_stride = true;
+                        }
+                    }
+                    let (new_held, expected) = kind.build(refills);
+                    held = new_held;
+                    oracle.extend(expected);
+                }
+                UnbatchOp::HandUp { batch, cap } => {
+                    let expected_handed = batch.min(oracle.len());
+                    if expected_handed == 0 {
+                        saw_empty_hand_up = true;
+                    }
+                    let mut backing = vec![0xaau8; batch * cap];
+                    let mut metas = vec![RecvMeta::default(); batch];
+                    let handed = {
+                        let mut slices: Vec<IoSliceMut<'_>> =
+                            backing.chunks_exact_mut(cap).map(IoSliceMut::new).collect();
+                        held.hand_up_for_kani(&mut slices, &mut metas)
+                    };
+                    assert_eq!(handed, expected_handed);
+                    for (idx, meta) in metas.iter().enumerate().take(handed) {
+                        let (exp_addr, exp_bytes) = oracle.pop_front().expect("oracle entry");
+                        let exp_len = exp_bytes.len().min(cap);
+                        if exp_len < exp_bytes.len() {
+                            saw_truncation = true;
+                        }
+                        let slot_buf = &backing[idx * cap..(idx + 1) * cap];
+                        assert_eq!(&slot_buf[..exp_len], &exp_bytes[..exp_len]);
+                        assert_eq!(meta.len, exp_len);
+                        assert_eq!(meta.stride, exp_len);
+                        assert_eq!(meta.addr, exp_addr);
+                    }
+                }
+            }
+            assert_eq!(
+                held.holds_for_kani(),
+                !oracle.is_empty(),
+                "holds() drifted from FIFO oracle after {op:?}"
+            );
+        }
+
+        UnbatchStateKey {
+            refills,
+            first,
+            second,
+            remaining: oracle.len(),
+        }
+    };
+
+    let init = UnbatchStateKey {
+        refills: 0,
+        first: None,
+        second: None,
+        remaining: 0,
+    };
+    let mut visited: BTreeSet<UnbatchStateKey> = BTreeSet::new();
+    let mut queue: VecDeque<(UnbatchStateKey, Vec<UnbatchOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        let mut ops = Vec::new();
+        if state.remaining == 0 && state.refills < MAX_REFILLS {
+            for kind in UnbatchRefill::ALL {
+                ops.push(UnbatchOp::Refill(kind));
+            }
+        }
+        for (batch, cap) in HAND_UPS {
+            ops.push(UnbatchOp::HandUp { batch, cap });
+        }
+
+        for op in ops {
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            let next = replay(&next_trace);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 80 && transitions >= 350,
+        "unbatch state graph unexpectedly small: visited={}, transitions={transitions}",
+        visited.len()
+    );
+    assert!(
+        saw_zero_stride
+            && saw_partial_tail
+            && saw_len_clamp
+            && saw_truncation
+            && saw_empty_dgram
+            && saw_second_refill
+            && saw_empty_hand_up,
+        "BFS must witness every GRO framing, truncation, and multi-refill branch"
     );
 }

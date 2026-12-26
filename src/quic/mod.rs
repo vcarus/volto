@@ -64,7 +64,7 @@ pub use unauthenticated::{
     UNAUTHENTICATED_CLOSING_PERIOD, UNAUTHENTICATED_DATAGRAM_CHARGE, UNAUTHENTICATED_FRAME_CHARGE,
     UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR, UNAUTHENTICATED_RECEIVE_TOTAL,
 };
-#[cfg(kani)]
+#[cfg(any(test, kani))]
 pub(crate) use unbatch::Held;
 pub(crate) use unbatch::unbatched;
 
