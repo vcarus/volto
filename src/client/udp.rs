@@ -413,7 +413,7 @@ impl Association {
             Delivery::Closed => unreachable!("handled in loop above"),
         }
         self.record.sent.add(payload.len());
-        self.activity.touch();
+        self.activity.touch_at(now);
     }
 
     /// Takes `client` as the association's client, and connects the socket to it. A failure leaves
@@ -484,8 +484,8 @@ impl Association {
             };
             batch.push(reply);
         }
-        self.activity.touch();
         let now = Instant::now();
+        self.activity.touch_at(now);
         touch_batch_targets(&batch, |target| self.table.used(target, now));
         #[cfg(target_os = "macos")]
         let written = self.give_batch(&batch);
@@ -575,14 +575,14 @@ impl Association {
 /// bursts while still touching every distinct target in mixed batches.
 fn touch_batch_targets(batch: &[Reply], mut touch: impl FnMut(&Address)) -> usize {
     let mut last_target: Option<&Arc<Address>> = None;
-    let mut touched = 0;
+    let mut touched = 0usize;
     for reply in batch {
         if last_target.is_some_and(|prev| Arc::ptr_eq(prev, &reply.target)) {
             continue;
         }
         touch(&reply.target);
         last_target = Some(&reply.target);
-        touched += 1;
+        touched = touched.saturating_add(1);
     }
     touched
 }

@@ -35,10 +35,17 @@ impl Activity {
     /// Records a relay at this moment, once a quiet stop is asked for.
     pub(super) fn touch(&self) {
         if self.watched.load(Relaxed) {
+            self.touch_at(Instant::now());
+        }
+    }
+
+    /// Records a relay at an already-sampled `now`, once a quiet stop is asked for, avoiding a
+    /// duplicate `clock_gettime` syscall on paths that already hold `now` (D139).
+    pub(crate) fn touch_at(&self, now: Instant) {
+        if self.watched.load(Relaxed) {
             // `fetch_max`, so that a relay that read the clock earlier and stores later does not
             // move the time back.
-            self.last
-                .fetch_max(self.since_origin(Instant::now()), Relaxed);
+            self.last.fetch_max(self.since_origin(now), Relaxed);
         }
     }
 
@@ -211,5 +218,34 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    /// `touch_at` ignores timestamps while unwatched, records an already-sampled `now` once
+    /// watched, and never moves the recorded timestamp backward when given an earlier instant.
+    #[tokio::test(start_paused = true)]
+    async fn touch_at_respects_watched_flag_and_monotonic_max() {
+        let activity = Activity::new();
+        tokio::time::advance(QUIET).await;
+        // A future-dated timestamp while unwatched must not be recorded.
+        activity.touch_at(Instant::now() + QUIET * 4);
+        assert_eq!(activity.last.load(Relaxed), 0);
+
+        let asked = Instant::now();
+        activity.watch();
+        let at_watch = activity.last.load(Relaxed);
+        assert!(at_watch > 0);
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let sampled = Instant::now();
+        activity.touch_at(sampled);
+        let after_sampled = activity.last.load(Relaxed);
+        assert_eq!(after_sampled, activity.since_origin(sampled));
+
+        // Passing an older timestamp must not move `last` backward.
+        activity.touch_at(asked);
+        assert_eq!(activity.last.load(Relaxed), after_sampled);
+
+        activity.quiet_for(QUIET).await;
+        assert_eq!(Instant::now(), sampled + QUIET);
     }
 }
