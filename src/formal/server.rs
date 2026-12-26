@@ -1893,7 +1893,7 @@ fn step_prober_spec(mut s: ProberSpec, op: ProberOp) -> ProberSpec {
                     SlotState::Empty
                 }
                 // If a cached socket was already present, `open` is skipped and `bind` runs on the
-                // cached fd; model open-only error ops as `EADDRNOTAVAIL` only when `open` runs.
+                // cached fd, returning the same non-`EADDRNOTAVAIL` error and discarding the slot.
                 ProbeOutcome::OpenAfNoSupport | ProbeOutcome::OpenMFile => SlotState::Empty,
                 ProbeOutcome::BindAddrNotAvail => {
                     if had_cached {
