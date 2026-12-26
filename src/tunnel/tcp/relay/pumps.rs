@@ -265,6 +265,15 @@ fn gather(first: Bytes, reader: &mut Reader, batch: &mut Vec<Bytes>) -> Option<B
     gather_from(first, || reader.try_recv_data(), batch)
 }
 
+/// Adds `bytes` to a relay byte counter, saturating at `u64::MAX` and skipping CAS once saturated.
+fn add_carried(counter: &AtomicU64, bytes: usize) {
+    let delta = u64::try_from(bytes).unwrap_or(u64::MAX);
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        let next = n.saturating_add(delta);
+        (next != n).then_some(next)
+    });
+}
+
 /// Writes either a single unbatched piece or a multi-piece `batch` to the target, adding every
 /// accepted byte to `sent` immediately.
 async fn write_upload(
@@ -299,10 +308,7 @@ async fn write_single(
             if written == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
-            sent.fetch_add(
-                u64::try_from(written).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
+            add_carried(sent, written);
             piece.advance(written);
         }
         Poll::Ready(Ok(()))
@@ -359,10 +365,7 @@ pub(super) async fn write_batch(
             if written == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
-            sent.fetch_add(
-                u64::try_from(written).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
+            add_carried(sent, written);
             let mut left = written;
             while left > 0 && index < batch.len() {
                 let take = left.min(batch[index].len());
@@ -596,10 +599,7 @@ pub(super) async fn target_to_client(
                     client_left(tcp_read.as_ref(), state);
                     return;
                 }
-                carried.fetch_add(
-                    u64::try_from(payload).unwrap_or(u64::MAX),
-                    Ordering::Relaxed,
-                );
+                add_carried(carried, payload);
             }
             Err(error) => {
                 // The target reset the connection. RFC 9114 §4.4 maps this onto a stream reset with
@@ -793,5 +793,23 @@ mod upload_tests {
             vec![Bytes::from_static(b"first-"), Bytes::from_static(b"second")]
         );
         assert_eq!(polls_after_none, 0);
+    }
+
+    #[test]
+    fn add_carried_handles_zero_increments_and_u64_max_saturation() {
+        let counter = AtomicU64::new(0);
+        add_carried(&counter, 0);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        add_carried(&counter, 512);
+        add_carried(&counter, 1024);
+        assert_eq!(counter.load(Ordering::Relaxed), 1536);
+
+        counter.store(u64::MAX - 5, Ordering::Relaxed);
+        add_carried(&counter, 10);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+
+        add_carried(&counter, 1);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
     }
 }
