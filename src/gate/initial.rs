@@ -163,8 +163,12 @@ pub(super) fn coalesced_frames(
             follower.packet.shift(at);
             opened.push(follower);
         }
-        // `packet_end` is past the header, so the walk always advances.
-        at += header.packet_end;
+        // `packet_end` is past the header, so the walk always advances; checked addition guards
+        // against overflow even under synthetic headers.
+        let Some(next) = at.checked_add(header.packet_end) else {
+            break;
+        };
+        at = next;
     }
     Some(opened)
 }
@@ -662,3 +666,44 @@ fn skip_varints(payload: &[u8], mut at: usize, count: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::{InitialHeader, QUIC_V1, coalesced_frames};
+
+    #[test]
+    fn coalesced_frames_handles_boundary_packet_end_and_trailing_handshake() {
+        let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        let keys = crate::tls::client_initial_keys(&dcid);
+
+        let mut datagram = vec![0xc0];
+        datagram.extend_from_slice(&QUIC_V1.to_be_bytes());
+        datagram.push(u8::try_from(dcid.len()).unwrap());
+        datagram.extend_from_slice(&dcid);
+        let first_max = InitialHeader {
+            dcid: 6..6 + dcid.len(),
+            scid: 6..6,
+            token: 6..6,
+            packet_number_offset: 6 + dcid.len(),
+            packet_end: usize::MAX,
+        };
+        assert!(coalesced_frames(&keys, &datagram, &first_max).is_some_and(|v| v.is_empty()));
+
+        // A Handshake packet packed to the exact end of the datagram advances `at` cleanly.
+        let first_end = datagram.len();
+        datagram.push(0xe0);
+        datagram.extend_from_slice(&QUIC_V1.to_be_bytes());
+        datagram.push(0);
+        datagram.push(0);
+        datagram.push(2);
+        datagram.extend_from_slice(&[0xaa, 0xbb]);
+        let first = InitialHeader {
+            dcid: 6..6 + dcid.len(),
+            scid: 6..6,
+            token: 6..6,
+            packet_number_offset: first_end,
+            packet_end: first_end,
+        };
+        assert!(coalesced_frames(&keys, &datagram, &first).is_some_and(|v| v.is_empty()));
+    }
+}

@@ -134,7 +134,10 @@ impl<const SLOTS: usize> Held<SLOTS> {
         while handed < room && self.holds() {
             let meta = self.metas[self.next];
             let start = self.next.saturating_mul(self.entry);
-            let received = &self.buffers[start..start + meta.len.min(self.entry)];
+            let end = start
+                .saturating_add(meta.len.min(self.entry))
+                .min(self.buffers.len());
+            let received = &self.buffers[start.min(end)..end];
             let rest = &received[self.offset.min(received.len())..];
             let stride = if meta.stride == 0 {
                 rest.len()
@@ -142,9 +145,9 @@ impl<const SLOTS: usize> Held<SLOTS> {
                 meta.stride
             };
             let datagram = &rest[..stride.min(rest.len())];
-            self.offset += datagram.len();
+            self.offset = self.offset.saturating_add(datagram.len());
             if self.offset >= received.len() {
-                self.next += 1;
+                self.next = self.next.saturating_add(1);
                 self.offset = 0;
             }
             let len = datagram.len().min(bufs[handed].len());
@@ -256,3 +259,51 @@ impl AsyncUdpSocket for Unbatched {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod boundary_tests {
+    use std::io::IoSliceMut;
+
+    use super::{Held, RecvMeta};
+
+    #[test]
+    fn hand_up_saturates_extreme_entry_and_offset_without_panicking() {
+        let metas = [
+            RecvMeta {
+                len: usize::MAX,
+                stride: 2,
+                ..RecvMeta::default()
+            },
+            RecvMeta {
+                len: usize::MAX,
+                stride: 2,
+                ..RecvMeta::default()
+            },
+        ];
+        let mut held =
+            Held::<2>::from_received_for_kani(vec![0xaa, 0xbb, 0xcc, 0xdd], usize::MAX, metas, 2);
+        let mut s0 = [0u8; 4];
+        let mut s1 = [0u8; 4];
+        let mut s2 = [0u8; 4];
+        let mut bufs = [
+            IoSliceMut::new(&mut s0),
+            IoSliceMut::new(&mut s1),
+            IoSliceMut::new(&mut s2),
+        ];
+        let mut out_metas = [RecvMeta::default(); 3];
+        assert_eq!(held.hand_up(&mut bufs, &mut out_metas), 3);
+        assert_eq!(&s0[..out_metas[0].len], &[0xaa, 0xbb]);
+        assert_eq!(&s1[..out_metas[1].len], &[0xcc, 0xdd]);
+        assert_eq!(out_metas[2].len, 0);
+        assert!(!held.holds());
+
+        let mut held = Held::<1>::from_received_for_kani(vec![0x11, 0x22], 2, [metas[0]], 1);
+        held.offset = usize::MAX;
+        let mut s = [0u8; 4];
+        let mut bufs = [IoSliceMut::new(&mut s)];
+        let mut out_metas = [RecvMeta::default()];
+        assert_eq!(held.hand_up(&mut bufs, &mut out_metas), 1);
+        assert_eq!(out_metas[0].len, 0);
+        assert!(!held.holds());
+    }
+}
