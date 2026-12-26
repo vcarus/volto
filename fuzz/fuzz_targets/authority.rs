@@ -39,6 +39,25 @@ fuzz_target!(|data: &[u8]| {
                 rest.contains(host),
                 "the dialled host {host:?} is not part of {rest:?}"
             );
+            // Cross-parser oracle: every accepted TCP `:authority` must round-trip identically
+            // through the RFC 9298 CONNECT-UDP URI template (percent-encoding `:` in IPv6).
+            let encoded_host = if host.contains(':') {
+                host.replace(':', "%3A")
+            } else {
+                host.to_owned()
+            };
+            let template = format!("{WELL_KNOWN_PREFIX}{encoded_host}/{port}/");
+            let (udp_host, udp_port) = parse_target(&template, None).unwrap_or_else(|err| {
+                panic!(
+                    "TCP authority ({host:?}, {port}) failed CONNECT-UDP round-trip \
+                     {template:?}: {err}"
+                )
+            });
+            assert_eq!(
+                (udp_host.as_str(), udp_port),
+                (host, port),
+                "TCP -> CONNECT-UDP round-trip altered target"
+            );
         }
         return;
     }
@@ -60,6 +79,23 @@ fuzz_target!(|data: &[u8]| {
 
     if let Ok((host, port)) = parse_target(path, query) {
         check(&host, port);
+        // Cross-parser oracle: every accepted CONNECT-UDP target must round-trip identically
+        // through TCP `:authority` (bracketing IPv6 literals per RFC 3986).
+        let authority = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let (tcp_host, tcp_port) = split_authority(&authority).unwrap_or_else(|err| {
+            panic!(
+                "CONNECT-UDP target ({host:?}, {port}) failed TCP round-trip {authority:?}: {err}"
+            )
+        });
+        assert_eq!(
+            (tcp_host, tcp_port),
+            (host.as_str(), port),
+            "CONNECT-UDP -> TCP round-trip altered target"
+        );
     }
 });
 
