@@ -463,12 +463,17 @@ pub(crate) async fn run(
         return Ended::Other;
     };
     let mut rng = WaitRng::new();
+    let sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(sleep);
     loop {
         if watch.failed() {
             return Ended::Failed(Failure(watch));
         }
+        sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + rng.next_wait());
         tokio::select! {
-            () = tokio::time::sleep(rng.next_wait()) => {}
+            () = &mut sleep => {}
             () = watch.failure.notified() => return Ended::Failed(Failure(watch)),
         }
         let Some(now_current) = current() else {

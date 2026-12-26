@@ -709,13 +709,19 @@ impl Shared {
 /// not waiting, so a burst that opens between the read of the deadline and the wait is not missed.
 /// An idle flow wakes the task once per close that left quiet repairs, and not after that.
 async fn close_on_time(shared: Arc<Shared>) {
+    let sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(sleep);
     loop {
         match shared.due() {
             None => shared.opened.notified().await,
             Some(due) => {
-                let opened = shared.opened.notified();
-                if tokio::time::timeout_at(due.into(), opened).await.is_err() {
-                    shared.send_if_due(now());
+                sleep.as_mut().reset(due.into());
+                // Poll `opened` first to match `timeout_at` so an already-pending `Notify` permit
+                // is consumed rather than left unconsumed if `due` has also elapsed.
+                tokio::select! {
+                    biased;
+                    () = shared.opened.notified() => {}
+                    () = &mut sleep => shared.send_if_due(now()),
                 }
             }
         }

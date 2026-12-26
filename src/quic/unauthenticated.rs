@@ -248,6 +248,8 @@ impl AuthGate {
     /// are printed beside.
     pub(super) async fn over_budget(&self, quic: &quicapi::Connection) {
         let mut counted = 0;
+        let sleep = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(sleep);
         loop {
             let received = unauthenticated_count(&quic.stats());
             let Some(total) = self.count(received.saturating_sub(counted)) else {
@@ -278,7 +280,10 @@ impl AuthGate {
                     );
                 }
                 None => {
-                    tokio::time::sleep(RECEIVE_CHECK_INTERVAL).await;
+                    sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + RECEIVE_CHECK_INTERVAL);
+                    (&mut sleep).await;
                     continue;
                 }
             }

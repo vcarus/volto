@@ -170,15 +170,28 @@ impl Reader {
         // of the timer below.
         let closed = self.handle.quic.closed();
         tokio::pin!(closed);
+        // Lazily initialized on the first stalled-upload peek so non-stalled streams allocate no
+        // timer state, then reset across subsequent peek ticks.
+        let sleep: Option<tokio::time::Sleep> = None;
+        tokio::pin!(sleep);
 
         loop {
             match self.frames.readable().await {
                 // Bytes are waiting in quinn, so a read cannot wait on this stream and nothing will
                 // wake it. Look again shortly.
-                Ok(true) => tokio::select! {
-                    () = tokio::time::sleep(Self::RESET_PEEK_INTERVAL) => {}
-                    error = &mut closed => return StreamError::Connection(self.handle.interpret(error)),
-                },
+                Ok(true) => {
+                    let deadline = tokio::time::Instant::now() + Self::RESET_PEEK_INTERVAL;
+                    if let Some(active) = sleep.as_mut().as_pin_mut() {
+                        active.reset(deadline);
+                    } else {
+                        sleep.set(Some(tokio::time::sleep_until(deadline)));
+                    }
+                    let active_sleep = sleep.as_mut().as_pin_mut().expect("just initialized");
+                    tokio::select! {
+                        () = active_sleep => {}
+                        error = &mut closed => return StreamError::Connection(self.handle.interpret(error)),
+                    }
+                }
 
                 // The peer finished and quinn has handed over everything it sent; the read-ahead
                 // may still hold the last of it. That is not a reset and can no longer become one.
