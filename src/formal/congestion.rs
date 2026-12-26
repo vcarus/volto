@@ -2262,7 +2262,6 @@ fn model_check_delivery_rate_filter_and_app_limited_guard() {
 }
 
 // ---------------------------------------------------------------------------
-<<<<<<< HEAD
 // 14. congestion::Record interval accounting, monotonicity, and means (D169)
 // ---------------------------------------------------------------------------
 
