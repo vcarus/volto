@@ -21,8 +21,13 @@ pub use relay::{RELAY_BLOCK_SIZE, RELAY_BUF_SIZE};
 use relay::{Teardown, abort_target, relay};
 
 /// Establishes a TCP tunnel to `authority` and relays until both directions end.
+///
+/// Boxing [`establish`] frees the DNS lookup and staggered address-walk state machine as soon as
+/// the target connects instead of keeping its variant inline inside the long-lived tunnel task for
+/// the entire relay lifetime.
 pub(crate) async fn run(authority: &str, mut stream: Stream, ctx: &Context) {
-    let Some(tcp) = establish(authority, &mut stream, ctx, TcpStream::connect).await else {
+    let Some(tcp) = Box::pin(establish(authority, &mut stream, ctx, TcpStream::connect)).await
+    else {
         return;
     };
     relay(authority, stream, tcp, ctx).await;

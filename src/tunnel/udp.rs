@@ -60,14 +60,17 @@ pub use setup::{WELL_KNOWN_PREFIX, parse_target, validate};
 
 /// Establishes a UDP tunnel to `host` and `port`, which [`target`] read from a `connect-udp`
 /// request, and runs it.
+///
+/// Boxing [`establish`] frees the URI, DNS lookup, and address-walk state machine as soon as the
+/// socket is connected instead of keeping its variant inline inside the long-lived session task.
 pub(crate) async fn run(host: String, port: u16, mut stream: Stream, ctx: &Context) {
-    let Some((socket, inbound)) = establish(
+    let Some((socket, inbound)) = Box::pin(establish(
         host,
         port,
         &mut stream,
         ctx,
         crate::net::connected_udp_socket,
-    )
+    ))
     .await
     else {
         return;
