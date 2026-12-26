@@ -783,3 +783,152 @@ fn an_unknown_argument_fails_differently_from_an_unknown_key() {
         "which must not read like a configuration failure: {stderr}"
     );
 }
+
+/// `--diagnostics` inspects real ECDSA + ML-DSA-44 + ECH + obfuscation configurations statically,
+/// redacts every secret, reports derived budgets, and stays exit 0 even when `RUST_LOG` is invalid.
+#[test]
+fn the_support_bundle_inspects_real_tls_ech_budgets_and_rust_log() {
+    let dir = scratch_tree("cli", "diagnostics-rich", &[]);
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    let ml_dsa_cert = dir.join("ml-dsa-cert.pem");
+    let ml_dsa_key = dir.join("ml-dsa-key.pem");
+    let ech_path = dir.join("ech.pem");
+
+    let mut params =
+        rcgen::CertificateParams::new(vec!["proxy.example".to_owned()]).expect("params");
+    params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+    let ecdsa_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("ecdsa");
+    let ecdsa_cert = params.self_signed(&ecdsa_key).expect("self-signed");
+    write_private(&cert_path, &ecdsa_cert.pem());
+    write_private(&key_path, &ecdsa_key.serialize_pem());
+
+    let ml_out = run(&[
+        "ml-dsa-keygen",
+        "--name",
+        "proxy.example",
+        "--algorithm",
+        "ml-dsa-44",
+        "--cert",
+        ml_dsa_cert.to_str().unwrap(),
+        "--key",
+        ml_dsa_key.to_str().unwrap(),
+    ]);
+    assert!(ml_out.status.success(), "{}", stderr_of(&ml_out));
+    let ml_fingerprint = stdout_of(&ml_out).trim().to_owned();
+
+    let ech_out = keygen(&ech_path);
+    assert!(ech_out.status.success(), "{}", stderr_of(&ech_out));
+
+    // 32-byte test obfuscation key encoded in standard base64.
+    let obfs_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let config_path = dir.join("config.toml");
+    write_private(
+        &config_path,
+        &format!(
+            "[server]\n\
+             listen = \"127.0.0.1:4433\"\n\
+             cert = \"{cert}\"\n\
+             key = \"{key}\"\n\
+             ml_dsa_cert = \"{ml_cert}\"\n\
+             ml_dsa_key = \"{ml_key}\"\n\
+             ech_key = \"{ech}\"\n\
+             obfuscation_key = \"{obfs}\"\n\
+             \n\
+             [auth]\n\
+             users = [{{ username = \"alice\", password = \"{SECRET}\" }}]\n\
+             \n\
+             [security]\n\
+             expected_sni = [\"proxy.example\"]\n",
+            cert = cert_path.display(),
+            key = key_path.display(),
+            ml_cert = ml_dsa_cert.display(),
+            ml_key = ml_dsa_key.display(),
+            ech = ech_path.display(),
+            obfs = obfs_b64,
+        ),
+    );
+
+    let output = run(&["--diagnostics", "--config", config_path.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let stdout = stdout_of(&output);
+
+    assert!(!stdout.contains(SECRET), "password leaked:\n{stdout}");
+    assert!(
+        !stdout.contains(obfs_b64),
+        "obfuscation key leaked:\n{stdout}"
+    );
+    for needle in [
+        "ObfuscationKey(<redacted>)",
+        "rust_log = unset",
+        "[tls identity]",
+        "chain_len = 1",
+        "leaf_algorithm = ECDSA P-384",
+        "not_before = 2025-01-01T00:00:00Z",
+        "not_after = 2030-01-01T00:00:00Z",
+        "window_ordered = true",
+        "expected_sni_coverage = covered",
+        "key_match = matched",
+        &format!("ml_dsa_leaf_sha256 = {ml_fingerprint}"),
+        "ml_dsa_leaf_algorithm = ML-DSA-44",
+        "ml_dsa_key_match = matched",
+        "[ech]",
+        "ech_key = config_id=",
+        "public_name=public.example",
+        "ech_previous_key = none",
+        "[derived budgets]",
+        "fd_budget = ",
+        "stream_receive_window_bytes = 8388608",
+    ] {
+        assert!(
+            stdout.contains(needle),
+            "missing {needle:?} in diagnostics output:\n{stdout}"
+        );
+    }
+
+    // Even a `RUST_LOG` that would stop startup leaves `--diagnostics` exiting 0 and reports the
+    // refusal under `[log]` and `[warnings]`.
+    let invalid = run_in(
+        &["--diagnostics", "--config", config_path.to_str().unwrap()],
+        &[("RUST_LOG", "off")],
+    );
+    assert!(invalid.status.success(), "{}", stderr_of(&invalid));
+    let invalid_stdout = stdout_of(&invalid);
+    assert!(
+        invalid_stdout.contains("rust_log = invalid ("),
+        "{invalid_stdout}"
+    );
+    assert!(
+        invalid_stdout.contains("RUST_LOG would refuse startup:"),
+        "{invalid_stdout}"
+    );
+}
+
+/// A private key that does not match `server.cert` is reported as `key_match = mismatched` while
+/// `--diagnostics` still exits 0.
+#[test]
+fn the_support_bundle_reports_a_mismatched_key_without_failing() {
+    let dir = scratch_tree("cli", "diagnostics-mismatch", &[]);
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+
+    let key_a = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key a");
+    let cert_a = rcgen::CertificateParams::new(vec!["proxy.example".to_owned()])
+        .expect("params")
+        .self_signed(&key_a)
+        .expect("cert a");
+    let key_b = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key b");
+
+    write_private(&cert_path, &cert_a.pem());
+    write_private(&key_path, &key_b.serialize_pem());
+
+    let config_path = write_config(&dir, "127.0.0.1:4433", "");
+    let output = run(&["--diagnostics", "--config", config_path.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.contains("key_match = mismatched ("),
+        "expected mismatched key diagnostic:\n{stdout}"
+    );
+}

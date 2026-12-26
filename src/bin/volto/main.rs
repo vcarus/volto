@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use tracing::{Level, error, info};
 use volto::config::Config;
+use volto::logfmt::RustLogStatus;
 use volto::quic::{Server, Stopped};
 use volto::subscriber::{chosen_filter, init_tracing};
 use volto::systemd::write_to_stderr;
@@ -303,9 +304,21 @@ fn start(cli: &Cli) -> Result<()> {
     }
 
     // The same place and the same promise. The two cannot both be set (clap refuses that command
-    // line), so the order between them does not matter.
+    // line), so the order between them does not matter. Unlike `--check-config`, `--diagnostics`
+    // exits 0 even when `RUST_LOG` would be refused at startup, reporting the refusal under `[log]`
+    // and `[warnings]` instead.
     if cli.diagnostics {
-        report_diagnostics(&path, &config);
+        let rust_log_env = std::env::var_os("RUST_LOG");
+        let chosen = chosen_filter(rust_log_env.as_deref(), &config.log.level);
+        let rust_log = match (rust_log_env.is_some(), &chosen) {
+            (false, _) => RustLogStatus::Unset,
+            (true, Ok(chosen)) => match chosen.ignored.as_deref() {
+                Some(reason) => RustLogStatus::Ignored(reason),
+                None => RustLogStatus::Overrides,
+            },
+            (true, Err(error)) => RustLogStatus::Invalid(format!("{error:#}")),
+        };
+        report_diagnostics(&path, &config, rust_log);
         return Ok(());
     }
 

@@ -357,6 +357,70 @@ pub fn to_stderr(write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<
     let _ = write(&mut std::io::stderr().lock());
 }
 
+/// A `getrlimit` value, where `None` means `RLIM_INFINITY`.
+#[doc(hidden)]
+pub fn or_unlimited(limit: Option<u64>) -> String {
+    limit.map_or_else(|| "unlimited".to_owned(), |value| value.to_string())
+}
+
+/// The kernel's name, release and machine, the three words `uname -srm` prints, read via the
+/// system call so no external `uname` binary is required.
+#[doc(hidden)]
+pub fn uname() -> String {
+    let uts = rustix::system::uname();
+    format!(
+        "{} {} {}",
+        uts.sysname().display(),
+        uts.release().display(),
+        uts.machine().display()
+    )
+}
+
+/// How `RUST_LOG` interacts with `log.level` in the diagnostics process's environment.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RustLogStatus<'a> {
+    /// `RUST_LOG` is not set.
+    Unset,
+    /// `RUST_LOG` is set and valid, so it overrides `log.level`.
+    Overrides,
+    /// `RUST_LOG` is set but ignored at startup in favour of `log.level`.
+    Ignored(&'a str),
+    /// `RUST_LOG` is set to a value that would refuse startup.
+    Invalid(String),
+}
+
+/// Formats decoded `ECHConfigList` entries for CLI diagnostics output.
+#[doc(hidden)]
+pub fn format_ech_entries(entries: &[crate::tls::EchConfigEntry]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            out.push_str("; ");
+        }
+        match entry {
+            crate::tls::EchConfigEntry::Supported {
+                config_id,
+                kem,
+                public_name,
+                max_name_length,
+            } => {
+                let _ = write!(
+                    out,
+                    "config_id={config_id} kem={kem:#06x} public_name={public_name} \
+                     max_name_length={max_name_length}"
+                );
+            }
+            crate::tls::EchConfigEntry::Unknown { version } => {
+                let _ = write!(out, "version={version:#06x} (ignored)");
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

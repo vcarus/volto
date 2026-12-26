@@ -15,8 +15,9 @@ use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
 use volto::client::config::{Config, Loaded, StartupStamp};
 use volto::client::{Client, VERSION};
+use volto::logfmt::RustLogStatus;
 
-use crate::diagnostics::{RustLogStatus, report_config_check, report_diagnostics};
+use crate::diagnostics::{report_config_check, report_diagnostics};
 use crate::signals::{quiet_stop, termination, watch_for_reload};
 
 /// Command line arguments.

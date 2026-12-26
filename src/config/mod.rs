@@ -360,10 +360,10 @@ pub struct Server {
     /// [`Server::key`] signs with; every other client gets [`Server::cert`]. Given together with
     /// `ml_dsa_key` or not at all, and read at the same times as `cert`.
     #[serde(default)]
-    pub(crate) ml_dsa_cert: Option<PathBuf>,
+    pub ml_dsa_cert: Option<PathBuf>,
     /// PEM file holding the private key of [`Server::ml_dsa_cert`], or none.
     #[serde(default)]
-    pub(crate) ml_dsa_key: Option<PathBuf>,
+    pub ml_dsa_key: Option<PathBuf>,
     /// ALPN identifiers to advertise, in preference order.
     #[serde(default = "default_alpn")]
     pub(crate) alpn: Vec<String>,
@@ -390,7 +390,7 @@ pub struct Server {
     /// because the config_id a ClientHello names is what picks the key. See
     /// [`crate::tls::EchKeySet`].
     #[serde(default)]
-    pub(crate) ech_previous_key: Option<PathBuf>,
+    pub ech_previous_key: Option<PathBuf>,
     /// The key that masks every datagram between `bauta` and this server, or none. Read at startup
     /// only; see [`ObfuscationKey`].
     #[serde(default)]

@@ -4,7 +4,13 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use volto::config::Config;
+use volto::logfmt::{RustLogStatus, format_ech_entries, or_unlimited, uname};
 pub(super) use volto::logfmt::{to_stderr, to_stdout};
+use volto::quic::DerivedBudgets;
+use volto::tls::{
+    EchKey, IdentityInspection, KeyMatch, inspect_classical_identity, inspect_ml_dsa_identity,
+    summarize_ech_config_list,
+};
 
 /// Says that the file loaded, and repeats what starting on it would warn about.
 ///
@@ -55,26 +61,33 @@ pub(super) fn report_config_check(path: &Path, config: &Config, rust_log_ignored
 
 /// Prints the support bundle `--diagnostics` promises.
 ///
-/// The version, the file as this binary parsed it, the descriptor limits, the UDP buffer sysctls
-/// and the kernel, in one paste.
+/// The version, the file as this binary parsed it, static TLS identity and ECH preflight
+/// summaries, derived operational budgets, warnings, descriptor limits, UDP buffer sysctls and the
+/// kernel, in one paste.
 ///
 /// What it deliberately does not do bounds the trust it needs. Nothing is bound, connected or
-/// resolved, no journal is read, and nothing goes through `tracing`: the subscriber is not
-/// installed at this point in `main` and this output is not a log line, so D100's accounted set is
-/// untouched. Everything here is either this process's own memory, a `getrlimit` on itself, four
+/// resolved, no journal is read, no wall clock is read, and nothing goes through `tracing`: the
+/// subscriber is not installed at this point in `main` and this output is not a log line, so
+/// D100's accounted set is untouched. Everything here is either this process's own memory, static
+/// reads of the configured certificate, private-key and ECH files, a `getrlimit` on itself, four
 /// files under `/proc/sys`, the `exe` link, `comm` and `limits` of the processes listed under
-/// `/proc`, or one `uname` system call. The `/proc/<pid>` reads are Linux only and every one of
-/// them is allowed to fail: a refused or missing file becomes a line saying so, never a non-zero
-/// exit.
+/// `/proc`, or one `uname` system call. Every file inspection and `/proc/<pid>` read is allowed to
+/// fail: a refused, missing or non-PEM file becomes a line saying so, never a non-zero exit.
 ///
-/// Passwords are redacted because `Config` is printed through its `Debug`, and
-/// `impl Debug for config::User` renders the password as `<redacted>`.
-pub(super) fn report_diagnostics(path: &Path, config: &Config) {
-    to_stdout(|out| write_diagnostics(out, path, config));
+/// Passwords and obfuscation keys are redacted because `Config` is printed through its `Debug`
+/// (`impl Debug for config::User` renders the password as `<redacted>` and `ObfuscationKey`
+/// renders as `ObfuscationKey(<redacted>)`), and private key bytes are never printed.
+pub(super) fn report_diagnostics(path: &Path, config: &Config, rust_log: RustLogStatus<'_>) {
+    to_stdout(|out| write_diagnostics(out, path, config, rust_log));
 }
 
 /// The text of [`report_diagnostics`], ended by the first failed write.
-fn write_diagnostics(out: &mut dyn Write, path: &Path, config: &Config) -> io::Result<()> {
+fn write_diagnostics(
+    out: &mut dyn Write,
+    path: &Path,
+    config: &Config,
+    rust_log: RustLogStatus<'_>,
+) -> io::Result<()> {
     writeln!(out, "volto {} diagnostics", env!("CARGO_PKG_VERSION"))?;
     writeln!(out)?;
     writeln!(out, "[configuration]")?;
@@ -91,20 +104,48 @@ fn write_diagnostics(out: &mut dyn Write, path: &Path, config: &Config) -> io::R
     writeln!(out, "[security]\n{:#?}", config.security)?;
     writeln!(out)?;
     writeln!(out, "[log]\n{:#?}", config.log)?;
+    match &rust_log {
+        RustLogStatus::Unset => writeln!(out, "rust_log = unset")?,
+        RustLogStatus::Overrides => writeln!(out, "rust_log = overrides log.level")?,
+        RustLogStatus::Ignored(reason) => writeln!(out, "rust_log = ignored ({reason})")?,
+        RustLogStatus::Invalid(reason) => writeln!(out, "rust_log = invalid ({reason})")?,
+    }
+    writeln!(out)?;
+
+    writeln!(out, "[tls identity]")?;
+    write_tls_identity(out, config)?;
+    writeln!(out)?;
+
+    writeln!(out, "[ech]")?;
+    write_ech_section(out, config)?;
+    writeln!(out)?;
+
+    let (soft, hard) = volto::net::fd_limits();
+    writeln!(out, "[derived budgets]")?;
+    write_derived_budgets(out, config, soft)?;
     writeln!(out)?;
 
     writeln!(out, "[warnings]")?;
     let warnings = config.warnings();
-    if warnings.is_empty() {
+    let rust_log_warning = match &rust_log {
+        RustLogStatus::Ignored(reason) => Some(format!(
+            "RUST_LOG would be ignored at startup and log.level used: {reason}"
+        )),
+        RustLogStatus::Invalid(reason) => Some(format!("RUST_LOG would refuse startup: {reason}")),
+        RustLogStatus::Unset | RustLogStatus::Overrides => None,
+    };
+    if warnings.is_empty() && rust_log_warning.is_none() {
         writeln!(out, "none")?;
     }
     for warning in &warnings {
         writeln!(out, "{warning}")?;
     }
+    if let Some(warning) = rust_log_warning {
+        writeln!(out, "{warning}")?;
+    }
     writeln!(out)?;
 
     writeln!(out, "[file descriptors]")?;
-    let (soft, hard) = volto::net::fd_limits();
     writeln!(out, "RLIMIT_NOFILE soft = {}", or_unlimited(soft))?;
     writeln!(out, "RLIMIT_NOFILE hard = {}", or_unlimited(hard))?;
     writeln!(
@@ -123,9 +164,165 @@ fn write_diagnostics(out: &mut dyn Write, path: &Path, config: &Config) -> io::R
     writeln!(out, "{}", uname())
 }
 
-/// A `getrlimit` value, where absent means `RLIM_INFINITY`.
-fn or_unlimited(limit: Option<u64>) -> String {
-    limit.map_or_else(|| "unlimited".to_string(), |value| value.to_string())
+/// Prints the static TLS certificate and key preflight summary for both configured pairs.
+fn write_tls_identity(out: &mut dyn Write, config: &Config) -> io::Result<()> {
+    writeln!(out, "server.cert = {}", config.server.cert.display())?;
+    writeln!(out, "server.key = {}", config.server.key.display())?;
+    match inspect_classical_identity(
+        &config.server.cert,
+        &config.server.key,
+        &config.security.expected_sni,
+    ) {
+        Ok(info) => write_identity_fields(out, "", &info, Some(&config.security.expected_sni))?,
+        Err(error) => writeln!(out, "cert = unreadable ({error:#})")?,
+    }
+
+    match (&config.server.ml_dsa_cert, &config.server.ml_dsa_key) {
+        (Some(cert), Some(key)) => {
+            writeln!(out, "server.ml_dsa_cert = {}", cert.display())?;
+            writeln!(out, "server.ml_dsa_key = {}", key.display())?;
+            match inspect_ml_dsa_identity(cert, key) {
+                Ok(info) => write_identity_fields(out, "ml_dsa_", &info, None)?,
+                Err(error) => writeln!(out, "ml_dsa_cert = unreadable ({error:#})")?,
+            }
+        }
+        _ => {
+            writeln!(out, "server.ml_dsa_cert = none")?;
+            writeln!(out, "server.ml_dsa_key = none")?;
+        }
+    }
+    Ok(())
+}
+
+/// Formats the inspected fields of one certificate/key pair with an optional key prefix.
+fn write_identity_fields(
+    out: &mut dyn Write,
+    prefix: &str,
+    info: &IdentityInspection,
+    expected_sni: Option<&[String]>,
+) -> io::Result<()> {
+    writeln!(out, "{prefix}chain_len = {}", info.chain_len)?;
+    writeln!(out, "{prefix}leaf_sha256 = {}", info.leaf_sha256)?;
+    writeln!(out, "{prefix}leaf_algorithm = {}", info.leaf_algorithm)?;
+    writeln!(out, "{prefix}not_before = {}", info.not_before)?;
+    writeln!(out, "{prefix}not_after = {}", info.not_after)?;
+    writeln!(out, "{prefix}window_ordered = {}", info.window_ordered)?;
+    if let Some(expected) = expected_sni {
+        if expected.is_empty() {
+            writeln!(out, "{prefix}expected_sni_coverage = none configured")?;
+        } else if info.uncovered_sni.is_empty() {
+            writeln!(out, "{prefix}expected_sni_coverage = covered")?;
+        } else {
+            writeln!(
+                out,
+                "{prefix}expected_sni_coverage = uncovered ({})",
+                info.uncovered_sni.join(", ")
+            )?;
+        }
+    }
+    match &info.key_match {
+        KeyMatch::Matched => writeln!(out, "{prefix}key_match = matched"),
+        KeyMatch::Mismatched(reason) => writeln!(out, "{prefix}key_match = mismatched ({reason})"),
+        KeyMatch::Unreadable(reason) => writeln!(out, "{prefix}key_match = unreadable ({reason})"),
+    }
+}
+
+/// Prints decoded `ECHConfigList` metadata for configured ECH key files without exposing secrets.
+fn write_ech_section(out: &mut dyn Write, config: &Config) -> io::Result<()> {
+    write_ech_key_line(
+        out,
+        "ech_key",
+        "server.ech_key",
+        config.server.ech_key.as_deref(),
+    )?;
+    write_ech_key_line(
+        out,
+        "ech_previous_key",
+        "server.ech_previous_key",
+        config.server.ech_previous_key.as_deref(),
+    )
+}
+
+/// Prints one decoded ECH key line, degrading gracefully when unreadable.
+fn write_ech_key_line(
+    out: &mut dyn Write,
+    label: &str,
+    setting: &str,
+    path: Option<&Path>,
+) -> io::Result<()> {
+    let Some(path) = path else {
+        return writeln!(out, "{label} = none");
+    };
+    match EchKey::load_as(setting, path)
+        .and_then(|key| summarize_ech_config_list(&key.config_list()))
+    {
+        Ok(entries) => writeln!(out, "{label} = {}", format_ech_entries(&entries)),
+        Err(error) => writeln!(out, "{label} = unreadable ({error:#})"),
+    }
+}
+
+/// Prints read-only operational budgets derived from `config` and compares `fd_budget` against
+/// this process's soft `RLIMIT_NOFILE`.
+fn write_derived_budgets(
+    out: &mut dyn Write,
+    config: &Config,
+    fd_soft_limit: Option<u64>,
+) -> io::Result<()> {
+    let budgets = DerivedBudgets::from_config(config);
+    let fd_status = match fd_soft_limit {
+        None => "unlimited".to_owned(),
+        Some(soft) if soft >= budgets.fd_budget => {
+            format!("sufficient ({soft} soft >= {} needed)", budgets.fd_budget)
+        }
+        Some(soft) => format!("tight ({soft} soft < {} needed)", budgets.fd_budget),
+    };
+    writeln!(out, "fd_budget = {} ({fd_status})", budgets.fd_budget)?;
+    writeln!(
+        out,
+        "resolver_blocking_threads = {}",
+        budgets.resolver_blocking_threads
+    )?;
+    writeln!(
+        out,
+        "unanswered_udp_connection_budget = {}",
+        budgets.unanswered_udp_connection_budget
+    )?;
+    writeln!(
+        out,
+        "pre_auth_bidi_streams = {}",
+        budgets.pre_auth_bidi_streams
+    )?;
+    writeln!(
+        out,
+        "authenticated_bidi_streams = {}",
+        budgets.authenticated_bidi_streams
+    )?;
+    writeln!(
+        out,
+        "pre_auth_connection_receive_window_bytes = {}",
+        budgets.pre_auth_connection_receive_window_bytes
+    )?;
+    writeln!(
+        out,
+        "authenticated_connection_receive_window_bytes = {}",
+        budgets.authenticated_connection_receive_window_bytes
+    )?;
+    writeln!(
+        out,
+        "stream_receive_window_bytes = {}",
+        budgets.stream_receive_window_bytes
+    )?;
+    writeln!(out, "send_window_bytes = {}", budgets.send_window_bytes)?;
+    writeln!(
+        out,
+        "pre_auth_connection_receive_budget_bytes = {}",
+        budgets.pre_auth_connection_receive_budget_bytes
+    )?;
+    writeln!(
+        out,
+        "pre_auth_endpoint_receive_budget_bytes = {}",
+        budgets.pre_auth_endpoint_receive_budget_bytes
+    )
 }
 
 /// The four `net.core` values `docs/deployment.md` tells an operator to look at.
@@ -251,17 +448,5 @@ fn write_service_fd_limits(out: &mut dyn Write) -> io::Result<()> {
     writeln!(
         out,
         "the service's own limits are not available on this platform (/proc is Linux only)"
-    )
-}
-
-/// The kernel's name, release and machine, the three words `uname -srm` prints, read with the
-/// system call so that no `uname` program is needed.
-fn uname() -> String {
-    let uts = rustix::system::uname();
-    format!(
-        "{} {} {}",
-        uts.sysname().to_string_lossy(),
-        uts.release().to_string_lossy(),
-        uts.machine().to_string_lossy()
     )
 }

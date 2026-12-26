@@ -296,11 +296,8 @@ fn split_target(target: &[u8], extended: bool) -> Result<(&str, Option<&str>), V
     }
 
     let (path, query) = target
-        .iter()
-        .position(|byte| *byte == b'?')
-        .map_or((target, None), |mark| {
-            (&target[..mark], Some(&target[mark + 1..]))
-        });
+        .split_once(|&byte| byte == b'?')
+        .map_or((target, None), |(path, query)| (path, Some(query)));
 
     if !path.iter().all(|byte| is_pchar(*byte) || *byte == b'/')
         || !percent_encoding_is_complete(path)

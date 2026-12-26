@@ -60,6 +60,70 @@ use client::Binding;
 #[cfg(target_os = "macos")]
 use client::Under;
 
+/// Read-only operational budgets derived purely from a [`crate::config::Config`] without binding
+/// any socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DerivedBudgets {
+    /// File descriptors needed for every connection at its tunnel quota plus [`FD_HEADROOM`].
+    pub fd_budget: u64,
+    /// Blocking thread pool size reserved for name resolution.
+    pub resolver_blocking_threads: usize,
+    /// Per-connection unanswered UDP packet budget (`0` when disabled).
+    pub unanswered_udp_connection_budget: u64,
+    /// Bidirectional stream allowance before authentication.
+    pub pre_auth_bidi_streams: u32,
+    /// Bidirectional stream allowance after authentication.
+    pub authenticated_bidi_streams: u32,
+    /// Connection receive window before authentication, in bytes.
+    pub pre_auth_connection_receive_window_bytes: u64,
+    /// Connection receive window after authentication, in bytes.
+    pub authenticated_connection_receive_window_bytes: u64,
+    /// Per-stream receive window, in bytes (`MASKED_STREAM_RECEIVE_WINDOW` when
+    /// `server.obfuscation_key` is set, otherwise `STREAM_RECEIVE_WINDOW`).
+    pub stream_receive_window_bytes: u64,
+    /// Aggregate outbound send window per connection, in bytes.
+    pub send_window_bytes: u64,
+    /// Per-connection pre-authentication receive budget, in bytes.
+    pub pre_auth_connection_receive_budget_bytes: u64,
+    /// Endpoint-wide pre-authentication receive budget, in bytes.
+    pub pre_auth_endpoint_receive_budget_bytes: u64,
+}
+
+impl DerivedBudgets {
+    /// Computes the server's derived operational budgets from `config`.
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        let stream_receive_window_bytes = if config.server.obfuscation_key.is_some() {
+            MASKED_STREAM_RECEIVE_WINDOW.into_inner()
+        } else {
+            STREAM_RECEIVE_WINDOW.into_inner()
+        };
+        Self {
+            fd_budget: socket::fd_budget(
+                config.limits.max_connections,
+                config.limits.max_targets_per_conn,
+            ),
+            resolver_blocking_threads: crate::net::blocking_pool_size(
+                config.limits.max_connections,
+            ),
+            unanswered_udp_connection_budget: u64::from(
+                config
+                    .security
+                    .unanswered_packet_budget
+                    .saturating_mul(crate::tunnel::CONNECTION_UNANSWERED_MULTIPLIER),
+            ),
+            pre_auth_bidi_streams: transport::initial_bidi_streams(&config.limits),
+            authenticated_bidi_streams: config.limits.max_streams_bidi,
+            pre_auth_connection_receive_window_bytes: INITIAL_CONNECTION_RECEIVE_WINDOW
+                .into_inner(),
+            authenticated_connection_receive_window_bytes: CONNECTION_RECEIVE_WINDOW.into_inner(),
+            stream_receive_window_bytes,
+            send_window_bytes: SEND_WINDOW,
+            pre_auth_connection_receive_budget_bytes: UNAUTHENTICATED_RECEIVE_BUDGET,
+            pre_auth_endpoint_receive_budget_bytes: UNAUTHENTICATED_RECEIVE_TOTAL,
+        }
+    }
+}
+
 /// How [`Server::run`] or [`crate::client::Client::run`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "an endpoint that stopped on its own is a failure the caller has to report"]

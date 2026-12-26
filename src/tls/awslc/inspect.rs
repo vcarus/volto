@@ -192,15 +192,22 @@ fn leaf_algorithm(cert: &X509) -> String {
             let bits = unsafe { sys::EVP_PKEY_bits(pubkey) };
             format!("RSA ({bits}-bit)")
         }
-        sys::EVP_PKEY_PQDSA => pqdsa_algorithm(pubkey),
+        sys::EVP_PKEY_PQDSA => {
+            // SAFETY: `pubkey` is a valid borrowed `EVP_PKEY` owned by `cert`.
+            unsafe { pqdsa_algorithm(pubkey) }
+        }
         other => format!("other (EVP_PKEY id {other})"),
     }
 }
 
 /// Identifies the FIPS 204 ML-DSA parameter set from an `EVP_PKEY_PQDSA` public key's raw length.
-fn pqdsa_algorithm(pubkey: *const sys::EVP_PKEY) -> String {
+///
+/// # Safety
+///
+/// `pubkey` must be a non-null, valid `EVP_PKEY` pointer readable for the duration of this call.
+unsafe fn pqdsa_algorithm(pubkey: *const sys::EVP_PKEY) -> String {
     let mut len = 0usize;
-    // SAFETY: `pubkey` is a valid borrowed `EVP_PKEY`; passing a null output buffer queries the
+    // SAFETY: `pubkey` is valid by the caller's contract; passing a null output buffer queries the
     // raw public-key byte length without copying bytes.
     let rc = unsafe { sys::EVP_PKEY_get_raw_public_key(pubkey, ptr::null_mut(), &mut len) };
     if rc == 1 {

@@ -5,18 +5,8 @@ use std::path::Path;
 
 use volto::client::VERSION;
 use volto::client::config::{Config, Diagnostics};
-use volto::logfmt::{to_stderr, to_stdout};
+use volto::logfmt::{RustLogStatus, format_ech_entries, or_unlimited, to_stderr, to_stdout, uname};
 use volto::tls::EchConfigEntry;
-
-/// How `RUST_LOG` interacts with `log.level` in this process's environment.
-pub(super) enum RustLogStatus<'a> {
-    /// `RUST_LOG` is not set.
-    Unset,
-    /// `RUST_LOG` is set and valid, so it overrides `log.level`.
-    Overrides,
-    /// `RUST_LOG` is set but invalid, so `log.level` is used instead.
-    Ignored(&'a str),
-}
 
 /// Prints the result of `--check-config` and any startup warnings.
 pub(super) fn report_config_check(path: &Path, config: &Config, rust_log_ignored: Option<&str>) {
@@ -128,18 +118,20 @@ fn write_diagnostics(
 
     writeln!(out, "[log]")?;
     writeln!(out, "level = {}", diagnostics.log_level)?;
-    match rust_log {
+    match &rust_log {
         RustLogStatus::Unset => writeln!(out, "rust_log = unset")?,
         RustLogStatus::Overrides => writeln!(out, "rust_log = overrides log.level")?,
         RustLogStatus::Ignored(reason) => writeln!(out, "rust_log = ignored ({reason})")?,
+        RustLogStatus::Invalid(reason) => writeln!(out, "rust_log = invalid ({reason})")?,
     }
     writeln!(out)?;
 
     writeln!(out, "[warnings]")?;
-    let rust_log_warning = match rust_log {
+    let rust_log_warning = match &rust_log {
         RustLogStatus::Ignored(reason) => Some(format!(
             "RUST_LOG would be ignored at startup and log.level used: {reason}"
         )),
+        RustLogStatus::Invalid(reason) => Some(format!("RUST_LOG would refuse startup: {reason}")),
         RustLogStatus::Unset | RustLogStatus::Overrides => None,
     };
     if diagnostics.warnings.is_empty() && rust_log_warning.is_none() {
@@ -166,45 +158,8 @@ fn write_diagnostics(
 
 /// Formats the `ech = ...` line from decoded `ECHConfigList` entries.
 fn write_ech(out: &mut dyn Write, ech: Option<&[EchConfigEntry]>) -> io::Result<()> {
-    let Some(entries) = ech else {
-        return writeln!(out, "ech = none");
-    };
-    write!(out, "ech = ")?;
-    for (index, entry) in entries.iter().enumerate() {
-        if index > 0 {
-            write!(out, "; ")?;
-        }
-        match entry {
-            EchConfigEntry::Supported {
-                config_id,
-                kem,
-                public_name,
-                max_name_length,
-            } => write!(
-                out,
-                "config_id={config_id} kem={kem:#06x} public_name={public_name} max_name_length={max_name_length}"
-            )?,
-            EchConfigEntry::Unknown { version } => {
-                write!(out, "version={version:#06x} (ignored)")?;
-            }
-        }
+    match ech {
+        Some(entries) => writeln!(out, "ech = {}", format_ech_entries(entries)),
+        None => writeln!(out, "ech = none"),
     }
-    writeln!(out)
-}
-
-/// A `getrlimit` value, where absent means `RLIM_INFINITY`.
-fn or_unlimited(limit: Option<u64>) -> String {
-    limit.map_or_else(|| "unlimited".to_owned(), |value| value.to_string())
-}
-
-/// The kernel's name, release and machine, read with the system call so no `uname` program is
-/// needed.
-fn uname() -> String {
-    let uts = rustix::system::uname();
-    format!(
-        "{} {} {}",
-        uts.sysname().to_string_lossy(),
-        uts.release().to_string_lossy(),
-        uts.machine().to_string_lossy()
-    )
 }

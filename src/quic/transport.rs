@@ -248,7 +248,7 @@ const _: () = assert!(CLIENT_KEEP_ALIVE_MAX.as_secs() * 2 < CLIENT_IDLE_TIMEOUT.
 /// A `min` rather than a flat constant, so that an operator who configures fewer than
 /// [`INITIAL_BIDI_STREAMS`] gets what they configured and not more, before authentication as well
 /// as after it. Nothing here can raise the configured value; the clamp only ever lowers it.
-fn initial_bidi_streams(limits: &crate::config::Limits) -> u32 {
+pub(super) fn initial_bidi_streams(limits: &crate::config::Limits) -> u32 {
     limits.max_streams_bidi.min(INITIAL_BIDI_STREAMS)
 }
 

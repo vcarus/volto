@@ -270,7 +270,7 @@ Parses and validates the TOML schema, ranges, cross-field invariants (`keep_aliv
 volto --diagnostics --config /etc/volto/config.toml
 ```
 
-Prints a single redacted report to stdout and exits `0` (cannot be combined with `--check-config`): binary version, effective parsed configuration tables with defaults applied and every `[auth].users` password replaced by `<redacted>`, `--check-config` warnings, current shell `RLIMIT_NOFILE` plus live `volto` service `/proc/<pid>/limits` and `net.core.{r,w}mem_{default,max}` on Linux, and kernel `uname -srm`. Review host names and listen IPs before sharing publicly.
+Prints a single redacted report to stdout and exits `0` (cannot be combined with `--check-config`): binary version, effective parsed configuration tables with defaults applied (replacing every `[auth].users` password with `<redacted>` and `server.obfuscation_key` with `ObfuscationKey(<redacted>)`), `$RUST_LOG` status, static `[tls identity]` certificate and private-key preflight metadata (chain length, leaf SHA-256 fingerprint, algorithm, `not_before`/`not_after` timestamps, validity-window ordering, `expected_sni` coverage, and key pairing for classical and ML-DSA pairs without reading the wall clock), decoded `[ech]` key summaries, `[derived budgets]` (file-descriptor budget against current soft `RLIMIT_NOFILE`, resolver blocking threads, unanswered UDP connection budget, pre-auth/authenticated stream and flow-control windows, and pre-auth receive budgets), startup warnings, current shell `RLIMIT_NOFILE` plus live `volto` service `/proc/<pid>/limits` and `net.core.{r,w}mem_{default,max}` on Linux, and kernel `uname -srm`. Review host names and listen IPs before sharing publicly.
 
 ## Version compatibility
 
