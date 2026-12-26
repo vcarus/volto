@@ -43,13 +43,16 @@ use crate::tunnel::{self, Context, Pending, ProxyError, Route, udp};
 ///
 /// [`judge`] decides every answer that needs the request before the first write, and drops the
 /// request. The answers decided later need none of it: a flow's, after the peer's SETTINGS, and
-/// those of a tunnel's setup, from the target in [`Tunnel`]. No stage holds the request: a refusal
-/// keeps its status and fields, a tunnel keeps its [`Tunnel`], and a flow keeps nothing of it. Each
-/// answer's write waits up to one idle timeout on a peer that grants no stream credit. A decoded
-/// request of one-byte fields at the field-section limit is about 125 KB allocated on macOS (about
-/// 70 KB of requested bytes in `tests/it_bounds.rs`), so requests held across their writes cost
-/// about 137 MB on a connection that used its 1024 streams for parked 200s and 503s. D153 says the
-/// same for the 400 and the 407.
+/// those of a tunnel's setup, from the target in [`Tunnel`]. No stage holds regular headers across a
+/// wait: [`Next::DeferredSession`] strips `req.fields` synchronously in [`judge`] before awaiting
+/// peer SETTINGS (keeping only static markers for the two RFC 9297 §3.2 fields `udp::target`
+/// checks) and drops the rest of `req` in [`deferred_session`] before any write (D153, D167). A
+/// refusal keeps its status and fields, a tunnel keeps its [`Tunnel`], and a flow keeps nothing of
+/// it. Each answer's write waits up to one idle timeout on a peer that grants no stream credit. A
+/// decoded request of one-byte fields at the field-section limit is about 125 KB allocated on macOS
+/// (about 70 KB of requested bytes in `tests/it_bounds.rs`), so requests held across their writes
+/// cost about 137 MB on a connection that used its 1024 streams for parked 200s and 503s. D153 says
+/// the same for the 400 and the 407.
 pub(super) fn handle_request(
     resolver: h3api::Resolver,
     context: Arc<Context>,
@@ -92,8 +95,9 @@ pub(super) fn handle_request(
 type Stage = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// What becomes of a request once its headers have been read. Only `DeferredSession` keeps the
-/// request, and only on an already-authenticated connection while waiting for peer SETTINGS.
-enum Next {
+/// request, and only on an already-authenticated connection while waiting for peer SETTINGS, with
+/// `req.fields` already stripped synchronously in [`judge`] (D153, D167).
+pub(super) enum Next {
     /// Nothing more: the stream has already been dealt with, or must not be answered.
     Done,
     /// The stream is answered with this status and these fields. The slot is held until the
@@ -104,8 +108,8 @@ enum Next {
     /// The request has a tunnel slot, and its tunnel runs.
     Tunnel(tunnel::Slot, Tunnel, h3api::Stream),
     /// A credential-less request on an already-authenticated `session_auth` connection whose peer
-    /// SETTINGS had not yet been read; [`deferred_session`] awaits SETTINGS and then drops `req`
-    /// before any write.
+    /// SETTINGS had not yet been read; [`judge`] strips `req.fields` synchronously before awaiting
+    /// SETTINGS, and [`deferred_session`] drops the remaining request before any write.
     DeferredSession(Request, h3api::Stream),
 }
 
@@ -152,7 +156,7 @@ pub(crate) const fn session_branch(
 /// Decides a credential-less request once peer SETTINGS have been read on an authenticated
 /// `session_auth` connection: admits it if the peer advertised `SETTING_VOLTO_SESSION = 1`,
 /// otherwise charges a missing-credentials denial and drops `req` before answering 407.
-fn decide_session(req: Request, stream: h3api::Stream, context: &Context) -> Next {
+pub(super) fn decide_session(req: Request, stream: h3api::Stream, context: &Context) -> Next {
     if context.peer_settings.session_auth() {
         log_authenticated(stream.id(), context.session_user());
         return admit(req, stream, context);
@@ -175,18 +179,38 @@ fn decide_session(req: Request, stream: h3api::Stream, context: &Context) -> Nex
     }
 }
 
+/// Strips regular headers from a deferred request before awaiting peer SETTINGS (D153, D167).
+///
+/// Retains only zero-length static markers for the two RFC 9297 §3.2 forbidden fields that
+/// `udp::target` checks after SETTINGS arrive, and leaves `req.query` intact so CONNECT-UDP query
+/// rejection still applies.
+fn trim_deferred_fields(req: &mut Request) {
+    let has_content_length = req.fields.contains("content-length");
+    let has_content_type = req.fields.contains("content-type");
+    req.fields = h3api::Fields::new();
+    if has_content_length {
+        req.fields
+            .append("content-length", h3api::FieldValue::from_static(""));
+    }
+    if has_content_type {
+        req.fields
+            .append("content-type", h3api::FieldValue::from_static(""));
+    }
+}
+
 /// Reads the outcome of a request's headers: the checks on the message, the credentials, and for
-/// a request that passed them, [`admit`]. It drops the request before it returns.
+/// a request that passed them, [`admit`]. It drops the request before it returns, or strips
+/// `req.fields` synchronously when returning [`Next::DeferredSession`].
 ///
 /// Synchronous, so the request and the stream it borrows are not kept in [`handle_request`]'s
 /// future.
-fn judge(
+pub(super) fn judge(
     resolved: Result<(Request, h3api::Stream), h3api::StreamError>,
     context: &Context,
 ) -> Next {
     // `Resolver::resolve` bounds this wait at one idle timeout and resets the stream with
     // H3_REQUEST_INCOMPLETE on expiry (D76).
-    let (req, stream) = match resolved {
+    let (mut req, stream) = match resolved {
         Ok(resolved) => resolved,
         Err(error) => {
             // Malformed headers, a client reset mid-headers, and similar. The resolver has already
@@ -227,7 +251,10 @@ fn judge(
             return admit(req, stream, context);
         }
         SessionBranch::DenyMissing => return decide_session(req, stream, context),
-        SessionBranch::Defer => return Next::DeferredSession(req, stream),
+        SessionBranch::Defer => {
+            trim_deferred_fields(&mut req);
+            return Next::DeferredSession(req, stream);
+        }
         SessionBranch::Authenticate => {}
     }
 
@@ -343,8 +370,9 @@ async fn serve(
 }
 
 /// Completes session-auth judgement after awaiting peer SETTINGS on an already-authenticated
-/// connection whose SETTINGS had not arrived when `judge` ran. Drops `req` before any answer
-/// write (D153).
+/// connection whose SETTINGS had not arrived when `judge` ran. `judge` has already stripped
+/// `req.fields` synchronously before awaiting SETTINGS, and this function drops the remaining
+/// request before any answer write (D153, D167).
 async fn deferred_session(
     context: Arc<Context>,
     fec: Option<Arc<Fec>>,
@@ -633,7 +661,7 @@ pub(super) enum Wanted {
 }
 
 /// What a tunnel keeps of its request, which is dropped before the tunnel's first write.
-enum Tunnel {
+pub(super) enum Tunnel {
     /// A TCP tunnel to this `:authority`, which its setup parses and its log lines name. It is kept
     /// for the tunnel's life, and it is at most `tcp::MAX_AUTHORITY_LEN` = 263 bytes, because
     /// [`route`] refuses a longer one. Its setup holds a copy of the host beside it until the setup

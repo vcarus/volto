@@ -1071,3 +1071,104 @@ fn session_branch_never_defers_or_admits_unauthenticated() {
         }
     }
 }
+
+/// On `SessionBranch::Defer`, `judge` drops regular headers (`req.fields`) synchronously before
+/// awaiting `PeerSettings::read()` (D153, D167), while preserving routing, CONNECT-UDP query
+/// rejection, RFC 9297 §3.2 forbidden-field rejection, and 407 fallback once SETTINGS resolve.
+#[tokio::test]
+async fn deferred_session_drops_regular_fields_before_awaiting_settings() {
+    let cfg = "session_auth = true\n\
+               [auth]\n\
+               [[auth.users]]\n\
+               username = \"alice\"\n\
+               password = \"good1\"\n";
+    let (client, mut connection, default_ctx) = connected().await;
+    let (peer_settings, release_settings) = h3api::PeerSettings::unread_for_tests(PROMPTLY);
+    let ctx = Context::new(
+        default_ctx.quic.clone(),
+        peer_settings,
+        tunnel::Shares::for_tests(generation_with(cfg)),
+        Arc::default(),
+        Arc::default(),
+    );
+    assert!(ctx.mark_authenticated(Some("alice")));
+
+    async fn next_stream(client: &Client, connection: &mut h3api::Connection) -> h3api::Stream {
+        let _req = client
+            .h3
+            .connect("example.test:443", &h3api::Fields::new())
+            .await
+            .expect("send stream");
+        let resolver = tokio::time::timeout(PROMPTLY, connection.accept())
+            .await
+            .expect("accept")
+            .expect("stream");
+        let (_req, stream) = resolver.resolve().await.expect("resolve");
+        stream
+    }
+
+    let filler = "x".repeat(256);
+    let add_bulk_headers = |req: &mut Request| {
+        for i in 0..32 {
+            req.fields.append(
+                format!("x-filler-{i}"),
+                FieldValue::parse(filler.as_bytes()).expect("filler value"),
+            );
+        }
+    };
+
+    // 1. TCP CONNECT with large regular headers drops all fields before waiting, preserves
+    //    `:authority`, and answers 407 once peer SETTINGS arrive without `SETTING_VOLTO_SESSION`.
+    let stream1 = next_stream(&client, &mut connection).await;
+    let mut tcp_req = request_with(&[]);
+    add_bulk_headers(&mut tcp_req);
+    let Next::DeferredSession(deferred_tcp, stream1) = judge(Ok((tcp_req, stream1)), &ctx) else {
+        panic!("expected Next::DeferredSession for TCP CONNECT");
+    };
+    assert_eq!(deferred_tcp.fields.iter().count(), 0);
+    assert_eq!(deferred_tcp.authority.as_deref(), Some("example.com:443"));
+
+    // 2. CONNECT-UDP with large regular headers and a query string drops `req.fields` while
+    //    preserving `req.query` so `udp::target` still rejects the query.
+    let stream2 = next_stream(&client, &mut connection).await;
+    let mut udp_query_req = Request::new(h3api::Method::Connect);
+    udp_query_req.protocol = Some("connect-udp".into());
+    udp_query_req.scheme = Some("https".into());
+    udp_query_req.path = Some("/.well-known/masque/udp/example.com/443/".into());
+    udp_query_req.query = Some("extra=1".into());
+    add_bulk_headers(&mut udp_query_req);
+    let Next::DeferredSession(deferred_query, _stream2) = judge(Ok((udp_query_req, stream2)), &ctx)
+    else {
+        panic!("expected Next::DeferredSession for CONNECT-UDP with query");
+    };
+    assert_eq!(deferred_query.fields.iter().count(), 0);
+    assert_eq!(deferred_query.query.as_deref(), Some("extra=1"));
+    assert_eq!(tunnel::udp::target(&deferred_query, 0), None);
+
+    // 3. CONNECT-UDP with large regular headers and RFC 9297 §3.2 `content-length` drops the bulk
+    //    headers while retaining the forbidden-field marker so `udp::target` still rejects it.
+    let stream3 = next_stream(&client, &mut connection).await;
+    let mut udp_cl_req = Request::new(h3api::Method::Connect);
+    udp_cl_req.protocol = Some("connect-udp".into());
+    udp_cl_req.scheme = Some("https".into());
+    udp_cl_req.path = Some("/.well-known/masque/udp/example.com/443/".into());
+    add_bulk_headers(&mut udp_cl_req);
+    udp_cl_req.fields.append(
+        "content-length",
+        FieldValue::parse(filler.as_bytes()).expect("content-length value"),
+    );
+    let Next::DeferredSession(deferred_cl, _stream3) = judge(Ok((udp_cl_req, stream3)), &ctx)
+    else {
+        panic!("expected Next::DeferredSession for CONNECT-UDP with content-length");
+    };
+    assert_eq!(deferred_cl.fields.iter().count(), 1);
+    assert!(deferred_cl.fields.contains("content-length"));
+    assert_eq!(tunnel::udp::target(&deferred_cl, 0), None);
+
+    // 4. Resolving SETTINGS without `SETTING_VOLTO_SESSION` falls back to 407.
+    let _ = release_settings.send(true);
+    assert!(matches!(
+        decide_session(deferred_tcp, stream1, &ctx),
+        Next::Refuse(None, _, Status::PROXY_AUTHENTICATION_REQUIRED, _)
+    ));
+}

@@ -234,13 +234,15 @@ impl StatusHandle {
     }
 
     /// Writes one `info` line with the endpoint's live connection counts, unauthenticated receive
-    /// charge, active FEC flow count, and cumulative refusal counters.
+    /// charge, total and active FEC flow counts, and cumulative refusal counters.
     pub fn log_snapshot(&self) {
         let open_connections = self.endpoint.open_connections();
         let (living_slots, total_slots) = self.roster.counts();
         let closing_slots = total_slots.saturating_sub(living_slots);
         let unauthenticated_charge = self.unauthenticated.current_bytes();
         let fec_flows = self.fec.as_ref().map_or(0, Flows::len);
+        let (fec_active_senders, fec_active_receivers) =
+            self.fec.as_ref().map_or((0, 0), Flows::active_counts);
         let [
             refused_mask_time,
             refused_mask_other,
@@ -264,6 +266,8 @@ impl StatusHandle {
             closing_slots,
             unauthenticated_charge,
             fec_flows,
+            fec_active_senders,
+            fec_active_receivers,
             refused_mask_time,
             refused_mask_other,
             refused_gate_ech_required,
@@ -450,6 +454,9 @@ mod tests {
         let line = crate::logfmt::captured("info", || status.log_snapshot());
         assert_eq!(line.matches("p6n3v8t4").count(), 1, "{line}");
         for expected in [
+            "fec_flows=0",
+            "fec_active_senders=0",
+            "fec_active_receivers=0",
             "refused_handshake_failed=4",
             "refused_handshake_peer=2",
             "refused_handshake_crypto=1",
@@ -458,6 +465,62 @@ mod tests {
             "live server status",
         ] {
             assert!(line.contains(expected), "missing {expected} in {line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn status_snapshot_reports_live_and_dormant_fec_flow_counts() {
+        let endpoint = quicapi::Endpoint::client("127.0.0.1:0".parse().expect("loopback"))
+            .expect("client endpoint");
+        let flows = Flows::for_tests();
+        let status = StatusHandle::new(
+            endpoint,
+            Arc::new(Roster::new()),
+            UnauthenticatedTotal::default(),
+            Some(flows.clone()),
+            Arc::new(Refusals::default()),
+        );
+
+        let flow1 = flows.assign().expect("first flow");
+        let flow2 = flows.assign().expect("second flow");
+        let both_active = crate::logfmt::captured("info", || status.log_snapshot());
+        for expected in [
+            "fec_flows=2",
+            "fec_active_senders=2",
+            "fec_active_receivers=2",
+        ] {
+            assert!(
+                both_active.contains(expected),
+                "missing {expected} in {both_active}"
+            );
+        }
+
+        flow1.set_sending_framed(false);
+        flow2.set_sending_framed(false);
+        flow2.set_receiving_framed(false);
+        let dormant = crate::logfmt::captured("info", || status.log_snapshot());
+        for expected in [
+            "fec_flows=2",
+            "fec_active_senders=0",
+            "fec_active_receivers=1",
+        ] {
+            assert!(
+                dormant.contains(expected),
+                "missing {expected} in {dormant}"
+            );
+        }
+
+        drop(flow2);
+        let after_drop = crate::logfmt::captured("info", || status.log_snapshot());
+        for expected in [
+            "fec_flows=1",
+            "fec_active_senders=0",
+            "fec_active_receivers=1",
+        ] {
+            assert!(
+                after_drop.contains(expected),
+                "missing {expected} in {after_drop}"
+            );
         }
     }
 }

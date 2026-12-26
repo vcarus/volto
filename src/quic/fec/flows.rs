@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
@@ -180,9 +180,13 @@ impl Flows {
         self.0.active_senders.fetch_add(1, Ordering::Release);
         self.0.active_receivers.fetch_add(1, Ordering::Release);
         let timer = tokio::spawn(close_on_time(shared.clone())).abort_handle();
+        let tally = Tally(Arc::new(Mutex::new(TallyState::Live(Arc::downgrade(
+            &shared,
+        )))));
         Flow {
             flows: self.clone(),
             shared,
+            tally,
             timer,
             salt,
             peer: Mutex::default(),
@@ -202,6 +206,14 @@ impl Flows {
     /// How many flows are currently registered.
     pub(crate) fn len(&self) -> usize {
         self.0.count.load(Ordering::Acquire)
+    }
+
+    /// Returns `(active_senders, active_receivers)` for live status snapshots (D166, D168).
+    pub(crate) fn active_counts(&self) -> (usize, usize) {
+        (
+            self.0.active_senders.load(Ordering::Relaxed),
+            self.0.active_receivers.load(Ordering::Relaxed),
+        )
     }
 
     /// Whether any registered flow currently frames outgoing datagrams.
@@ -291,6 +303,9 @@ impl Flows {
 pub(crate) struct Flow {
     flows: Flows,
     shared: Arc<Shared>,
+    /// Shared tally handle snapshotted in [`Drop`] so callers holding a [`Tally`] never pin
+    /// `shared` after this flow ends (D150, D166).
+    tally: Tally,
     timer: AbortHandle,
     salt: u64,
     /// The address set last, which the flow holds in the table unless a later flow set it or the
@@ -437,7 +452,7 @@ impl Flow {
 
     /// What the flow did so far, read when the caller asks and still readable after the flow ends.
     pub(crate) fn tally(&self) -> Tally {
-        Tally(self.shared.clone())
+        self.tally.clone()
     }
 
     /// The flow's state, for the layer's tests and its seam.
@@ -462,25 +477,32 @@ impl Flow {
 impl Drop for Flow {
     fn drop(&mut self) {
         self.timer.abort();
-        let mut registry = self.flows.registry();
-        if let Entry::Occupied(entry) = registry.by_number.entry(self.shared.number)
-            && Arc::ptr_eq(entry.get(), &self.shared)
         {
-            entry.remove();
-            self.flows.0.count.fetch_sub(1, Ordering::Release);
-            if self.shared.sending_framed.swap(false, Ordering::AcqRel) {
-                self.flows.0.active_senders.fetch_sub(1, Ordering::Release);
+            let mut registry = self.flows.registry();
+            if let Entry::Occupied(entry) = registry.by_number.entry(self.shared.number)
+                && Arc::ptr_eq(entry.get(), &self.shared)
+            {
+                entry.remove();
+                self.flows.0.count.fetch_sub(1, Ordering::Release);
+                if self.shared.sending_framed.swap(false, Ordering::AcqRel) {
+                    self.flows.0.active_senders.fetch_sub(1, Ordering::Release);
+                }
+                if self.shared.receiving_framed.swap(false, Ordering::AcqRel) {
+                    self.flows
+                        .0
+                        .active_receivers
+                        .fetch_sub(1, Ordering::Release);
+                }
             }
-            if self.shared.receiving_framed.swap(false, Ordering::AcqRel) {
-                self.flows
-                    .0
-                    .active_receivers
-                    .fetch_sub(1, Ordering::Release);
+            if let Some(peer) = *self.peer() {
+                release(&mut registry, peer, &self.shared);
             }
         }
-        if let Some(peer) = *self.peer() {
-            release(&mut registry, peer, &self.shared);
-        }
+        // Snapshot after releasing the registry lock so `Registry`, `Sender`/`Receiver`, and tally
+        // locks are never nested, and `Tally` stops referencing `Shared` before `self.shared` drops
+        // (D150, D166).
+        let counts = snapshot_counts(&self.shared);
+        *self.tally.0.lock().unwrap_or_else(PoisonError::into_inner) = TallyState::Final(counts);
     }
 }
 
@@ -503,9 +525,17 @@ pub(crate) struct Reading {
     pub(crate) newest: Option<u32>,
 }
 
+/// Backing state of [`Tally`]: weak while the [`Flow`] lives so `Tally` never keeps the flow's
+/// ~800 KiB sender and receiver buffers alive past `Flow::drop`, then snapshotted on drop (D150,
+/// D166).
+enum TallyState {
+    Live(Weak<Shared>),
+    Final(Counts),
+}
+
 /// The counts of one flow, readable for as long as the caller holds it, after the flow ended too.
 #[derive(Clone)]
-pub(crate) struct Tally(Arc<Shared>);
+pub(crate) struct Tally(Arc<Mutex<TallyState>>);
 
 impl std::fmt::Debug for Tally {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -513,28 +543,41 @@ impl std::fmt::Debug for Tally {
     }
 }
 
+/// Reads the sender's counts, then the receiver's, each under its own lock alone.
+fn snapshot_counts(shared: &Shared) -> Counts {
+    let sender = shared.sender().counts();
+    let receiver = shared.receiver();
+    let (sources_arrived, sources_lost) = receiver.fates.settled();
+    Counts {
+        sources_sent: sender.sources_sent,
+        sources_protected: sender.sources_protected,
+        sources_over: sender.sources_over,
+        bursts_closed: sender.bursts_closed,
+        repairs_sent: sender.repairs_sent,
+        repairs_extra: sender.repairs_extra,
+        repairs_refused: sender.repairs_refused,
+        covered: sender.covered,
+        sources_arrived,
+        sources_lost,
+        recovered: receiver.counts.recovered,
+        repairs_received: receiver.counts.repairs_received,
+        asked: receiver.counts.asked,
+        asked_most: receiver.counts.asked_most,
+    }
+}
+
 impl Tally {
-    /// Reads the sender's counts, then the receiver's, each under its own lock alone.
+    /// Reads the sender's counts, then the receiver's, each under its own lock alone while the flow
+    /// is live, or returns the final snapshot captured when the flow dropped.
     pub(crate) fn counts(&self) -> Counts {
-        let sender = self.0.sender().counts();
-        let receiver = self.0.receiver();
-        let (sources_arrived, sources_lost) = receiver.fates.settled();
-        Counts {
-            sources_sent: sender.sources_sent,
-            sources_protected: sender.sources_protected,
-            sources_over: sender.sources_over,
-            bursts_closed: sender.bursts_closed,
-            repairs_sent: sender.repairs_sent,
-            repairs_extra: sender.repairs_extra,
-            repairs_refused: sender.repairs_refused,
-            covered: sender.covered,
-            sources_arrived,
-            sources_lost,
-            recovered: receiver.counts.recovered,
-            repairs_received: receiver.counts.repairs_received,
-            asked: receiver.counts.asked,
-            asked_most: receiver.counts.asked_most,
-        }
+        let live = {
+            let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match &*state {
+                TallyState::Final(counts) => return *counts,
+                TallyState::Live(shared) => shared.upgrade(),
+            }
+        };
+        live.map_or_else(Counts::default, |shared| snapshot_counts(&shared))
     }
 }
 

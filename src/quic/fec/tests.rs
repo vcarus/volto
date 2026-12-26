@@ -2946,3 +2946,158 @@ async fn ceiling_cutoff_notifies_watch_only_after_real_protection() {
     }
     assert_eq!(watch.unprotected_epoch(), 0);
 }
+
+/// Holding a [`Tally`] after its [`Flow`] drops must not pin `Shared` (and its ~800 KiB sender and
+/// receiver buffers), while still returning the exact final counts captured at drop (D150, D166).
+#[tokio::test(start_paused = true)]
+async fn tally_releases_shared_buffers_on_flow_drop_while_preserving_counts() {
+    let (server, client, on_server, _on_client) = pair(1, 32);
+    let shared: Weak<flows::Shared> = Arc::downgrade(on_server.shared());
+    let tally = on_server.tally();
+
+    let mut rng = Rng::new(71);
+    // Drive a full burst of 32 sources from server so both sources_sent and repairs_sent are > 0.
+    for id in 0..32 {
+        server.source(&mut rng, id, 200);
+    }
+    // Drive a framed burst from client to server so receiver counts move too.
+    for id in 100..132 {
+        client.one(SERVER, &datagram(&mut rng, id, 200));
+    }
+    let mut link = Link {
+        fates: vec![true],
+        n: 0,
+        rng: Rng::new(72),
+        reorder: false,
+        gro: false,
+    };
+    link.carry(&client, &server);
+    let _ = server.receive(16);
+    on_server.asked(8);
+
+    let before = tally.counts();
+    assert_eq!(before.sources_sent, 32);
+    assert!(before.repairs_sent > 0);
+    assert!(before.repairs_received > 0);
+    assert_eq!(before.asked, 8);
+
+    drop(on_server);
+    settle().await;
+    assert!(
+        shared.upgrade().is_none(),
+        "Tally must not keep Arc<Shared> alive after Flow drops"
+    );
+    assert_eq!(
+        tally.counts(),
+        before,
+        "Tally::counts must return the exact pre-drop snapshot after Flow drops"
+    );
+}
+
+/// A single `poll_recv` batch containing contiguous datagrams of one flow, an unframed datagram,
+/// and contiguous datagrams of a second flow must strip trailers and deliver every datagram intact
+/// on both the in-place and scratch-buffer paths.
+#[tokio::test]
+async fn receive_batch_handles_interleaved_flows_and_unframed_datagrams() {
+    for buf_size in [1 << 16, 1000] {
+        let server = End::new(SERVER, 1);
+        let flow_a = server.flows.assign().expect("flow a");
+        let flow_b = server.flows.assign().expect("flow b");
+        let client_a = Direction::new(server.flows.keys(), flow_a.salt(), Origin::Client);
+        let client_b = Direction::new(server.flows.keys(), flow_b.salt(), Origin::Client);
+
+        let mut rng = Rng::new(83);
+        let body_a0 = datagram(&mut rng, 1, 200);
+        let body_a1 = datagram(&mut rng, 2, 200);
+        let unframed = datagram(&mut rng, 3, 120);
+        let body_b0 = datagram(&mut rng, 4, 210);
+        let body_b1 = datagram(&mut rng, 5, 210);
+        let body_a2 = datagram(&mut rng, 6, 200);
+
+        let wire_items = [
+            (
+                CLIENT,
+                framed(
+                    server.flows.keys(),
+                    &client_a,
+                    &body_a0,
+                    Fields {
+                        flow: flow_a.number(),
+                        seq: 0,
+                        kind: Kind::Source,
+                    },
+                ),
+            ),
+            (
+                CLIENT,
+                framed(
+                    server.flows.keys(),
+                    &client_a,
+                    &body_a1,
+                    Fields {
+                        flow: flow_a.number(),
+                        seq: 1,
+                        kind: Kind::Source,
+                    },
+                ),
+            ),
+            (OTHER, unframed.clone()),
+            (
+                OTHER,
+                framed(
+                    server.flows.keys(),
+                    &client_b,
+                    &body_b0,
+                    Fields {
+                        flow: flow_b.number(),
+                        seq: 0,
+                        kind: Kind::Source,
+                    },
+                ),
+            ),
+            (
+                OTHER,
+                framed(
+                    server.flows.keys(),
+                    &client_b,
+                    &body_b1,
+                    Fields {
+                        flow: flow_b.number(),
+                        seq: 1,
+                        kind: Kind::Source,
+                    },
+                ),
+            ),
+            (
+                CLIENT,
+                framed(
+                    server.flows.keys(),
+                    &client_a,
+                    &body_a2,
+                    Fields {
+                        flow: flow_a.number(),
+                        seq: 2,
+                        kind: Kind::Source,
+                    },
+                ),
+            ),
+        ];
+        for (addr, bytes) in &wire_items {
+            server.wire.arrive(*addr, bytes.clone(), bytes.len());
+        }
+
+        let got = server.receive_into(16, buf_size);
+        assert_eq!(
+            got,
+            vec![
+                (CLIENT, body_a0),
+                (CLIENT, body_a1),
+                (OTHER, unframed),
+                (OTHER, body_b0),
+                (OTHER, body_b1),
+                (CLIENT, body_a2),
+            ],
+            "buf_size={buf_size}"
+        );
+    }
+}

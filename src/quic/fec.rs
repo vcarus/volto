@@ -226,8 +226,8 @@ pub(crate) use control::dormant_path_stats_step;
 pub(crate) use control::{PROTOCOL, protect, serve};
 #[cfg(doc)]
 use flows::Flow;
-use flows::Shared;
 pub(crate) use flows::{Counts, Flows, Tally};
+use flows::{Receiver, Shared};
 pub(crate) use message::Ceiling;
 #[doc(hidden)]
 pub use message::fec_messages;
@@ -239,7 +239,9 @@ use sender::RouteRef;
 #[allow(unused_imports)]
 pub(crate) use sender::note_ceiling_over;
 pub(crate) use trailer::TRAILER_LEN;
-use trailer::{Kind, NONCE_LEN, read, verify};
+use trailer::{Fields, Kind, NONCE_LEN, ParsedTrailer, read_parsed};
+#[cfg(test)]
+use trailer::{read, verify};
 
 /// The flow number in the trailer of `datagram` as it is on the wire, read under the fields key
 /// of `keys`, when it reads as a source's; see `crate::quic::fec_flow`.
@@ -248,9 +250,9 @@ use trailer::{Kind, NONCE_LEN, read, verify};
 /// reads the masked bytes alone. A source's fields have 27 bits that must be zero, so a datagram
 /// without a trailer reads as one about once in 2^27; a repair's fields have none.
 pub(super) fn flow_of(keys: &crate::quic::obfuscation::Keys, datagram: &[u8]) -> Option<u16> {
-    read(keys, datagram)
-        .filter(|fields| fields.kind == Kind::Source)
-        .map(|fields| fields.flow)
+    read_parsed(keys, datagram)
+        .filter(|parsed| parsed.fields.kind == Kind::Source)
+        .map(|parsed| parsed.fields.flow)
 }
 
 /// The layer's clock: tokio's, which is std's `Instant` except under a paused test runtime.
@@ -406,8 +408,6 @@ impl Protected {
             return Poll::Ready(Ok(0));
         }
         let needed = self.flows.receive_slot();
-        let mut clock = None;
-        let mut cached = None;
         if bufs[..slots].iter().all(|buf| buf.len() >= needed) {
             let count = std::task::ready!(self.inner.poll_recv(
                 cx,
@@ -415,9 +415,13 @@ impl Protected {
                 &mut metas[..slots],
             ))?
             .min(slots);
-            for (meta, buf) in metas.iter_mut().zip(bufs.iter_mut()).take(count) {
-                receive_cached(&self.flows, queue, meta, buf, &mut clock, &mut cached);
-            }
+            receive_batch(
+                &self.flows,
+                queue,
+                &bufs[..count],
+                &mut metas[..count],
+                |_, _, _| {},
+            );
             return Poll::Ready(Ok(queue.deliver(
                 &mut bufs[..slots],
                 &mut metas[..slots],
@@ -436,15 +440,13 @@ impl Protected {
         let owned = &mut owned[..slots];
         let count =
             std::task::ready!(self.inner.poll_recv(cx, owned, &mut metas[..slots]))?.min(slots);
-        for ((meta, own), buf) in metas
-            .iter_mut()
-            .zip(owned.iter())
-            .zip(bufs.iter_mut())
-            .take(count)
-        {
-            let framed = receive_cached(&self.flows, queue, meta, own, &mut clock, &mut cached);
-            hand_up(meta, own, buf, framed);
-        }
+        receive_batch(
+            &self.flows,
+            queue,
+            &owned[..count],
+            &mut metas[..count],
+            |i, meta, framed| hand_up(meta, &owned[i], &mut bufs[i], framed),
+        );
         Poll::Ready(Ok(queue.deliver(
             &mut bufs[..slots],
             &mut metas[..slots],
@@ -482,41 +484,49 @@ fn receive(
     receive_cached(flows, queue, meta, datagram, clock, &mut None)
 }
 
-/// [`receive`] with a batch-local `cached` flow to avoid repeated registry lookups within one
-/// `poll_recv` call.
-fn receive_cached(
+/// Resolves and verifies the flow for `parsed`, reusing `cached` on a flow-number hit and skipping
+/// re-verification if `flows.by_number` returns the same instance that just failed.
+///
+/// Callers must not hold any `Receiver` lock when calling this function, because `by_number` locks
+/// the flow registry.
+fn resolve_flow(
     flows: &Flows,
+    parsed: &ParsedTrailer,
+    cached: &mut Option<(u16, Arc<Shared>)>,
+) -> bool {
+    let hit = cached.as_ref().is_some_and(|(number, flow)| {
+        *number == parsed.fields.flow && parsed.verify(flow.receiving())
+    });
+    if hit {
+        return true;
+    }
+    let Some(flow) = flows.by_number(parsed.fields.flow) else {
+        return false;
+    };
+    // Skip re-verifying the same flow instance that just failed verification above.
+    if cached
+        .as_ref()
+        .is_some_and(|(_, old)| Arc::ptr_eq(old, &flow))
+        || !parsed.verify(flow.receiving())
+    {
+        return false;
+    }
+    *cached = Some((parsed.fields.flow, flow));
+    true
+}
+
+/// Feeds one verified framed datagram to an already-locked [`Receiver`] and updates `meta` in
+/// place.
+fn apply_received(
+    flow: &Shared,
+    receiver: &mut Receiver,
     queue: &mut Queue,
     meta: &mut RecvMeta,
     datagram: &[u8],
+    fields: Fields,
     clock: &mut Option<Instant>,
-    cached: &mut Option<(u16, Arc<Shared>)>,
-) -> bool {
-    meta.len = meta.len.min(datagram.len());
-    let datagram = &datagram[..meta.len];
-    let Some(fields) = read(flows.keys(), datagram) else {
-        return false;
-    };
-    let hit = cached.as_ref().is_some_and(|(number, flow)| {
-        *number == fields.flow && verify(flow.receiving(), datagram, fields)
-    });
-    if !hit {
-        let Some(flow) = flows.by_number(fields.flow) else {
-            return false;
-        };
-        // Skip re-verifying the same flow instance that just failed verification above.
-        if cached
-            .as_ref()
-            .is_some_and(|(_, old)| Arc::ptr_eq(old, &flow))
-            || !verify(flow.receiving(), datagram, fields)
-        {
-            return false;
-        }
-        *cached = Some((fields.flow, flow));
-    }
-    let flow = &cached.as_ref().expect("cached verified above").1;
+) {
     let body = &datagram[..datagram.len() - TRAILER_LEN];
-    let mut receiver = flow.receiver();
     let from = RecvMeta { ecn: None, ..*meta };
     let recovered = |datagram: &[u8]| queue.recovered(from, datagram);
     meta.len = match fields.kind {
@@ -530,6 +540,123 @@ fn receive_cached(
         }
     };
     meta.stride = meta.len;
+}
+
+/// Processes one `poll_recv` batch of `sources` and `metas`, holding a flow's `Receiver` lock
+/// across contiguous datagrams verified for that same flow and dropping it before any
+/// [`Flows::by_number`] registry lookup so the two locks are never held together.
+fn receive_batch(
+    flows: &Flows,
+    queue: &mut Queue,
+    sources: &[IoSliceMut<'_>],
+    metas: &mut [RecvMeta],
+    mut on_done: impl FnMut(usize, &mut RecvMeta, bool),
+) {
+    let count = sources.len().min(metas.len());
+    let mut clock = None;
+    let mut cached: Option<(u16, Arc<Shared>)> = None;
+    let mut i = 0;
+    while i < count {
+        // Resolve the next verified framed datagram without holding any `Receiver` lock.
+        let (parsed, flow_number, flow) = loop {
+            if i >= count {
+                return;
+            }
+            let meta = &mut metas[i];
+            let src: &[u8] = &sources[i];
+            meta.len = meta.len.min(src.len());
+            let datagram = &src[..meta.len];
+            let Some(parsed) = read_parsed(flows.keys(), datagram) else {
+                on_done(i, meta, false);
+                i += 1;
+                continue;
+            };
+            if !resolve_flow(flows, &parsed, &mut cached) {
+                on_done(i, meta, false);
+                i += 1;
+                continue;
+            }
+            let (flow_number, flow) = cached.as_ref().expect("cached verified above");
+            break (parsed, *flow_number, Arc::clone(flow));
+        };
+
+        // Hold one `Receiver` lock across contiguous datagrams of `flow`, then drop it before any
+        // flow-number miss can touch `flows.registry()`.
+        let mut receiver = flow.receiver();
+        {
+            let meta = &mut metas[i];
+            let datagram = &sources[i][..meta.len];
+            apply_received(
+                &flow,
+                &mut receiver,
+                queue,
+                meta,
+                datagram,
+                parsed.fields,
+                &mut clock,
+            );
+            on_done(i, meta, true);
+            i += 1;
+        }
+        while i < count {
+            let meta = &mut metas[i];
+            let src: &[u8] = &sources[i];
+            meta.len = meta.len.min(src.len());
+            let datagram = &src[..meta.len];
+            let Some(next) = read_parsed(flows.keys(), datagram) else {
+                on_done(i, meta, false);
+                i += 1;
+                continue;
+            };
+            if next.fields.flow == flow_number && next.verify(flow.receiving()) {
+                apply_received(
+                    &flow,
+                    &mut receiver,
+                    queue,
+                    meta,
+                    datagram,
+                    next.fields,
+                    &mut clock,
+                );
+                on_done(i, meta, true);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        drop(receiver);
+    }
+}
+
+/// [`receive`] with a batch-local `cached` flow to avoid repeated registry lookups within one
+/// `poll_recv` call.
+fn receive_cached(
+    flows: &Flows,
+    queue: &mut Queue,
+    meta: &mut RecvMeta,
+    datagram: &[u8],
+    clock: &mut Option<Instant>,
+    cached: &mut Option<(u16, Arc<Shared>)>,
+) -> bool {
+    meta.len = meta.len.min(datagram.len());
+    let datagram = &datagram[..meta.len];
+    let Some(parsed) = read_parsed(flows.keys(), datagram) else {
+        return false;
+    };
+    if !resolve_flow(flows, &parsed, cached) {
+        return false;
+    }
+    let flow = &cached.as_ref().expect("cached verified above").1;
+    let mut receiver = flow.receiver();
+    apply_received(
+        flow,
+        &mut receiver,
+        queue,
+        meta,
+        datagram,
+        parsed.fields,
+        clock,
+    );
     true
 }
 

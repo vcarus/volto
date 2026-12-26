@@ -216,17 +216,51 @@ fn seal(keys: &Keys, direction: &Direction, body: &[u8], fields: Fields) -> [u8;
     trailer
 }
 
-/// The fields `datagram`'s last [`TRAILER_LEN`] bytes give under the fields key alone, unchecked;
-/// `None` when they unpack to none. A datagram with no trailer gives fields about half the time.
-pub(super) fn read(keys: &Keys, datagram: &[u8]) -> Option<Fields> {
-    let (nonce, masked, _) = parts(datagram)?;
+/// The unpacked trailer of a received datagram, keeping the nonce, plain bytes, and check tag from
+/// [`read_parsed`] so [`ParsedTrailer::verify`] avoids slicing the datagram or repacking [`Fields`]
+/// a second time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ParsedTrailer {
+    pub(super) fields: Fields,
+    nonce: [u8; NONCE_LEN],
+    plain: [u8; MASKED],
+    check: [u8; CHECK],
+}
+
+impl ParsedTrailer {
+    /// Whether this trailer's check tag matches `direction`. A random datagram passes once in 2^48.
+    pub(super) fn verify(&self, direction: &Direction) -> bool {
+        check_of(direction, self.nonce, self.plain) == self.check
+    }
+}
+
+/// The fields `datagram`'s last [`TRAILER_LEN`] bytes give under the fields key alone, unchecked,
+/// alongside the nonce, plain bytes, and check tag needed by [`ParsedTrailer::verify`]; `None` when
+/// the datagram is too short or the bytes unpack to none. A datagram with no trailer gives fields
+/// about half the time.
+pub(super) fn read_parsed(keys: &Keys, datagram: &[u8]) -> Option<ParsedTrailer> {
+    let (nonce, masked, check) = parts(datagram)?;
     let mut plain = masked;
     keystream(&keys.fec_fields, nonce, &mut plain);
-    Fields::unpack(plain)
+    let fields = Fields::unpack(plain)?;
+    Some(ParsedTrailer {
+        fields,
+        nonce,
+        plain,
+        check,
+    })
+}
+
+/// The fields `datagram`'s last [`TRAILER_LEN`] bytes give under the fields key alone, unchecked;
+/// `None` when they unpack to none. A datagram with no trailer gives fields about half the time.
+#[cfg(test)]
+pub(super) fn read(keys: &Keys, datagram: &[u8]) -> Option<Fields> {
+    read_parsed(keys, datagram).map(|parsed| parsed.fields)
 }
 
 /// Whether `datagram` ends in the trailer of `fields`, which [`read`] gave, sealed under
 /// `direction`. A random datagram passes once in 2^48.
+#[cfg(test)]
 pub(super) fn verify(direction: &Direction, datagram: &[u8], fields: Fields) -> bool {
     parts(datagram)
         .is_some_and(|(nonce, _, check)| check_of(direction, nonce, fields.pack()) == check)

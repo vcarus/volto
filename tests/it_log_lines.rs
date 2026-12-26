@@ -549,6 +549,8 @@ const ACCOUNTED: &[Accounted] = &[
             "closing_slots",
             "unauthenticated_charge",
             "fec_flows",
+            "fec_active_senders",
+            "fec_active_receivers",
             "refused_mask_time",
             "refused_mask_other",
             "refused_gate_ech_required",
