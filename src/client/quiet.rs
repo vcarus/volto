@@ -50,13 +50,34 @@ impl Activity {
     /// Completes once nothing has been relayed for `quiet`, counted from [`Activity::watch`] at the
     /// earliest.
     pub(super) async fn quiet_for(&self, quiet: Duration) {
+        let Some(deadline) = self.deadline(quiet) else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        if Instant::now() >= deadline {
+            return;
+        }
+        // Reuse one stack-pinned Sleep across relay wakeups instead of registering a fresh timer on
+        // each loop iteration.
+        let mut sleep = std::pin::pin!(tokio::time::sleep_until(deadline));
         loop {
-            let deadline = self.origin + Duration::from_nanos(self.last.load(Relaxed)) + quiet;
-            if Instant::now() >= deadline {
+            sleep.as_mut().await;
+            let Some(next) = self.deadline(quiet) else {
+                std::future::pending::<()>().await;
+                return;
+            };
+            if Instant::now() >= next {
                 return;
             }
-            tokio::time::sleep_until(deadline).await;
+            sleep.as_mut().reset(next);
         }
+    }
+
+    /// Computes the quiet deadline without panicking on extreme `quiet` durations or `Instant`
+    /// overflow.
+    fn deadline(&self, quiet: Duration) -> Option<Instant> {
+        let offset = Duration::from_nanos(self.last.load(Relaxed)).saturating_add(quiet);
+        self.origin.checked_add(offset)
     }
 
     /// The nanoseconds from `origin` to `now`. A u64 holds 584 years of them.
@@ -99,5 +120,50 @@ mod tests {
         };
         tokio::join!(activity.quiet_for(QUIET), relays);
         assert_eq!(Instant::now(), asked + QUIET / 2 * 3 + QUIET);
+    }
+
+    /// Multiple uneven wakeups reset the pinned timer accurately to `QUIET` after the final touch.
+    #[tokio::test(start_paused = true)]
+    async fn multi_wakeup_sleep_reset_tracks_the_final_relay() {
+        let activity = Activity::new();
+        let asked = Instant::now();
+        activity.watch();
+        let relays = async {
+            for delay in [
+                Duration::from_secs(20),
+                Duration::from_secs(25),
+                Duration::from_secs(10),
+                Duration::from_secs(29),
+            ] {
+                tokio::time::sleep(delay).await;
+                activity.touch();
+            }
+        };
+        tokio::join!(activity.quiet_for(QUIET), relays);
+        assert_eq!(
+            Instant::now(),
+            asked + Duration::from_secs(20 + 25 + 10 + 29) + QUIET
+        );
+    }
+
+    /// Extreme `quiet` durations saturate instead of panicking on `Duration` or `Instant` overflow.
+    #[tokio::test(start_paused = true)]
+    async fn huge_quiet_duration_does_not_overflow_or_panic() {
+        let activity = Activity::new();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        activity.watch();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), activity.quiet_for(Duration::MAX))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                activity.quiet_for(Duration::MAX - Duration::from_nanos(1)),
+            )
+            .await
+            .is_err()
+        );
     }
 }
