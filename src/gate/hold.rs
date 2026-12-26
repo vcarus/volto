@@ -20,7 +20,7 @@ use crate::quicapi::ConnectionId;
 use crate::quicapi::udp::RecvMeta;
 
 use super::initial::{Opened, Packet, Refused, Stream, fragment_range};
-use super::judge::judge_flight;
+use super::judge::{FlightOutcome, judge_flight, judge_flight_without_replay};
 use super::replay::Replay;
 use super::{Policy, Screened};
 use alike::{Numbers, read_alike};
@@ -372,6 +372,23 @@ impl Hold {
         }
     }
 
+    /// Evicts the oldest held flights until the hold has room for a directly released datagram of
+    /// `datagram_len` bytes, returning `true` when room is secured and `false` when `released`
+    /// alone leaves too little room.
+    fn make_room_for_release(
+        &mut self,
+        datagram_len: usize,
+        report: &mut dyn FnMut(SocketAddr, Dropped),
+    ) -> bool {
+        while self.bytes + datagram_len > HOLD_TOTAL_BYTES {
+            let Some(oldest) = self.remove(0) else {
+                return false;
+            };
+            report(oldest.from, Dropped::Evicted);
+        }
+        true
+    }
+
     /// Writes `fragments` into the stream of the flight at `index` and, if every one joins, keeps
     /// `arrival`'s datagram in it.
     ///
@@ -455,9 +472,12 @@ impl Memory {
     ///
     /// The phases run in this order: expiry; the checks that need only the datagram and the flight
     /// it joins (`fragments` refused, a packet quinn would not read as the hold does, CRYPTO bytes
-    /// past [`HOLD_HELLO_BYTES`], a flight past [`HOLD_FLIGHT_BYTES`]); a new flight, and room in
-    /// the hold, both of which may evict the oldest flights; the write; the judgement. So a
-    /// datagram dropped by one of those checks evicts no other flight.
+    /// past [`HOLD_HELLO_BYTES`], a flight past [`HOLD_FLIGHT_BYTES`]); for a brand-new flight with
+    /// a single `(0, bytes)` CRYPTO fragment, immediate judgement before opening a slot so rejected
+    /// probes allocate nothing and evict no held flights and admitted single-packet ClientHellos
+    /// release directly to `hold.released`; otherwise a new flight, and room in the hold, both of
+    /// which may evict the oldest flights; the write; the judgement. So a datagram dropped by one
+    /// of those checks or rejected as a complete single-packet flight evicts no other flight.
     pub(super) fn take(
         &mut self,
         arrival: &Arrival<'_>,
@@ -485,6 +505,27 @@ impl Memory {
         let after = self.hold.bytes_after(found, arrival.datagram.len(), end);
         if after > HOLD_FLIGHT_BYTES {
             return self.drop_flight(found, from, Dropped::TooBig, report);
+        }
+
+        // Single-fragment fast path: judge a brand-new `(0, bytes)` Initial before allocating a
+        // `Flight` slot so rejected probes allocate nothing and evict no in-flight multi-packet
+        // handshakes, and complete 1-packet ClientHellos bypass the flight table completely.
+        if found.is_none()
+            && let [(0, bytes)] = fragments
+        {
+            match judge_flight_without_replay(bytes, &self.policy) {
+                FlightOutcome::Incomplete => {}
+                FlightOutcome::Drop(why) => return self.drop_flight(None, from, why, report),
+                FlightOutcome::AdmitPlain => {
+                    return self.release_direct(arrival, None, report);
+                }
+                FlightOutcome::AdmitEch(enc) => {
+                    if self.replay.is_replayed(enc, from) {
+                        return self.drop_flight(None, from, Dropped::Replayed, report);
+                    }
+                    return self.release_direct(arrival, Some(enc), report);
+                }
+            }
         }
 
         let index = match found {
@@ -534,6 +575,36 @@ impl Memory {
         }
         report(from, why);
         Screened::Dropped
+    }
+
+    /// Releases an admitted single-packet flight directly to `released` without opening a slot in
+    /// `flights`, evicting oldest held flights only if `HOLD_TOTAL_BYTES` requires it.
+    ///
+    /// For an ECH flight (`enc = Some(..)`), the replay tag is recorded only after room is secured
+    /// so a `Dropped::Evicted` outcome never burns the client's replay token.
+    fn release_direct(
+        &mut self,
+        arrival: &Arrival<'_>,
+        enc: Option<&[u8]>,
+        report: &mut dyn FnMut(SocketAddr, Dropped),
+    ) -> Screened {
+        let from = arrival.meta.addr;
+        if !self
+            .hold
+            .make_room_for_release(arrival.datagram.len(), report)
+        {
+            return self.drop_flight(None, from, Dropped::Evicted, report);
+        }
+        if let Some(enc) = enc {
+            let admitted = self.replay.admit(enc, from);
+            debug_assert!(admitted, "caller checked is_replayed before release_direct");
+        }
+        self.hold.bytes += arrival.datagram.len();
+        self.hold.released.push_back(HeldDatagram {
+            meta: arrival.meta,
+            bytes: arrival.datagram.to_vec(),
+        });
+        Screened::Released
     }
 
     /// Moves every datagram of the admitted flight at `index` to `released`, in the order they
@@ -655,5 +726,133 @@ mod tests {
             );
             assert_eq!(memory.hold.bytes(), memory.hold.recount(), "{what}");
         }
+    }
+
+    /// Builds a minimal well-formed TLS 1.3 ClientHello carrying one `server_name` extension.
+    fn client_hello_with_sni(name: &str) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let list_len = u16::try_from(1 + 2 + name_bytes.len()).expect("short");
+        let ext_data_len = list_len + 2;
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // legacy_version
+        body.extend_from_slice(&[0u8; 32]); // random
+        body.push(0); // session_id len
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher_suites
+        body.extend_from_slice(&[0x01, 0x00]); // compression_methods
+        let exts_len = 4 + ext_data_len;
+        body.extend_from_slice(&exts_len.to_be_bytes());
+        body.extend_from_slice(&[0x00, 0x00]); // server_name extension type
+        body.extend_from_slice(&ext_data_len.to_be_bytes());
+        body.extend_from_slice(&list_len.to_be_bytes());
+        body.push(0x00); // host_name type
+        body.extend_from_slice(
+            &u16::try_from(name_bytes.len())
+                .expect("short")
+                .to_be_bytes(),
+        );
+        body.extend_from_slice(name_bytes);
+
+        let body_len = u32::try_from(body.len()).expect("short");
+        let mut msg = vec![
+            hello::CLIENT_HELLO,
+            ((body_len >> 16) & 0xff) as u8,
+            ((body_len >> 8) & 0xff) as u8,
+            (body_len & 0xff) as u8,
+        ];
+        msg.extend_from_slice(&body);
+        msg
+    }
+
+    /// With 64 multi-packet flights held, single-packet rejected probes (`NotClientHello`,
+    /// `OtherName`, `EchRequired`) evict nothing, and a valid single-packet ClientHello releases
+    /// directly without evicting any of the 64 held flights.
+    #[test]
+    fn single_packet_fast_path_evicts_nothing_when_table_is_full() {
+        let allowed = client_hello_with_sni("allowed.example");
+        let wrong = client_hello_with_sni("other.example");
+        let datagram = vec![0u8; 1200];
+        let start: &[(u64, &[u8])] = &[(0, &[hello::CLIENT_HELLO, 0, 0, 10])];
+
+        // Part 1: rejected probes under `require_ech = false` and valid 1-packet release.
+        let mut memory = Memory::new(Arc::new(Policy::new(
+            super::super::Names::new(&["allowed.example".to_owned()]),
+            None,
+            false,
+        )));
+        for index in 0..HOLD_FLIGHTS {
+            let port = u16::try_from(index).expect("small");
+            let (kept, drops) = take_one(&mut memory, addr(port), 1, &datagram, Ok(start));
+            assert!(kept && drops.is_empty(), "flight {index} is held");
+        }
+        assert_eq!(memory.hold.flights(), HOLD_FLIGHTS);
+
+        for (what, crypto, why) in [
+            (
+                "not a ClientHello",
+                &[2u8, 0, 0, 0][..],
+                Dropped::NotClientHello,
+            ),
+            (
+                "wrong server_name",
+                wrong.as_slice(),
+                Dropped::OtherName(b"other.example".to_vec()),
+            ),
+        ] {
+            let frags: &[(u64, &[u8])] = &[(0, crypto)];
+            let (kept, drops) = take_one(&mut memory, addr(9000), 2, &datagram, Ok(frags));
+            assert!(!kept, "{what}: dropped");
+            assert_eq!(drops, vec![(addr(9000), why)], "{what}");
+            assert_eq!(memory.hold.flights(), HOLD_FLIGHTS, "{what}: no eviction");
+            assert_eq!(memory.hold.bytes(), memory.hold.recount(), "{what}");
+        }
+
+        // A valid 1-packet ClientHello releases directly without evicting any held flight.
+        let frags: &[(u64, &[u8])] = &[(0, allowed.as_slice())];
+        let mut drops = Vec::new();
+        let first = Packet {
+            number: 0,
+            number_length: 1,
+            reserved: 0,
+            scid: 0..0,
+            token: 0..0,
+        };
+        let arrival = Arrival {
+            now: Instant::now(),
+            meta: RecvMeta {
+                addr: addr(9001),
+                ..RecvMeta::default()
+            },
+            datagram: &datagram,
+            dcid: ConnectionId::new(&[3u8; 8]),
+            first: &first,
+            more: &[],
+        };
+        let screened = memory.take(&arrival, Ok(frags), &mut |from, why| {
+            drops.push((from, why));
+        });
+        assert_eq!(screened, Screened::Released);
+        assert!(drops.is_empty(), "direct release must evict nothing");
+        assert_eq!(memory.hold.flights(), HOLD_FLIGHTS);
+        assert_eq!(memory.hold.released.len(), 1);
+        assert_eq!(memory.hold.bytes(), memory.hold.recount());
+
+        // Part 2: `EchRequired` probe against a full 64-flight table evicts nothing.
+        let mut ech_memory = Memory::new(Arc::new(Policy::new(
+            super::super::Names::new(&[]),
+            None,
+            true,
+        )));
+        for index in 0..HOLD_FLIGHTS {
+            let port = u16::try_from(index).expect("small");
+            let (kept, drops) = take_one(&mut ech_memory, addr(port), 1, &datagram, Ok(start));
+            assert!(kept && drops.is_empty(), "flight {index} is held");
+        }
+        let frags: &[(u64, &[u8])] = &[(0, allowed.as_slice())];
+        let (kept, drops) = take_one(&mut ech_memory, addr(9002), 4, &datagram, Ok(frags));
+        assert!(!kept);
+        assert_eq!(drops, vec![(addr(9002), Dropped::EchRequired)]);
+        assert_eq!(ech_memory.hold.flights(), HOLD_FLIGHTS);
+        assert_eq!(ech_memory.hold.bytes(), ech_memory.hold.recount());
     }
 }

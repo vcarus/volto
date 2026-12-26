@@ -398,46 +398,77 @@ pub enum Refusal {
 /// checked: a ClientHello libssl refuses for another reason (a session ID over 32 bytes, an odd
 /// cipher suite list, a duplicated extension, bytes after the message) is judged like any other,
 /// and libssl refuses it.
+/// Verdict on a flight's ClientHello before mutating [`Replay`].
+pub(super) enum FlightOutcome<'a> {
+    /// The ClientHello is not whole yet.
+    Incomplete,
+    /// Admitted without ECH replay state (a plaintext ClientHello permitted by policy).
+    AdmitPlain,
+    /// Admitted by an ECH key; caller checks and records `enc` in [`Replay`].
+    AdmitEch(&'a [u8]),
+    /// Rejected with the given drop reason.
+    Drop(Dropped),
+}
+
+/// Evaluates D115's rule table on `contiguous` without mutating [`Replay`].
+///
+/// Split from [`judge_flight`] so the single-packet fast path in [`super::hold::Memory::take`] can
+/// reject probes with zero allocations and secure buffer room before burning an ECH replay tag.
+pub(super) fn judge_flight_without_replay<'a>(
+    contiguous: &'a [u8],
+    policy: &Policy,
+) -> FlightOutcome<'a> {
+    let mut header = hello::Reader::new(contiguous);
+    if let (Some(hello::CLIENT_HELLO), Some(length)) = (header.u8(), header.u24())
+        && length.saturating_add(4) > HOLD_HELLO_BYTES
+    {
+        return FlightOutcome::Drop(Dropped::TooLong);
+    }
+    let body = match hello::client_hello(contiguous) {
+        Message::Incomplete => return FlightOutcome::Incomplete,
+        Message::NotAClientHello => return FlightOutcome::Drop(Dropped::NotClientHello),
+        Message::ClientHello(body) => body,
+    };
+    let Some(ech) = hello::ech(body) else {
+        return FlightOutcome::Drop(Dropped::UnreadableExtensions);
+    };
+    match ech {
+        Ech::Outer(outer) => match policy
+            .ech
+            .as_deref()
+            .and_then(|keys| keys.by_config_id(outer.config_id))
+        {
+            Some(key) if key.opens(body, &outer) => FlightOutcome::AdmitEch(&body[outer.enc]),
+            _ => FlightOutcome::Drop(Dropped::EchNotOpened),
+        },
+        Ech::Malformed => FlightOutcome::Drop(Dropped::EchNotOpened),
+        Ech::Absent if policy.require_ech => FlightOutcome::Drop(Dropped::EchRequired),
+        Ech::Absent if policy.names.is_empty() => FlightOutcome::AdmitPlain,
+        Ech::Absent => match by_name(&policy.names, hello::server_name(body)) {
+            Ok(()) => FlightOutcome::AdmitPlain,
+            Err(why) => FlightOutcome::Drop(why.into()),
+        },
+    }
+}
+
 pub(super) fn judge_flight(
     contiguous: &[u8],
     policy: &Policy,
     from: SocketAddr,
     replay: &mut Replay,
 ) -> Option<Result<(), Dropped>> {
-    let mut header = hello::Reader::new(contiguous);
-    if let (Some(hello::CLIENT_HELLO), Some(length)) = (header.u8(), header.u24())
-        && length.saturating_add(4) > HOLD_HELLO_BYTES
-    {
-        return Some(Err(Dropped::TooLong));
-    }
-    let body = match hello::client_hello(contiguous) {
-        Message::Incomplete => return None,
-        Message::NotAClientHello => return Some(Err(Dropped::NotClientHello)),
-        Message::ClientHello(body) => body,
-    };
-    let Some(ech) = hello::ech(body) else {
-        return Some(Err(Dropped::UnreadableExtensions));
-    };
-    Some(match ech {
-        Ech::Outer(outer) => match policy
-            .ech
-            .as_deref()
-            .and_then(|keys| keys.by_config_id(outer.config_id))
-        {
-            Some(key) if key.opens(body, &outer) => {
-                if replay.admit(&body[outer.enc], from) {
-                    Ok(())
-                } else {
-                    Err(Dropped::Replayed)
-                }
+    match judge_flight_without_replay(contiguous, policy) {
+        FlightOutcome::Incomplete => None,
+        FlightOutcome::AdmitPlain => Some(Ok(())),
+        FlightOutcome::AdmitEch(enc) => {
+            if replay.admit(enc, from) {
+                Some(Ok(()))
+            } else {
+                Some(Err(Dropped::Replayed))
             }
-            _ => Err(Dropped::EchNotOpened),
-        },
-        Ech::Malformed => Err(Dropped::EchNotOpened),
-        Ech::Absent if policy.require_ech => Err(Dropped::EchRequired),
-        Ech::Absent if policy.names.is_empty() => Ok(()),
-        Ech::Absent => by_name(&policy.names, hello::server_name(body)).map_err(Dropped::from),
-    })
+        }
+        FlightOutcome::Drop(why) => Some(Err(why)),
+    }
 }
 
 #[cfg(test)]

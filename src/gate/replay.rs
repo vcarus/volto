@@ -122,6 +122,17 @@ impl Replay {
         (self.current.len(), self.previous.len())
     }
 
+    /// Whether `enc` was already admitted from a different address than `from`, without mutating
+    /// either generation.
+    pub(super) fn is_replayed(&self, enc: &[u8], from: SocketAddr) -> bool {
+        let tag = self.keys.hash_one(enc);
+        let place = self.keys.hash_one(from);
+        self.current
+            .get(&tag)
+            .or_else(|| self.previous.get(&tag))
+            .is_some_and(|seen| *seen != place)
+    }
+
     /// Whether a flight whose ECH opened with `enc`, from `from`, is admitted, recording it if it
     /// is new.
     ///
