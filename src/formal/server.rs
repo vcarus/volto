@@ -3,11 +3,12 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use super::peer;
+use crate::auth::Authenticator;
 use crate::subscriber::Budget;
 use crate::tunnel::udp::budget::{
     CONNECTION_UNANSWERED_MULTIPLIER, DatagramRoom, QUEUED_DATAGRAM_COST, Unanswered,
 };
-use crate::tunnel::{SLOW_ADDRESS_LIFETIME, SlowAddresses};
+use crate::tunnel::{AuthCap, Context, SLOW_ADDRESS_LIFETIME, SlowAddresses};
 
 // ---------------------------------------------------------------------------
 // 1. UDP Unanswered & DatagramRoom budget conservation (D84, D169)
@@ -646,6 +647,268 @@ fn model_check_slow_addresses_eviction_order() {
     assert!(
         visited.len() >= 100 && transitions >= 1_000,
         "unexpectedly small SlowAddresses graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. AuthFailures bucket isolation and sticky cap (D76, D169)
+// ---------------------------------------------------------------------------
+
+const AUTH_CAP: u32 = 3;
+
+#[derive(Clone, Copy, Debug)]
+enum AuthClaim {
+    Alice,
+    Bob,
+    Unconfigured,
+    Anonymous,
+}
+
+impl AuthClaim {
+    const fn as_option(self) -> Option<&'static str> {
+        match self {
+            Self::Alice => Some("alice"),
+            Self::Bob => Some("bob"),
+            Self::Unconfigured => Some("mallory"),
+            Self::Anonymous => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ClearTarget {
+    Alice,
+    Bob,
+    None,
+}
+
+impl ClearTarget {
+    const fn as_option(self) -> Option<&'static str> {
+        match self {
+            Self::Alice => Some("alice"),
+            Self::Bob => Some("bob"),
+            Self::None => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AuthOp {
+    Record1(AuthClaim),
+    Record2(AuthClaim, AuthClaim),
+    Clear(ClearTarget),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AuthSpec {
+    configured: [u8; 2],
+    unconfigured: u8,
+    anonymous: u8,
+    spent: bool,
+}
+
+impl AuthSpec {
+    fn total(self) -> u32 {
+        u32::from(self.configured[0])
+            + u32::from(self.configured[1])
+            + u32::from(self.unconfigured)
+            + u32::from(self.anonymous)
+    }
+
+    fn charge(&mut self, claim: AuthClaim) {
+        match claim {
+            AuthClaim::Alice => self.configured[0] = self.configured[0].saturating_add(1),
+            AuthClaim::Bob => self.configured[1] = self.configured[1].saturating_add(1),
+            AuthClaim::Unconfigured => self.unconfigured = self.unconfigured.saturating_add(1),
+            AuthClaim::Anonymous => self.anonymous = self.anonymous.saturating_add(1),
+        }
+    }
+}
+
+fn step_auth_spec(mut s: AuthSpec, op: AuthOp) -> (AuthSpec, Option<AuthCap>) {
+    match op {
+        AuthOp::Record1(c) => {
+            if s.spent {
+                return (s, Some(AuthCap::AlreadySpent));
+            }
+            s.charge(c);
+            if s.total() >= AUTH_CAP {
+                s.spent = true;
+                (s, Some(AuthCap::JustSpent))
+            } else {
+                (s, Some(AuthCap::Within))
+            }
+        }
+        AuthOp::Record2(c1, c2) => {
+            if s.spent {
+                return (s, Some(AuthCap::AlreadySpent));
+            }
+            s.charge(c1);
+            s.charge(c2);
+            if s.total() >= AUTH_CAP {
+                s.spent = true;
+                (s, Some(AuthCap::JustSpent))
+            } else {
+                (s, Some(AuthCap::Within))
+            }
+        }
+        AuthOp::Clear(target) => {
+            if !s.spent {
+                s.anonymous = 0;
+                match target {
+                    ClearTarget::Alice => s.configured[0] = 0,
+                    ClearTarget::Bob => s.configured[1] = 0,
+                    ClearTarget::None => {}
+                }
+            }
+            (s, None)
+        }
+    }
+}
+
+fn replay_auth_trace(auth: &Authenticator, trace: &[AuthOp], expected: &AuthSpec) {
+    let mut failures = Context::new_auth_failures_for_tests();
+    let mut spec = AuthSpec {
+        configured: [0, 0],
+        unconfigured: 0,
+        anonymous: 0,
+        spent: false,
+    };
+    let mut just_spent_count = 0usize;
+    let mut prev_unconfigured = 0u32;
+
+    for &op in trace {
+        let before = spec;
+        let (next, expected_cap) = step_auth_spec(spec, op);
+        spec = next;
+
+        match op {
+            AuthOp::Record1(c) => {
+                let got = failures.record_batch(auth, [c.as_option()], AUTH_CAP);
+                assert_eq!(Some(got), expected_cap);
+                if got == AuthCap::JustSpent {
+                    just_spent_count += 1;
+                }
+            }
+            AuthOp::Record2(c1, c2) => {
+                let got = failures.record_batch(auth, [c1.as_option(), c2.as_option()], AUTH_CAP);
+                assert_eq!(Some(got), expected_cap);
+                if got == AuthCap::JustSpent {
+                    just_spent_count += 1;
+                }
+            }
+            AuthOp::Clear(target) => {
+                failures.clear_for(target.as_option());
+            }
+        }
+
+        let (alice, bob, unconfigured, anonymous, spent) =
+            failures.snapshot_for_tests("alice", "bob");
+        assert!(
+            failures.configured_len_for_tests() <= 2,
+            "configured bucket count must never exceed the number of configured users"
+        );
+        assert!(
+            just_spent_count <= 1,
+            "JustSpent must fire at most once per connection"
+        );
+        assert!(
+            unconfigured >= prev_unconfigured,
+            "unconfigured bucket must never be cleared"
+        );
+        prev_unconfigured = unconfigured;
+        if before.spent {
+            assert!(spent, "spent latch must be sticky");
+            assert_eq!(
+                (alice, bob, unconfigured, anonymous),
+                (
+                    u32::from(before.configured[0]),
+                    u32::from(before.configured[1]),
+                    u32::from(before.unconfigured),
+                    u32::from(before.anonymous),
+                ),
+                "no bucket may change once spent"
+            );
+        }
+        assert_eq!(
+            (alice, bob, unconfigured, anonymous, spent),
+            (
+                u32::from(spec.configured[0]),
+                u32::from(spec.configured[1]),
+                u32::from(spec.unconfigured),
+                u32::from(spec.anonymous),
+                spec.spent,
+            )
+        );
+    }
+
+    assert_eq!(spec, *expected);
+}
+
+/// Exhaustively explores `AuthFailures` (`cap = 3`) over 2 configured users (`alice`, `bob`),
+/// unconfigured names, anonymous claims, single- and dual-claim `record_batch`, and `clear_for`,
+/// proving sticky `spent` (at most one `JustSpent`), per-user bucket isolation, non-clearing
+/// `unconfigured`, and `configured.len() <= 2` (D76, D169).
+#[test]
+fn model_check_auth_failures_bucket_isolation_and_sticky_cap() {
+    let auth = Authenticator::new(&crate::config::Auth {
+        users: vec![
+            crate::config::User {
+                username: "alice".into(),
+                password: "pw1".into(),
+            },
+            crate::config::User {
+                username: "bob".into(),
+                password: "pw2".into(),
+            },
+        ],
+    });
+
+    let init = AuthSpec {
+        configured: [0, 0],
+        unconfigured: 0,
+        anonymous: 0,
+        spent: false,
+    };
+    let mut visited: BTreeSet<AuthSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(AuthSpec, Vec<AuthOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let ops = [
+        AuthOp::Record1(AuthClaim::Alice),
+        AuthOp::Record1(AuthClaim::Bob),
+        AuthOp::Record1(AuthClaim::Unconfigured),
+        AuthOp::Record1(AuthClaim::Anonymous),
+        AuthOp::Record2(AuthClaim::Alice, AuthClaim::Bob),
+        AuthOp::Record2(AuthClaim::Alice, AuthClaim::Unconfigured),
+        AuthOp::Record2(AuthClaim::Anonymous, AuthClaim::Unconfigured),
+        AuthOp::Record2(AuthClaim::Alice, AuthClaim::Anonymous),
+        AuthOp::Clear(ClearTarget::Alice),
+        AuthOp::Clear(ClearTarget::Bob),
+        AuthOp::Clear(ClearTarget::None),
+    ];
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_auth_trace(&auth, &trace, &state);
+        for op in ops {
+            let (next, _) = step_auth_spec(state, op);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            } else {
+                replay_auth_trace(&auth, &next_trace, &next);
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 40 && transitions >= 400,
+        "unexpectedly small AuthFailures graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }

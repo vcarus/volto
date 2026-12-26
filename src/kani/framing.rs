@@ -1,5 +1,6 @@
 use bytes::Bytes;
 
+use crate::base64;
 use crate::capsule::{
     CAPSULE_TYPE_DATAGRAM, MAX_DATAGRAM_CAPSULE_VALUE, UDP_DATAGRAM_HEADER_MAX,
     datagram_header_len, put_datagram_header,
@@ -316,4 +317,105 @@ fn proof_capsule_header_and_decoder_bounds() {
     assert_eq!(context_id, CONTEXT_ID_UDP_PAYLOAD);
     assert_eq!(cid_used, 1);
     assert_eq!(chunk.len(), 1);
+}
+
+/// Proves over all symbolic `0..=6`-byte raw inputs and `0..=8`-byte wire inputs that
+/// `base64::encode` produces exact `len.div_ceil(3) * 4` wire bytes and round-trips through
+/// `base64::decode` for every non-empty input, and that `base64::decode` is total, rejects empty
+/// or non-multiple-of-4 inputs, and yields bytes whose canonical re-encoding has the exact same
+/// wire length, decodes back identically, and matches unpadded wire bytes verbatim (D13, D169).
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_base64_roundtrip_and_strict_framing() {
+    // 1. Raw `0..=6`-byte encode -> decode roundtrip.
+    let raw: [u8; 6] = kani::any();
+    let raw_len: usize = kani::any();
+    kani::assume(raw_len <= raw.len());
+    let raw_slice = &raw[..raw_len];
+
+    let encoded = base64::encode(raw_slice);
+    assert_eq!(encoded.len(), raw_len.div_ceil(3) * 4);
+    if raw_len == 0 {
+        assert!(base64::decode(encoded.as_bytes()).is_none());
+    } else {
+        let decoded = base64::decode(encoded.as_bytes()).expect("encoded non-empty must decode");
+        assert_eq!(&decoded[..], raw_slice);
+    }
+
+    // 2. Wire `0..=8`-byte totality, strict framing, and canonical re-encoding.
+    let wire: [u8; 8] = kani::any();
+    let wire_len: usize = kani::any();
+    kani::assume(wire_len <= wire.len());
+    let wire_slice = &wire[..wire_len];
+
+    match base64::decode(wire_slice) {
+        None => {
+            // Empty and non-multiple-of-4 inputs always land here; invalid alphabet or misplaced
+            // padding also land here.
+        }
+        Some(decoded) => {
+            assert!(wire_len > 0 && wire_len.is_multiple_of(4));
+            assert!(!decoded.is_empty());
+            assert!(decoded.len() <= (wire_len / 4) * 3);
+            let reencoded = base64::encode(&decoded);
+            assert_eq!(reencoded.len(), wire_len);
+            let roundtrip =
+                base64::decode(reencoded.as_bytes()).expect("re-encoded bytes must decode");
+            assert_eq!(&roundtrip[..], &decoded[..]);
+            // When there is no trailing `=` padding, all 24 bits per quantum are significant so
+            // re-encoding reproduces the wire bytes verbatim.
+            if wire_slice[wire_len - 1] != b'=' {
+                assert_eq!(reencoded.as_bytes(), wire_slice);
+            }
+        }
+    }
+}
+
+/// Proves over all symbolic `0..=6`-byte ASCII slices that `crate::tunnel::parse_port` is total,
+/// rejects empty strings, zero, leading zeros, `+` signs, non-digits, and values above `65535`,
+/// and accepts every canonical decimal spelling in `1..=65535` with exact decimal round-trip
+/// (D169).
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_parse_port_canonical_rfc3986() {
+    let raw: [u8; 6] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+    let mut i = 0;
+    while i < len {
+        kani::assume(raw[i] < 0x80);
+        i += 1;
+    }
+    let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
+
+    match crate::tunnel::parse_port(text) {
+        Ok(port) => {
+            assert!(port >= 1);
+            assert!((1..=5).contains(&len));
+            assert!(raw[0] != b'0');
+            // Canonical decimal round-trip into a 5-byte stack buffer using 16-bit division.
+            let mut digits = [0u8; 5];
+            let mut pos = digits.len();
+            let mut rem = port;
+            while rem > 0 {
+                pos -= 1;
+                digits[pos] = b'0' + u8::try_from(rem % 10).unwrap();
+                rem /= 10;
+            }
+            assert_eq!(&digits[pos..], &raw[..len]);
+        }
+        Err(_) => {
+            let all_digits = len > 0 && raw[..len].iter().all(u8::is_ascii_digit);
+            if all_digits && raw[0] != b'0' {
+                // Every non-empty, leading-zero-free all-digit rejection must be u16 overflow.
+                let mut value: u32 = 0;
+                let mut j = 0;
+                while j < len {
+                    value = value * 10 + u32::from(raw[j] - b'0');
+                    j += 1;
+                }
+                assert!(value > u32::from(u16::MAX));
+            }
+        }
+    }
 }

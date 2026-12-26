@@ -386,6 +386,12 @@ impl Context {
     pub(crate) fn session_active(&self) -> bool {
         self.session_auth && self.peer_settings.session_auth()
     }
+
+    /// Builds an empty [`AuthFailures`] for finite-state model checks (D169).
+    #[cfg(test)]
+    pub(crate) fn new_auth_failures_for_tests() -> AuthFailures {
+        AuthFailures::default()
+    }
 }
 
 /// The tunnel setups of one connection that failed because the name did not resolve or the target
@@ -591,6 +597,25 @@ impl AuthFailures {
             .copied()
             .chain([self.unconfigured, self.anonymous])
             .fold(0u32, u32::saturating_add)
+    }
+
+    /// Number of configured user buckets currently allocated (D169 model check).
+    #[cfg(test)]
+    pub(crate) fn configured_len_for_tests(&self) -> usize {
+        self.configured.len()
+    }
+
+    /// Snapshot of `(configured(u0), configured(u1), unconfigured, anonymous, spent)` for model
+    /// checks (D169).
+    #[cfg(test)]
+    pub(crate) fn snapshot_for_tests(&self, u0: &str, u1: &str) -> (u32, u32, u32, u32, bool) {
+        (
+            self.configured.get(u0).copied().unwrap_or(0),
+            self.configured.get(u1).copied().unwrap_or(0),
+            self.unconfigured,
+            self.anonymous,
+            self.spent,
+        )
     }
 }
 
