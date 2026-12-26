@@ -1639,8 +1639,8 @@ async fn refused_quiet_repairs_are_counted_as_refused_alone() {
 }
 
 /// On an end that puts no datagram longer than 1400 bytes on the wire, a source of 1386 bytes is
-/// framed to exactly 1400. One of 1387, alone or as a segment of a transmit, goes out as it came and
-/// takes no sequence number.
+/// framed to exactly 1400. One of 1387, alone or as a segment of a transmit, goes out as it came
+/// and takes no sequence number.
 #[tokio::test]
 async fn a_datagram_the_trailer_would_bring_over_the_largest_goes_out_unframed() {
     let server = End::with(SERVER, 4, Flows::new(keys(), 1400));

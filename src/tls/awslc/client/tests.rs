@@ -409,8 +409,8 @@ async fn the_written_ml_dsa_pair_serves_a_client_pinned_to_the_printed_fingerpri
     assert_eq!(data_of(connection).signature, Some("mldsa87"));
 }
 
-/// An ML-DSA client pinned to another ML-DSA certificate refuses the server's, as a classical client
-/// does.
+/// An ML-DSA client pinned to another ML-DSA certificate refuses the server's, as a classical
+/// client does.
 #[tokio::test]
 async fn an_ml_dsa_certificate_that_is_not_the_pinned_one_is_refused() {
     let (server, _, _) = both_chains();

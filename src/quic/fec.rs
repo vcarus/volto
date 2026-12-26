@@ -307,11 +307,11 @@ impl Protected {
     /// the trailer ([`Flows::largest_source`]). Otherwise `None`, with nothing sent and `buf`
     /// untouched: the caller masks and sends it unframed, and no sequence number is taken.
     ///
-    /// Each segment is copied into `buf` once, masked there by `mask` and framed in place. The flow's
-    /// sender lock is held from the first sequence number read until the sources are counted, so
-    /// the numbers are consumed only once the inner socket took the transmit, and a burst they fill
-    /// is closed under the same hold. That lock is the only one held: `buf` is the caller's, and
-    /// the table's lock is released once the flow is found.
+    /// Each segment is copied into `buf` once, masked there by `mask` and framed in place. The
+    /// flow's sender lock is held from the first sequence number read until the sources are
+    /// counted, so the numbers are consumed only once the inner socket took the transmit, and a
+    /// burst they fill is closed under the same hold. That lock is the only one held: `buf` is the
+    /// caller's, and the table's lock is released once the flow is found.
     pub(super) fn try_send(
         &self,
         transmit: &Transmit,

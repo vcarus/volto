@@ -97,7 +97,8 @@ pub struct Client {
 
 impl Client {
     /// Logs the configuration's warnings, then binds the SOCKS5 listener and the QUIC endpoint, and
-    /// logs the listener's address. The first connection to the server is opened by [`Client::run`].
+    /// logs the listener's address. The first connection to the server is opened by
+    /// [`Client::run`].
     ///
     /// The client's own lines are written here, under the `volto` target, so that every log filter
     /// the configuration accepts keeps them.
@@ -164,10 +165,10 @@ impl Client {
     /// Serves SOCKS5 clients until it stops, then closes every connection with H3_NO_ERROR and ends
     /// every tunnel and association.
     ///
-    /// It starts the first connection attempt at once, in a task of its own, so neither the listener
-    /// nor the first accept waits for it. Surge starts `bauta` when a request is coming, and the
-    /// request then finds the connection open, or waits for that attempt as a request waits for any
-    /// attempt in progress.
+    /// It starts the first connection attempt at once, in a task of its own, so neither the
+    /// listener nor the first accept waits for it. Surge starts `bauta` when a request is coming,
+    /// and the request then finds the connection open, or waits for that attempt as a request waits
+    /// for any attempt in progress.
     ///
     /// It stops with [`crate::quic::Stopped::Shutdown`] when `stop` completes, or once `quiet` has
     /// completed at the first moment when no SOCKS5 connection is open, when nothing has been

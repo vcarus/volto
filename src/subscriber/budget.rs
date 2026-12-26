@@ -1,17 +1,17 @@
 //! One budget for the process for the lines a connection writes before it has authenticated (D97).
 //!
 //! A connection that never authenticates writes up to eight lines of ours at the default
-//! `max_auth_failures`: the handshake's line, one per refused request, the line that closes it after
-//! the last failure allowed, and its closing line. Each is bounded per connection, and a connection
-//! costs the peer a handshake. At the accept rate D154 measured that is still 20,000 to 40,000 lines
-//! a second, and journald's default allowance for a service is 10,000 lines in 30 s. Past that
-//! allowance journald drops lines, those of connections that did authenticate among them.
+//! `max_auth_failures`: the handshake's line, one per refused request, the line that closes it
+//! after the last failure allowed, and its closing line. Each is bounded per connection, and a
+//! connection costs the peer a handshake. At the accept rate D154 measured that is still 20,000 to
+//! 40,000 lines a second, and journald's default allowance for a service is 10,000 lines in 30 s.
+//! Past that allowance journald drops lines, those of connections that did authenticate among them.
 //!
 //! So the lines named in [`BEFORE_AUTHENTICATION`] draw on one token bucket for the process while
-//! their connection has not authenticated: [`RATE`] lines a second, with a burst of [`BURST`]. A line
-//! past the budget is counted by its `log_id` and not written. [`WithheldLines::summarise`] writes
-//! one WARN line with the counts, at most once every [`SUMMARY_PERIOD`] and only when a line was
-//! withheld.
+//! their connection has not authenticated: [`RATE`] lines a second, with a burst of [`BURST`]. A
+//! line past the budget is counted by its `log_id` and not written. [`WithheldLines::summarise`]
+//! writes one WARN line with the counts, at most once every [`SUMMARY_PERIOD`] and only when a line
+//! was withheld.
 //!
 //! These lines are written whole, and draw nothing:
 //! - a line its call site writes inside [`exempt_if_authenticated`] for a connection that has
@@ -25,10 +25,10 @@
 //!
 //! The budget sits in the event formatter, keyed by the value of `log_id`, rather than at each call
 //! site. The formatter sees each line the filter let through and no other, so a line the filter
-//! drops spends nothing, and a second statement that writes one of the named ids is budgeted without
-//! a change at its call site. `tests/it_log_lines.rs` holds [`BEFORE_AUTHENTICATION`] equal to the
-//! census rows bounded `BeforeAuthentication`, so a new line that a connection can write before it
-//! authenticates cannot enter the census without entering this list.
+//! drops spends nothing, and a second statement that writes one of the named ids is budgeted
+//! without a change at its call site. `tests/it_log_lines.rs` holds [`BEFORE_AUTHENTICATION`] equal
+//! to the census rows bounded `BeforeAuthentication`, so a new line that a connection can write
+//! before it authenticates cannot enter the census without entering this list.
 //!
 //! The order a line of ours meets the bounds in: the doubling sampler at its call site
 //! (`logfmt::Sampler`), which decides whether it is written at its level or at DEBUG; then the

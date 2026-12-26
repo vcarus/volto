@@ -100,9 +100,9 @@ fn the_fd_soft_limit_is_readable() {
 
 /// The two answers the bind probe has to get right, on every host this crate runs on.
 ///
-/// 127.0.0.1 is held by any host that can run this test at all. 192.0.2.1 is RFC 5737's
-/// TEST-NET-1, reserved for documentation, so no interface carries it and `bind` has nothing to bind
-/// to. A host that did carry it would be misconfigured in a way this test is right to report.
+/// 127.0.0.1 is held by any host that can run this test at all. 192.0.2.1 is RFC 5737's TEST-NET-1,
+/// reserved for documentation, so no interface carries it and `bind` has nothing to bind to. A host
+/// that did carry it would be misconfigured in a way this test is right to report.
 #[test]
 fn the_bind_probe_tells_this_hosts_addresses_from_everything_else() {
     assert!(

@@ -190,8 +190,8 @@ impl Expected {
     /// The policy, the hold and the replay record.
     ///
     /// Nothing that runs under this lock may panic on any input, because a panic under `poll_recv`
-    /// ends every connection of the endpoint. `poll_recv` runs inside quinn's endpoint driver, which
-    /// holds the endpoint's own mutex across it (quinn 0.11.12 `src/endpoint.rs`,
+    /// ends every connection of the endpoint. `poll_recv` runs inside quinn's endpoint driver,
+    /// which holds the endpoint's own mutex across it (quinn 0.11.12 `src/endpoint.rs`,
     /// `EndpointDriver::poll`). A panic that unwound out of that function would poison that mutex;
     /// tokio would drop the driver while it unwinds, quinn's `Drop for EndpointDriver` would call
     /// `lock().unwrap()` on the poisoned mutex, and a panic in a destructor during unwinding aborts

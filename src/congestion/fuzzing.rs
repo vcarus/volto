@@ -110,7 +110,8 @@ impl Driven {
         self.bbr.watch().tick(now)
     }
 
-    /// Signals an active-to-unprotected FEC ceiling transition (`Watch::note_unprotected_transition`).
+    /// Signals an active-to-unprotected FEC ceiling transition
+    /// (`Watch::note_unprotected_transition`).
     pub fn note_unprotected_transition(&self) {
         self.bbr.watch().note_unprotected_transition();
     }

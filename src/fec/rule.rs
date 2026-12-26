@@ -321,11 +321,11 @@ impl Fates {
 ///
 /// The choice is the smallest of `CANDIDATES` whose replay leaves at most `TARGET_PERCENT` of the
 /// sources lost, and `MOST` if none does. A count pays when its replay recovered a source for every
-/// `REPAIRS_PER_RECOVERY` repairs sent. The choice is the answer if it pays. Otherwise the answer is
-/// the smallest candidate below the choice that pays, and 0 if none does. So one run of loss longer
-/// than any candidate's repairs, which keeps every candidate above the target and the choice at
-/// `MOST`, does not turn off the count that recovers the rest of the line's loss; loss that comes
-/// only in such runs pays at no candidate and still gets 0.
+/// `REPAIRS_PER_RECOVERY` repairs sent. The choice is the answer if it pays. Otherwise the answer
+/// is the smallest candidate below the choice that pays, and 0 if none does. So one run of loss
+/// longer than any candidate's repairs, which keeps every candidate above the target and the choice
+/// at `MOST`, does not turn off the count that recovers the rest of the line's loss; loss that
+/// comes only in such runs pays at no candidate and still gets 0.
 ///
 /// Each candidate is replayed at most once: the replays of the candidates below the choice were
 /// made on the way to it and are kept, so the worst case is still one replay per candidate.

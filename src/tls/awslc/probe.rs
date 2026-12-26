@@ -18,8 +18,8 @@ use crate::tls::Pair;
 /// The ceiling on what one probed handshake may hold in this provider's own buffers: the outer
 /// ClientHello copy, bounded by libssl's Initial flight limit `hello::MAX_INITIAL_FLIGHT`, plus the
 /// handshake bytes libssl queued and quinn has not taken, which are the server's own flight (a
-/// certificate chain and a few small messages). A client keeps no ClientHello copy, so what it holds
-/// is its own flight, which is smaller.
+/// certificate chain and a few small messages). A client keeps no ClientHello copy, so what it
+/// holds is its own flight, which is smaller.
 pub const PROBE_HELD_LIMIT: usize = hello::MAX_INITIAL_FLIGHT + 64 * 1024;
 
 /// A server configuration for [`ProbeSession`]: the certificate and key as DER, the ML-DSA

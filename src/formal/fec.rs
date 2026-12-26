@@ -432,8 +432,8 @@ enum CeilingEpochOp {
     SetRepairsPositive(bool),
     /// Toggle whether `Bbr` is currently inside `Startup` or an active `ProbeRTT`.
     SetStartupOrProbe(bool),
-    /// Run `Bbr::on_end_acks`'s unprotected-transition check (`Silence::take_unprotected_transition`
-    /// only when `!in_startup_or_probe`).
+    /// Run `Bbr::on_end_acks`'s unprotected-transition check
+    /// (`Silence::take_unprotected_transition` only when `!in_startup_or_probe`).
     BbrEndAcks,
 }
 

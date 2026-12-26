@@ -345,7 +345,8 @@ async fn first_state(target: Target) -> Event {
 
 /// A flow that names no interface, to this machine's own address on an interface that is not
 /// loopback, never becomes ready on a loopback interface: a flow to an address that is not loopback
-/// must not run over one. Before the shim prohibited the loopback type, the flow was ready on `lo0`.
+/// must not run over one. Before the shim prohibited the loopback type, the flow was ready on
+/// `lo0`.
 ///
 /// The system usually routes an own address over `lo0` alone, so the flow waits. That is the
 /// system's choice and not the rule: the same flow has also been seen ready on `en0`, twice in more

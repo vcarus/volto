@@ -3,11 +3,11 @@
 //!
 //! The extension needs three things at once (D139): the server's `[server] fec`, our own SETTINGS
 //! identifier from both ends, and an authenticated request. `bauta` sends the request once the
-//! server's SETTINGS carry the identifier; the server routes it here only when its own key is on and
-//! the client's SETTINGS carry it too. The server answers 200 and names the flow and its salt in the
-//! first capsule ([`Message::Flow`]); the client registers the flow under that number and salt, and
-//! sends the request again when its table already holds the number ([`protect`]). The capsule
-//! travels on the request stream, inside QUIC, so only the two ends know the salt.
+//! server's SETTINGS carry the identifier; the server routes it here only when its own key is on
+//! and the client's SETTINGS carry it too. The server answers 200 and names the flow and its salt
+//! in the first capsule ([`Message::Flow`]); the client registers the flow under that number and
+//! salt, and sends the request again when its table already holds the number ([`protect`]). The
+//! capsule travels on the request stream, inside QUIC, so only the two ends know the salt.
 //!
 //! # The loop
 //!

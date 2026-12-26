@@ -9,8 +9,9 @@ const HANDSHAKE: [usize; 8] = [0, 1, 1, 1, 1, 1, 2, 4];
 
 const SECOND: Duration = Duration::from_secs(1);
 
-// The ids by name, so that no statement here is spelled `log_id = "<id>"` with the id of a production
-// line: `tests/replay/shape_extract_test.py` finds the statement of a line by that text in `src/`.
+// The ids by name, so that no statement here is spelled `log_id = "<id>"` with the id of a
+// production line: `tests/replay/shape_extract_test.py` finds the statement of a line by that text
+// in `src/`.
 const ESTABLISHED: &str = BEFORE_AUTHENTICATION[0];
 const FAILED: &str = BEFORE_AUTHENTICATION[1];
 const CLOSING: &str = BEFORE_AUTHENTICATION[2];

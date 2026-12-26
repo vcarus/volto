@@ -589,8 +589,8 @@ impl Config {
     /// line.
     ///
     /// A file that was read and refused, as text that is not UTF-8, TOML that does not parse or a
-    /// value that does not validate, gives an error [`is_refused`] answers yes for; a file that could
-    /// not be read gives one it answers no for.
+    /// value that does not validate, gives an error [`is_refused`] answers yes for; a file that
+    /// could not be read gives one it answers no for.
     pub fn load(path: &Path) -> Result<Self> {
         use std::io::Read as _;
 

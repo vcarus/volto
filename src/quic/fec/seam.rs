@@ -252,11 +252,11 @@ impl Default for FecReceiving {
 /// made by [`FecFlow::register`] and dropped by [`FecFlow::end`], so a measurement taken around
 /// those two sees the flow alone.
 ///
-/// Its sends go through the layer's send path ([`Protected::try_send`]) to a socket that takes every
-/// transmit and keeps nothing, with the flow planning 32 repairs per full burst and the largest
-/// ceiling a server sets. What it receives goes through the function `poll_recv` calls for every
-/// buffer, framed as the client frames it. The client's keys are made by the first datagram framed,
-/// so that a measurement around [`FecFlow::register`] does not count them.
+/// Its sends go through the layer's send path ([`Protected::try_send`]) to a socket that takes
+/// every transmit and keeps nothing, with the flow planning 32 repairs per full burst and the
+/// largest ceiling a server sets. What it receives goes through the function `poll_recv` calls for
+/// every buffer, framed as the client frames it. The client's keys are made by the first datagram
+/// framed, so that a measurement around [`FecFlow::register`] does not count them.
 #[doc(hidden)]
 pub struct FecFlow {
     flow: Option<Flow>,

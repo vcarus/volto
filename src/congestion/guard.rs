@@ -4,13 +4,14 @@
 //! # Why
 //!
 //! quinn 0.11.12 holds the connection's `std::sync::Mutex` for the whole of
-//! `ConnectionDriver::poll` and calls the controller inside it. A panic there poisons that mutex. quinn takes it with
-//! `lock().unwrap()` (`src/mutex.rs`), so the next call into quinn from any task of the connection
-//! panics too. tokio drops that task's future while the second panic unwinds, the quinn handles in
-//! the future lock the mutex again in their `Drop` (`SendStream`, `RecvStream`, `ConnectionRef`),
-//! and a panic during an unwind aborts the process. The controller's arithmetic runs on the peer's
-//! acknowledgements, before authentication, with overflow checks on in release builds
-//! (`Cargo.toml`). The test `a_panic_in_the_controller_ends_one_connection_and_not_the_process` in
+//! `ConnectionDriver::poll` and calls the controller inside it. A panic there poisons that mutex.
+//! quinn takes it with `lock().unwrap()` (`src/mutex.rs`), so the next call into quinn from any
+//! task of the connection panics too. tokio drops that task's future while the second panic
+//! unwinds, the quinn handles in the future lock the mutex again in their `Drop` (`SendStream`,
+//! `RecvStream`, `ConnectionRef`), and a panic during an unwind aborts the process. The
+//! controller's arithmetic runs on the peer's acknowledgements, before authentication, with
+//! overflow checks on in release builds (`Cargo.toml`). The test
+//! `a_panic_in_the_controller_ends_one_connection_and_not_the_process` in
 //! `src/quic/server/tests.rs` showed the abort before this boundary existed.
 //!
 //! # The rule

@@ -1,9 +1,9 @@
 //! What a quiet stop waits for: the time of the last chunk or datagram any tunnel or association
 //! relayed.
 //!
-//! Until a quiet stop is asked for, a relay pays one relaxed load per chunk or datagram, and nothing
-//! is recorded: the stop's wait starts at the request, and every earlier relay comes before it.
-//! After the request, a relay also reads the clock and raises the recorded time with one
+//! Until a quiet stop is asked for, a relay pays one relaxed load per chunk or datagram, and
+//! nothing is recorded: the stop's wait starts at the request, and every earlier relay comes before
+//! it. After the request, a relay also reads the clock and raises the recorded time with one
 //! `fetch_max`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};

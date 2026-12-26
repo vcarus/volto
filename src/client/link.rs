@@ -5,7 +5,8 @@
 //! opened. A request that finds no connection that takes requests opens the next one. A server
 //! closes a connection on which no request has authenticated once its bound for that has passed,
 //! and `bauta` sends no request before its first SOCKS5 client, except the one for forward error
-//! correction. Otherwise the connection is kept open by its keep-alive, and every tunnel goes on it.
+//! correction. Otherwise the connection is kept open by its keep-alive, and every tunnel goes on
+//! it.
 //!
 //! A connection stops taking new tunnels when it ends or when the server sends GOAWAY. The next
 //! request then opens a new connection. A connection that ended takes its tunnels with it. A
@@ -450,8 +451,9 @@ impl Link {
     /// H3_INTERNAL_ERROR, so that the connection does not go on under the failed controller's
     /// window of two packets. The tunnels on it end as on any close by this client, it takes no
     /// more requests ([`ClientConnection::takes_requests`]), and the next request opens a new
-    /// connection. Before writing `i5hynbmv`, the task emits [`crate::congestion::Record::log_at_close`]
-    /// at `volto::congestion::record` debug level when the controller still has a record.
+    /// connection. Before writing `i5hynbmv`, the task emits
+    /// [`crate::congestion::Record::log_at_close`] at `volto::congestion::record` debug level when
+    /// the controller still has a record.
     ///
     /// The task holds a handle of the QUIC connection and a [`std::sync::Weak`] reference to
     /// `connection`, so it keeps nothing open: the drop of `connection` closes the QUIC connection

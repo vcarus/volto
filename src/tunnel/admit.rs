@@ -70,9 +70,9 @@ pub(crate) struct Admitted {
 /// most two forms. That is per request and never per packet, and it is paid only by addresses the
 /// policy has already let through.
 ///
-/// `holds` asks the kernel ([`crate::net::AddressProber::holds`]). A form it holds makes the address the
-/// proxy's own. Otherwise a form it has no answer for makes the answer unknown, and only when every
-/// form is shown not to be held is the address someone else's.
+/// `holds` asks the kernel ([`crate::net::AddressProber::holds`]). A form it holds makes the
+/// address the proxy's own. Otherwise a form it has no answer for makes the answer unknown, and
+/// only when every form is shown not to be held is the address someone else's.
 ///
 /// [`Policy`]: crate::policy::Policy
 fn is_the_proxys_own(

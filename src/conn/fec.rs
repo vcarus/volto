@@ -33,8 +33,8 @@ impl Fec {
     /// SETTINGS offer it. Every other request takes the route it took before the key existed, so a
     /// request for the protocol from any other peer is refused as an unknown protocol (D139).
     ///
-    /// The peer's SETTINGS are waited for within their bound, as a UDP session waits (D119): `bauta`
-    /// sends this request only after reading the server's, which follow its own.
+    /// The peer's SETTINGS are waited for within their bound, as a UDP session waits (D119):
+    /// `bauta` sends this request only after reading the server's, which follow its own.
     async fn takes(context: &Context) -> bool {
         context.peer_settings.read().await;
         context.peer_settings.fec()

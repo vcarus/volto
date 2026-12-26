@@ -28,8 +28,9 @@ pub(crate) fn holds_address(address: SocketAddr) -> io::Result<bool> {
 /// D112 forbids caching probe answers because interface addresses can change at runtime, and D89
 /// requires descriptor exhaustion (`EMFILE`) to surface when a request probes rather than holding
 /// persistent descriptors at rest. On Linux this keeps at most one unbound UDP socket per address
-/// family for the lifetime of a single lookup batch, avoiding repeated `socket(2)`, `setsockopt(2)`,
-/// and `close(2)` syscalls across non-held addresses, and closes any held descriptors on drop.
+/// family for the lifetime of a single lookup batch, avoiding repeated `socket(2)`,
+/// `setsockopt(2)`, and `close(2)` syscalls across non-held addresses, and closes any held
+/// descriptors on drop.
 ///
 /// Known limit: on a Linux host with `net.ipv4.ip_nonlocal_bind` or `net.ipv6.ip_nonlocal_bind`
 /// set, the kernel accepts a bind to an address it does not hold. This probe then answers `true`
