@@ -490,10 +490,10 @@ impl Link {
                 crate::quic::CLIENT_KEEP_ALIVE_MAX,
             );
             let keep_alive =
-                tokio::time::sleep_until(opened.checked_add(keep_alive_delay).unwrap_or(opened));
+                tokio::time::sleep_until(saturating_deadline(opened, keep_alive_delay));
             tokio::pin!(keep_alive);
             let mut stall_tick = tokio::time::interval_at(
-                opened.checked_add(STALL_CHECK_INTERVAL).unwrap_or(opened),
+                saturating_deadline(opened, STALL_CHECK_INTERVAL),
                 STALL_CHECK_INTERVAL,
             );
             stall_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -525,7 +525,7 @@ impl Link {
                             crate::quic::CLIENT_KEEP_ALIVE_MIN,
                             crate::quic::CLIENT_KEEP_ALIVE_MAX,
                         );
-                        let next_keep_alive = now.checked_add(delay).unwrap_or(now);
+                        let next_keep_alive = saturating_deadline(now, delay);
                         keep_alive.as_mut().reset(next_keep_alive);
                         rule.check();
                         if rule.closed().is_none()
@@ -799,6 +799,18 @@ impl Link {
 /// is not this.
 pub(super) fn rejected(error: &StreamError) -> bool {
     h3api::peer_reset_code(error) == Some(Code::H3_REQUEST_REJECTED.value())
+}
+
+/// Clamps `base + dur` to a far-future deadline when `checked_add` overflows so periodic timers
+/// never panic or spin on an already-elapsed `Instant`.
+pub(super) fn saturating_deadline(base: Instant, mut dur: Duration) -> Instant {
+    while dur > Duration::ZERO {
+        if let Some(deadline) = base.checked_add(dur) {
+            return deadline;
+        }
+        dur /= 2;
+    }
+    base
 }
 
 #[cfg(test)]
