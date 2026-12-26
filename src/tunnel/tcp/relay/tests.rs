@@ -874,7 +874,7 @@ fn model_check_tcp_relay_close_state_machine() {
                     n_stop.response = ResponsePhase::ExitedClientLeft;
                     n_stop.target_reset_armed = true;
                     next_states.push(n_stop);
-                    // Deliberately NO timer expiry while parked in Reading (half-close persistence).
+                    // Deliberately NO timer expiry while parked in Reading (half-close).
                 }
             }
             ResponsePhase::Writing => {
