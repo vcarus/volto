@@ -77,6 +77,10 @@ const INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / RATE);
 /// `BURST - 1` lines, so a full bucket lets [`BURST`] lines through at one instant.
 const TOLERANCE: Duration = Duration::from_nanos((BURST - 1) * (1_000_000_000 / RATE));
 
+/// Maximum entries retained in a thread's [`CALLSITE_LINE`] cache before clearing it so synthetic
+/// tests or dynamic callsite tables stay bounded in memory.
+const MAX_THREAD_CALLSITE_CACHE: usize = 256;
+
 thread_local! {
     /// Set by [`exempt_if_authenticated`] while it writes the line of a connection that has
     /// authenticated. Read by [`WithinBudget`], which runs on the thread that writes the line.
@@ -250,7 +254,13 @@ fn named(event: &Event<'_>) -> Option<usize> {
         return None;
     }
     let callsite = metadata.callsite();
-    if let Some(cached) = CALLSITE_LINE.with(|cache| cache.borrow().get(&callsite).copied()) {
+    let cached = CALLSITE_LINE.with(|cache| {
+        cache
+            .try_borrow()
+            .ok()
+            .and_then(|map| map.get(&callsite).copied())
+    });
+    if let Some(cached) = cached {
         return cached;
     }
     let line = if metadata.fields().field("log_id").is_some() {
@@ -261,7 +271,12 @@ fn named(event: &Event<'_>) -> Option<usize> {
         None
     };
     CALLSITE_LINE.with(|cache| {
-        cache.borrow_mut().insert(callsite, line);
+        if let Ok(mut map) = cache.try_borrow_mut() {
+            if map.len() >= MAX_THREAD_CALLSITE_CACHE {
+                map.clear();
+            }
+            map.insert(callsite, line);
+        }
     });
     line
 }
@@ -346,7 +361,7 @@ impl WithheldLines {
         let Some(withheld) = self.0.take_withheld(now) else {
             return;
         };
-        let total: u64 = withheld.iter().sum();
+        let total: u64 = withheld.iter().copied().fold(0u64, u64::saturating_add);
         let [
             established,
             refused,
@@ -391,5 +406,92 @@ mod overflow_tests {
         budget.spend_for(now, Duration::from_secs(u64::MAX - 1));
         assert!(!budget.admit(1, now));
         assert_eq!(budget.withheld_for_tests(), [1, 1, 0, 0, 0]);
+    }
+
+    /// Extreme per-id withheld counts such as `[u64::MAX; 5]` must fold with saturation in
+    /// [`WithheldLines::summarise_at`] rather than overflowing under `overflow-checks = true`.
+    #[test]
+    fn summarise_at_saturates_extreme_withheld_totals() {
+        let budget = Arc::new(Budget::default());
+        budget
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .withheld = [u64::MAX; BEFORE_AUTHENTICATION.len()];
+        let withheld = WithheldLines::new(Arc::clone(&budget));
+
+        let buffer = crate::logfmt::CaptureBuffer::default();
+        let (subscriber, _) =
+            super::super::level_subscriber("info", buffer.clone()).expect("info level subscriber");
+        crate::logfmt::with_subscriber(subscriber, || {
+            withheld.summarise_at(Instant::now());
+        });
+
+        let output = buffer.contents();
+        let expected_total = format!("withheld={}", u64::MAX);
+        assert!(
+            output.contains(&expected_total),
+            "summary must saturate to u64::MAX: {output}"
+        );
+    }
+
+    /// Builds leaked static metadata for a synthetic `volto` INFO callsite so tests can exercise
+    /// [`CALLSITE_LINE`] caching, eviction, and re-entrant borrow handling.
+    fn synthetic_metadata(fields: &'static [&'static str]) -> &'static tracing::Metadata<'static> {
+        struct Site(std::sync::OnceLock<&'static tracing::Metadata<'static>>);
+        impl tracing::Callsite for Site {
+            fn set_interest(&self, _: tracing::subscriber::Interest) {}
+            fn metadata(&self) -> &tracing::Metadata<'_> {
+                self.0.get().expect("set before use")
+            }
+        }
+
+        let site: &'static Site = Box::leak(Box::new(Site(std::sync::OnceLock::new())));
+        let metadata: &'static tracing::Metadata<'static> =
+            Box::leak(Box::new(tracing::Metadata::new(
+                "event",
+                "volto::test",
+                Level::INFO,
+                None,
+                None,
+                None,
+                tracing::field::FieldSet::new(fields, tracing::callsite::Identifier(site)),
+                tracing::metadata::Kind::EVENT,
+            )));
+        site.0.set(metadata).expect("set once");
+        metadata
+    }
+
+    /// [`CALLSITE_LINE`] clears once it reaches [`MAX_THREAD_CALLSITE_CACHE`] entries and falls
+    /// back to direct field inspection without panicking when the cache is already borrowed.
+    #[test]
+    fn callsite_line_cache_is_bounded_and_tolerates_reentrant_borrow() {
+        CALLSITE_LINE.with(|cache| cache.borrow_mut().clear());
+
+        for _ in 0..=MAX_THREAD_CALLSITE_CACHE + 16 {
+            let meta = synthetic_metadata(&[]);
+            let values = meta.fields().value_set(&[]);
+            let event = Event::new(meta, &values);
+            assert_eq!(named(&event), None);
+            let len = CALLSITE_LINE.with(|cache| cache.borrow().len());
+            assert!(
+                len <= MAX_THREAD_CALLSITE_CACHE,
+                "cache length {len} exceeded cap {MAX_THREAD_CALLSITE_CACHE}"
+            );
+        }
+
+        let meta = synthetic_metadata(&["log_id"]);
+        let field = meta.fields().field("log_id").expect("log_id field");
+        let id = BEFORE_AUTHENTICATION[0];
+        let id_value: &dyn tracing::Value = &id;
+        let entries = [(&field, Some(id_value))];
+        let values = meta.fields().value_set(&entries);
+        let event = Event::new(meta, &values);
+
+        // Hold a mutable borrow to simulate a re-entrant tracing call on the same thread.
+        CALLSITE_LINE.with(|cache| {
+            let _guard = cache.borrow_mut();
+            assert_eq!(named(&event), Some(0));
+        });
     }
 }
