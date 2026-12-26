@@ -47,6 +47,31 @@ impl Slots {
     }
 }
 
+/// Packs `(living, closing)` slot counts into one `u64` (`living` in the high 32 bits, `closing`
+/// in the low 32 bits), saturating each half at `u32::MAX` so [`Roster::counts`] reads both halves
+/// tear-free without locking `Slots`.
+fn pack_counts(living: usize, closing: usize) -> u64 {
+    let living = u32::try_from(living).unwrap_or(u32::MAX);
+    let closing = u32::try_from(closing).unwrap_or(u32::MAX);
+    (u64::from(living) << 32) | u64::from(closing)
+}
+
+/// Unpacks `(living, closing)` slot counts written by [`pack_counts`].
+fn unpack_counts(raw: u64) -> (usize, usize) {
+    let living = usize::try_from(raw >> 32).unwrap_or(usize::MAX);
+    let closing = usize::try_from(raw & u64::from(u32::MAX)).unwrap_or(usize::MAX);
+    (living, closing)
+}
+
+/// Publishes the exact `(living, closing)` counts of `slots` to `counts` while the caller holds
+/// the `Slots` lock so lock-free readers never observe a torn transition.
+fn sync_counts(slots: &Slots, counts: &AtomicU64) {
+    counts.store(
+        pack_counts(slots.living.len(), slots.closing.len()),
+        Ordering::Release,
+    );
+}
+
 /// The connections this endpoint is serving, ordered by accept sequence, and the connections that
 /// ended without authenticating while quinn still holds them.
 ///
@@ -99,6 +124,8 @@ impl Slots {
 /// holds it as well; the counter is read only here.
 pub(crate) struct Roster {
     slots: Arc<Mutex<Slots>>,
+    /// Packed `(living, closing)` counts mirrored on every `Slots` mutation for lock-free reads.
+    counts: Arc<AtomicU64>,
     /// The sequence number the next registration takes.
     next: AtomicU64,
 }
@@ -107,6 +134,7 @@ impl Roster {
     pub(crate) fn new() -> Self {
         Self {
             slots: Arc::default(),
+            counts: Arc::new(AtomicU64::new(0)),
             next: AtomicU64::new(0),
         }
     }
@@ -123,10 +151,11 @@ impl Roster {
         self.slots().len()
     }
 
-    /// How many connections are living, and how many slots are held in all, from one read.
+    /// How many connections are living, and how many slots are held in all, from one lock-free
+    /// tear-free read.
     pub(crate) fn counts(&self) -> (usize, usize) {
-        let slots = self.slots();
-        (slots.living.len(), slots.len())
+        let (living, closing) = unpack_counts(self.counts.load(Ordering::Acquire));
+        (living, living.saturating_add(closing))
     }
 
     /// Enters a connection about to be served, with no driver to end: the slot goes when the
@@ -147,16 +176,21 @@ impl Roster {
     ) -> Registration {
         let sequence = self.next.fetch_add(1, Ordering::Relaxed);
 
-        self.slots().living.insert(
-            sequence,
-            Slot {
-                remote,
-                gate: gate.clone(),
-            },
-        );
+        {
+            let mut slots = self.slots();
+            slots.living.insert(
+                sequence,
+                Slot {
+                    remote,
+                    gate: gate.clone(),
+                },
+            );
+            sync_counts(&slots, &self.counts);
+        }
 
         Registration {
             slots: self.slots.clone(),
+            counts: self.counts.clone(),
             sequence,
             gate,
             driver,
@@ -205,6 +239,7 @@ impl Roster {
         }
 
         let remaining = slots.len();
+        sync_counts(&slots, &self.counts);
         (victims, remaining)
     }
 }
@@ -256,6 +291,7 @@ fn lock(slots: &Mutex<Slots>) -> MutexGuard<'_, Slots> {
 /// race so, because it and the authentication take the gate by one compare-and-swap.
 pub(crate) struct Registration {
     slots: Arc<Mutex<Slots>>,
+    counts: Arc<AtomicU64>,
     sequence: u64,
     gate: AuthGate,
     driver: Option<Driver>,
@@ -280,20 +316,26 @@ impl Drop for Registration {
         // A connection whose driver was not found keeps quinn's period outside the roster, and so
         // does one on which a request authenticated. A driver that has ended holds nothing.
         let Some(driver) = self.driver.take() else {
+            sync_counts(&slots, &self.counts);
             return;
         };
         if self.gate.is_open() || driver.is_finished() {
+            sync_counts(&slots, &self.counts);
             return;
         }
 
         let ticket = slots.next_closing;
-        slots.next_closing += 1;
+        slots.next_closing = slots.next_closing.wrapping_add(1);
         slots.closing.insert(ticket, driver.abort_handle());
+        sync_counts(&slots, &self.counts);
         drop(slots);
 
         let held = self.slots.clone();
+        let counts = self.counts.clone();
         driver.end_after(UNAUTHENTICATED_CLOSING_PERIOD, move || {
-            lock(&held).closing.remove(&ticket);
+            let mut slots = lock(&held);
+            slots.closing.remove(&ticket);
+            sync_counts(&slots, &counts);
         });
     }
 }

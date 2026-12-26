@@ -289,3 +289,58 @@ async fn an_evicted_connection_comes_back_as_a_closing_slot() {
     drop(victim);
     assert_eq!(roster.counts(), (0, 1), "the victim is closing");
 }
+
+/// Packing and unpacking `(living, closing)` round-trips ordinary values and saturates each half
+/// at `u32::MAX`.
+#[test]
+fn packed_counts_round_trip_and_saturate() {
+    assert_eq!(unpack_counts(pack_counts(0, 0)), (0, 0));
+    assert_eq!(unpack_counts(pack_counts(42, 7)), (42, 7));
+    let max_half = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+    assert_eq!(
+        unpack_counts(pack_counts(usize::MAX, usize::MAX)),
+        (max_half, max_half)
+    );
+}
+
+/// Lock-free `Roster::counts()` tracks `(living, total)` across registration, transition to a
+/// closing slot, grace completion, and eviction without drifting from the locked `Slots` maps.
+#[tokio::test]
+async fn packed_counts_stay_conserved_across_closing_and_eviction() {
+    let roster = Roster::new();
+    assert_eq!(roster.counts(), (0, 0));
+
+    let (drained, drain) = tokio::sync::oneshot::channel::<()>();
+    let first = roster.register_driven(
+        peer(0),
+        AuthGate::closed(),
+        Some(driven(async move {
+            let _ = drain.await;
+        })),
+    );
+    let second = roster.register_driven(
+        peer(1),
+        AuthGate::closed(),
+        Some(driven(std::future::pending())),
+    );
+    assert_eq!(roster.counts(), (2, 2));
+
+    // Dropping an unauthenticated driven registration moves its slot from living to closing in
+    // one packed store, so total stays 2 while living drops to 1.
+    drop(first);
+    assert_eq!(roster.counts(), (1, 2));
+
+    // When the closing driver finishes, total drops to 1 while living remains 1.
+    drop(drained);
+    holds(&roster, 1).await;
+    assert_eq!(roster.counts(), (1, 1));
+
+    // Evicting the remaining living connection zeroes both counts until its task drops and enters
+    // closing, after which evicting the closing slot zeroes both counts again.
+    assert_eq!(roster.evict_until_below(1), (vec![peer(1)], 0));
+    assert_eq!(roster.counts(), (0, 0));
+    drop(second);
+    assert_eq!(roster.counts(), (0, 1));
+    assert_eq!(roster.evict_until_below(1), (Vec::new(), 0));
+    assert_eq!(roster.counts(), (0, 0));
+}
