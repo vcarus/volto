@@ -435,14 +435,21 @@ impl Handler for Shared {
     /// Logs what reaches the supervisor, and the flow's first failed receive.
     fn event(&self, event: Event) -> bool {
         if let Event::ReceiveError(error) = &event {
-            if self.receive_errors.fetch_add(1, Ordering::Relaxed) == 0 {
+            if matches!(
+                self.receive_errors
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)),
+                Ok(0)
+            ) {
                 debug!(
                     flow = self.id,
                     ?error,
                     "a receive of a Network.framework flow failed; later failures are only counted"
                 );
             }
-            let failures = self.receive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+            let failures = self
+                .receive_failures
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+                .map_or(u32::MAX, |prev| prev.saturating_add(1));
             if failures < FAILED_RECEIVES {
                 return false;
             }

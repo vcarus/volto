@@ -628,3 +628,25 @@ fn counters_saturate_at_max_instead_of_wrapping() {
     );
     assert_eq!(shared.with_recv(|recv| recv.ring_full), u64::MAX);
 }
+
+#[test]
+fn receive_error_and_failure_atomics_saturate_at_max() {
+    let (shared, mut inbox) = ready_with_inbox();
+    shared.receive_errors.store(u64::MAX - 1, Ordering::Relaxed);
+    shared
+        .receive_failures
+        .store(u32::MAX - 1, Ordering::Relaxed);
+
+    shared.event(Event::ReceiveError(None));
+    assert_eq!(shared.receive_errors.load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(shared.receive_failures.load(Ordering::Relaxed), u32::MAX);
+    assert!(matches!(inbox.try_recv(), Ok((_, Report::Broken(_)))));
+
+    shared.event(Event::ReceiveError(None));
+    assert_eq!(shared.receive_errors.load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(shared.receive_failures.load(Ordering::Relaxed), u32::MAX);
+    assert!(
+        inbox.try_recv().is_err(),
+        "saturated receive failures must not re-report Broken"
+    );
+}
