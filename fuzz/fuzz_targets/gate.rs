@@ -260,8 +260,12 @@ const FRAMES_MAX: usize = 4096;
 /// [`gate::held_fragments`] opens with.
 const FRAMES_DCID: [u8; 8] = [0x5a; 8];
 
+/// Maximum Initial CRYPTO flight length the gate accepts (`hello::MAX_INITIAL_FLIGHT`).
+const MAX_INITIAL_FLIGHT: u64 = 16_384;
+
 /// The gate's frame walk and [`crypto_fragments`], on frames the fuzzer chose: both must accept
-/// the same payloads and return the same CRYPTO frames.
+/// the same payloads and return the same CRYPTO frames, and [`gate::judgement`] must agree with
+/// the independent walk and [`gate::first_flight`].
 ///
 /// The frames are padded with zeros, which are PADDING frames, to a whole minimum datagram, so the
 /// sealed packet adds no padding of its own and both walks read the same plaintext.
@@ -270,11 +274,83 @@ fn walk_the_frames(frames: &[u8]) {
     payload.resize(payload.len().max(MIN_INITIAL_DATAGRAM), 0);
     let sealed = gate::sealed_initial(&FRAMES_DCID, 0, &payload);
 
+    let walked = crypto_fragments(&payload);
     assert_eq!(
         gate::held_fragments(&sealed),
-        crypto_fragments(&payload),
+        walked,
         "the gate's frame walk and RFC 9000's disagree on {payload:02x?}"
     );
+
+    // Cross-check the stateless gate verdict against the independent frame walk and
+    // `gate::first_flight` so `judge`'s inline fast path stays in lockstep with `held_fragments`.
+    let verdict = gate::judgement(&sealed, &LISTS[0]);
+    match walked.as_deref() {
+        None => assert_eq!(
+            verdict,
+            Verdict::Refuse(Refusal::Frames),
+            "unparseable Initial frames must refuse with Refusal::Frames"
+        ),
+        Some([]) => assert_eq!(
+            verdict,
+            Verdict::Pass,
+            "an Initial with no CRYPTO frames must pass"
+        ),
+        Some([(offset, bytes)]) => {
+            let end = u64::try_from(bytes.len())
+                .ok()
+                .and_then(|len| offset.checked_add(len));
+            if end.is_none_or(|end| end > MAX_INITIAL_FLIGHT) {
+                assert_eq!(
+                    verdict,
+                    Verdict::Refuse(Refusal::TooLong),
+                    "single CRYPTO fragment past MAX_INITIAL_FLIGHT must refuse as TooLong"
+                );
+            } else if *offset != 0 || bytes.is_empty() {
+                assert_eq!(
+                    verdict,
+                    Verdict::Pass,
+                    "single CRYPTO fragment with non-zero offset or empty payload must pass"
+                );
+            } else {
+                let expected = match gate::first_flight(bytes) {
+                    FirstFlight::Truncated => Verdict::Pass,
+                    FirstFlight::NotAClientHello => Verdict::Refuse(Refusal::NotClientHello),
+                    FirstFlight::Anonymous => Verdict::Refuse(Refusal::Anonymous),
+                    FirstFlight::Named(name) => {
+                        let accepted = std::str::from_utf8(name).is_ok_and(|text| {
+                            let relative = text.strip_suffix('.').unwrap_or(text);
+                            NAMES[0]
+                                .iter()
+                                .any(|held| held.eq_ignore_ascii_case(relative))
+                        });
+                        if accepted {
+                            Verdict::Pass
+                        } else {
+                            Verdict::Refuse(Refusal::OtherName(name.to_vec()))
+                        }
+                    }
+                };
+                assert_eq!(
+                    verdict, expected,
+                    "gate::judgement disagreed with gate::first_flight on offset-0 CRYPTO frame"
+                );
+            }
+        }
+        Some(_) => {
+            // Multi-fragment Initials are reassembled by `Stream` (which may refuse with TooLong
+            // or Conflict depending on arrival order) and can never fail earlier header or frame
+            // validation once `crypto_fragments` succeeded.
+            assert!(
+                !matches!(
+                    verdict,
+                    Verdict::Refuse(
+                        Refusal::Version(_) | Refusal::ShortConnectionId(_) | Refusal::Frames
+                    )
+                ),
+                "valid multi-fragment Initial returned unexpected early refusal {verdict:?}"
+            );
+        }
+    }
 }
 
 /// PADDING (RFC 9000 §19.1).
