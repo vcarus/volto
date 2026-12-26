@@ -25,10 +25,10 @@ use tokio::time::Instant;
 pub(super) type Evictions = UnboundedReceiver<u64>;
 
 /// The sending end of an association's [`Evictions`], which every record of its flows holds.
-pub(super) type Owner = UnboundedSender<u64>;
+pub(crate) type Owner = UnboundedSender<u64>;
 
 /// The permits of the link's UDP flows, and the record of each open flow.
-pub(in crate::client) struct Permits {
+pub(crate) struct Permits {
     /// The permits no flow holds.
     free: Arc<Semaphore>,
     records: Mutex<Records>,
@@ -55,7 +55,7 @@ struct Record {
 
 /// One open flow's hold on a permit. Its drop gives the permit back, unless another association
 /// took it first.
-pub(super) struct Permit {
+pub(crate) struct Permit {
     permits: Arc<Permits>,
     key: u64,
     used: Arc<AtomicU64>,
@@ -63,7 +63,7 @@ pub(super) struct Permit {
 
 impl Permits {
     /// `count` permits, all free.
-    pub(in crate::client) fn new(count: usize) -> Self {
+    pub(crate) fn new(count: usize) -> Self {
         Self {
             free: Arc::new(Semaphore::new(count)),
             records: Mutex::default(),
@@ -72,7 +72,7 @@ impl Permits {
     }
 
     /// A free permit for a flow of `owner` opened `now`, or `None` when every permit is held.
-    pub(super) fn free(self: &Arc<Self>, owner: &Owner, now: Instant) -> Option<Permit> {
+    pub(crate) fn free(self: &Arc<Self>, owner: &Owner, now: Instant) -> Option<Permit> {
         let permit = self.free.clone().try_acquire_owned().ok()?;
         Some(self.record(&mut self.lock(), permit, owner, now))
     }
@@ -83,7 +83,7 @@ impl Permits {
     /// The association that held it is sent the flow's key, and ends that flow when it reads it.
     /// Until then the flow runs without a permit, as a flow its own association ended runs until it
     /// sees its queue closed.
-    pub(super) fn take_oldest(self: &Arc<Self>, owner: &Owner, now: Instant) -> Option<Permit> {
+    pub(crate) fn take_oldest(self: &Arc<Self>, owner: &Owner, now: Instant) -> Option<Permit> {
         let mut records = self.lock();
         let oldest = records
             .open
@@ -99,8 +99,14 @@ impl Permits {
 
     /// The permits no flow holds.
     #[cfg(test)]
-    pub(super) fn available(&self) -> usize {
+    pub(crate) fn available(&self) -> usize {
         self.free.available_permits()
+    }
+
+    /// Number of live flow records currently holding a permit, for model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn live_records(&self) -> usize {
+        self.lock().open.len()
     }
 
     /// Records a flow of `owner` opened `now` that holds `permit`.
@@ -141,18 +147,18 @@ impl Permits {
 
 impl Permit {
     /// The key [`Permits::take_oldest`] sends to the association when it takes this permit.
-    pub(super) fn key(&self) -> u64 {
+    pub(crate) fn key(&self) -> u64 {
         self.key
     }
 
     /// Records that the flow was used `now`.
-    pub(super) fn touch(&self, now: Instant) {
+    pub(crate) fn touch(&self, now: Instant) {
         self.used.store(self.permits.since_origin(now), Relaxed);
     }
 
     /// Checks whether this permit is still held and refreshes its timestamp to `now` under the
     /// permits lock so another association cannot steal it as oldest before the new flow opens.
-    pub(super) fn reuse(&self, now: Instant) -> bool {
+    pub(crate) fn reuse(&self, now: Instant) -> bool {
         let records = self.permits.lock();
         if records.open.contains_key(&self.key) {
             self.used.store(self.permits.since_origin(now), Relaxed);
@@ -164,7 +170,7 @@ impl Permit {
 
     /// Whether the flow still holds its permit: another association has not taken it.
     #[cfg(test)]
-    fn held(&self) -> bool {
+    pub(crate) fn held(&self) -> bool {
         self.permits.lock().open.contains_key(&self.key)
     }
 }

@@ -46,7 +46,8 @@ use crate::quicapi;
 /// While nothing has come back, no server holds state for the flights that are lost, and a flight
 /// that arrives costs the server one accept. After a datagram has come back the path works, and a
 /// second flight would only add a second handshake on the server.
-const SILENT_FLIGHTS_AT: [Duration; 2] = [Duration::from_millis(1800), Duration::from_millis(5500)];
+pub(crate) const SILENT_FLIGHTS_AT: [Duration; 2] =
+    [Duration::from_millis(1800), Duration::from_millis(5500)];
 
 /// Half-width jitter spreads around [`SILENT_FLIGHTS_AT`]: `1500..=2100 ms` sits strictly between
 /// quinn's 1 s and 3 s PTOs (and below 2.5 s), and `4500..=6500 ms` sits strictly between 3 s and 7
@@ -57,16 +58,16 @@ const SILENT_FLIGHT_SPREADS: [Duration; 2] =
 /// The most first flights an attempt sends on path events ([`ClientEndpoint::path_events`]). A path
 /// event on the Network.framework datapath says that a flow is ready or viable again, so a flight
 /// sent at once takes the path that has just come back. None come on a plain socket.
-const EVENT_FLIGHTS: usize = 2;
+pub(crate) const EVENT_FLIGHTS: usize = 2;
 
 /// The least time from one flight of an attempt to a flight sent on a path event. A flow reports
 /// ready and viable in two reports when its path comes back, and one flight serves both. An event
 /// inside the spacing has the flight sent when the spacing ends.
-const EVENT_FLIGHT_SPACING: Duration = Duration::from_millis(500);
+pub(crate) const EVENT_FLIGHT_SPACING: Duration = Duration::from_millis(500);
 
 /// The most first flights one attempt sends: the first, the two of [`SILENT_FLIGHTS_AT`], and one
 /// of the [`EVENT_FLIGHTS`]; or the first and three of the others in any mix.
-pub(super) const MAX_FLIGHTS: usize = 4;
+pub(crate) const MAX_FLIGHTS: usize = 4;
 
 /// The time slept since an attempt began after which the attempt fails.
 ///
@@ -117,7 +118,7 @@ enum Flight {
 /// When an attempt sends its first flights after the first, by the rules of the module
 /// documentation.
 #[derive(Debug)]
-struct Plan {
+pub(crate) struct Plan {
     /// When the first flight was sent.
     started: Instant,
     /// When the last flight was sent.
@@ -156,7 +157,7 @@ impl Plan {
 
     /// Deterministic constructor for unit tests verifying flight-scheduling rules at exact offsets.
     #[cfg(test)]
-    fn with_offsets(now: Instant, offsets: [Duration; 2]) -> Self {
+    pub(crate) fn with_offsets(now: Instant, offsets: [Duration; 2]) -> Self {
         Self {
             started: now,
             last: now,
@@ -168,38 +169,50 @@ impl Plan {
         }
     }
 
+    /// Flights sent so far, for model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn sent_count(&self) -> usize {
+        self.sent
+    }
+
+    /// Path-event flights sent so far, for model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn on_events_count(&self) -> usize {
+        self.on_events
+    }
+
     /// When the next offset of `offsets` passes, while one is left and a flight may still be sent.
-    fn next_offset(&self) -> Option<Instant> {
+    pub(crate) fn next_offset(&self) -> Option<Instant> {
         let offset = self.offsets.get(self.passed)?;
         (self.sent < MAX_FLIGHTS).then(|| self.started + *offset)
     }
 
     /// The next offset has passed. Whether to send a flight: only when the attempt has received
     /// nothing, as `silent` says.
-    fn offset_passed(&mut self, silent: bool) -> bool {
+    pub(crate) fn offset_passed(&mut self, silent: bool) -> bool {
         self.passed += 1;
         silent && self.sent < MAX_FLIGHTS
     }
 
     /// Whether a path event may lead to a flight.
-    fn takes_events(&self) -> bool {
+    pub(crate) fn takes_events(&self) -> bool {
         !self.waiting && self.on_events < EVENT_FLIGHTS && self.sent < MAX_FLIGHTS
     }
 
     /// A path event has come.
-    fn event(&mut self) {
+    pub(crate) fn event(&mut self) {
         self.waiting = true;
     }
 
     /// When the flight of a path event is sent: at once, or when the spacing after the last flight
     /// ends.
-    fn event_flight_at(&self) -> Option<Instant> {
+    pub(crate) fn event_flight_at(&self) -> Option<Instant> {
         self.waiting.then(|| self.last + EVENT_FLIGHT_SPACING)
     }
 
     /// A flight was sent at `now`, on a path event when `on_event`. It goes on the path as it is
     /// now, so a path event that waits is served by it.
-    fn sent(&mut self, now: Instant, on_event: bool) {
+    pub(crate) fn sent(&mut self, now: Instant, on_event: bool) {
         self.sent += 1;
         self.last = now;
         if on_event {

@@ -4,11 +4,12 @@ use std::time::Duration;
 use crate::client::socks5::{Address, Host, MAX_DOMAIN, MAX_UDP_HEADER, put_udp_header};
 use crate::client::{
     FIRST_RETRY_DELAY, FixedReplayBuf, LAST_RETRY_DELAY, Replay, STALL_AFTER, STALL_PROBE_AFTER,
-    StallInner, StallStepOutcome, mtu_overhead, mtu_overhead_for_header_len, next_retry_delay,
-    retry_jitter_bounds,
+    SleepHeard, StallInner, StallStepOutcome, mtu_overhead, mtu_overhead_for_header_len,
+    next_retry_delay, retry_jitter_bounds, sleep_closing_points,
 };
 use crate::config::{MAX_MTU_UPPER_BOUND, MIN_INITIAL_MTU};
-use crate::quic::client_limits;
+use crate::quic::clocks::{ClockPoint, SLEEP_IN_A_SILENCE, TickReading};
+use crate::quic::{CLIENT_IDLE_TIMEOUT, client_limits};
 
 /// Proves over symbolic 3-step `StallRule::Inner` trajectories (covering idle stretches,
 /// ack-eliciting sends, `note_open_ticket` D158 silence fallbacks, and receiving wakeups across
@@ -271,4 +272,98 @@ fn proof_link_retry_ladder_bounds() {
     kani::assume(extreme_secs >= 5);
     let extreme = Duration::new(extreme_secs, 999_999_999);
     assert_eq!(next_retry_delay(Some(extreme)), LAST_RETRY_DELAY);
+}
+
+/// Symbolic zero-syscall `TickReading` with bounded sub-second nanoseconds (`0..1_000_000_000`).
+fn any_tick_reading() -> TickReading {
+    let awake_secs: u32 = kani::any();
+    let awake_nanos: u32 = kani::any();
+    kani::assume(awake_nanos < 1_000_000_000);
+    let has_total: bool = kani::any();
+    let total = if has_total {
+        let total_secs: u32 = kani::any();
+        let total_nanos: u32 = kani::any();
+        kani::assume(total_nanos < 1_000_000_000);
+        Some(Duration::new(u64::from(total_secs), total_nanos))
+    } else {
+        None
+    };
+    TickReading {
+        awake: Duration::new(u64::from(awake_secs), awake_nanos),
+        total,
+    }
+}
+
+/// Proves with zero syscalls, zero heap allocation, and zero loops over `quic::clocks` and
+/// `client::sleep` that: `passed_until >= awake_delta`, `slept_until <= passed_until`,
+/// `slept_until == 0` whenever either reading lacks `total`, `Heard::update` is monotone in
+/// `awake` and ignores updates when `count` is unchanged, and `closing_points` clamps any
+/// pre-open `gap.began < opened` to `opened` while enforcing both `CLIENT_IDLE_TIMEOUT` and
+/// `SLEEP_IN_A_SILENCE` thresholds (D169).
+#[kani::proof]
+fn proof_sleep_clocks_and_closing_bounds() {
+    let case: u8 = kani::any();
+    match case & 3 {
+        0 => {
+            let before = any_tick_reading();
+            let after = any_tick_reading();
+            let awake_delta = after.awake.saturating_sub(before.awake);
+            let passed = before.passed_until(after);
+            let slept = before.slept_until(after);
+
+            assert!(passed >= awake_delta);
+            assert!(slept <= passed);
+            assert_eq!(slept, passed.saturating_sub(awake_delta));
+            if before.total.is_none() || after.total.is_none() {
+                assert_eq!(passed, awake_delta);
+                assert_eq!(slept, Duration::ZERO);
+            }
+        }
+        1 => {
+            let r0 = any_tick_reading();
+            let c0: u64 = kani::any();
+            let c1: u64 = kani::any();
+            let has_last: bool = kani::any();
+            let last = has_last.then(any_tick_reading);
+
+            let mut heard = SleepHeard { count: c0, at: r0 };
+            heard.update(c1, last);
+            if c1 == c0 {
+                assert_eq!(heard.count, c0);
+                assert_eq!(heard.at, r0);
+            } else {
+                assert_eq!(heard.count, c1);
+                assert!(heard.at.awake >= r0.awake);
+                match last {
+                    Some(l) if l.awake > r0.awake => assert_eq!(heard.at, l),
+                    _ => assert_eq!(heard.at, r0),
+                }
+            }
+        }
+        _ => {
+            let opened = any_tick_reading();
+            let heard_at = any_tick_reading();
+            let gap_began = any_tick_reading();
+            let gap_ended = any_tick_reading();
+            let now = any_tick_reading();
+
+            let heard = SleepHeard {
+                count: 0,
+                at: heard_at,
+            };
+            let result = sleep_closing_points(&heard, opened, Some((gap_began, gap_ended)), now);
+            if let Some(silence) = result {
+                assert!(silence.passed() >= CLIENT_IDLE_TIMEOUT);
+                assert!(silence.slept() >= SLEEP_IN_A_SILENCE);
+            }
+
+            let own_closes = heard_at.passed_until(now) >= CLIENT_IDLE_TIMEOUT
+                && heard_at.slept_until(now) >= SLEEP_IN_A_SILENCE;
+            if !own_closes && gap_began.awake < opened.awake {
+                let expected = opened.passed_until(gap_ended) >= CLIENT_IDLE_TIMEOUT
+                    && opened.slept_until(gap_ended) >= SLEEP_IN_A_SILENCE;
+                assert_eq!(result.is_some(), expected);
+            }
+        }
+    }
 }

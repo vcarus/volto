@@ -46,6 +46,74 @@ pub(crate) const MEASURABLE_SLEEP: Duration = Duration::from_secs(1);
 /// it is already up to one interval late, and a shorter sleep makes it late by less than that.
 pub(crate) const SLEEP_IN_A_SILENCE: Duration = super::transport::CLIENT_KEEP_ALIVE_INTERVAL;
 
+/// Pure `Duration`-based elapsed-time delta shared by [`Reading`] and `TickReading` (D169).
+pub(crate) fn passed_between(
+    awake_delta: Duration,
+    before_total: Option<Duration>,
+    after_total: Option<Duration>,
+) -> Duration {
+    match (before_total, after_total) {
+        (Some(before), Some(after)) => after.saturating_sub(before).max(awake_delta),
+        _ => awake_delta,
+    }
+}
+
+/// Pure `Duration`-based sleep delta shared by [`Reading`] and `TickReading` (D169).
+pub(crate) fn slept_between(
+    awake_delta: Duration,
+    before_total: Option<Duration>,
+    after_total: Option<Duration>,
+) -> Duration {
+    passed_between(awake_delta, before_total, after_total).saturating_sub(awake_delta)
+}
+
+/// Common interface over [`Reading`] (runtime `Instant`) and `TickReading` (zero-syscall
+/// `Duration` ticks) so `client::sleep` logic is shared verbatim with Kani proofs (D169).
+pub(crate) trait ClockPoint: Copy {
+    /// Whether `self`'s awake clock is strictly later than `other`'s.
+    fn awake_is_after(self, other: Self) -> bool;
+
+    /// Total time passed from `self` to `later`, sleep included.
+    fn passed_until(self, later: Self) -> Duration;
+
+    /// Time the machine slept from `self` to `later`.
+    fn slept_until(self, later: Self) -> Duration;
+}
+
+/// Zero-syscall clock reading expressed as `Duration` ticks from an arbitrary origin, used by Kani
+/// proofs over `clocks` and `client::sleep` (D169).
+#[cfg(kani)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TickReading {
+    /// Awake clock offset from an arbitrary origin.
+    pub(crate) awake: Duration,
+    /// Total clock offset (including sleep), or `None` when no second clock is available.
+    pub(crate) total: Option<Duration>,
+}
+
+#[cfg(kani)]
+impl ClockPoint for TickReading {
+    fn awake_is_after(self, other: Self) -> bool {
+        self.awake > other.awake
+    }
+
+    fn passed_until(self, later: Self) -> Duration {
+        passed_between(
+            later.awake.saturating_sub(self.awake),
+            self.total,
+            later.total,
+        )
+    }
+
+    fn slept_until(self, later: Self) -> Duration {
+        slept_between(
+            later.awake.saturating_sub(self.awake),
+            self.total,
+            later.total,
+        )
+    }
+}
+
 /// One reading of the two clocks.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reading {
@@ -70,18 +138,35 @@ impl Reading {
     /// The time from this reading to `later`, sleep included: the second clock's advance, or
     /// tokio's when either reading has no second clock.
     pub(crate) fn passed_until(self, later: Self) -> Duration {
-        let awake = later.awake.saturating_duration_since(self.awake);
-        match (self.total, later.total) {
-            (Some(before), Some(after)) => after.saturating_sub(before).max(awake),
-            _ => awake,
-        }
+        passed_between(
+            later.awake.saturating_duration_since(self.awake),
+            self.total,
+            later.total,
+        )
     }
 
     /// The time the machine slept from this reading to `later`. Zero when either reading has no
     /// second clock.
     pub(crate) fn slept_until(self, later: Self) -> Duration {
-        self.passed_until(later)
-            .saturating_sub(later.awake.saturating_duration_since(self.awake))
+        slept_between(
+            later.awake.saturating_duration_since(self.awake),
+            self.total,
+            later.total,
+        )
+    }
+}
+
+impl ClockPoint for Reading {
+    fn awake_is_after(self, other: Self) -> bool {
+        self.awake() > other.awake()
+    }
+
+    fn passed_until(self, later: Self) -> Duration {
+        Reading::passed_until(self, later)
+    }
+
+    fn slept_until(self, later: Self) -> Duration {
+        Reading::slept_until(self, later)
     }
 }
 

@@ -83,7 +83,7 @@ const NEED: [[u8; CANDIDATES.len()]; MAX_BURST] = [
 /// above it, held to R: the peer asked for at most R repairs per burst, and every entry of a
 /// candidate's column is at most that candidate. The hold keeps need(w, R) at least
 /// `ceil(R * w / 32)`, since that share is at most R.
-pub(super) fn need(window: usize, repairs: u8) -> usize {
+pub(crate) fn need(window: usize, repairs: u8) -> usize {
     let column = CANDIDATES
         .iter()
         .position(|&candidate| candidate >= repairs)

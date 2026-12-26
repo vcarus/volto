@@ -23,7 +23,7 @@ const CHECK: usize = 6;
 const FLOW_BITS: u32 = 11;
 
 /// The number of flow numbers.
-pub(super) const FLOWS: u16 = 1 << FLOW_BITS;
+pub(crate) const FLOWS: u16 = 1 << FLOW_BITS;
 
 /// The width of a repair's window size - 1.
 const SIZE_BITS: u32 = 6;
@@ -37,15 +37,15 @@ const LOW_BITS: u32 = SIZE_BITS + INDEX_BITS;
 /// What a trailer says about its datagram. A flow number is below [`FLOWS`], a sequence number
 /// below 2^25, a window's size 1 to 64 and a repair's index below 32.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Fields {
-    pub(super) flow: u16,
+pub(crate) struct Fields {
+    pub(crate) flow: u16,
     /// A source's own sequence number, or the first of a repair's window.
-    pub(super) seq: u32,
-    pub(super) kind: Kind,
+    pub(crate) seq: u32,
+    pub(crate) kind: Kind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Source,
     /// Repair `index` of its burst, over the window of `size` sources from the sequence number.
     /// `length` is the first two bytes of its symbol, the code's length field; the rest of the
@@ -61,7 +61,7 @@ impl Fields {
     /// The masked bytes before masking: two bytes that are zero in a source and a repair's length
     /// field, then one big-endian 48-bit number: the type bit, the flow number, the sequence
     /// number, then 11 bits that are zero in a source and the size - 1 and the index in a repair.
-    fn pack(self) -> [u8; MASKED] {
+    pub(crate) fn pack(self) -> [u8; MASKED] {
         let (length, kind, low) = match self.kind {
             Kind::Source => ([0; 2], 0, 0),
             Kind::Repair {
@@ -88,7 +88,7 @@ impl Fields {
 
     /// The fields of the unmasked bytes; `None` for a source whose first two bytes or low 11 bits
     /// are not zero.
-    pub(super) fn unpack(bytes: [u8; MASKED]) -> Option<Self> {
+    pub(crate) fn unpack(bytes: [u8; MASKED]) -> Option<Self> {
         let [l0, l1, a, b, c, d, e, f] = bytes;
         let word = u64::from_be_bytes([0, 0, a, b, c, d, e, f]);
         let field = |shift: u32, bits: u32| word >> shift & ((1 << bits) - 1);

@@ -45,17 +45,25 @@ use tracing::{debug, error, info, warn};
 
 use config::Config;
 use link::Link;
+#[cfg(test)]
+pub(crate) use link::{
+    EVENT_FLIGHT_SPACING, EVENT_FLIGHTS, FlightPlan, MAX_HANDSHAKE_FLIGHTS, SILENT_FLIGHTS_AT,
+};
 #[cfg(kani)]
 pub(crate) use link::{FIRST_RETRY_DELAY, LAST_RETRY_DELAY, next_retry_delay, retry_jitter_bounds};
 #[cfg(kani)]
 pub(crate) use proxy::{mtu_overhead, mtu_overhead_for_header_len};
 use quiet::Activity;
+#[cfg(kani)]
+pub(crate) use sleep::{Heard as SleepHeard, closing_points as sleep_closing_points};
 #[cfg(any(test, kani))]
 pub(crate) use stall::{
     Inner as StallInner, STALL_AFTER, STALL_PROBE_AFTER, StepOutcome as StallStepOutcome,
 };
 #[cfg(kani)]
 pub(crate) use tcp::{FixedReplayBuf, Replay};
+#[cfg(test)]
+pub(crate) use udp::{Permit as UdpPermit, Permits as UdpPermits};
 
 /// `bauta`'s own version, which follows Semantic Versioning.
 ///

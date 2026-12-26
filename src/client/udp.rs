@@ -46,7 +46,9 @@ use super::socks5::{self, Address, Unusable};
 use crate::datagram::{Count, MAX_UDP_PAYLOAD, UdpPayloadBuf};
 pub(super) use flow::request_fields;
 use flow::{Outcome, Reply};
-pub(super) use permits::Permits;
+#[cfg(test)]
+pub(crate) use permits::Permit;
+pub(crate) use permits::Permits;
 use permits::{Evictions, Owner};
 use table::{Delivery, Table};
 

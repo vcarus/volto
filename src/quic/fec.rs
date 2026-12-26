@@ -239,6 +239,8 @@ use sender::RouteRef;
 #[allow(unused_imports)]
 pub(crate) use sender::note_ceiling_over;
 pub(crate) use trailer::TRAILER_LEN;
+#[cfg(kani)]
+pub(crate) use trailer::{FLOWS as TRAILER_FLOWS, Fields as TrailerFields, Kind as TrailerKind};
 use trailer::{Fields, Kind, NONCE_LEN, ParsedTrailer, read_parsed};
 #[cfg(test)]
 use trailer::{read, verify};

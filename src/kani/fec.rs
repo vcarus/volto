@@ -1,7 +1,8 @@
 use crate::fec::{
-    self, PendingWindow, RING_LEN, SEQ_BITS, SEQ_MASK, ring_covers, ring_seq_of, ring_slot,
+    self, MAX_BURST, MOST, PendingWindow, RING_LEN, SEQ_BITS, SEQ_MASK, code_key, ring_covers,
+    ring_seq_of, ring_slot, rule_need,
 };
-use crate::quic::fec::dormant_path_stats_step;
+use crate::quic::fec::{TRAILER_FLOWS, TrailerFields, TrailerKind, dormant_path_stats_step};
 
 /// Proves over all symbolic 25-bit FEC sequence numbers and 32-bit deltas that `fec::{add, sub,
 /// distance, is_after}` form an overflow-free modular ring with irreflexive, strictly asymmetric
@@ -123,4 +124,112 @@ fn proof_fec_decoder_ring_slot_and_seq_of_bijection() {
     kani::assume(far >= 128 && far <= SEQ_MASK);
     let outside = fec::sub(newest, far);
     assert!(!ring_covers(newest, outside));
+}
+
+/// Proves with zero heap allocation and zero loops that `quic::fec::trailer::Fields::{pack,
+/// unpack}` form an exact canonical bijection over all valid `Source` and `Repair` fields and all
+/// 2^64 wire encodings `raw: [u8; 8]`, rejecting non-zero reserved bits on `Source` without panic
+/// or `debug_assert!` failure (D150, D169).
+#[kani::proof]
+fn proof_fec_trailer_fields_pack_unpack_bijection() {
+    let case: u8 = kani::any();
+    match case & 1 {
+        0 => {
+            let flow: u16 = kani::any();
+            let seq: u32 = kani::any();
+            kani::assume(flow < TRAILER_FLOWS && seq <= SEQ_MASK);
+
+            let is_repair: bool = kani::any();
+            let kind = if is_repair {
+                let size: u8 = kani::any();
+                let index: u8 = kani::any();
+                let length: [u8; 2] = kani::any();
+                kani::assume((1..=64).contains(&size) && index < 32);
+                TrailerKind::Repair {
+                    size,
+                    index,
+                    length,
+                }
+            } else {
+                TrailerKind::Source
+            };
+
+            let fields = TrailerFields { flow, seq, kind };
+            let packed = fields.pack();
+            assert_eq!(TrailerFields::unpack(packed), Some(fields));
+        }
+        _ => {
+            let raw: [u8; 8] = kani::any();
+            let is_source_wire = (raw[2] & 0x80) == 0;
+            let source_reserved_zero =
+                raw[0] == 0 && raw[1] == 0 && (raw[6] & 0x07) == 0 && raw[7] == 0;
+
+            match TrailerFields::unpack(raw) {
+                Some(fields) => {
+                    assert!(fields.flow < TRAILER_FLOWS);
+                    assert!(fields.seq <= SEQ_MASK);
+                    match fields.kind {
+                        TrailerKind::Source => {
+                            assert!(is_source_wire && source_reserved_zero);
+                        }
+                        TrailerKind::Repair {
+                            size,
+                            index,
+                            length,
+                        } => {
+                            assert!(!is_source_wire);
+                            assert!((1..=64).contains(&size));
+                            assert!(index < 32);
+                            assert_eq!(length, [raw[0], raw[1]]);
+                        }
+                    }
+                    assert_eq!(fields.pack(), raw);
+                }
+                None => {
+                    assert!(is_source_wire && !source_reserved_zero);
+                }
+            }
+        }
+    }
+}
+
+/// Proves over all valid `(window, repairs)` in `(1..=32, 1..=32)` that `fec::rule::need` stays
+/// within `1..=repairs` and is monotone in both arguments, and over all 25-bit `last <= SEQ_MASK`
+/// and `index: u8` that `fec::code::key` computes `(last - index) mod 2^25` truncated to 16 bits
+/// without overflow (D150, D169).
+#[kani::proof]
+#[kani::unwind(7)]
+fn proof_fec_rule_need_and_code_key_bounds() {
+    let case: u8 = kani::any();
+    match case & 1 {
+        0 => {
+            let w1: usize = kani::any();
+            let w2: usize = kani::any();
+            let r1: u8 = kani::any();
+            let r2: u8 = kani::any();
+            kani::assume((1..=MAX_BURST).contains(&w1) && (1..=MAX_BURST).contains(&w2));
+            kani::assume((1..=MOST).contains(&r1) && (1..=MOST).contains(&r2));
+
+            let n1 = rule_need(w1, r1);
+            assert!(n1 >= 1 && n1 <= usize::from(r1));
+            if w1 <= w2 && r1 <= r2 {
+                assert!(n1 <= rule_need(w2, r2));
+            }
+        }
+        _ => {
+            let last: u32 = kani::any();
+            let index: u8 = kani::any();
+            kani::assume(last <= SEQ_MASK);
+
+            let key = code_key(last, index);
+            let idx = u32::from(index);
+            let diff = if last >= idx {
+                last - idx
+            } else {
+                (SEQ_MASK + 1) + last - idx
+            };
+            let [lo, hi, ..] = diff.to_le_bytes();
+            assert_eq!(key, u16::from_le_bytes([lo, hi]));
+        }
+    }
 }

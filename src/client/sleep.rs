@@ -57,7 +57,7 @@
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use crate::quic::clocks::{Reading, SLEEP_IN_A_SILENCE};
+use crate::quic::clocks::{ClockPoint, Reading, SLEEP_IN_A_SILENCE};
 use crate::quic::{CLIENT_IDLE_TIMEOUT, Gap};
 use crate::quicapi;
 
@@ -93,34 +93,38 @@ pub(super) struct SleepRule {
 
 /// When a connection last heard from the server, as the rule knows it.
 #[derive(Clone, Copy, Debug)]
-struct Heard {
+pub(crate) struct Heard<R = Reading> {
     /// The connection's count of received datagrams when the rule last looked.
-    count: u64,
+    pub(crate) count: u64,
     /// The time of its last receive.
-    at: Reading,
+    pub(crate) at: R,
 }
 
-impl Heard {
+impl<R: ClockPoint> Heard<R> {
     /// The connection has received `count` datagrams, and the endpoint's last receive of a short
     /// header was at `last`. The time moves to `last` only when the count has moved.
-    fn update(&mut self, count: u64, last: Option<Reading>) {
+    pub(crate) fn update(&mut self, count: u64, last: Option<R>) {
         if count == self.count {
             return;
         }
         self.count = count;
         if let Some(last) = last
-            && last.awake() > self.at.awake()
+            && last.awake_is_after(self.at)
         {
             self.at = last;
         }
     }
 }
 
-/// A silence of [`CLIENT_IDLE_TIMEOUT`] or more with [`SLEEP_IN_A_SILENCE`] or more slept during
-/// it, as the rule closes on: the connection's silence from its last receive to `now`, or else the
-/// part of `gap` after the connection opened at `opened`.
-fn closing(heard: &Heard, opened: Reading, gap: Option<Gap>, now: Reading) -> Option<Silence> {
-    let silence = |from: Reading, to: Reading| {
+/// Generic core of [`closing`] over any [`ClockPoint`], shared with zero-syscall Kani proofs
+/// (D169).
+pub(crate) fn closing_points<R: ClockPoint>(
+    heard: &Heard<R>,
+    opened: R,
+    gap: Option<(R, R)>,
+    now: R,
+) -> Option<Silence> {
+    let silence = |from: R, to: R| {
         Some(Silence {
             passed: from.passed_until(to),
             slept: from.slept_until(to),
@@ -130,27 +134,40 @@ fn closing(heard: &Heard, opened: Reading, gap: Option<Gap>, now: Reading) -> Op
         })
     };
     silence(heard.at, now).or_else(|| {
-        let gap = gap?;
-        let from = if gap.began.awake() < opened.awake() {
+        let (began, ended) = gap?;
+        let from = if opened.awake_is_after(began) {
             opened
         } else {
-            gap.began
+            began
         };
-        silence(from, gap.ended)
+        silence(from, ended)
     })
+}
+
+/// A silence of [`CLIENT_IDLE_TIMEOUT`] or more with [`SLEEP_IN_A_SILENCE`] or more slept during
+/// it, as the rule closes on: the connection's silence from its last receive to `now`, or else the
+/// part of `gap` after the connection opened at `opened`.
+fn closing(heard: &Heard, opened: Reading, gap: Option<Gap>, now: Reading) -> Option<Silence> {
+    closing_points(heard, opened, gap.map(|gap| (gap.began, gap.ended)), now)
 }
 
 /// A silence the rule closed a connection on: the time it lasted, and the part of it the machine
 /// slept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Silence {
+pub(crate) struct Silence {
     passed: Duration,
     slept: Duration,
 }
 
 impl Silence {
+    /// The total time elapsed during the silence, sleep included.
+    #[cfg(kani)]
+    pub(crate) fn passed(self) -> Duration {
+        self.passed
+    }
+
     /// The time slept during the silence.
-    pub(super) fn slept(self) -> Duration {
+    pub(crate) fn slept(self) -> Duration {
         self.slept
     }
 }

@@ -52,6 +52,11 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, error, info};
 
+#[cfg(test)]
+pub(crate) use self::flights::{
+    EVENT_FLIGHT_SPACING, EVENT_FLIGHTS, MAX_FLIGHTS as MAX_HANDSHAKE_FLIGHTS, Plan as FlightPlan,
+    SILENT_FLIGHTS_AT,
+};
 pub(super) use self::state::Outage;
 #[cfg(test)]
 use self::state::Retry;

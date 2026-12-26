@@ -31,7 +31,7 @@ use super::{MAX_SYMBOL, sub};
 /// repair sent when the flow went quiet can share its key with the repair of an earlier burst whose
 /// window meets its own. When the two windows also start at the same source, the difference of the
 /// two repairs is an equation over the sources past the earlier window alone.
-pub(super) fn key(last: u32, index: u8) -> u16 {
+pub(crate) fn key(last: u32, index: u8) -> u16 {
     let [low, high, ..] = sub(last, u32::from(index)).to_le_bytes();
     u16::from_le_bytes([low, high])
 }

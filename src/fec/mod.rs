@@ -26,13 +26,15 @@ mod rule;
 pub(crate) mod tests;
 mod tinymt;
 
+#[cfg(kani)]
+pub(crate) use code::key as code_key;
 pub use decoder::Decoder;
 #[cfg(kani)]
 pub(crate) use decoder::{RING_LEN, ring_covers, ring_seq_of, ring_slot};
 pub(crate) use encoder::{Encoder, Window};
-#[cfg(kani)]
-pub(crate) use rule::PendingWindow;
 pub(crate) use rule::{Fates, MOST, repairs};
+#[cfg(kani)]
+pub(crate) use rule::{PendingWindow, need as rule_need};
 
 /// The width of a sequence number. The wire trailer packs a type bit, an 11-bit flow number, the
 /// sequence number and, for a repair, the window's size - 1 (6 bits) and the repair's index in
