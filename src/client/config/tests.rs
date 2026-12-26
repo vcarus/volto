@@ -983,9 +983,35 @@ fn startup_stamp_changed_keys_detects_every_non_log_field_without_exposing_secre
     assert_eq!(obf_changed, vec!["server.obfuscation_key"]);
     assert!(!obf_changed.join(",").contains(obf_key));
 
-    // server.fec
+    // server.fec, server.fec_burst_mb, and server.fec_rate_mbps
     let with_fec = load(&base_text.replace("[server]\n", "[server]\nfec = true\n")).stamp;
     assert_eq!(base.changed_keys(&with_fec), vec!["server.fec"]);
+    assert_eq!(with_fec.changed_keys(&base), vec!["server.fec"]);
+    assert!(with_fec.changed_keys(&with_fec).is_empty());
+
+    let diff_fec_burst =
+        load(&base_text.replace("[server]\n", "[server]\nfec = true\nfec_burst_mb = 8\n")).stamp;
+    assert_eq!(
+        with_fec.changed_keys(&diff_fec_burst),
+        vec!["server.fec_burst_mb"]
+    );
+
+    let diff_fec_rate =
+        load(&base_text.replace("[server]\n", "[server]\nfec = true\nfec_rate_mbps = 16\n")).stamp;
+    assert_eq!(
+        with_fec.changed_keys(&diff_fec_rate),
+        vec!["server.fec_rate_mbps"]
+    );
+
+    let diff_fec_both = load(&base_text.replace(
+        "[server]\n",
+        "[server]\nfec = true\nfec_burst_mb = 8\nfec_rate_mbps = 16\n",
+    ))
+    .stamp;
+    assert_eq!(
+        with_fec.changed_keys(&diff_fec_both),
+        vec!["server.fec_burst_mb", "server.fec_rate_mbps"]
+    );
 
     // server.initial_rtt_ms
     let diff_rtt = load(&base_text.replace("[server]\n", "[server]\ninitial_rtt_ms = 150\n")).stamp;

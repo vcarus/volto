@@ -311,8 +311,17 @@ impl StartupStamp {
         if !obf_equal {
             changed.push("server.obfuscation_key");
         }
-        if self.fec != other.fec {
-            changed.push("server.fec");
+        match (self.fec, other.fec) {
+            (None, None) => {}
+            (None, Some(_)) | (Some(_), None) => changed.push("server.fec"),
+            (Some((b1, r1)), Some((b2, r2))) => {
+                if b1 != b2 {
+                    changed.push("server.fec_burst_mb");
+                }
+                if r1 != r2 {
+                    changed.push("server.fec_rate_mbps");
+                }
+            }
         }
         if self.initial_rtt != other.initial_rtt {
             changed.push("server.initial_rtt_ms");
