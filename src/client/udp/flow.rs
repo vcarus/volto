@@ -53,6 +53,10 @@ use crate::h3api::{
 };
 use crate::tunnel::udp::WELL_KNOWN_PREFIX;
 
+/// Maximum ready datagrams drained per `select!` wake in either direction, keeping uplink,
+/// downlink, and control arms interleaved without per-packet `select!` overhead.
+const BURST: usize = 32;
+
 /// The fields of every CONNECT-UDP request: the credentials, then `capsule-protocol: ?1`. The link
 /// builds them once.
 ///
@@ -335,10 +339,10 @@ async fn request(
                 } else {
                     match outbound.send(payload) {
                         Ok(()) => {
-                            // Drain up to 31 more ready packets while synchronous datagram sends
-                            // succeed; on the first capsule fallback, await that one write and
-                            // return to `select!` so downlink reads never stall.
-                            for _ in 0..31 {
+                            // Drain up to `BURST - 1` more ready packets while synchronous
+                            // datagram sends succeed; on the first capsule fallback, await that
+                            // one write and return to `select!` so downlink reads never stall.
+                            for _ in 1..BURST {
                                 match queue.try_recv() {
                                     Ok(next) => {
                                         if let Err(next) = outbound.send(next) {
@@ -379,7 +383,7 @@ async fn request(
                 Answer::Rejected => break flow.reject(),
             },
             Some(payload) = inbound.recv() => {
-                if !flow.reply(payload).await {
+                if !flow.reply_burst(payload, || inbound.try_recv()).await {
                     break RequestEnd::Done(Outcome::Ended);
                 }
             }
@@ -568,6 +572,12 @@ impl Flow {
         self.replies.send(reply).await.is_ok()
     }
 
+    /// Passes `first` and up to `BURST - 1` additional ready payloads from `try_next` to the
+    /// association, returning `false` once the association drops its reply receiver.
+    async fn reply_burst(&self, first: Bytes, try_next: impl FnMut() -> Option<Bytes>) -> bool {
+        forward_reply_burst(&self.target, &self.replies, first, try_next).await
+    }
+
     /// Reads the capsules in `chunk`, a read of the tunnel, and says whether the flow goes on.
     ///
     /// The rules are the server's for the same stream (`tunnel::udp`), from the same reader,
@@ -604,6 +614,41 @@ impl Flow {
         reader.stop_receiving(code);
         false
     }
+}
+
+/// Forwards `first` and up to `BURST - 1` additional ready payloads from `try_next` to `replies`.
+/// Stops the burst on the first channel-full fallback after awaiting that send so uplink and
+/// control arms are never starved, and returns `false` once `replies` is closed.
+async fn forward_reply_burst(
+    target: &Arc<Address>,
+    replies: &mpsc::Sender<Reply>,
+    first: Bytes,
+    mut try_next: impl FnMut() -> Option<Bytes>,
+) -> bool {
+    let reply = Reply {
+        target: target.clone(),
+        payload: first,
+    };
+    if replies.send(reply).await.is_err() {
+        return false;
+    }
+    for _ in 1..BURST {
+        let Some(payload) = try_next() else {
+            break;
+        };
+        let reply = Reply {
+            target: target.clone(),
+            payload,
+        };
+        match replies.try_send(reply) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(reply)) => {
+                return replies.send(reply).await.is_ok();
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
+    true
 }
 
 /// Returns `now + duration` clamped to a representable future `Instant` via halving fallback so
@@ -854,5 +899,76 @@ mod tests {
                 .expect("FLOW_TIMEOUT fits in Instant")
         );
         assert!(deadline_after(now, Duration::MAX) > now);
+    }
+
+    #[tokio::test]
+    async fn reply_burst_drains_up_to_burst_in_order_and_leaves_excess_queued() {
+        let target = Arc::new(Address {
+            host: Host::Ip(Ipv4Addr::LOCALHOST.into()),
+            port: 53,
+        });
+        let (tx, mut rx) = mpsc::channel(BURST + 8);
+        let mut queued: std::collections::VecDeque<Bytes> =
+            (1u8..=40).map(|n| Bytes::copy_from_slice(&[n])).collect();
+        let first = queued.pop_front().expect("first");
+        assert!(forward_reply_burst(&target, &tx, first, || queued.pop_front()).await);
+
+        let mut received = Vec::new();
+        while let Ok(reply) = rx.try_recv() {
+            assert_eq!(reply.target, target);
+            received.push(reply.payload[0]);
+        }
+        let expected: Vec<u8> = (1u8..=u8::try_from(BURST).expect("BURST fits in u8")).collect();
+        assert_eq!(received, expected);
+        assert_eq!(queued.len(), 40 - BURST);
+        assert_eq!(queued.front().map(|b| b[0]), Some(33));
+    }
+
+    #[tokio::test]
+    async fn reply_burst_awaits_full_fallback_then_yields_without_dropping() {
+        let target = Arc::new(Address {
+            host: Host::Ip(Ipv4Addr::LOCALHOST.into()),
+            port: 53,
+        });
+        let (tx, mut rx) = mpsc::channel::<Reply>(2);
+        let mut queued: std::collections::VecDeque<Bytes> =
+            (1u8..=10).map(|n| Bytes::copy_from_slice(&[n])).collect();
+        let first = queued.pop_front().expect("first");
+
+        // Receiver drains asynchronously so the 3rd packet hits `TrySendError::Full`, awaits
+        // space, delivers packet 3, and stops the burst instead of draining packets 4..=10.
+        let consumer = tokio::spawn(async move {
+            let mut got = Vec::new();
+            for _ in 0..3 {
+                let reply = rx.recv().await.expect("reply");
+                got.push(reply.payload[0]);
+            }
+            got
+        });
+
+        assert!(forward_reply_burst(&target, &tx, first, || queued.pop_front()).await);
+        let got = consumer.await.expect("consumer task");
+        assert_eq!(got, vec![1, 2, 3]);
+        assert_eq!(queued.front().map(|b| b[0]), Some(4));
+        assert_eq!(queued.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn reply_burst_returns_false_when_replies_channel_is_closed() {
+        let target = Arc::new(Address {
+            host: Host::Ip(Ipv4Addr::LOCALHOST.into()),
+            port: 53,
+        });
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+        let mut called = false;
+        assert!(
+            !forward_reply_burst(&target, &tx, Bytes::from_static(b"a"), || {
+                called = true;
+                Some(Bytes::from_static(b"b"))
+            })
+            .await
+        );
+        assert!(!called);
     }
 }

@@ -133,9 +133,10 @@ impl Permits {
         self.records.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The nanoseconds from `origin` to `now`. A u64 holds 584 years of them.
+    /// The nanoseconds from `origin` to `now`, saturating at zero if `now` precedes `origin`. A
+    /// `u64` holds 584 years of them.
     fn since_origin(&self, now: Instant) -> u64 {
-        u64::try_from(now.duration_since(self.origin).as_nanos()).unwrap_or(u64::MAX)
+        u64::try_from(now.saturating_duration_since(self.origin).as_nanos()).unwrap_or(u64::MAX)
     }
 }
 
@@ -240,5 +241,20 @@ mod tests {
         assert_eq!(permits.available(), 0);
         assert!(permits.free(&owner, start).is_none());
         assert!(permits.take_oldest(&owner, start).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn since_origin_saturates_when_now_precedes_origin() {
+        let earlier = Instant::now();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let permits = Arc::new(Permits::new(1));
+        assert_eq!(permits.since_origin(earlier), 0);
+
+        let (owner, _evictions) = mpsc::unbounded_channel();
+        let permit = permits
+            .free(&owner, earlier)
+            .expect("earlier timestamp saturates instead of panicking");
+        permit.touch(earlier);
+        assert!(permit.reuse(earlier));
     }
 }
