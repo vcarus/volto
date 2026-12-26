@@ -265,7 +265,7 @@ impl StartupStamp {
                     }
                 }
                 (Address::Proxied { .. }, _) | (_, Address::Proxied { .. }) => {
-                    if self.server.to_string() != other.server.to_string() {
+                    if !same_server_target(&self.server, &other.server) {
                         changed.push("server.address");
                     }
                     changed.push("server.socks5_proxy");
@@ -306,5 +306,28 @@ impl StartupStamp {
     /// Returns `true` when every setting outside `[log]` matches `other`.
     pub fn matches(&self, other: &Self) -> bool {
         self.changed_keys(other).is_empty()
+    }
+}
+
+/// Compares the target server endpoint across direct (`Address::Ip`, `Address::Name`) and
+/// `Address::Proxied` representations, normalizing trailing root dots and ASCII case on host names.
+fn same_server_target(a: &Address, b: &Address) -> bool {
+    use super::super::socks5::Host;
+    match (a, b) {
+        (Address::Ip(addr), Address::Proxied { target, .. })
+        | (Address::Proxied { target, .. }, Address::Ip(addr)) => {
+            target.port == addr.port() && matches!(target.host, Host::Ip(ip) if ip == addr.ip())
+        }
+        (Address::Name { name, port, .. }, Address::Proxied { target, .. })
+        | (Address::Proxied { target, .. }, Address::Name { name, port, .. }) => {
+            target.port == *port
+                && matches!(
+                    &target.host,
+                    Host::Name(t)
+                        if crate::names::root_relative(name)
+                            .eq_ignore_ascii_case(crate::names::root_relative(t))
+                )
+        }
+        _ => a == b,
     }
 }

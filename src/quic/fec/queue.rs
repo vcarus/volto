@@ -39,6 +39,7 @@ impl Queue {
             self.spare.pop().unwrap_or_default()
         };
         buf.clear();
+        buf.reserve_exact(bytes.len());
         buf.extend_from_slice(bytes);
         meta.len = bytes.len();
         meta.stride = bytes.len();

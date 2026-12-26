@@ -869,5 +869,20 @@ fn startup_stamp_changed_keys_detects_every_non_log_field_without_exposing_secre
         ))
         .stamp;
         assert_eq!(name_a.changed_keys(&name_b), vec!["surge.cli"]);
+
+        let dotted_direct = load(
+            &file_at("proxy.example.com.:443", "")
+                .replace("[server]\n", "[server]\ndatapath = \"socket\"\n"),
+        )
+        .stamp;
+        let dotted_proxied = load(&file_at("proxy.example.com.:443", "").replace(
+            "[server]\n",
+            "[server]\ndatapath = \"socket\"\nsocks5_proxy = \"127.0.0.1:1089\"\n",
+        ))
+        .stamp;
+        assert_eq!(
+            dotted_direct.changed_keys(&dotted_proxied),
+            vec!["server.socks5_proxy"]
+        );
     }
 }

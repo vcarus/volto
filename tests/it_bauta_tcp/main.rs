@@ -1246,14 +1246,17 @@ fn serverless_config_text() -> String {
     )
 }
 
-/// The `bauta` binary, running, with what it has written to stdout so far.
+/// The `bauta` binary, running, with what it has written to stdout and stderr so far.
 #[cfg(unix)]
 struct Process {
     child: common::bauta::KillOnDrop,
     /// Each line of stdout, from the thread that reads it, so that a missing line is a failure
     /// after [`TIMEOUT`] and not a wait for ever.
     lines: std::sync::mpsc::Receiver<String>,
+    /// Each line of stderr, from a separate reader thread, for hidden-warning assertions.
+    stderr_lines: std::sync::mpsc::Receiver<String>,
     log: String,
+    stderr_log: String,
 }
 
 #[cfg(unix)]
@@ -1267,11 +1270,12 @@ impl Process {
             Command::new(env!("CARGO_BIN_EXE_bauta"))
                 .args(["--config", path(config)])
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .expect("start bauta"),
         );
         let stdout = child.0.stdout.take().expect("stdout is piped");
+        let stderr = child.0.stderr.take().expect("stderr is piped");
         let (send, lines) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -1280,10 +1284,20 @@ impl Process {
                 }
             }
         });
+        let (err_send, stderr_lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if err_send.send(line).is_err() {
+                    return;
+                }
+            }
+        });
         let mut process = Self {
             child,
             lines,
+            stderr_lines,
             log: String::new(),
+            stderr_log: String::new(),
         };
         process.wait_for("bauta is listening for SOCKS5 clients");
         process
@@ -1301,6 +1315,25 @@ impl Process {
                     }
                 }
                 Err(_) => panic!("no line with {text:?} within {TIMEOUT:?}:\n{}", self.log),
+            }
+        }
+    }
+
+    /// Reads stderr until a line holds `text`, and returns that line.
+    fn wait_for_stderr(&mut self, text: &str) -> String {
+        loop {
+            match self.stderr_lines.recv_timeout(TIMEOUT) {
+                Ok(line) => {
+                    self.stderr_log.push_str(&line);
+                    self.stderr_log.push('\n');
+                    if line.contains(text) {
+                        return line;
+                    }
+                }
+                Err(_) => panic!(
+                    "no stderr line with {text:?} within {TIMEOUT:?}:\n{}",
+                    self.stderr_log
+                ),
             }
         }
     }

@@ -232,6 +232,20 @@ async fn sighup_reloads_log_level_without_cutting_open_tunnels_and_ignores_bad_f
     bauta.signal(Signal::HUP);
     bauta.wait_for("log.level changed, and the new filter is in force");
     bauta.wait_for("settings outside [log] changed, and SIGHUP reloads log.level alone");
+    assert!(
+        bauta.log.contains("changed=server.initial_rtt_ms"),
+        "expected changed=server.initial_rtt_ms on g5y1z4s8:\n{}",
+        bauta.log
+    );
+
+    // Under `log.level = "error"`, SIGHUP still copies config warnings (mode 0644) to stderr.
+    let error_cfg = debug_cfg.replacen("level = \"volto=debug\"", "level = \"error\"", 1);
+    std::fs::write(&config_path, &error_cfg).expect("write error-level warning config");
+    bauta.signal(Signal::HUP);
+    bauta.wait_for_stderr("warning: the configuration file");
+    std::fs::write(&config_path, &debug_cfg).expect("restore debug config");
+    bauta.signal(Signal::HUP);
+    bauta.wait_for("log.level changed, and the new filter is in force");
 
     // The open tunnel still carries traffic uninterrupted, and closing it now logs "tunnel ended".
     assert_eq!(echo(&mut kept, b"after-sighup").await, b"after-sighup");
