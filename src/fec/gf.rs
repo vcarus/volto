@@ -15,17 +15,17 @@ static INVERSES: [u8; 256] = inverses();
 
 /// The product of `a` and `b`.
 #[cfg(any(test, kani))]
-pub(super) fn mul(a: u8, b: u8) -> u8 {
+pub(crate) fn mul(a: u8, b: u8) -> u8 {
     PRODUCTS[usize::from(a)][usize::from(b)]
 }
 
 /// The inverse of `a`; 0 for 0, which has none.
-pub(super) fn inverse(a: u8) -> u8 {
+pub(crate) fn inverse(a: u8) -> u8 {
     INVERSES[usize::from(a)]
 }
 
 /// `dst[i] ^= c * src[i]` for every i: the one operation coding spends its time in.
-pub(super) fn add_mul(dst: &mut [u8], c: u8, src: &[u8]) {
+pub(crate) fn add_mul(dst: &mut [u8], c: u8, src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     if c == 0 {
         return;
@@ -43,7 +43,7 @@ pub(super) fn add_mul(dst: &mut [u8], c: u8, src: &[u8]) {
 }
 
 /// `dst[i] = c * dst[i]` for every i.
-pub(super) fn scale_in_place(dst: &mut [u8], c: u8) {
+pub(crate) fn scale_in_place(dst: &mut [u8], c: u8) {
     if c == 1 {
         return;
     }
@@ -58,7 +58,7 @@ pub(super) fn scale_in_place(dst: &mut [u8], c: u8) {
 }
 
 /// `dst[i] = c * src[i]` for every i.
-pub(super) fn mul_into(dst: &mut [u8], c: u8, src: &[u8]) {
+pub(crate) fn mul_into(dst: &mut [u8], c: u8, src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     if c == 0 {
         dst.fill(0);
