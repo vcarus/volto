@@ -116,6 +116,9 @@ impl PeerSettings {
     /// just as it does for SETTINGS that do not allow datagrams, and the caller acts the same on
     /// both.
     pub(crate) async fn read(&self) {
+        if self.is_read() {
+            return;
+        }
         let mut read = self.read.clone();
         // An error means the sender was dropped. At a server that means the connection is gone, and
         // the caller finds that out from the stream it is about to write to. At a client the sender
@@ -155,11 +158,20 @@ impl PeerSettings {
     #[cfg(test)]
     pub(crate) fn unread_for_tests(wait: Duration) -> (Self, watch::Sender<bool>) {
         let (tx, read) = watch::channel(false);
+        let now = tokio::time::Instant::now();
+        let mut clamped = wait;
+        // Clamp oversized test durations by halving until `Instant::checked_add` succeeds.
+        let wait_until = loop {
+            if let Some(deadline) = now.checked_add(clamped) {
+                break deadline;
+            }
+            clamped /= 2;
+        };
         (
             Self {
                 flags: Arc::new(AtomicU8::new(0)),
                 read,
-                wait_until: tokio::time::Instant::now() + wait,
+                wait_until,
             },
             tx,
         )
@@ -486,5 +498,33 @@ mod tests {
         assert!(logged.contains("panics=1"), "{logged}");
         assert!(logged.contains("panics=2"), "{logged}");
         assert!(!logged.contains("panics=3"), "{logged}");
+    }
+
+    /// Once `is_read()` is true, `PeerSettings::read()` returns synchronously on the first poll
+    /// without registering a Tokio timer, even when `wait_until` has already elapsed.
+    #[test]
+    fn peer_settings_read_fast_path_returns_immediately_when_already_read() {
+        let (_, read) = watch::channel(true);
+        let past = tokio::time::Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .unwrap_or_else(tokio::time::Instant::now);
+        let settings = PeerSettings {
+            flags: Arc::new(AtomicU8::new(PEER_DATAGRAMS)),
+            read,
+            wait_until: past,
+        };
+        assert!(settings.is_read());
+
+        let mut fut = std::pin::pin!(settings.read());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            fut.as_mut().poll(&mut cx).is_ready(),
+            "already-read SETTINGS must return synchronously without entering Tokio's timer wheel"
+        );
+        assert!(settings.datagrams());
+
+        // `unread_for_tests` clamps extreme durations instead of panicking on `Instant` overflow.
+        let (unread, _tx) = PeerSettings::unread_for_tests(Duration::MAX);
+        assert!(!unread.is_read());
     }
 }
