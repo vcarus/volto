@@ -142,7 +142,7 @@ impl Plan {
         let offsets = std::array::from_fn(|i| {
             let base = SILENT_FLIGHTS_AT[i];
             let spread = SILENT_FLIGHT_SPREADS[i];
-            crate::jitter::between(base.saturating_sub(spread), base + spread)
+            crate::jitter::between(base.saturating_sub(spread), base.saturating_add(spread))
         });
         Self {
             started: now,
@@ -184,7 +184,7 @@ impl Plan {
     /// When the next offset of `offsets` passes, while one is left and a flight may still be sent.
     pub(crate) fn next_offset(&self) -> Option<Instant> {
         let offset = self.offsets.get(self.passed)?;
-        (self.sent < MAX_FLIGHTS).then(|| self.started + *offset)
+        (self.sent < MAX_FLIGHTS).then(|| self.started.checked_add(*offset).unwrap_or(self.started))
     }
 
     /// The next offset has passed. Whether to send a flight: only when the attempt has received
@@ -207,7 +207,11 @@ impl Plan {
     /// When the flight of a path event is sent: at once, or when the spacing after the last flight
     /// ends.
     pub(crate) fn event_flight_at(&self) -> Option<Instant> {
-        self.waiting.then(|| self.last + EVENT_FLIGHT_SPACING)
+        self.waiting.then(|| {
+            self.last
+                .checked_add(EVENT_FLIGHT_SPACING)
+                .unwrap_or(self.last)
+        })
     }
 
     /// A flight was sent at `now`, on a path event when `on_event`. It goes on the path as it is
@@ -285,8 +289,9 @@ pub(super) async fn quic_handshake<'p>(
         if slept() {
             break Err(failed_by_sleep());
         }
+        let now = Instant::now();
         let (wake_at, wake_kind) = next_wake(
-            Instant::now() + ATTEMPT_CLOCK_CHECK,
+            now.checked_add(ATTEMPT_CLOCK_CHECK).unwrap_or(now),
             plan.event_flight_at(),
             plan.next_offset(),
         );

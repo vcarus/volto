@@ -474,28 +474,26 @@ impl Link {
         let quic = connection.quic().clone();
         let weak = Arc::downgrade(connection);
         let closer = connection.closer();
-        let waker = connection.closer();
         let goaway = connection.goaway();
         let server = self.server_label.clone();
         let opened = Instant::now();
         tokio::spawn(async move {
             let closed = quic.closed();
             tokio::pin!(closed);
-            let controller = crate::congestion::watch_controller(quic.clone(), true, move || {
-                waker.wake_driver();
+            let controller = crate::congestion::watch_controller(quic.clone(), true, || {
+                closer.wake_driver();
             });
             tokio::pin!(controller);
             let mut last_tx_work = tx_work(&quic).unwrap_or(0);
-            let keep_alive = tokio::time::sleep_until(
-                Instant::now()
-                    + crate::jitter::between(
-                        crate::quic::CLIENT_KEEP_ALIVE_MIN,
-                        crate::quic::CLIENT_KEEP_ALIVE_MAX,
-                    ),
+            let keep_alive_delay = crate::jitter::between(
+                crate::quic::CLIENT_KEEP_ALIVE_MIN,
+                crate::quic::CLIENT_KEEP_ALIVE_MAX,
             );
+            let keep_alive =
+                tokio::time::sleep_until(opened.checked_add(keep_alive_delay).unwrap_or(opened));
             tokio::pin!(keep_alive);
             let mut stall_tick = tokio::time::interval_at(
-                Instant::now() + STALL_CHECK_INTERVAL,
+                opened.checked_add(STALL_CHECK_INTERVAL).unwrap_or(opened),
                 STALL_CHECK_INTERVAL,
             );
             stall_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -522,11 +520,12 @@ impl Link {
                         stall.poll(&weak, &server);
                     }
                     () = &mut keep_alive => {
-                        let next_keep_alive = Instant::now()
-                            + crate::jitter::between(
-                                crate::quic::CLIENT_KEEP_ALIVE_MIN,
-                                crate::quic::CLIENT_KEEP_ALIVE_MAX,
-                            );
+                        let now = Instant::now();
+                        let delay = crate::jitter::between(
+                            crate::quic::CLIENT_KEEP_ALIVE_MIN,
+                            crate::quic::CLIENT_KEEP_ALIVE_MAX,
+                        );
+                        let next_keep_alive = now.checked_add(delay).unwrap_or(now);
                         keep_alive.as_mut().reset(next_keep_alive);
                         rule.check();
                         if rule.closed().is_none()
