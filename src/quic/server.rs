@@ -364,6 +364,8 @@ impl Server {
             obfuscation = self.bound.server.obfuscation_key.is_some(),
             // Whether a `bauta` may protect its connection with forward error correction (`fec`).
             fec = self.fec.is_some(),
+            // Whether `bauta` may authenticate once per QUIC connection (`session_auth`).
+            session_auth = config.server.session_auth,
             "accepting QUIC connections"
         );
 

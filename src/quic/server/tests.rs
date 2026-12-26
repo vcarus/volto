@@ -2029,3 +2029,61 @@ async fn masked_clients_get_8_mib_stream_window_and_unmasked_stay_at_2_mib_acros
     assert_single_stream_windows(&bound, Some(&obf_key), masked_window).await;
     assert_single_stream_windows(&bound, None, plain_window).await;
 }
+
+/// Startup (`77jqt7xj`) logs `session_auth`, and reload (`aie853ib`) logs both `expected_sni` and
+/// `session_auth` with the live values installed by each configuration.
+#[tokio::test]
+async fn startup_and_reload_lines_report_session_auth_and_expected_sni() {
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    // Keep tracing's callsite cache in multi-dispatcher mode (see `logfmt::with_subscriber`).
+    let _ = crate::logfmt::captured("info", || {});
+
+    for session_auth in [false, true] {
+        let extra = format!("shutdown_grace = 0\nsession_auth = {session_auth}\n");
+        let bound = bound_server(&extra);
+        let buffer = crate::logfmt::CaptureBuffer::default();
+        let targets = crate::config::parse_targets("info").expect("valid test filter");
+        let subscriber = tracing_subscriber::registry().with(targets).with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(buffer.clone()),
+        );
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let server = Arc::new(bound.server);
+        server.trigger.fire();
+        let stopped = async { server.run().await }.with_subscriber(dispatch).await;
+        assert_eq!(stopped, Stopped::Shutdown);
+        let logs = buffer.contents();
+        let start = logs
+            .lines()
+            .find(|line| line.contains("log_id=\"77jqt7xj\""))
+            .unwrap_or_else(|| panic!("missing startup line in:\n{logs}"));
+        assert!(
+            start.contains(&format!("session_auth={session_auth}")),
+            "startup line must report session_auth={session_auth}: {start}"
+        );
+    }
+
+    let bound = bound_server("");
+    bound.rewrite(
+        "session_auth = true\n[security]\nexpected_sni = [\"localhost\"]\n",
+    );
+    let logged = crate::logfmt::captured("info", || {
+        bound
+            .server
+            .reload_handle()
+            .reload(&bound.config_path)
+            .expect("reload succeeds");
+    });
+    let reloaded = logged
+        .lines()
+        .find(|line| line.contains("log_id=\"aie853ib\""))
+        .unwrap_or_else(|| panic!("missing reload line in:\n{logged}"));
+    assert!(
+        reloaded.contains("expected_sni=[\"localhost\"]") && reloaded.contains("session_auth=true"),
+        "reload line must report expected_sni and session_auth: {reloaded}"
+    );
+}

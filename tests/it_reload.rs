@@ -1352,3 +1352,28 @@ async fn a_reload_cannot_change_the_obfuscation_key() {
         assert_eq!(&back, b"masked", "{extra}");
     }
 }
+
+/// The `configuration reloaded` line (`aie853ib`) reports both `expected_sni` and `session_auth`
+/// whenever a reload changes or clears them.
+#[tokio::test]
+async fn a_reload_line_reports_expected_sni_and_session_auth() {
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+
+    server.rewrite_config(&format!("session_auth = true\n{GATE_LOCALHOST}"));
+    let (reloaded, logs) = reload_capturing_logs(&server);
+    reloaded.expect("reload enabling expected_sni and session_auth applies");
+    let line = reloaded_line(&logs);
+    assert!(
+        line.contains("expected_sni=[\"localhost\"]") && line.contains("session_auth=true"),
+        "reload line must report enabled expected_sni and session_auth: {line}"
+    );
+
+    server.rewrite_config(ALLOW_PRIVATE);
+    let (reloaded, logs) = reload_capturing_logs(&server);
+    reloaded.expect("reload clearing expected_sni and session_auth applies");
+    let line = reloaded_line(&logs);
+    assert!(
+        line.contains("expected_sni=[]") && line.contains("session_auth=false"),
+        "reload line must report cleared expected_sni and session_auth: {line}"
+    );
+}

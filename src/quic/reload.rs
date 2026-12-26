@@ -270,6 +270,10 @@ impl ReloadHandle {
             ech_public_name = %crate::logfmt::or_dash(ech.map(|e| e.current().public_name())),
             // Whether the gate drops every handshake without ECH (D115).
             require_ech = config.security.require_ech,
+            // Empty when the SNI gate is off, which is the shipped default (D106).
+            expected_sni = ?config.security.expected_sni,
+            // Whether `bauta` may authenticate once per QUIC connection (`session_auth`).
+            session_auth = config.server.session_auth,
             "configuration reloaded; new connections will use it"
         );
 
