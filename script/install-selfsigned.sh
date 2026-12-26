@@ -783,16 +783,30 @@ check_config_as_the_unit() {
 # every quoted segment, which can be a password.
 #
 # The flag is looked for in the binary's --help first, for the reason
-# deploy.sh's check_config_with gives. The binary is asked with the RUST_LOG
-# the installed unit sets when there is one (read_unit_rust_log), as
-# deploy.sh asks it, and without RUST_LOG otherwise.
+# deploy.sh's check_config_with gives. A binary the shell cannot execute at all
+# (exit 126 for wrong architecture or kernel ENOEXEC, or 127 for a missing
+# interpreter) is refused immediately instead of being treated as predating
+# --check-config, matching deploy.sh's check_config_with. The binary is asked
+# with the RUST_LOG the installed unit sets when there is one
+# (read_unit_rust_log), as deploy.sh asks it, and without RUST_LOG otherwise.
 ASK_VERDICT=""
 ASK_OUTPUT=""
 ask_binary() {
-    local help
+    local help status=0
 
     ASK_OUTPUT=""
-    help="$("$BINARY" --help 2>&1)" || help=""
+    help="$("$BINARY" --help 2>&1)" || status=$?
+    case "$status" in
+        0) ;;
+        126 | 127)
+            {
+                echo "==> $BINARY cannot be executed on this host"
+                [ -z "$help" ] || echo "$help"
+            } >&2
+            die "refusing to install $BINARY: its binary cannot be executed here"
+            ;;
+        *) help="" ;;
+    esac
     case "$help" in
         *--check-config*) ;;
         *) ASK_VERDICT=unasked; return 0 ;;
