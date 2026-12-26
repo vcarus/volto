@@ -79,9 +79,13 @@ pub struct DropCounts {
 }
 
 impl DropCounts {
-    /// Every dropped datagram, of every kind.
+    /// Every dropped datagram, of every kind, saturating at `u64::MAX`.
     pub fn total(&self) -> u64 {
-        self.early + self.unclaimed + self.ended + self.queue_full + self.other
+        self.early
+            .saturating_add(self.unclaimed)
+            .saturating_add(self.ended)
+            .saturating_add(self.queue_full)
+            .saturating_add(self.other)
     }
 }
 

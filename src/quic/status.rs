@@ -168,7 +168,7 @@ impl Refusals {
             *last = current;
             deltas
         };
-        let total: u64 = deltas.iter().sum();
+        let total: u64 = deltas.iter().copied().fold(0u64, u64::saturating_add);
         if total == 0 {
             return;
         }
@@ -186,7 +186,9 @@ impl Refusals {
             handshake_other,
             handshake_timeout,
         ] = deltas;
-        let handshake_failed = handshake_peer + handshake_crypto + handshake_other;
+        let handshake_failed = handshake_peer
+            .saturating_add(handshake_crypto)
+            .saturating_add(handshake_other);
         info!(
             log_id = "m4r8k2p9",
             total,
@@ -263,8 +265,9 @@ impl StatusHandle {
             refused_handshake_other,
             refused_handshake_timeout,
         ] = self.refusals.snapshot();
-        let refused_handshake_failed =
-            refused_handshake_peer + refused_handshake_crypto + refused_handshake_other;
+        let refused_handshake_failed = refused_handshake_peer
+            .saturating_add(refused_handshake_crypto)
+            .saturating_add(refused_handshake_other);
         info!(
             log_id = "p6n3v8t4",
             open_connections,
@@ -528,5 +531,37 @@ mod tests {
                 "missing {expected} in {after_drop}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn refusal_summary_and_snapshot_sums_saturate_at_u64_max() {
+        let refusals = Arc::new(Refusals::default());
+        refusals.counters[MASK_TIME].store(5, Ordering::Relaxed);
+        refusals.counters[HANDSHAKE_PEER].store(u64::MAX, Ordering::Relaxed);
+        refusals.counters[HANDSHAKE_CRYPTO].store(1, Ordering::Relaxed);
+        refusals.counters[HANDSHAKE_OTHER].store(2, Ordering::Relaxed);
+
+        let max = u64::MAX;
+        let summary = crate::logfmt::captured("info", || refusals.summarise_interval());
+        assert!(
+            summary.contains(&format!("total={max}"))
+                && summary.contains(&format!("handshake_failed={max}")),
+            "expected saturating sums in summary: {summary}"
+        );
+
+        let endpoint = quicapi::Endpoint::client("127.0.0.1:0".parse().expect("loopback"))
+            .expect("client endpoint");
+        let status = StatusHandle::new(
+            endpoint,
+            Arc::new(Roster::new()),
+            UnauthenticatedTotal::default(),
+            None,
+            refusals,
+        );
+        let snapshot = crate::logfmt::captured("info", || status.log_snapshot());
+        assert!(
+            snapshot.contains(&format!("refused_handshake_failed={max}")),
+            "expected saturating sum in snapshot: {snapshot}"
+        );
     }
 }

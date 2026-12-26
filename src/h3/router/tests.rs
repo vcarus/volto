@@ -1497,3 +1497,15 @@ fn model_check_router_early_hold_bounds_and_fifo_release() {
         visited.len()
     );
 }
+
+#[test]
+fn drop_counts_total_saturates_at_u64_max() {
+    let counts = DropCounts {
+        early: u64::MAX,
+        unclaimed: 1,
+        ended: 2,
+        queue_full: 3,
+        other: 4,
+    };
+    assert_eq!(counts.total(), u64::MAX);
+}
