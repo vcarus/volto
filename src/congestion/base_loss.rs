@@ -441,8 +441,10 @@ impl BaseLoss {
             if earlier == 0 || probe_len == 0 {
                 return None;
             }
-            let ratio =
-                u128::from(probe) * before_len * 1_000_000 / (probe_len * u128::from(earlier));
+            let ratio = u128::from(probe)
+                .saturating_mul(before_len)
+                .saturating_mul(1_000_000)
+                / probe_len.saturating_mul(u128::from(earlier));
             u64::try_from(ratio).ok()
         };
         let ratio_ppm = rate_ratio(reading.acked, before.map_or(0, |b| b.acked));

@@ -74,6 +74,12 @@ impl Bbr {
     /// confirming probe and the repeat of the early probe. Returns whether a reading closed, which
     /// can change the window.
     pub(super) fn on_reading(&mut self, now: Instant) -> bool {
+        if !self.base.open() {
+            if self.base.has_reading() {
+                self.repeat = false;
+            }
+            return false;
+        }
         let least = READING_PACKETS * self.mtu;
         let was_zero = self.base.ppm() == 0;
         let closed = self.base.close(now, self.srtt, least);
