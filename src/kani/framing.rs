@@ -646,7 +646,8 @@ fn proof_tunnel_request_connection_specific_precedence_and_reg_name_host() {
     assert!(parse_host("[]").is_err());
 }
 
-/// Proves over all symbolic `0..=8`-byte ASCII slices that `tunnel::tcp::split_authority` is
+/// Proves over all symbolic `0..=7`-byte ASCII slices (`< 8` bytes so `from_utf8` stays scalar
+/// without `usize` pointer-alignment SWAR) that `tunnel::tcp::split_authority` is
 /// total, rejects `@` userinfo, missing/empty/zero/invalid ports, and unbracketed IPv6 colons,
 /// accepts valid `host:port` and `[v6]:port` with ports in `1..=65535`, and enforces the
 /// `MAX_HOST_LEN` (255-byte) host bound without looping over 256 symbolic bytes (D16, D169).
@@ -656,7 +657,7 @@ fn proof_tunnel_tcp_split_authority_bounds_and_no_userinfo() {
     use crate::tunnel::tcp::{MAX_AUTHORITY_LEN, split_authority};
     use crate::tunnel::{MAX_HOST_LEN, parse_host};
 
-    let raw: [u8; 8] = kani::any();
+    let raw: [u8; 7] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
     let mut i = 0;
