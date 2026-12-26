@@ -141,7 +141,7 @@ async fn read_request(local: &mut TcpStream) -> io::Result<Option<(ParsedCommand
     };
     local.write_all(&socks5::METHOD_ACCEPTED).await?;
     buf.copy_within(greeting..filled, 0);
-    filled -= greeting;
+    filled = filled.saturating_sub(greeting);
 
     loop {
         match socks5::request_ref(&buf[..filled]) {
@@ -176,7 +176,7 @@ async fn read_more(
     match local.read(&mut buf[*filled..]).await? {
         0 => Err(io::ErrorKind::UnexpectedEof.into()),
         read => {
-            *filled += read;
+            *filled = filled.saturating_add(read);
             Ok(())
         }
     }
@@ -270,5 +270,51 @@ mod tests {
             assert!(stack.overflow.is_none(), "expected stack storage");
             assert_eq!(stack.as_str(), addr_owned.to_string());
         }
+    }
+
+    #[tokio::test]
+    async fn read_request_advances_buffer_past_greeting_and_preserves_early_bytes() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            // Send the greeting plus the first two bytes of the CONNECT request together so
+            // `read_request` advances past the greeting with buffered remainder, then reads the
+            // remaining request bytes and early tunnel payload in a second `read_more`.
+            stream
+                .write_all(&[5, 1, 0, 5, 1])
+                .await
+                .expect("write greeting and partial request");
+            let mut method_reply = [0u8; 2];
+            stream
+                .read_exact(&mut method_reply)
+                .await
+                .expect("read method reply");
+            assert_eq!(method_reply, socks5::METHOD_ACCEPTED);
+
+            let mut tail = vec![0, 1, 192, 0, 2, 10];
+            tail.extend_from_slice(&443u16.to_be_bytes());
+            tail.extend_from_slice(b"early-payload");
+            stream
+                .write_all(&tail)
+                .await
+                .expect("write remaining request and early bytes");
+        });
+
+        let (mut server, _) = listener.accept().await.expect("accept");
+        let (command, early) = read_request(&mut server)
+            .await
+            .expect("read_request ok")
+            .expect("handshake accepted");
+        client.await.expect("client task ok");
+
+        let ParsedCommand::Connect(authority) = command else {
+            panic!("expected ParsedCommand::Connect");
+        };
+        assert_eq!(authority.as_str(), "192.0.2.10:443");
+        assert_eq!(early.as_ref(), b"early-payload");
     }
 }
