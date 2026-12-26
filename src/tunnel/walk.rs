@@ -696,3 +696,91 @@ pub(crate) fn later_addresses<'a>(
 /// On tokio's paused clock with the lab's dialler, so every time is asserted exactly.
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::WalkFlags;
+
+    /// Proves over all symbolic initial `later_started: Option<bool>` values and 4 symbolic
+    /// transitions that `WalkFlags` keeps `REUSE_DUE` strictly isolated from `LATER_PRESENT` and
+    /// `LATER_STARTED`, that `clear_later` and `take_later` clear both later bits with no stale
+    /// bit bleed, and that `poll_later_beside(all_started)` matches its boolean specification at
+    /// every step (D128, D169).
+    #[kani::proof]
+    fn proof_walk_flags_bitfield_isolation_and_transitions() {
+        let init_present: bool = kani::any();
+        let init_started: bool = kani::any();
+        let initial = if init_present {
+            Some(init_started)
+        } else {
+            None
+        };
+
+        let mut flags = WalkFlags::new(initial);
+        let mut reuse_due = true;
+        let mut later_present = init_present;
+        let mut later_is_started = init_present && init_started;
+
+        assert!(flags.poll_later_beside(false) == (later_present && later_is_started));
+        assert!(flags.poll_later_beside(true) == later_present);
+        assert!((flags.0 & WalkFlags::REUSE_DUE != 0) == reuse_due);
+
+        let mut step = || {
+            let op: u8 = kani::any();
+            kani::assume(op < 5);
+            match op {
+                0 => {
+                    let got = flags.take_reuse_due();
+                    assert!(got == reuse_due);
+                    reuse_due = false;
+                    // `REUSE_DUE` mutations never alter `LATER_PRESENT` or `LATER_STARTED`.
+                    assert!((flags.0 & WalkFlags::LATER_PRESENT != 0) == later_present);
+                    assert!((flags.0 & WalkFlags::LATER_STARTED != 0) == later_is_started);
+                }
+                1 => {
+                    flags.mark_reuse_due();
+                    reuse_due = true;
+                    // `REUSE_DUE` mutations never alter `LATER_PRESENT` or `LATER_STARTED`.
+                    assert!((flags.0 & WalkFlags::LATER_PRESENT != 0) == later_present);
+                    assert!((flags.0 & WalkFlags::LATER_STARTED != 0) == later_is_started);
+                }
+                2 => {
+                    let got = flags.take_later();
+                    assert!(got == later_present);
+                    later_present = false;
+                    later_is_started = false;
+                    // `take_later` clears both later bits and never alters `REUSE_DUE`.
+                    assert!((flags.0 & WalkFlags::REUSE_DUE != 0) == reuse_due);
+                    assert!(flags.0 & (WalkFlags::LATER_PRESENT | WalkFlags::LATER_STARTED) == 0);
+                    assert!(!flags.poll_later_beside(false));
+                    assert!(!flags.poll_later_beside(true));
+                }
+                3 => {
+                    flags.clear_later();
+                    later_present = false;
+                    later_is_started = false;
+                    // `clear_later` clears both later bits and never alters `REUSE_DUE`.
+                    assert!((flags.0 & WalkFlags::REUSE_DUE != 0) == reuse_due);
+                    assert!(flags.0 & (WalkFlags::LATER_PRESENT | WalkFlags::LATER_STARTED) == 0);
+                    assert!(!flags.poll_later_beside(false));
+                    assert!(!flags.poll_later_beside(true));
+                }
+                _ => {
+                    let all_started: bool = kani::any();
+                    let got = flags.poll_later_beside(all_started);
+                    assert!(got == (later_present && (later_is_started || all_started)));
+                }
+            }
+            let check_all: bool = kani::any();
+            assert!(
+                flags.poll_later_beside(check_all)
+                    == (later_present && (later_is_started || check_all))
+            );
+        };
+
+        step();
+        step();
+        step();
+        step();
+    }
+}

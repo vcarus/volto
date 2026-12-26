@@ -62,30 +62,43 @@ enum ControlPreface {
     Heap(Vec<u8>),
 }
 
+/// Encodes the control stream preface into a fixed stack buffer when it fits inside
+/// [`CONTROL_PREFACE_INLINE_CAP`], returning `None` when the payload must spill to the heap.
+/// Kept separate from [`ControlPreface::encode`] so the stack path has zero `Vec` reachability.
+fn encode_control_preface_inline(
+    settings: &[u8],
+) -> Option<([u8; CONTROL_PREFACE_INLINE_CAP], usize)> {
+    let payload_len = len_u64(settings.len());
+    let total_len = varint_len(STREAM_CONTROL)
+        + varint_len(frame::SETTINGS)
+        + varint_len(payload_len)
+        + settings.len();
+    if total_len > CONTROL_PREFACE_INLINE_CAP {
+        return None;
+    }
+    let mut buf = [0u8; CONTROL_PREFACE_INLINE_CAP];
+    let mut cursor = &mut buf[..];
+    put_varint(&mut cursor, STREAM_CONTROL);
+    frame::put_header(&mut cursor, frame::SETTINGS, payload_len);
+    cursor[..settings.len()].copy_from_slice(settings);
+    Some((buf, total_len))
+}
+
 impl ControlPreface {
     fn encode(settings: &[u8]) -> Self {
+        if let Some((buf, len)) = encode_control_preface_inline(settings) {
+            return Self::Inline { buf, len };
+        }
         let payload_len = len_u64(settings.len());
         let total_len = varint_len(STREAM_CONTROL)
             + varint_len(frame::SETTINGS)
             + varint_len(payload_len)
             + settings.len();
-        if total_len <= CONTROL_PREFACE_INLINE_CAP {
-            let mut buf = [0u8; CONTROL_PREFACE_INLINE_CAP];
-            let mut cursor = &mut buf[..];
-            put_varint(&mut cursor, STREAM_CONTROL);
-            frame::put_header(&mut cursor, frame::SETTINGS, payload_len);
-            cursor[..settings.len()].copy_from_slice(settings);
-            Self::Inline {
-                buf,
-                len: total_len,
-            }
-        } else {
-            let mut buf = Vec::with_capacity(total_len);
-            put_varint(&mut buf, STREAM_CONTROL);
-            frame::put_header(&mut buf, frame::SETTINGS, payload_len);
-            buf.extend_from_slice(settings);
-            Self::Heap(buf)
-        }
+        let mut buf = Vec::with_capacity(total_len);
+        put_varint(&mut buf, STREAM_CONTROL);
+        frame::put_header(&mut buf, frame::SETTINGS, payload_len);
+        buf.extend_from_slice(settings);
+        Self::Heap(buf)
     }
 
     fn as_slice(&self) -> &[u8] {
@@ -718,5 +731,63 @@ mod tests {
         assert!(session_helper.is_read());
         assert!(!session_helper.datagrams());
         assert!(session_helper.session_auth());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{CONTROL_PREFACE_INLINE_CAP, STREAM_CONTROL, encode_control_preface_inline, frame};
+    use crate::varint;
+
+    /// Proves over all symbolic settings slices up to 8 bytes and at the exact 61/62-byte inline
+    /// capacity boundary that `encode_control_preface_inline` stays heap-free, emits the exact
+    /// control stream varint type and SETTINGS frame header, copies every payload byte verbatim,
+    /// and returns `None` once the encoded preface exceeds `CONTROL_PREFACE_INLINE_CAP` (D169).
+    /// Kept inside `src/h3/` so HTTP/3 internals stay behind `src/h3api.rs` (D78).
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn proof_control_preface_inline_encode_and_varint_header() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+
+        let (buf, total_len) = match encode_control_preface_inline(&raw[..len]) {
+            Some(encoded) => encoded,
+            None => panic!("settings slice up to 8 bytes must fit inline"),
+        };
+        assert!(total_len == 3 + len);
+        assert!(total_len <= CONTROL_PREFACE_INLINE_CAP);
+
+        match varint::peek_varint(&buf[..total_len]) {
+            Some((stream_type, used)) => {
+                assert!(stream_type == STREAM_CONTROL);
+                assert!(used == 1);
+            }
+            None => panic!("control stream type varint must decode"),
+        }
+
+        match varint::peek_two(&buf[1..total_len]) {
+            Some((frame_type, payload_len, used)) => {
+                assert!(frame_type == frame::SETTINGS);
+                assert!(payload_len == varint::len_u64(len));
+                assert!(used == 2);
+            }
+            None => panic!("SETTINGS frame header must decode"),
+        }
+
+        let mut i = 0usize;
+        while i < len {
+            assert!(buf[3 + i] == raw[i]);
+            i += 1;
+        }
+
+        let max_inline = [0xABu8; 61];
+        match encode_control_preface_inline(&max_inline) {
+            Some((_, encoded_len)) => assert!(encoded_len == CONTROL_PREFACE_INLINE_CAP),
+            None => panic!("61-byte settings payload must fit inside 64-byte inline preface"),
+        }
+
+        let first_spill = [0xABu8; 62];
+        assert!(matches!(encode_control_preface_inline(&first_spill), None));
     }
 }
