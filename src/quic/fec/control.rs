@@ -437,8 +437,10 @@ impl<'a> Control<'a> {
                     reported = true;
                     apply(end, flow, repairs, ceiling);
                     match state.on_report(repairs, dormant, || {
-                        let path = self.quic.stats().path;
-                        (path.sent_packets, path.lost_packets)
+                        crate::congestion::stats_if_no_open_ticket(self.quic)
+                            .map_or((u64::MAX, u64::MAX), |stats| {
+                                (stats.path.sent_packets, stats.path.lost_packets)
+                            })
                     }) {
                         ReportAction::PauseSending => {
                             flow.set_sending_framed(false);

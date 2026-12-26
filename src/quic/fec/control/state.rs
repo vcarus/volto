@@ -176,7 +176,7 @@ impl LoopState {
             return false;
         };
         if let RecvMode::Draining(left) = recv {
-            *left -= 1;
+            *left = left.saturating_sub(1);
             if *left == 0 {
                 *recv = RecvMode::Unframed;
                 return true;
@@ -233,7 +233,9 @@ impl LoopState {
         match &mut self.epoch {
             Epoch::Settled { .. } => PERIOD,
             Epoch::Settling { last } => {
-                let fast = last.is_none_or(|(at, prev)| settling(prev, newest, now - at));
+                let fast = last.is_none_or(|(at, prev)| {
+                    settling(prev, newest, now.saturating_duration_since(at))
+                });
                 *last = Some((now, newest));
                 if fast { SETTLING_PERIOD } else { PERIOD }
             }
@@ -381,5 +383,76 @@ mod tests {
         assert!(!settling(None, Some(6), SETTLING_PERIOD));
         assert!(settling(None, None, Duration::ZERO));
         assert!(!settling(None, None, Duration::from_nanos(1)));
+    }
+
+    #[test]
+    fn tick_period_saturates_when_now_precedes_last_tick() {
+        let mut state = LoopState::client(true);
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_secs(1);
+        assert_eq!(state.tick_period(None, Some(0), later), SETTLING_PERIOD);
+        // `now < at` saturates elapsed time to zero instead of panicking under overflow checks.
+        assert_eq!(state.tick_period(None, Some(0), earlier), SETTLING_PERIOD);
+    }
+
+    #[test]
+    fn on_period_pause_drain_saturates_from_zero() {
+        let mut state = LoopState::from_parts(
+            Dormancy::Enabled {
+                send: SendMode::Active,
+                recv: RecvMode::Draining(0),
+            },
+            Epoch::Settled {
+                zero_reported: false,
+            },
+            None,
+        );
+        assert!(state.on_period_pause_drain());
+        assert_eq!(
+            state.dormancy(),
+            Dormancy::Enabled {
+                send: SendMode::Active,
+                recv: RecvMode::Unframed,
+            }
+        );
+    }
+
+    #[test]
+    fn dormant_rebase_from_u64_max_sentinel_does_not_wake() {
+        let mut state = LoopState::client(true);
+        assert_eq!(
+            state.on_report(0, true, || (u64::MAX, u64::MAX)),
+            ReportAction::PauseSending
+        );
+        assert_eq!(
+            state.dormancy(),
+            Dormancy::Enabled {
+                send: SendMode::Dormant {
+                    base_sent: u64::MAX,
+                    base_lost: u64::MAX,
+                },
+                recv: RecvMode::Framed,
+            }
+        );
+        // The first real stats read rebases the sentinel without triggering a spurious wake.
+        assert!(!state.on_dormant_path_stats(500, 50));
+        assert_eq!(
+            state.dormancy(),
+            Dormancy::Enabled {
+                send: SendMode::Dormant {
+                    base_sent: 500,
+                    base_lost: 50,
+                },
+                recv: RecvMode::Framed,
+            }
+        );
+        assert!(state.on_dormant_path_stats(520, 52));
+        assert_eq!(
+            state.dormancy(),
+            Dormancy::Enabled {
+                send: SendMode::Waking,
+                recv: RecvMode::Framed,
+            }
+        );
     }
 }
