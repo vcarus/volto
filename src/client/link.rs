@@ -160,6 +160,7 @@ fn tx_work_from_stats(stats: &quicapi::ConnectionStats) -> u64 {
 
 /// Counts outbound `STREAM` and `DATAGRAM` frames on `quic`, or returns `None` while an open D158
 /// silence ticket is present so `quic.stats()` never consumes the ticket before quinn's driver.
+#[cfg(test)]
 pub(super) fn tx_work(quic: &quicapi::Connection) -> Option<u64> {
     let stats = crate::congestion::stats_if_no_open_ticket(quic)?;
     Some(tx_work_from_stats(&stats))
@@ -541,10 +542,12 @@ impl Link {
                         );
                         let next_keep_alive = saturating_deadline(now, delay);
                         keep_alive.as_mut().reset(next_keep_alive);
-                        rule.check();
+                        let stats = crate::congestion::stats_if_no_open_ticket(&quic);
+                        rule.check_with_stats(stats.as_ref());
                         if rule.closed().is_none()
-                            && let Some(current_work) = tx_work(&quic)
+                            && let Some(stats) = stats.as_ref()
                         {
+                            let current_work = tx_work_from_stats(stats);
                             if current_work <= last_tx_work
                                 && let Some(conn) = weak.upgrade()
                                 && conn.send_keep_alive()

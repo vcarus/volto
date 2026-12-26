@@ -248,6 +248,11 @@ async fn open_silence_ticket_is_not_consumed_by_sleep_check() {
         watch.has_open_ticket(),
         "SleepRule::check must not consume an open D158 silence ticket via quic.stats()"
     );
+    assert!(!rule.check_with_stats(None));
+    assert!(
+        watch.has_open_ticket(),
+        "SleepRule::check_with_stats(None) must preserve an open D158 silence ticket"
+    );
     assert_eq!(
         super::super::link::tx_work(&quic),
         None,
@@ -259,4 +264,52 @@ async fn open_silence_ticket_is_not_consumed_by_sleep_check() {
     );
     filler.abort();
     proxy_task.abort();
+}
+
+#[tokio::test]
+async fn check_with_stats_matches_check_for_live_and_slept_connections() {
+    use crate::quic::clocks::tests::TestClocks;
+
+    let (server_config, client_config) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+        .expect("bind server");
+    let server_addr = server.local_addr().expect("server addr");
+    let accept = tokio::spawn(async move {
+        let incoming = server.accept().await.expect("incoming");
+        incoming.await.expect("server handshake")
+    });
+
+    let clocks = TestClocks::new();
+    let endpoint = crate::quic::client_endpoint_reading(
+        Some(server_addr),
+        client_config,
+        crate::quic::Datapath::Socket,
+        None,
+        false,
+        Duration::from_millis(150),
+        clocks.clone(),
+    )
+    .expect("client endpoint");
+    let quic = endpoint
+        .connect(server_addr, "localhost")
+        .expect("connect")
+        .await
+        .expect("client handshake");
+    let _server_conn = accept.await.expect("accept task");
+
+    let stats = quic.stats();
+    let rule = SleepRule::new(endpoint.received().clone(), quic.clone(), &stats);
+    assert!(!rule.check_with_stats(Some(&stats)));
+    assert!(!rule.check());
+    assert_eq!(rule.closed(), None);
+
+    clocks.pass(Duration::from_secs(20));
+    clocks.sleep(Duration::from_secs(15));
+    assert!(rule.check_with_stats(Some(&stats)));
+    assert_eq!(
+        rule.closed().expect("sleep rule closed").slept(),
+        Duration::from_secs(15)
+    );
+    assert!(rule.check());
 }

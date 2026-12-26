@@ -204,10 +204,24 @@ impl SleepRule {
         if self.quic.close_reason().is_some() {
             return false;
         }
+        let stats = crate::congestion::stats_if_no_open_ticket(&self.quic);
+        self.check_with_stats(stats.as_ref())
+    }
+
+    /// Like [`SleepRule::check`], reusing a caller-provided [`quicapi::ConnectionStats`] snapshot
+    /// (or `None` when an open D158 silence ticket prevented taking one) so keep-alive ticks lock
+    /// quinn's connection state once.
+    pub(super) fn check_with_stats(&self, stats: Option<&quicapi::ConnectionStats>) -> bool {
+        if self.closed.get().is_some() {
+            return true;
+        }
+        if self.quic.close_reason().is_some() {
+            return false;
+        }
         let silence = {
             let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
             let (last, gap) = self.received.stamps();
-            if let Some(stats) = crate::congestion::stats_if_no_open_ticket(&self.quic) {
+            if let Some(stats) = stats {
                 heard.update(stats.udp_rx.datagrams, last);
             }
             closing(&heard, self.opened, gap, self.received.now())
