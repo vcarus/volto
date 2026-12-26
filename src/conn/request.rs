@@ -28,7 +28,7 @@ use crate::tunnel::{self, Context, Pending, ProxyError, Route, udp};
 /// A peer that has not authenticated may hold [`crate::quic::INITIAL_BIDI_STREAMS`] of these tasks
 /// on each connection, each one waiting for its headers or for its refusal to be taken, for up to
 /// one idle timeout. So the task's future holds inline only what the wait for the headers needs,
-/// and the rest is boxed. A tunnel is in [`serve`] and a flow in [`flow`], allocated only for a
+/// and the rest is boxed. A tunnel is in [`serve_tcp`] or [`serve_udp`] and a flow in [`flow`], allocated only for a
 /// request that passed [`authenticate`] and that the route and the tunnel quota accepted. A
 /// refusal's write is in [`refuse`], allocated only while a refusal is written, whether it came
 /// before the credentials check or after it. With all of it inline the future was 6,064 bytes in
@@ -75,9 +75,17 @@ pub(super) fn handle_request(
                 Some(Box::pin(refuse(pending, slot, stream, status, fields)))
             }
             Next::Flow(stream) => Some(Box::pin(flow(context, fec, pending, stream))),
-            Next::Tunnel(slot, target, stream) => {
+            Next::Tunnel(slot, Tunnel::Tcp(authority), stream) => {
                 drop(fec);
-                Some(Box::pin(serve(context, pending, slot, target, stream)))
+                Some(Box::pin(serve_tcp(
+                    context, pending, slot, authority, stream,
+                )))
+            }
+            Next::Tunnel(slot, Tunnel::Udp(host, port), stream) => {
+                drop(fec);
+                Some(Box::pin(serve_udp(
+                    context, pending, slot, host, port, stream,
+                )))
             }
             Next::DeferredSession(req, stream) => Some(Box::pin(deferred_session(
                 context, fec, pending, req, stream,
@@ -355,21 +363,35 @@ async fn refuse(
     tunnel::refuse_with(&mut stream, status, fields).await;
 }
 
-/// Runs a tunnel until it ends.
+/// Runs a TCP CONNECT tunnel until it ends.
 ///
-/// The arguments are ordered so an abort drops the stream, the slot, `pending`, and then the
-/// context.
-async fn serve(
+/// Separated from [`serve_udp`] so a live TCP tunnel's boxed future does not reserve stack space
+/// for `tunnel::udp::Session`. The arguments are ordered so an abort drops the stream, the slot,
+/// `pending`, and then the context.
+pub(super) async fn serve_tcp(
     context: Arc<Context>,
     _pending: Pending,
     _slot: tunnel::Slot,
-    target: Tunnel,
+    authority: Box<str>,
     stream: h3api::Stream,
 ) {
-    match target {
-        Tunnel::Tcp(authority) => tunnel::tcp::run(&authority, stream, &context).await,
-        Tunnel::Udp(host, port) => udp::run(host, port, stream, &context).await,
-    }
+    tunnel::tcp::run(&authority, stream, &context).await;
+}
+
+/// Runs a CONNECT-UDP session until it ends.
+///
+/// Separated from [`serve_tcp`] so a live UDP session's boxed future does not reserve stack space
+/// for `tunnel::tcp`. The arguments are ordered so an abort drops the stream, the slot, `pending`,
+/// and then the context.
+pub(super) async fn serve_udp(
+    context: Arc<Context>,
+    _pending: Pending,
+    _slot: tunnel::Slot,
+    host: String,
+    port: u16,
+    stream: h3api::Stream,
+) {
+    udp::run(host, port, stream, &context).await;
 }
 
 /// Completes session-auth judgement after awaiting peer SETTINGS on an already-authenticated
@@ -392,8 +414,11 @@ async fn deferred_session(
         Next::Flow(stream) => {
             flow(context, fec, pending, stream).await;
         }
-        Next::Tunnel(slot, target, stream) => {
-            serve(context, pending, slot, target, stream).await;
+        Next::Tunnel(slot, Tunnel::Tcp(authority), stream) => {
+            Box::pin(serve_tcp(context, pending, slot, authority, stream)).await;
+        }
+        Next::Tunnel(slot, Tunnel::Udp(host, port), stream) => {
+            Box::pin(serve_udp(context, pending, slot, host, port, stream)).await;
         }
         Next::DeferredSession(..) => {
             unreachable!("decide_session never returns DeferredSession")

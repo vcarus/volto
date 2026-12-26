@@ -430,6 +430,10 @@ async fn announce_goaway(
 }
 
 /// What waiting for the next request stream produced.
+// `Stream` is the hot variant returned on every accepted request and immediately moved into the
+// spawned task, so boxing it to narrow the gap with the 16-byte `Failed` variant would add a heap
+// allocation per request for no steady-state savings.
+#[allow(clippy::large_enum_variant)]
 enum NextRequest {
     /// A request stream, ready to be resolved.
     Stream(h3api::Resolver),

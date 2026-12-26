@@ -572,7 +572,7 @@ impl Drop for PendingResponse {
 ///
 /// This client negotiates no such extension. Returns once the connection has ended, for either
 /// reason. The client half's peer task runs it beside `serve_peer` ([`Established::start`]).
-pub(super) async fn refuse_server_streams(handle: Handle) {
+pub(super) async fn refuse_server_streams(handle: &Handle) {
     if handle.quic.accept_bi().await.is_ok() {
         handle.fail(Violation::connection(
             Code::H3_STREAM_CREATION_ERROR,

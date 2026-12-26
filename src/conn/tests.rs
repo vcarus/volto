@@ -608,6 +608,28 @@ async fn the_request_task_stays_small() {
     );
 }
 
+/// Splitting `serve` into `serve_tcp` and `serve_udp` keeps each tunnel future from reserving
+/// space for the other protocol's state machine.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn split_tunnel_futures_stay_compact() {
+    fn size_of_5<A, B, C, D, E, Fut: Future>(_: fn(A, B, C, D, E) -> Fut) -> usize {
+        std::mem::size_of::<Fut>()
+    }
+    fn size_of_6<A, B, C, D, E, G, Fut: Future>(_: fn(A, B, C, D, E, G) -> Fut) -> usize {
+        std::mem::size_of::<Fut>()
+    }
+
+    let tcp = size_of_5(request::serve_tcp);
+    let udp = size_of_6(request::serve_udp);
+    assert!(
+        udp < tcp,
+        "serve_udp ({udp} B) must stay smaller than serve_tcp ({tcp} B)"
+    );
+    assert!(tcp <= 5632, "serve_tcp grew to {tcp} bytes");
+    assert!(udp <= 4352, "serve_udp grew to {udp} bytes");
+}
+
 /// `Route::NotConnect` must bound the peer's `:method` token just like `log_request` does.
 #[test]
 fn route_not_connect_bounds_the_method_in_debug_log() {

@@ -223,27 +223,26 @@ impl Established {
 
         let stopped = stop_requested(control.stopped(), encoder.stopped(), decoder.stopped());
         let peer = match role {
-            Role::Server => tokio::spawn(guarded(
-                handle.clone(),
-                "serve_peer",
-                serve_peer(handle.clone(), stopped),
-            )),
-            Role::Client => tokio::spawn(guarded(handle.clone(), "serve_peer", {
-                let handle = handle.clone();
-                async move {
+            Role::Server => {
+                tokio::spawn(guarded(handle.clone(), "serve_peer", async move |handle| {
+                    serve_peer(handle, stopped).await
+                }))
+            }
+            Role::Client => {
+                tokio::spawn(guarded(handle.clone(), "serve_peer", async move |handle| {
                     // Both end only with the connection, so whichever ends first ends the task.
                     tokio::select! {
-                        () = serve_peer(handle.clone(), stopped) => {}
+                        () = serve_peer(handle, stopped) => {}
                         () = refuse_server_streams(handle) => {}
                     }
-                }
-            })),
+                }))
+            }
         };
 
         let datagrams = tokio::spawn(guarded(
             handle.clone(),
             "route_datagrams",
-            route_datagrams(handle.clone()),
+            async move |handle| route_datagrams(handle).await,
         ));
 
         Ok(Self {
@@ -271,8 +270,9 @@ const PANIC_REASON: &str = "an internal error";
 /// authentication where `crate::subscriber`'s budget does not rate-limit `ERROR` lines (D97).
 static H3_PANICS: crate::logfmt::Sampler = crate::logfmt::Sampler::new();
 
-/// Runs `future`, one of the tasks that serve the connection of `handle` for its life, and closes
-/// the connection with H3_INTERNAL_ERROR if it panics, logging `7dbwuq34` through [`H3_PANICS`].
+/// Runs `work` with a borrow of `handle`, one of the tasks that serve the connection for its life,
+/// and closes the connection with H3_INTERNAL_ERROR if it panics, logging `7dbwuq34` through
+/// [`H3_PANICS`].
 ///
 /// Without this a panic would end the task alone, and nothing joins these tasks: `Established`
 /// only aborts them. The connection would stay open without the reader of the peer's control and
@@ -282,33 +282,36 @@ static H3_PANICS: crate::logfmt::Sampler = crate::logfmt::Sampler::new();
 /// (`Shared::record`), so a connection gets at most one, however many of its tasks panic, and none
 /// when it had already been closed for another reason, an equal one among them.
 ///
-/// `AssertUnwindSafe`: after a panic `future` is dropped and never polled again. No allocation:
-/// the future is pinned in this one.
-pub(in crate::h3) async fn guarded(
-    handle: Handle,
-    task: &'static str,
-    future: impl Future<Output = ()>,
-) {
-    guarded_with(handle, task, &H3_PANICS, future).await;
+/// `AssertUnwindSafe`: after a panic the future is dropped and never polled again. No allocation:
+/// the future is pinned in this one, and borrows `handle` instead of holding a second clone.
+pub(in crate::h3) async fn guarded<F>(handle: Handle, task: &'static str, work: F)
+where
+    F: AsyncFnOnce(&Handle),
+{
+    guarded_with(handle, task, &H3_PANICS, work).await;
 }
 
 /// [`guarded`] parameterized over its [`crate::logfmt::Sampler`] so unit tests do not collide on
 /// the process-wide counter.
-async fn guarded_with(
+async fn guarded_with<F>(
     handle: Handle,
     task: &'static str,
     sampler: &crate::logfmt::Sampler,
-    future: impl Future<Output = ()>,
-) {
-    let mut future = std::pin::pin!(future);
-    let finished = std::future::poll_fn(|cx| {
-        match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
-            Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(())) => Poll::Ready(true),
-            Err(_) => Poll::Ready(false),
-        }
-    })
-    .await;
+    work: F,
+) where
+    F: AsyncFnOnce(&Handle),
+{
+    let finished = {
+        let mut future = std::pin::pin!(work(&handle));
+        std::future::poll_fn(|cx| {
+            match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+                Ok(Poll::Pending) => Poll::Pending,
+                Ok(Poll::Ready(())) => Poll::Ready(true),
+                Err(_) => Poll::Ready(false),
+            }
+        })
+        .await
+    };
     if finished {
         return;
     }
@@ -382,7 +385,7 @@ mod tests {
             handle.clone(),
             "a task that ends",
             &TEST_SAMPLER,
-            async {},
+            async |_| {},
         ))
         .await
         .expect("the task ends");
@@ -392,7 +395,7 @@ mod tests {
             handle.clone(),
             "a task that panics",
             &TEST_SAMPLER,
-            async {
+            async |_| {
                 panic!("the test's panic in a connection task");
             },
         ));
@@ -426,7 +429,7 @@ mod tests {
                 handle.clone(),
                 "a task that panics",
                 sampler,
-                async {
+                async |_| {
                     panic!("the test's panic in a connection task");
                 },
             ));
@@ -471,7 +474,7 @@ mod tests {
                     handle.clone(),
                     "a task that panics",
                     &sampler,
-                    async {
+                    async |_| {
                         panic!("the test's panic in a connection task");
                     },
                 ));

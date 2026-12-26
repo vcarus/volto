@@ -674,7 +674,7 @@ async fn one_poll_of_the_datagram_loop_routes_at_most_one_budget() {
     // Inside a task of its own, so the poll runs with a whole budget, as the spawned
     // `route_datagrams` does.
     let (first, after_first, second, after_second) = tokio::spawn(async move {
-        let mut routing = std::pin::pin!(route_datagrams(handle));
+        let mut routing = std::pin::pin!(route_datagrams(&handle));
 
         let first =
             std::future::poll_fn(|cx| std::task::Poll::Ready(routing.as_mut().poll(cx))).await;
@@ -778,11 +778,14 @@ async fn a_stop_request_ends_the_datagram_task_with_the_connection() {
     let (client, server) = crate::quic::tests::default_loopback_pair().await;
     let handle = Handle::for_tests(server);
 
-    let datagrams = tokio::spawn(route_datagrams(handle.clone()));
+    let datagrams = tokio::spawn({
+        let handle = handle.clone();
+        async move { route_datagrams(&handle).await }
+    });
     let detail = "the peer stopped this endpoint's control stream (0)";
     tokio::time::timeout(
         PATIENCE,
-        serve_peer(handle, std::future::ready(detail.to_owned())),
+        serve_peer(&handle, std::future::ready(detail.to_owned())),
     )
     .await
     .expect("a stop request ends the stream task at once");
@@ -809,7 +812,7 @@ async fn a_stop_request_ends_the_datagram_task_with_the_connection() {
 async fn a_refused_datagram_closes_the_connection_from_the_datagram_task() {
     let (client, server) = crate::quic::tests::default_loopback_pair().await;
     let handle = Handle::for_tests(server);
-    let datagrams = tokio::spawn(route_datagrams(handle));
+    let datagrams = tokio::spawn(async move { route_datagrams(&handle).await });
 
     let unusable = Bytes::from_static(&[0xc0]);
     let expected = route_datagram(&Shared::default().router, unusable.clone())
@@ -1176,4 +1179,17 @@ fn model_check_h3_placement_and_control_rules() {
         "expected 21 server states + 5 client states"
     );
     assert_eq!(total_transitions, 26 * ops.len());
+}
+
+/// Boxing `serve_control` inside `serve_stream` keeps the two long-lived QPACK stream tasks per
+/// connection from reserving stack space for `FrameReader` and `Control`.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn serve_stream_future_stays_compact() {
+    fn size_of_2<A, B, Fut: Future>(_: fn(A, B) -> Fut) -> usize {
+        std::mem::size_of::<Fut>()
+    }
+
+    let size = size_of_2(serve_stream);
+    assert!(size <= 384, "serve_stream grew to {size} bytes");
 }
