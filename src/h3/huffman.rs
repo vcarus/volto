@@ -14,8 +14,6 @@
 //! tests re-derive that property from the table, so a mistyped entry fails the tests rather than a
 //! request.
 
-use std::sync::OnceLock;
-
 use super::error::{Code, Violation};
 
 /// Longest code in the table, in bits; a `usize` because every use of it is an array bound or an
@@ -110,37 +108,47 @@ struct Table {
     symbols: [u16; CODES.len()],
 }
 
-/// Builds [`Table`] from [`CODES`] on first use.
-fn table() -> &'static Table {
-    static TABLE: OnceLock<Table> = OnceLock::new();
+/// Canonical decode table built from [`CODES`] at compile time and placed in read-only static
+/// storage so [`decode`] reads it directly without a runtime initialization check or stack copy.
+static TABLE: Table = build_table();
 
-    TABLE.get_or_init(|| {
+/// Builds [`Table`] from [`CODES`] at compile time.
+const fn build_table() -> Table {
+    // `From::from` is not `const`; every cast below widens a small table width (`u8` bit length in
+    // `5..=30`, `u16` count or index in `0..=257`) or narrows a symbol index in `0..257` to `u16`.
+    #[allow(clippy::as_conversions)]
+    {
         let mut count = [0u16; MAX_CODE_BITS + 1];
-        for (_, bits) in CODES {
-            count[usize::from(bits)] += 1;
+        let mut i = 0;
+        while i < CODES.len() {
+            count[CODES[i].1 as usize] += 1;
+            i += 1;
         }
 
         let mut first_code = [0u32; MAX_CODE_BITS + 1];
         let mut first_index = [0u16; MAX_CODE_BITS + 1];
         let mut code = 0u32;
         let mut index = 0u16;
-        for bits in 1..=MAX_CODE_BITS {
-            code = (code + u32::from(count[bits - 1])) << 1;
+        let mut bits = 1;
+        while bits <= MAX_CODE_BITS {
+            code = (code + count[bits - 1] as u32) << 1;
             first_code[bits] = code;
             first_index[bits] = index;
             index += count[bits];
+            bits += 1;
         }
 
         // Within a length the codes are consecutive and ordered by symbol, so walking the symbols
         // in order fills each run left to right.
         let mut symbols = [0u16; CODES.len()];
         let mut next = first_index;
-        // Counted in `u16` rather than through `enumerate`, because a symbol is what `symbols`
-        // holds and the table is 257 entries long.
-        for (symbol, (_, bits)) in (0u16..).zip(CODES.iter()) {
-            let slot = &mut next[usize::from(*bits)];
-            symbols[usize::from(*slot)] = symbol;
-            *slot += 1;
+        let mut symbol = 0usize;
+        while symbol < CODES.len() {
+            let len = CODES[symbol].1 as usize;
+            let slot = next[len] as usize;
+            symbols[slot] = symbol as u16;
+            next[len] += 1;
+            symbol += 1;
         }
 
         Table {
@@ -149,20 +157,21 @@ fn table() -> &'static Table {
             first_index,
             symbols,
         }
-    })
+    }
 }
 
 /// Decodes a Huffman-encoded string literal.
 ///
 /// Every failure is `failed`'s stream error.
 pub fn decode(encoded: &[u8]) -> Result<Vec<u8>, Violation> {
-    let table = table();
+    let table = &TABLE;
 
     // A Huffman code is at least five bits, so this never under-reserves and the loop below never
-    // grows the vector. The decoded length is not known without a second pass over the bits; only
-    // `owned_field_name` shrinks spare capacity via `String::into_boxed_str`, while
+    // grows the vector. `saturating_mul` keeps the pre-sizing arithmetic overflow-safe under
+    // `overflow-checks = true`. The decoded length is not known without a second pass over the
+    // bits; only `owned_field_name` shrinks spare capacity via `String::into_boxed_str`, while
     // `FieldValue::from_vec` keeps the buffer as-is.
-    let mut out = Vec::with_capacity(encoded.len() * 8 / 5 + 1);
+    let mut out = Vec::with_capacity(encoded.len().saturating_mul(8) / 5 + 1);
 
     // The bits seen since the last complete symbol, and how many there are.
     let mut code = 0u32;
@@ -255,7 +264,7 @@ mod tests {
     /// complete check of both.
     #[test]
     fn the_table_is_a_canonical_prefix_code() {
-        let table = table();
+        let table = &TABLE;
 
         let mut code = 0u32;
         for bits in 1..=MAX_CODE_BITS {
