@@ -1,4 +1,6 @@
-use crate::fec::{self, PendingWindow, SEQ_BITS, SEQ_MASK};
+use crate::fec::{
+    self, PendingWindow, RING_LEN, SEQ_BITS, SEQ_MASK, ring_covers, ring_seq_of, ring_slot,
+};
 use crate::quic::fec::dormant_path_stats_step;
 
 /// Proves over all symbolic 25-bit FEC sequence numbers and 32-bit deltas that `fec::{add, sub,
@@ -97,4 +99,28 @@ fn proof_fec_dormant_path_stats_thresholds() {
             assert_eq!((base_sent, base_lost), (init_sent, init_lost));
         }
     }
+}
+
+/// Proves over all symbolic 25-bit `newest <= SEQ_MASK` and `behind < 128` across `SEQ_MASK`
+/// wraparound that `ring_covers`, `ring_slot`, and `ring_seq_of` form an exact bijection between
+/// the 128 covered sequence numbers and the 128 ring slots, and that every sequence number at
+/// distance `>= 128` is outside `ring_covers` (D150, D169).
+#[kani::proof]
+fn proof_fec_decoder_ring_slot_and_seq_of_bijection() {
+    let newest: u32 = kani::any();
+    let behind: u32 = kani::any();
+    kani::assume(newest <= SEQ_MASK && behind < 128);
+
+    let seq = fec::sub(newest, behind);
+    assert!(seq <= SEQ_MASK);
+    assert!(ring_covers(newest, seq));
+
+    let slot = ring_slot(seq);
+    assert!(slot < RING_LEN);
+    assert_eq!(ring_seq_of(newest, slot), seq);
+
+    let far: u32 = kani::any();
+    kani::assume(far >= 128 && far <= SEQ_MASK);
+    let outside = fec::sub(newest, far);
+    assert!(!ring_covers(newest, outside));
 }

@@ -340,12 +340,93 @@ impl Decoder {
         sub(newest, u32::try_from(behind).expect("below RING"))
     }
 
+    /// Asserts all structural invariants of the reduced row-echelon linear system and ring (D169).
+    #[cfg(test)]
+    pub(crate) fn assert_invariants(&self) {
+        assert!(self.held < RING, "held equations must stay below RING");
+        if self.newest.is_none() {
+            assert_eq!(self.held, 0, "empty decoder holds no equations");
+            return;
+        }
+        let mut seen_pivots = [false; RING];
+        for e in 0..self.held {
+            let eq = &self.equations[e];
+            assert!(eq.pivot < RING, "pivot must lie in ring");
+            assert!(
+                !seen_pivots[eq.pivot],
+                "held equations must have unique pivots"
+            );
+            seen_pivots[eq.pivot] = true;
+            assert_eq!(
+                eq.coefficients[eq.pivot], 1,
+                "pivot coefficient must be normalized to 1"
+            );
+            assert!(
+                !eq.solved(),
+                "no solved equation may remain held after solve()"
+            );
+            for (other, other_eq) in self.equations[..self.held].iter().enumerate() {
+                if other != e {
+                    assert_eq!(
+                        other_eq.coefficients[eq.pivot], 0,
+                        "pivot column must be zero in all other held equations"
+                    );
+                }
+            }
+            for (s, &c) in eq.coefficients.iter().enumerate() {
+                if c != 0 {
+                    let seq = self.seq_of(s);
+                    assert!(
+                        self.get(seq).is_none(),
+                        "held equation must not name a known source slot"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Returns the number of currently held equations and whether `seq` is known, for tests.
+    #[cfg(test)]
+    pub(crate) fn held_count(&self) -> usize {
+        self.held
+    }
+
+    /// Whether source `seq` is currently held in the ring, for tests.
+    #[cfg(test)]
+    pub(crate) fn has_source(&self, seq: u32) -> bool {
+        self.get(seq).is_some()
+    }
+
     /// The datagrams the last call recovered, each with its sequence number.
     fn recovered(&self) -> impl Iterator<Item = (u32, &[u8])> {
         self.recovered
             .iter()
             .filter_map(|&seq| Some((seq, self.get(seq)?.get(2..)?)))
     }
+}
+
+/// The ring size, exposed for Kani ring-bijection proofs (D169).
+#[cfg(kani)]
+pub(crate) const RING_LEN: usize = RING;
+
+/// Whether `seq` is covered by a ring whose newest sequence number is `newest`, for Kani proofs.
+#[cfg(kani)]
+pub(crate) fn ring_covers(newest: u32, seq: u32) -> bool {
+    usize::try_from(distance(seq, newest)).is_ok_and(|behind| behind < RING)
+}
+
+/// The ring slot of `seq`, for Kani proofs.
+#[cfg(kani)]
+pub(crate) fn ring_slot(seq: u32) -> usize {
+    slot(seq)
+}
+
+/// The sequence number mapped to `slot` in a ring whose newest sequence number is `newest`, for
+/// Kani proofs.
+#[cfg(kani)]
+pub(crate) fn ring_seq_of(newest: u32, slot: usize) -> u32 {
+    let behind = (self::slot(newest) + RING - slot) % RING;
+    sub(newest, u32::try_from(behind).expect("below RING"))
 }
 
 /// The slot of `seq` in the ring.

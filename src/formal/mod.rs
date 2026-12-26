@@ -17,6 +17,7 @@ mod gate;
 mod nw_decide;
 mod percent;
 mod quic;
+mod server;
 
 pub(super) fn peer(id: u16) -> SocketAddr {
     SocketAddr::from(([192, 0, 2, 10], 10_000 + id))

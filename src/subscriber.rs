@@ -24,9 +24,13 @@ use tracing_subscriber::layer::{Layered, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+#[cfg(test)]
+pub(crate) use budget::Budget;
+#[cfg(not(test))]
+use budget::Budget;
+use budget::WithinBudget;
 pub(crate) use budget::exempt_if_authenticated;
 pub use budget::{BEFORE_AUTHENTICATION, WithheldLines};
-use budget::{Budget, WithinBudget};
 use third_party::{CountedFields, Sampled, ThirdPartyLines};
 
 mod budget;

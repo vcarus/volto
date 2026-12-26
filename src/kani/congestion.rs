@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::congestion::{
     Arrivals, CWND_GAIN_PERMILLE, DeliveryRate, GAIN_FLOOR_PERMILLE, Gain, INITIAL_WINDOW,
-    LowSamples, MIN_WINDOW_PACKETS, cap_for, share_ppm,
+    LowSamples, MIN_WINDOW_PACKETS, Startup, cap_for, share_ppm,
 };
 
 /// Proves that `congestion::cap_for` never panics or overflows, always respects the floor bounds
@@ -295,4 +295,74 @@ fn proof_delivery_rate_last_app_limited_guard() {
             "packet sent > last_app_limited must store when not app-limited"
         );
     }
+}
+
+/// Proves over arbitrary symbolic 64-bit byte counts, bandwidth estimates, and thresholds that
+/// `Startup::{on_ack, on_loss, on_interval, lost_ppm}` never panic or overflow, always keep
+/// `lost_ppm() <= 1_000_000`, and restart startup after 3 consecutive non-app-limited rises from
+/// `< 50%` of `peak` (D117, D169).
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_congestion_startup_no_overflow_and_restart_bounds() {
+    let acked1: u64 = kani::any();
+    let acked2: u64 = kani::any();
+    let lost1: u64 = kani::any();
+    let lost2: u64 = kani::any();
+    let estimate1: u64 = kani::any();
+    let estimate2: u64 = kani::any();
+    let exit_above_ppm: u64 = kani::any();
+    let least: u64 = kani::any();
+    let app_limited1: bool = kani::any();
+    let app_limited2: bool = kani::any();
+    let ecn_mark1: bool = kani::any();
+    let ecn_mark2: bool = kani::any();
+
+    let mut startup = Startup::default();
+    startup.on_ack(acked1);
+    if ecn_mark1 {
+        startup.on_loss(0);
+    }
+    if lost1 > 0 {
+        startup.on_loss(lost1);
+    }
+    assert_eq!(
+        startup.on_interval(estimate1, app_limited1, exit_above_ppm, least),
+        (acked1, lost1)
+    );
+    assert!(startup.lost_ppm() <= 1_000_000);
+
+    startup.on_ack(acked2);
+    if ecn_mark2 {
+        startup.on_loss(0);
+    }
+    if lost2 > 0 {
+        startup.on_loss(lost2);
+    }
+    assert_eq!(
+        startup.on_interval(estimate2, app_limited2, exit_above_ppm, least),
+        (acked2, lost2)
+    );
+    assert!(startup.lost_ppm() <= 1_000_000);
+
+    // Restart boundary check: after exiting from `peak`, 3 consecutive non-app-limited strict rises
+    // starting from `< 50%` of `peak` restart startup.
+    let mut restart = Startup::default();
+    let peak: u64 = kani::any();
+    let r0: u64 = kani::any();
+    let r1: u64 = kani::any();
+    let r2: u64 = kani::any();
+    let r3: u64 = kani::any();
+    kani::assume(peak >= 10 && r0 < r1 && r1 < r2 && r2 < r3);
+    kani::assume(u128::from(r2) * 100 < u128::from(peak) * 50);
+
+    restart.on_interval(peak, false, 0, 0);
+    restart.on_loss(0);
+    restart.on_interval(r0, false, 0, 0);
+    assert!(restart.ended);
+    restart.on_interval(r1, false, 0, 0);
+    assert!(restart.ended);
+    restart.on_interval(r2, false, 0, 0);
+    assert!(restart.ended);
+    restart.on_interval(r3, false, 0, 0);
+    assert!(!restart.ended);
 }

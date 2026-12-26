@@ -105,7 +105,13 @@ pub(crate) fn exempt_if_authenticated(authenticated: bool, write: impl FnOnce())
 /// The token bucket and the counts of the lines it withheld. One per subscriber, so one for the
 /// process.
 #[derive(Debug, Default)]
-pub(super) struct Budget(Mutex<State>);
+pub(crate) struct Budget {
+    state: Mutex<State>,
+    /// Optional burst tolerance override for finite-state model checks; compiled out in non-test
+    /// builds so production uses [`TOLERANCE`] directly.
+    #[cfg(test)]
+    tolerance: Option<Duration>,
+}
 
 #[derive(Debug, Default)]
 struct State {
@@ -119,15 +125,42 @@ struct State {
 }
 
 impl Budget {
+    /// A budget with a smaller burst capacity for exhaustive model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn with_burst_for_tests(burst: u64) -> Self {
+        assert!(burst >= 1, "a token bucket burst is at least one line");
+        Self {
+            state: Mutex::new(State::default()),
+            tolerance: Some(Duration::from_nanos((burst - 1) * (1_000_000_000 / RATE))),
+        }
+    }
+
+    /// The time one admitted line costs, for tests.
+    #[cfg(test)]
+    pub(crate) const TEST_INTERVAL: Duration = INTERVAL;
+
+    /// The minimum time between withheld-line summaries, for tests.
+    #[cfg(test)]
+    pub(crate) const TEST_SUMMARY_PERIOD: Duration = SUMMARY_PERIOD;
+
+    /// The effective burst tolerance for this bucket.
+    fn tolerance(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(tolerance) = self.tolerance {
+            return tolerance;
+        }
+        TOLERANCE
+    }
+
     /// Whether the line at `line` in [`BEFORE_AUTHENTICATION`] is written at `now`. A line that is
     /// not is counted.
     ///
     /// The bucket holds `BURST - (full_at - now) / INTERVAL` lines, so a line is written while
     /// `full_at` is at most [`TOLERANCE`] ahead of `now`.
-    pub(super) fn admit(&self, line: usize, now: Instant) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(crate) fn admit(&self, line: usize, now: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let full_at = state.full_at.map_or(now, |full_at| full_at.max(now));
-        if full_at.saturating_duration_since(now) > TOLERANCE {
+        if full_at.saturating_duration_since(now) > self.tolerance() {
             state.withheld[line] = state.withheld[line].saturating_add(1);
             return false;
         }
@@ -137,8 +170,8 @@ impl Budget {
 
     /// The counts withheld since the last summary, and zero from now on, when there are any and
     /// the last summary is at least [`SUMMARY_PERIOD`] before `now`.
-    pub(super) fn take_withheld(&self, now: Instant) -> Option<[u64; BEFORE_AUTHENTICATION.len()]> {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(crate) fn take_withheld(&self, now: Instant) -> Option<[u64; BEFORE_AUTHENTICATION.len()]> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.withheld.iter().all(|&count| count == 0) {
             return None;
         }
@@ -152,10 +185,19 @@ impl Budget {
         Some(std::mem::take(&mut state.withheld))
     }
 
+    /// The current withheld-line counts without taking a summary, for tests.
+    #[cfg(test)]
+    pub(crate) fn withheld_for_tests(&self) -> [u64; BEFORE_AUTHENTICATION.len()] {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .withheld
+    }
+
     /// Empties the bucket so that no line is written until `span` has passed.
     fn spend_for(&self, now: Instant, span: Duration) {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        state.full_at = Some(now + span + TOLERANCE + INTERVAL);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.full_at = Some(now + span + self.tolerance() + INTERVAL);
     }
 }
 

@@ -27,6 +27,8 @@ pub(crate) mod tests;
 mod tinymt;
 
 pub use decoder::Decoder;
+#[cfg(kani)]
+pub(crate) use decoder::{RING_LEN, ring_covers, ring_seq_of, ring_slot};
 pub(crate) use encoder::{Encoder, Window};
 #[cfg(kani)]
 pub(crate) use rule::PendingWindow;

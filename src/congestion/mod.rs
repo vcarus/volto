@@ -109,6 +109,9 @@ use recovery::Recovery;
 pub(crate) use silence::{Ended, Silence, Watch};
 #[cfg(test)]
 pub(crate) use silence::{SENDS_PER_SILENCE, SILENCE};
+#[cfg(any(test, kani))]
+pub(crate) use startup::Startup;
+#[cfg(not(any(test, kani)))]
 use startup::Startup;
 
 /// The window a connection starts with, and the floor of the window outside a probe and a recovery:

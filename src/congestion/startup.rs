@@ -75,9 +75,9 @@ const RISES_TO_RESTART: u8 = 3;
 /// The state of BBR's full-bandwidth test, which ends the startup gain, and of the rule that brings
 /// it back after the estimate has fallen.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Startup {
+pub(crate) struct Startup {
     /// Whether the startup has ended. Cleared when the startup comes back.
-    pub(super) ended: bool,
+    pub(crate) ended: bool,
     /// The estimate when it last grew by [`GROWTH_PERCENT`].
     grown_to: u64,
     /// Samples since then that did not grow it.
@@ -102,13 +102,13 @@ pub(super) struct Startup {
 
 impl Startup {
     /// Counts acknowledged bytes in the current sample interval.
-    pub(super) fn on_ack(&mut self, bytes: u64) {
+    pub(crate) fn on_ack(&mut self, bytes: u64) {
         self.acked = self.acked.saturating_add(bytes);
     }
 
     /// Counts a congestion event and its lost bytes in the current sample interval. An event that
     /// lost no bytes is an ECN mark.
-    pub(super) fn on_loss(&mut self, bytes: u64) {
+    pub(crate) fn on_loss(&mut self, bytes: u64) {
         self.marked |= bytes == 0;
         self.lost = self.lost.saturating_add(bytes);
     }
@@ -118,7 +118,7 @@ impl Startup {
     /// than `exit_above_ppm` of its bytes, or when it was an ECN mark, provided the startup has
     /// counted `least` bytes, acknowledged and lost, this interval's included. Returns the bytes
     /// acknowledged and the bytes lost in the interval.
-    pub(super) fn on_interval(
+    pub(crate) fn on_interval(
         &mut self,
         estimate: u64,
         app_limited: bool,
@@ -169,8 +169,22 @@ impl Startup {
 
     /// The share of its bytes the startup has lost so far, in parts per million: lost over
     /// acknowledged plus lost.
-    pub(super) fn lost_ppm(&self) -> u64 {
+    pub(crate) fn lost_ppm(&self) -> u64 {
         share_ppm(self.total.0, self.total.1, 1).unwrap_or(0)
+    }
+
+    /// Inspects internal state fields for exhaustive model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn state_for_tests(&self) -> (bool, u64, u8, u64, u64, u8, (u64, u64)) {
+        (
+            self.ended,
+            self.grown_to,
+            self.flat,
+            self.peak,
+            self.last,
+            self.rises,
+            self.total,
+        )
     }
 
     /// Brings the startup back once [`RISES_TO_RESTART`] samples in a row, each from an estimate

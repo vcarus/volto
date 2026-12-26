@@ -1,0 +1,651 @@
+use std::collections::{BTreeSet, VecDeque};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use super::peer;
+use crate::subscriber::Budget;
+use crate::tunnel::udp::budget::{
+    CONNECTION_UNANSWERED_MULTIPLIER, DatagramRoom, QUEUED_DATAGRAM_COST, Unanswered,
+};
+use crate::tunnel::{SLOW_ADDRESS_LIFETIME, SlowAddresses};
+
+// ---------------------------------------------------------------------------
+// 1. UDP Unanswered & DatagramRoom budget conservation (D84, D169)
+// ---------------------------------------------------------------------------
+
+/// Two concurrent UDP sessions sharing one `Unanswered::new(1)` connection allowance (`total = 8`).
+/// `charged[i]` is the unanswered packet count currently held by session `i` (`0` or `1`);
+/// `permanently_spent` is the cumulative packets spent by sessions that closed without ever
+/// receiving a reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct UnansweredSpec {
+    remaining: u32,
+    charged: [u32; 2],
+    permanently_spent: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UnansweredOp {
+    Charge(usize),
+    Answer(usize),
+    CloseSilent(usize),
+    OverRefund,
+}
+
+fn step_unanswered_spec(
+    mut s: UnansweredSpec,
+    op: UnansweredOp,
+    per_session: u32,
+    total: u32,
+) -> (UnansweredSpec, bool) {
+    match op {
+        UnansweredOp::Charge(i) => {
+            if s.charged[i] >= per_session {
+                return (s, false);
+            }
+            if let Some(next) = s.remaining.checked_sub(1) {
+                s.remaining = next;
+                s.charged[i] += 1;
+                (s, true)
+            } else {
+                (s, false)
+            }
+        }
+        UnansweredOp::Answer(i) => {
+            let refund = s.charged[i];
+            s.charged[i] = 0;
+            s.remaining = s.remaining.saturating_add(refund).min(total);
+            (s, true)
+        }
+        UnansweredOp::CloseSilent(i) => {
+            s.permanently_spent += s.charged[i];
+            s.charged[i] = 0;
+            (s, true)
+        }
+        UnansweredOp::OverRefund => {
+            s.remaining = s.remaining.saturating_add(total + 5).min(total);
+            // Over-refund is a synthetic clamp check; keep conservation consistent by tracking
+            // that `remaining` is capped at `total`.
+            s.permanently_spent = total.saturating_sub(s.remaining + s.charged[0] + s.charged[1]);
+            (s, true)
+        }
+    }
+}
+
+fn replay_unanswered_trace(trace: &[UnansweredOp], expected: &UnansweredSpec) {
+    const PER_SESSION: u32 = 1;
+    let total = PER_SESSION * CONNECTION_UNANSWERED_MULTIPLIER;
+    let budget = Unanswered::new(PER_SESSION);
+    assert_eq!(budget.per_session(), PER_SESSION);
+    assert_eq!(budget.total(), total);
+
+    let mut charged = [0u32; 2];
+    let mut permanently_spent = 0u32;
+    let mut saw_over_refund = false;
+
+    for &op in trace {
+        match op {
+            UnansweredOp::Charge(i) => {
+                if charged[i] < PER_SESSION {
+                    let ok = budget.charge();
+                    if ok {
+                        charged[i] += 1;
+                    } else {
+                        assert_eq!(budget.remaining(), 0);
+                    }
+                }
+            }
+            UnansweredOp::Answer(i) => {
+                let c = charged[i];
+                charged[i] = 0;
+                budget.refund(c);
+            }
+            UnansweredOp::CloseSilent(i) => {
+                permanently_spent += charged[i];
+                charged[i] = 0;
+            }
+            UnansweredOp::OverRefund => {
+                saw_over_refund = true;
+                budget.refund(total + 5);
+            }
+        }
+        assert!(budget.remaining() <= total);
+        if !saw_over_refund {
+            assert_eq!(
+                budget.remaining() + charged[0] + charged[1] + permanently_spent,
+                total,
+                "unanswered budget conservation violated"
+            );
+            assert!(
+                permanently_spent + charged[0] + charged[1] <= total,
+                "total packets sent to never-answering sessions must never exceed total"
+            );
+        }
+    }
+
+    assert_eq!(budget.remaining(), expected.remaining);
+    assert_eq!(charged, expected.charged);
+    if !saw_over_refund {
+        assert_eq!(permanently_spent, expected.permanently_spent);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RoomOp {
+    Claim(usize),
+    Reset(usize, usize),
+}
+
+fn step_room_spec(room: usize, op: RoomOp) -> (usize, bool) {
+    match op {
+        RoomOp::Claim(len) => {
+            if len <= room {
+                (
+                    room.saturating_sub(len.saturating_add(QUEUED_DATAGRAM_COST)),
+                    true,
+                )
+            } else {
+                (room, false)
+            }
+        }
+        RoomOp::Reset(space, len) => (
+            space.saturating_sub(len.saturating_add(QUEUED_DATAGRAM_COST)),
+            true,
+        ),
+    }
+}
+
+fn replay_room_trace(trace: &[RoomOp], expected: usize) {
+    let room = DatagramRoom::default();
+    let mut spec = 0usize;
+    assert_eq!(room.get(), 0);
+    for &op in trace {
+        let (next, expected_ok) = step_room_spec(spec, op);
+        match op {
+            RoomOp::Claim(len) => {
+                assert_eq!(room.claim(len), expected_ok);
+            }
+            RoomOp::Reset(space, len) => {
+                room.reset(space, len);
+            }
+        }
+        spec = next;
+        assert_eq!(room.get(), spec);
+    }
+    assert_eq!(room.get(), expected);
+}
+
+/// Exhaustively explores 2 concurrent UDP sessions over `Unanswered::new(1)` (plus the disabled
+/// `per_session = 0` mode) and `DatagramRoom` (`claim`/`reset`), proving:
+/// - total packets sent to never-answering sessions never exceed `total`;
+/// - `refund` never lifts `remaining` above `total` even under over-refund;
+/// - `per_session = 0` never refuses `charge` and treats `refund` as a no-op;
+/// - `DatagramRoom::claim(len)` succeeds iff `len <= room` and saturatingly deducts
+///   `len + QUEUED_DATAGRAM_COST` (D84, D169).
+#[test]
+fn model_check_udp_unanswered_and_datagram_room() {
+    // 1. Disabled mode (`per_session == 0`).
+    let disabled = Unanswered::new(0);
+    assert_eq!(disabled.per_session(), 0);
+    assert_eq!(disabled.total(), 0);
+    for _ in 0..16 {
+        assert!(disabled.charge());
+    }
+    disabled.refund(1);
+    disabled.refund(100);
+    assert!(disabled.charge());
+
+    // 2. Exhaustive BFS over 2 concurrent sessions on `Unanswered::new(1)`.
+    const PER_SESSION: u32 = 1;
+    let total = PER_SESSION * CONNECTION_UNANSWERED_MULTIPLIER;
+    let init = UnansweredSpec {
+        remaining: total,
+        charged: [0, 0],
+        permanently_spent: 0,
+    };
+    let mut visited: BTreeSet<UnansweredSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(UnansweredSpec, Vec<UnansweredOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_unanswered_trace(&trace, &state);
+        let ops = [
+            UnansweredOp::Charge(0),
+            UnansweredOp::Charge(1),
+            UnansweredOp::Answer(0),
+            UnansweredOp::Answer(1),
+            UnansweredOp::CloseSilent(0),
+            UnansweredOp::CloseSilent(1),
+            UnansweredOp::OverRefund,
+        ];
+        for op in ops {
+            let (next, _) = step_unanswered_spec(state, op, PER_SESSION, total);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            } else {
+                replay_unanswered_trace(&next_trace, &next);
+            }
+        }
+    }
+    assert!(
+        visited.len() >= 30 && transitions >= 200,
+        "unexpectedly small Unanswered graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+
+    // 3. Exhaustive BFS over `DatagramRoom`.
+    let cost = QUEUED_DATAGRAM_COST;
+    let spaces = [0, cost, cost * 2, cost * 3];
+    let lens = [0, 1, cost / 2, cost, cost * 2];
+    let mut room_visited: BTreeSet<usize> = BTreeSet::new();
+    let mut room_queue: VecDeque<(usize, Vec<RoomOp>)> = VecDeque::new();
+    room_visited.insert(0);
+    room_queue.push_back((0, Vec::new()));
+
+    let mut room_transitions = 0usize;
+    while let Some((state, trace)) = room_queue.pop_front() {
+        replay_room_trace(&trace, state);
+        let mut ops = Vec::with_capacity(lens.len() + spaces.len() * 2);
+        for &len in &lens {
+            ops.push(RoomOp::Claim(len));
+        }
+        for &space in &spaces {
+            ops.push(RoomOp::Reset(space, 0));
+            ops.push(RoomOp::Reset(space, cost / 2));
+        }
+        for op in ops {
+            let (next, _) = step_room_spec(state, op);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            room_transitions += 1;
+            if room_visited.insert(next) {
+                room_queue.push_back((next, next_trace));
+            } else {
+                replay_room_trace(&next_trace, next);
+            }
+        }
+    }
+    assert!(
+        room_visited.len() >= 4 && room_transitions >= 40,
+        "unexpectedly small DatagramRoom graph: visited={}, transitions={room_transitions}",
+        room_visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pre-authentication log budget conservation (D97, D169)
+// ---------------------------------------------------------------------------
+
+const TEST_BURST: u64 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SummaryAge {
+    Never,
+    BelowPeriod,
+    AtOrAbovePeriod,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct BudgetSpec {
+    /// Tokens currently spent (`0..=TEST_BURST`). `TEST_BURST` means the bucket is empty.
+    spent: u8,
+    /// Withheld counts for lines 0 and 1, capped at 2 each in the finite exploration graph.
+    withheld: [u8; 2],
+    summary_age: SummaryAge,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BudgetOp {
+    Admit(usize),
+    TickInterval,
+    TickSummaryPeriod,
+    TakeWithheld,
+}
+
+fn step_budget_spec(mut s: BudgetSpec, op: BudgetOp) -> (BudgetSpec, bool) {
+    match op {
+        BudgetOp::Admit(line) => {
+            if u64::from(s.spent) < TEST_BURST {
+                s.spent += 1;
+                (s, true)
+            } else {
+                s.withheld[line] = (s.withheld[line] + 1).min(2);
+                (s, false)
+            }
+        }
+        BudgetOp::TickInterval => {
+            s.spent = s.spent.saturating_sub(1);
+            (s, true)
+        }
+        BudgetOp::TickSummaryPeriod => {
+            s.spent = 0;
+            if s.summary_age == SummaryAge::BelowPeriod {
+                s.summary_age = SummaryAge::AtOrAbovePeriod;
+            }
+            (s, true)
+        }
+        BudgetOp::TakeWithheld => {
+            let any = s.withheld[0] > 0 || s.withheld[1] > 0;
+            if any && s.summary_age != SummaryAge::BelowPeriod {
+                s.withheld = [0, 0];
+                s.summary_age = SummaryAge::BelowPeriod;
+                (s, true)
+            } else {
+                (s, false)
+            }
+        }
+    }
+}
+
+fn replay_budget_trace(trace: &[BudgetOp], expected: &BudgetSpec) {
+    let budget = Budget::with_burst_for_tests(TEST_BURST);
+    let mut now = Instant::now();
+    let mut total_events = 0u64;
+    let mut admitted = 0u64;
+    let mut summarised_withheld = 0u64;
+    let mut admitted_this_instant = 0u64;
+    let mut last_summary: Option<Instant> = None;
+
+    for &op in trace {
+        match op {
+            BudgetOp::Admit(line) => {
+                total_events += 1;
+                if budget.admit(line, now) {
+                    admitted += 1;
+                    admitted_this_instant += 1;
+                    assert!(
+                        admitted_this_instant <= TEST_BURST,
+                        "burst cap exceeded at a single instant"
+                    );
+                }
+            }
+            BudgetOp::TickInterval => {
+                now += Budget::TEST_INTERVAL;
+                admitted_this_instant = 0;
+            }
+            BudgetOp::TickSummaryPeriod => {
+                now += Budget::TEST_SUMMARY_PERIOD;
+                admitted_this_instant = 0;
+            }
+            BudgetOp::TakeWithheld => {
+                let before = budget.withheld_for_tests();
+                let before_sum: u64 = before.iter().sum();
+                let allowed = before_sum > 0
+                    && last_summary.is_none_or(|last| {
+                        now.saturating_duration_since(last) >= Budget::TEST_SUMMARY_PERIOD
+                    });
+                let taken = budget.take_withheld(now);
+                assert_eq!(taken.is_some(), allowed);
+                if let Some(counts) = taken {
+                    assert_eq!(counts, before);
+                    summarised_withheld += counts.iter().sum::<u64>();
+                    assert_eq!(budget.withheld_for_tests(), [0; 5]);
+                    last_summary = Some(now);
+                }
+            }
+        }
+        let current_withheld: u64 = budget.withheld_for_tests().iter().sum();
+        assert_eq!(
+            admitted + summarised_withheld + current_withheld,
+            total_events,
+            "pre-auth log budget conservation violated"
+        );
+    }
+
+    let current = budget.withheld_for_tests();
+    assert_eq!(current[0] > 0, expected.withheld[0] > 0);
+    assert_eq!(current[1] > 0, expected.withheld[1] > 0);
+}
+
+/// Exhaustively explores the pre-authentication log token bucket (`subscriber::Budget`) across
+/// multi-line admissions, interval refills, `SUMMARY_PERIOD` ticks, and `take_withheld`, proving
+/// `admitted + sum(withheld) == total_events`, burst cap enforcement at one instant, and
+/// `SUMMARY_PERIOD` gating with zeroing on `take_withheld` (D97, D169).
+#[test]
+fn model_check_preauth_log_budget_conservation() {
+    let init = BudgetSpec {
+        spent: 0,
+        withheld: [0, 0],
+        summary_age: SummaryAge::Never,
+    };
+    let mut visited: BTreeSet<BudgetSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(BudgetSpec, Vec<BudgetOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_budget_trace(&trace, &state);
+        let ops = [
+            BudgetOp::Admit(0),
+            BudgetOp::Admit(1),
+            BudgetOp::TickInterval,
+            BudgetOp::TickSummaryPeriod,
+            BudgetOp::TakeWithheld,
+        ];
+        for op in ops {
+            let (next, _) = step_budget_spec(state, op);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            } else {
+                replay_budget_trace(&next_trace, &next);
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 80 && transitions >= 400,
+        "unexpectedly small Budget graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. SlowAddresses eviction order (D134, D169)
+// ---------------------------------------------------------------------------
+
+const SLOW_CAP: usize = 3;
+const SLOW_ADDRS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SlowEntry {
+    Absent,
+    Expired,
+    /// Live entry with strict relative age rank (`0` = oldest live, `1`, `2` = newest live).
+    Live(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SlowSpec {
+    entries: [SlowEntry; SLOW_ADDRS],
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SlowOp {
+    Record(usize),
+    Since(usize),
+    Forget(usize),
+    TickExpire,
+}
+
+fn normalize_ranks(entries: &mut [SlowEntry; SLOW_ADDRS]) {
+    let mut live: Vec<(u8, usize)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match *e {
+            SlowEntry::Live(rank) => Some((rank, i)),
+            SlowEntry::Absent | SlowEntry::Expired => None,
+        })
+        .collect();
+    live.sort_unstable();
+    for (new_rank, (_, idx)) in live.into_iter().enumerate() {
+        entries[idx] = SlowEntry::Live(u8::try_from(new_rank).expect("at most SLOW_CAP"));
+    }
+}
+
+fn step_slow_spec(mut s: SlowSpec, op: SlowOp) -> SlowSpec {
+    match op {
+        SlowOp::Record(a) => {
+            let present = s.entries[a] != SlowEntry::Absent;
+            let count = s
+                .entries
+                .iter()
+                .filter(|e| **e != SlowEntry::Absent)
+                .count();
+            if !present && count >= SLOW_CAP {
+                // Evict all expired entries first.
+                let mut evicted_expired = false;
+                for e in &mut s.entries {
+                    if *e == SlowEntry::Expired {
+                        *e = SlowEntry::Absent;
+                        evicted_expired = true;
+                    }
+                }
+                // If still full (no expired entries), evict the unique oldest live entry (rank 0).
+                if !evicted_expired {
+                    let oldest = s
+                        .entries
+                        .iter()
+                        .position(|e| *e == SlowEntry::Live(0))
+                        .expect("full live table has rank 0");
+                    s.entries[oldest] = SlowEntry::Absent;
+                }
+            }
+            s.entries[a] = SlowEntry::Live(u8::try_from(SLOW_ADDRS).expect("small"));
+            normalize_ranks(&mut s.entries);
+        }
+        SlowOp::Since(a) => {
+            if s.entries[a] == SlowEntry::Expired {
+                s.entries[a] = SlowEntry::Absent;
+            }
+        }
+        SlowOp::Forget(a) => {
+            s.entries[a] = SlowEntry::Absent;
+            normalize_ranks(&mut s.entries);
+        }
+        SlowOp::TickExpire => {
+            for e in &mut s.entries {
+                if matches!(*e, SlowEntry::Live(_)) {
+                    *e = SlowEntry::Expired;
+                }
+            }
+        }
+    }
+    s
+}
+
+fn replay_slow_trace(trace: &[SlowOp], expected: &SlowSpec) {
+    let addrs: [SocketAddr; SLOW_ADDRS] = [peer(1), peer(2), peer(3), peer(4)];
+    let table = SlowAddresses::with_capacity_for_tests(SLOW_CAP);
+    let mut now = tokio::time::Instant::now();
+    let mut spec = SlowSpec {
+        entries: [SlowEntry::Absent; SLOW_ADDRS],
+    };
+
+    for &op in trace {
+        let before = spec;
+        spec = step_slow_spec(spec, op);
+        match op {
+            SlowOp::Record(a) => {
+                // Advance by 1 ms on every record so live timestamps are strictly distinct and the
+                // oldest live entry is uniquely defined without HashMap tie ambiguity.
+                now += Duration::from_millis(1);
+                table.record_at(addrs[a], now);
+                if before.entries[a] != SlowEntry::Absent {
+                    // In-place refresh must never evict any other entry.
+                    for i in 0..SLOW_ADDRS {
+                        if i != a && before.entries[i] != SlowEntry::Absent {
+                            assert_ne!(spec.entries[i], SlowEntry::Absent);
+                        }
+                    }
+                }
+            }
+            SlowOp::Since(a) => {
+                let got = table.since_at(addrs[a], now);
+                assert_eq!(
+                    got.is_some(),
+                    matches!(before.entries[a], SlowEntry::Live(_))
+                );
+            }
+            SlowOp::Forget(a) => {
+                table.forget(addrs[a]);
+            }
+            SlowOp::TickExpire => {
+                now += SLOW_ADDRESS_LIFETIME;
+            }
+        }
+        let expected_len = spec
+            .entries
+            .iter()
+            .filter(|e| **e != SlowEntry::Absent)
+            .count();
+        assert!(table.len() <= SLOW_CAP, "SlowAddresses exceeded capacity");
+        assert_eq!(table.len(), expected_len);
+    }
+
+    // Final presence check for live entries (checking `since_at` on expired entries would mutate
+    // the table, so check live entries first and confirm total `len()` matches).
+    for (i, &entry) in expected.entries.iter().enumerate() {
+        if matches!(entry, SlowEntry::Live(_)) {
+            assert!(table.since_at(addrs[i], now).is_some());
+        }
+    }
+    for (i, &entry) in expected.entries.iter().enumerate() {
+        if !matches!(entry, SlowEntry::Live(_)) {
+            assert!(table.since_at(addrs[i], now).is_none());
+        }
+    }
+}
+
+/// Exhaustively explores `SlowAddresses` (`capacity = 3`, 4 addresses) over `record_at`,
+/// `since_at`, `forget`, and lifetime-expiry ticks, proving `len() <= capacity`, in-place refresh
+/// never evicts another entry, expired entries are evicted before live ones, and the oldest live
+/// entry is evicted when full with no expired entries (D134, D169).
+#[test]
+fn model_check_slow_addresses_eviction_order() {
+    let init = SlowSpec {
+        entries: [SlowEntry::Absent; SLOW_ADDRS],
+    };
+    let mut visited: BTreeSet<SlowSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(SlowSpec, Vec<SlowOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_slow_trace(&trace, &state);
+        let mut ops = Vec::with_capacity(SLOW_ADDRS * 3 + 1);
+        for a in 0..SLOW_ADDRS {
+            ops.push(SlowOp::Record(a));
+            ops.push(SlowOp::Since(a));
+            ops.push(SlowOp::Forget(a));
+        }
+        ops.push(SlowOp::TickExpire);
+
+        for op in ops {
+            let next = step_slow_spec(state, op);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            } else {
+                replay_slow_trace(&next_trace, &next);
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 100 && transitions >= 1_000,
+        "unexpectedly small SlowAddresses graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}

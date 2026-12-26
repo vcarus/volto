@@ -44,6 +44,10 @@ pub const SLOW_ADDRESS_CAPACITY: usize = 256;
 #[derive(Debug, Default)]
 pub(crate) struct SlowAddresses {
     missed: Mutex<HashMap<SocketAddr, Instant>>,
+    /// Optional capacity override for finite-state model checks; compiled out in non-test builds
+    /// so production uses [`SLOW_ADDRESS_CAPACITY`] directly.
+    #[cfg(test)]
+    capacity: Option<usize>,
 }
 
 impl SlowAddresses {
@@ -53,12 +57,36 @@ impl SlowAddresses {
         Self::default()
     }
 
+    /// An empty table with a smaller capacity for exhaustive model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn with_capacity_for_tests(capacity: usize) -> Self {
+        assert!(capacity >= 1, "capacity is at least one");
+        Self {
+            missed: Mutex::new(HashMap::new()),
+            capacity: Some(capacity),
+        }
+    }
+
+    /// The effective capacity of this table.
+    fn capacity(&self) -> usize {
+        #[cfg(test)]
+        if let Some(capacity) = self.capacity {
+            return capacity;
+        }
+        SLOW_ADDRESS_CAPACITY
+    }
+
     /// How long ago `address` last did not answer, or `None` when it is not remembered or that was
     /// [`SLOW_ADDRESS_LIFETIME`] or longer ago.
     pub(crate) fn since(&self, address: SocketAddr) -> Option<Duration> {
+        self.since_at(address, Instant::now())
+    }
+
+    /// [`Self::since`] at an explicit clock reading, shared with model checks.
+    pub(crate) fn since_at(&self, address: SocketAddr, now: Instant) -> Option<Duration> {
         let mut missed = self.lock();
         let at = *missed.get(&address)?;
-        let ago = at.elapsed();
+        let ago = now.saturating_duration_since(at);
         if ago >= SLOW_ADDRESS_LIFETIME {
             missed.remove(&address);
             return None;
@@ -68,11 +96,16 @@ impl SlowAddresses {
 
     /// Records that `address` did not answer now.
     pub(crate) fn record(&self, address: SocketAddr) {
+        self.record_at(address, Instant::now());
+    }
+
+    /// [`Self::record`] at an explicit clock reading, shared with model checks.
+    pub(crate) fn record_at(&self, address: SocketAddr, now: Instant) {
         let mut missed = self.lock();
-        let now = Instant::now();
-        if !missed.contains_key(&address) && missed.len() >= SLOW_ADDRESS_CAPACITY {
+        let capacity = self.capacity();
+        if !missed.contains_key(&address) && missed.len() >= capacity {
             missed.retain(|_, at| now.saturating_duration_since(*at) < SLOW_ADDRESS_LIFETIME);
-            if missed.len() >= SLOW_ADDRESS_CAPACITY {
+            if missed.len() >= capacity {
                 let oldest = missed
                     .iter()
                     .min_by_key(|(_, at)| **at)

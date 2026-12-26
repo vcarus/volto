@@ -55,6 +55,16 @@ impl Policy {
         }
     }
 
+    /// Builds a policy with `allow_private_networks = true` and no denied ports for Kani proofs,
+    /// avoiding `config::Security` heap initialization in symbolic harnesses (D169).
+    #[cfg(kani)]
+    pub(crate) fn allow_all_private_for_kani() -> Self {
+        Self {
+            allow_private_networks: true,
+            denied_ports: Vec::new(),
+        }
+    }
+
     /// Whether a target port may be reached at all.
     ///
     /// Checked before name resolution: it needs no address, and refusing early means a denied port
@@ -247,7 +257,7 @@ impl Net {
 }
 
 /// The network bits of an IPv4 prefix of length `len`, which is at most 32.
-const fn v4_mask(len: u32) -> u32 {
+pub(crate) const fn v4_mask(len: u32) -> u32 {
     match u32::MAX.checked_shl(32 - len) {
         Some(mask) => mask,
         None => 0,
@@ -255,7 +265,7 @@ const fn v4_mask(len: u32) -> u32 {
 }
 
 /// The network bits of an IPv6 prefix of length `len`, which is at most 128.
-const fn v6_mask(len: u32) -> u128 {
+pub(crate) const fn v6_mask(len: u32) -> u128 {
     match u128::MAX.checked_shl(128 - len) {
         Some(mask) => mask,
         None => 0,

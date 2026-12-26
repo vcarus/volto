@@ -145,6 +145,18 @@ impl Unanswered {
                 Some(remaining.saturating_add(charged).min(total))
             });
     }
+
+    /// The remaining connection-wide unanswered-packet allowance, for tests.
+    #[cfg(test)]
+    pub(crate) fn remaining(&self) -> u32 {
+        self.remaining.load(Ordering::Relaxed)
+    }
+
+    /// The initial connection-wide unanswered-packet ceiling, for tests.
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> u32 {
+        self.total
+    }
 }
 
 /// What one queued datagram costs quinn's datagram send buffer beyond its own bytes, or more.

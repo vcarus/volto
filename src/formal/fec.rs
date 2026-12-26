@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use super::peer;
 use crate::congestion::Silence;
-use crate::fec::{self, Fates, SEQ_MASK};
+use crate::fec::{self, Decoder, Encoder, Fates, SEQ_MASK};
 use crate::quic::fec::{Flows, note_ceiling_over};
 
 // ---------------------------------------------------------------------------
@@ -590,6 +590,192 @@ fn model_check_fec_unprotected_epoch_transition() {
     assert!(
         visited.len() >= 60 && transitions >= 300,
         "unexpectedly small ceiling-epoch state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. FEC Decoder ring wraparound and reduced row-echelon pivot invariants (D150, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DecoderStateKey {
+    /// Whether `newest` is set, and whether the ring has been advanced by 128 to expire slot 0.
+    advanced_expire: bool,
+    /// Bitmask of the 4 window sources (`SEQ_MASK - 1, SEQ_MASK, 0, 1`) currently known.
+    known_mask: u8,
+    /// Number of currently held reduced equations (`0..4`).
+    held: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DecoderOp {
+    Source(usize),
+    RepairA(u8),
+    RepairB(u8),
+    GarbageRepair,
+    AdvanceExpire,
+    Reset,
+}
+
+/// Exhaustively explores `fec::Decoder` across a 4-sequence window straddling 25-bit `SEQ_MASK`
+/// wraparound (`[SEQ_MASK - 1, SEQ_MASK, 0, 1]`), valid repairs from two overlapping windows,
+/// garbage repairs, ring-expiry advancement (`+128`), and `reset()`, asserting after every step
+/// that `held < 128`, every held equation has a unique pivot with `coefficients[pivot] == 1` and
+/// `0` in all other held equations, no solved equation remains held, and no held equation names a
+/// known or expired slot (D150, D169).
+#[test]
+fn model_check_fec_decoder_ring_and_pivots() {
+    let seqs = [SEQ_MASK - 1, SEQ_MASK, 0, 1];
+    let expire_seq = fec::add(seqs[0], 128);
+    let payloads: [[u8; 4]; 4] = [
+        [0x11, 0x22, 0x33, 0x44],
+        [0x55, 0x66, 0x77, 0x88],
+        [0x99, 0xaa, 0xbb, 0xcc],
+        [0xdd, 0xee, 0xff, 0x01],
+    ];
+
+    // Precompute real repair symbols directly over the wraparound window `[SEQ_MASK - 1, SEQ_MASK,
+    // 0, 1]`: window A covers `seqs[0..3]` (`size = 3`) and window B covers `seqs[0..4]` (`size =
+    // 4`), so every valid recovery can be verified byte-for-byte against `payloads`.
+    let now = Instant::now();
+    let age = Duration::from_secs(1);
+    let mut enc = Encoder::default();
+    enc.open(32);
+    for i in 0..3 {
+        enc.push(seqs[i], &payloads[i], now);
+    }
+    let (win_a, _) = enc.close(now, age);
+    let repairs_a: Vec<(u32, u8, u8, Vec<u8>)> = enc
+        .repairs(&win_a)
+        .take(2)
+        .map(|r| (r.first, r.size, r.index, r.symbol.to_vec()))
+        .collect();
+    assert_eq!(repairs_a.len(), 2);
+
+    enc.open(32);
+    enc.push(seqs[3], &payloads[3], now);
+    let (win_b, _) = enc.close(now, age);
+    let repairs_b: Vec<(u32, u8, u8, Vec<u8>)> = enc
+        .repairs(&win_b)
+        .take(2)
+        .map(|r| (r.first, r.size, r.index, r.symbol.to_vec()))
+        .collect();
+    assert!(!repairs_b.is_empty());
+
+    let apply_and_check = |trace: &[DecoderOp]| -> DecoderStateKey {
+        let mut dec = Decoder::default();
+        let mut advanced_expire = false;
+        dec.assert_invariants();
+
+        for &op in trace {
+            match op {
+                DecoderOp::Source(i) => {
+                    for (rec_seq, rec_data) in dec.source(seqs[i], &payloads[i]) {
+                        let idx = seqs
+                            .iter()
+                            .position(|&s| s == rec_seq)
+                            .expect("recovered seq belongs to window");
+                        assert_eq!(rec_data, payloads[idx]);
+                    }
+                }
+                DecoderOp::RepairA(idx) => {
+                    let (first, size, r_idx, ref sym) = repairs_a[usize::from(idx)];
+                    for (rec_seq, rec_data) in dec.repair(first, size, r_idx, sym) {
+                        let i = seqs
+                            .iter()
+                            .position(|&s| s == rec_seq)
+                            .expect("recovered seq belongs to window");
+                        assert_eq!(rec_data, payloads[i]);
+                    }
+                }
+                DecoderOp::RepairB(idx) => {
+                    let (first, size, r_idx, ref sym) =
+                        repairs_b[usize::from(idx) % repairs_b.len()];
+                    for (rec_seq, rec_data) in dec.repair(first, size, r_idx, sym) {
+                        let i = seqs
+                            .iter()
+                            .position(|&s| s == rec_seq)
+                            .expect("recovered seq belongs to window");
+                        assert_eq!(rec_data, payloads[i]);
+                    }
+                }
+                DecoderOp::GarbageRepair => {
+                    // Non-zero length field 0xffff triggers `solve()`'s invalid-padding drop-all.
+                    let _ = dec.repair(seqs[0], 3, 2, &[0xff, 0xff, 0xaa, 0xbb, 0xcc, 0xdd]);
+                }
+                DecoderOp::AdvanceExpire => {
+                    advanced_expire = true;
+                    let _ = dec.source(expire_seq, &[0x42, 0x42]);
+                }
+                DecoderOp::Reset => {
+                    advanced_expire = false;
+                    dec.reset();
+                }
+            }
+            dec.assert_invariants();
+        }
+
+        let mut known_mask = 0u8;
+        for (i, &seq) in seqs.iter().enumerate() {
+            if dec.has_source(seq) {
+                known_mask |= 1u8 << i;
+            }
+        }
+        DecoderStateKey {
+            advanced_expire,
+            known_mask,
+            held: u8::try_from(dec.held_count()).expect("below 128"),
+        }
+    };
+
+    let init = DecoderStateKey {
+        advanced_expire: false,
+        known_mask: 0,
+        held: 0,
+    };
+    let mut visited: BTreeSet<DecoderStateKey> = BTreeSet::new();
+    let mut queue: VecDeque<(DecoderStateKey, Vec<DecoderOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut saw_held_two = false;
+    let mut transitions = 0usize;
+    let ops = [
+        DecoderOp::Source(0),
+        DecoderOp::Source(1),
+        DecoderOp::Source(2),
+        DecoderOp::Source(3),
+        DecoderOp::RepairA(0),
+        DecoderOp::RepairA(1),
+        DecoderOp::RepairB(0),
+        DecoderOp::GarbageRepair,
+        DecoderOp::AdvanceExpire,
+        DecoderOp::Reset,
+    ];
+
+    while let Some((state, trace)) = queue.pop_front() {
+        if state.held >= 2 {
+            saw_held_two = true;
+        }
+        for &op in &ops {
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            let next = apply_and_check(&next_trace);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        saw_held_two,
+        "BFS must exercise >= 2 simultaneous held equations"
+    );
+    assert!(
+        visited.len() >= 25 && transitions >= 250,
+        "unexpectedly small Decoder graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }
