@@ -20,6 +20,19 @@ const _: () = assert!(
         && len_u64(HEADERS_BUFFER_BUDGET) / MAX_BUFFERED_FRAME >= 16
 );
 
+/// Pure checked-charge step for [`BufferBudget::charge`]: returns `Some(held + bytes)` iff
+/// `held <= HEADERS_BUFFER_BUDGET` and `held + bytes <= HEADERS_BUFFER_BUDGET` without overflow,
+/// or `None` when the charge would exceed the connection budget (D77, D169).
+const fn try_charge(held: usize, bytes: usize) -> Option<usize> {
+    if held > HEADERS_BUFFER_BUDGET {
+        return None;
+    }
+    match held.checked_add(bytes) {
+        Some(wanted) if wanted <= HEADERS_BUFFER_BUDGET => Some(wanted),
+        _ => None,
+    }
+}
+
 /// What one connection may hold in `FrameDecoder` payload buffers, as a counter every request
 /// stream on it shares (D77).
 ///
@@ -76,8 +89,7 @@ impl BufferBudget {
     pub(super) fn charge(self: &Arc<Self>, bytes: usize) -> Result<Charge, Violation> {
         self.held
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                let wanted = held.saturating_add(bytes);
-                (wanted <= HEADERS_BUFFER_BUDGET).then_some(wanted)
+                try_charge(held, bytes)
             })
             .map_err(|held| {
                 Violation::field_section_too_large(format!(
@@ -136,6 +148,58 @@ pub(super) struct Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.budget.release(self.bytes);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{HEADERS_BUFFER_BUDGET, try_charge};
+
+    /// Proves over all symbolic `held, bytes1, bytes2: usize` (including `usize::MAX`) that
+    /// [`try_charge`] never overflows, accepts iff `held <= HEADERS_BUFFER_BUDGET` and
+    /// `held.saturating_add(bytes) <= HEADERS_BUFFER_BUDGET`, and charging then releasing `bytes1`
+    /// and `bytes2` in either order restores `held` identically (D77, D78, D169).
+    #[kani::proof]
+    fn proof_h3_buffer_budget_try_charge_and_release_bounds() {
+        let held: usize = kani::any();
+        let bytes1: usize = kani::any();
+        let bytes2: usize = kani::any();
+
+        let fits1 =
+            held <= HEADERS_BUFFER_BUDGET && held.saturating_add(bytes1) <= HEADERS_BUFFER_BUDGET;
+        match try_charge(held, bytes1) {
+            Some(after1) => {
+                assert!(fits1);
+                assert_eq!(after1, held + bytes1);
+                assert!(after1 <= HEADERS_BUFFER_BUDGET);
+
+                let fits2 = after1.saturating_add(bytes2) <= HEADERS_BUFFER_BUDGET;
+                match try_charge(after1, bytes2) {
+                    Some(after12) => {
+                        assert!(fits2);
+                        assert_eq!(after12, after1 + bytes2);
+                        assert!(after12 <= HEADERS_BUFFER_BUDGET);
+
+                        // Commutativity of charging: `bytes2` then `bytes1` reaches `after12`.
+                        let after2 = try_charge(held, bytes2).expect("reverse first charge fits");
+                        assert_eq!(try_charge(after2, bytes1), Some(after12));
+
+                        // Releasing in either order restores `held` without underflow.
+                        assert!(after12 >= bytes1);
+                        let rel12 = after12.saturating_sub(bytes1);
+                        assert!(rel12 >= bytes2);
+                        assert_eq!(rel12.saturating_sub(bytes2), held);
+
+                        assert!(after12 >= bytes2);
+                        let rel21 = after12.saturating_sub(bytes2);
+                        assert!(rel21 >= bytes1);
+                        assert_eq!(rel21.saturating_sub(bytes1), held);
+                    }
+                    None => assert!(!fits2),
+                }
+            }
+            None => assert!(!fits1),
+        }
     }
 }
 

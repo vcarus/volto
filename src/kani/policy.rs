@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use crate::auth::{Denied, basic_token};
+use crate::conn::request::{SessionBranch, session_branch};
 use crate::h3api::{SettingsInlineSeen, Status};
 use crate::policy::{Policy, is_dns_blackhole, routed_form, v4_mask, v6_mask};
 use crate::tunnel::ProxyError;
@@ -434,5 +435,123 @@ fn proof_proxy_error_status_and_next_hop_non_disclosure() {
     while i < value.len() {
         assert!((0x20..=0x7e).contains(&value[i]));
         i += 1;
+    }
+}
+
+/// Constructs a symbolic `SocketAddr` covering all unspecified transition forms (`0.0.0.0`, `::`,
+/// `::ffff:0.0.0.0`, `64:ff9b::0.0.0.0`, `2002::`, `2001:0000::ffff:ffff`) as well as arbitrary
+/// IPv4 and IPv6 addresses.
+fn symbolic_blackhole_addr() -> SocketAddr {
+    let kind: u8 = kani::any();
+    kani::assume(kind < 8);
+    let port: u16 = kani::any();
+    match kind {
+        0 => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)),
+        1 => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0)),
+        2 => SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::UNSPECIFIED.to_ipv6_mapped(),
+            port,
+            0,
+            0,
+        )),
+        3 => SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::from([0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            port,
+            0,
+            0,
+        )),
+        4 => {
+            let tail: [u8; 10] = kani::any();
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from([
+                    0x20, 0x02, 0, 0, 0, 0, tail[0], tail[1], tail[2], tail[3], tail[4], tail[5],
+                    tail[6], tail[7], tail[8], tail[9],
+                ]),
+                port,
+                0,
+                0,
+            ))
+        }
+        5 => {
+            let mid: [u8; 8] = kani::any();
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from([
+                    0x20, 0x01, 0x00, 0x00, mid[0], mid[1], mid[2], mid[3], mid[4], mid[5], mid[6],
+                    mid[7], 0xff, 0xff, 0xff, 0xff,
+                ]),
+                port,
+                0,
+                0,
+            ))
+        }
+        6 => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from_bits(kani::any()), port)),
+        _ => SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::from_bits(kani::any()),
+            port,
+            0,
+            0,
+        )),
+    }
+}
+
+/// Proves over symbolic `0..=3`-element `[SocketAddr; 3]` slices covering every unspecified
+/// transition form and arbitrary IPv4/IPv6 addresses that `is_dns_blackhole` returns `false` on
+/// empty slices and `true` iff every element routes to unspecified, AND proves over all 64 boolean
+/// inputs to `conn::request::session_branch` that `AdmitSession` and `Defer` are unreachable
+/// unless `is_authenticated && session_auth_config && !has_credentials && !auth_disabled`, and
+/// `AdmitSession` requires `peer_settings_read && peer_session_auth` (D49, D139, D167, D169).
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_policy_is_dns_blackhole_and_session_branch_invariants() {
+    // 1. `is_dns_blackhole` over 0..=3 symbolic addresses.
+    assert!(!is_dns_blackhole(&[]));
+    let addrs = [
+        symbolic_blackhole_addr(),
+        symbolic_blackhole_addr(),
+        symbolic_blackhole_addr(),
+    ];
+    let len: usize = kani::any();
+    kani::assume(len <= addrs.len());
+
+    let mut all_unspecified = len > 0;
+    let mut i = 0;
+    while i < len {
+        all_unspecified &= routed_form(addrs[i].ip()).is_unspecified();
+        i += 1;
+    }
+    assert_eq!(is_dns_blackhole(&addrs[..len]), all_unspecified);
+
+    // 2. `conn::request::session_branch` isolation across all 64 boolean combinations.
+    let has_credentials: bool = kani::any();
+    let auth_disabled: bool = kani::any();
+    let session_auth_config: bool = kani::any();
+    let is_authenticated: bool = kani::any();
+    let peer_settings_read: bool = kani::any();
+    let peer_session_auth: bool = kani::any();
+
+    let eligible = is_authenticated && session_auth_config && !has_credentials && !auth_disabled;
+    let branch = session_branch(
+        has_credentials,
+        auth_disabled,
+        session_auth_config,
+        is_authenticated,
+        peer_settings_read,
+        peer_session_auth,
+    );
+
+    match branch {
+        SessionBranch::Authenticate => assert!(!eligible),
+        SessionBranch::AdmitSession => {
+            assert!(eligible);
+            assert!(peer_settings_read && peer_session_auth);
+        }
+        SessionBranch::DenyMissing => {
+            assert!(eligible);
+            assert!(peer_settings_read && !peer_session_auth);
+        }
+        SessionBranch::Defer => {
+            assert!(eligible);
+            assert!(!peer_settings_read);
+        }
     }
 }
