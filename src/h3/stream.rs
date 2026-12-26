@@ -194,7 +194,7 @@ impl Resolver {
                     drop(frames);
                     drop(send);
                     drop(handle);
-                    Err(StreamError::Local(violation))
+                    Err(StreamError::from(violation))
                 }
             };
             then(resolved).await
@@ -220,7 +220,7 @@ async fn answer_too_large(mut stream: Stream, violation: Violation) -> StreamErr
         let _ = stream.finish();
     }
 
-    StreamError::Local(violation)
+    StreamError::from(violation)
 }
 
 /// Answers a frame-layer failure and reports it as a stream error.
@@ -262,7 +262,7 @@ pub(super) fn answer(
                 let _ = send.reset(varint(violation.code()));
             }
             frames.stop(violation.code());
-            StreamError::Local(violation)
+            StreamError::from(violation)
         }
     }
 }

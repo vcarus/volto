@@ -816,7 +816,7 @@ mod tests {
     /// names the client, not a server, as the side that reset the stream or closed the connection.
     #[test]
     fn a_local_ending_is_told_as_this_clients() {
-        let reset = Err(Failure::Stream(StreamError::Local(Violation::stream(
+        let reset = Err(Failure::Stream(StreamError::from(Violation::stream(
             Code::H3_FRAME_UNEXPECTED,
             "a frame out of place",
         ))));

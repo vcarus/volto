@@ -494,7 +494,7 @@ fn control_stream_type_rules_are_decided_before_the_cap() {
         for length in BUFFERED {
             assert_matches!(
                 begin(StreamKind::ServerControl, true, kind, length, &budget()),
-                Ok(State::Buffering { .. }),
+                Ok(State::Buffering(_)),
                 "{kind:#x} of {length} bytes after SETTINGS is parsed"
             );
         }
@@ -512,7 +512,7 @@ fn control_stream_type_rules_are_decided_before_the_cap() {
             MAX_BUFFERED_FRAME,
             &budget()
         ),
-        Ok(State::Buffering { .. })
+        Ok(State::Buffering(_))
     );
     let Err(Error::Protocol(violation)) = begin(
         StreamKind::ServerControl,
@@ -616,7 +616,7 @@ fn answering_the_connect_narrows_what_the_stream_may_carry() {
     let mut decoder = fresh_decoder(StreamKind::Request);
     assert_matches!(
         begin(decoder.stream, false, HEADERS, 200, &budget()),
-        Ok(State::Buffering { .. })
+        Ok(State::Buffering(_))
     );
 
     decoder.connect_completed();
@@ -775,10 +775,10 @@ fn a_frame_completed_after_several_growths_is_an_allocation_of_its_length() {
 
 /// The payload a decoder in the middle of a buffered frame holds.
 fn buffered(decoder: &FrameDecoder) -> &Vec<u8> {
-    let State::Buffering { payload, .. } = &decoder.state else {
+    let State::Buffering(buf) = &decoder.state else {
         panic!("the decoder is not buffering a frame: {:?}", decoder.state)
     };
-    payload
+    &buf.payload
 }
 
 /// D77: the connection's budget is charged for what a frame *announces*, and given back on both of
@@ -1086,5 +1086,22 @@ fn a_drained_frame_decoder_keeps_no_chunk_alive() {
     assert!(
         chunk.is_unique(),
         "empty chunk stayed pinned after partial State::Header"
+    );
+}
+
+/// Boxing `State::Buffering` keeps `FrameDecoder` compact across every live request and control
+/// stream.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn frame_decoder_state_stays_compact() {
+    assert!(
+        std::mem::size_of::<State>() <= 24,
+        "State grew to {} bytes",
+        std::mem::size_of::<State>()
+    );
+    assert!(
+        std::mem::size_of::<FrameDecoder>() <= 96,
+        "FrameDecoder grew to {} bytes",
+        std::mem::size_of::<FrameDecoder>()
     );
 }

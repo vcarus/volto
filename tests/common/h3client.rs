@@ -486,7 +486,7 @@ impl SendRequest {
         self.peer.check();
 
         if self.peer.closing() {
-            return Err(StreamError::Local(Violation::stream(
+            return Err(StreamError::from(Violation::stream(
                 Code::H3_REQUEST_REJECTED,
                 "the server has sent GOAWAY",
             )));
@@ -511,7 +511,7 @@ impl SendRequest {
         let size = section_size(&fields);
         let allowed = self.peer.max_field_section_size.load(Ordering::Relaxed);
         if size > allowed {
-            return Err(StreamError::Local(Violation::stream(
+            return Err(StreamError::from(Violation::stream(
                 Code::H3_EXCESSIVE_LOAD,
                 format!("a {size}-byte field section past the advertised {allowed}"),
             )));
@@ -599,7 +599,7 @@ impl ClientStream {
         // No limit: this client advertises none, so nothing the server sends can be too large for
         // it. `MAX_FIELD_SECTION_SIZE` is the *server's* bound and `it_settings` asserts it on the
         // wire rather than through this.
-        let fields = qpack::decode(&block, u64::MAX).map_err(StreamError::Local)?;
+        let fields = qpack::decode(&block, u64::MAX).map_err(StreamError::from)?;
         let response = response_from(fields)?;
         self.tunnel = self.connect && response.status.as_str().starts_with('2');
         Ok(response)
@@ -845,7 +845,7 @@ pub fn ends_with_no_body<'a>(
 /// (`it_tcp::the_test_client_refuses_a_malformed_response`).
 pub fn response_from(section: Vec<Field>) -> Result<Response, StreamError> {
     let (status, fields) =
-        volto::h3::response::build_response(section).map_err(StreamError::Local)?;
+        volto::h3::response::build_response(section).map_err(StreamError::from)?;
     Ok(Response { status, fields })
 }
 
@@ -891,13 +891,13 @@ fn write_error_cause(
 fn convert(error: frame::Error) -> StreamError {
     match error {
         frame::Error::Stream(error) => error,
-        frame::Error::Protocol(violation) => StreamError::Local(violation),
+        frame::Error::Protocol(violation) => StreamError::from(violation),
     }
 }
 
 /// A frame the server may not have sent here (RFC 9114 §4.1).
 fn unexpected(detail: &'static str) -> StreamError {
-    StreamError::Local(Violation::connection(Code::H3_FRAME_UNEXPECTED, detail))
+    StreamError::from(Violation::connection(Code::H3_FRAME_UNEXPECTED, detail))
 }
 
 /// Drains `stream` until the server resets it, asserting the reset carries `code`.

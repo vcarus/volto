@@ -207,7 +207,7 @@ mod tests {
 
         let acknowledged = async {
             tokio::time::sleep(BUDGET).await;
-            StreamError::Local(Violation::stream(Code::H3_NO_ERROR, "acknowledged"))
+            StreamError::from(Violation::stream(Code::H3_NO_ERROR, "acknowledged"))
         };
         let with_acknowledgement =
             until_delivered(acknowledged, std::future::ready(()), &server, BUDGET);

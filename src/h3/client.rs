@@ -261,7 +261,7 @@ impl ClientConnection {
             () = settings.read() => {}
         }
         if !(settings.connect_protocol() && settings.datagrams()) {
-            return Err(StreamError::Local(Violation::stream(
+            return Err(StreamError::from(Violation::stream(
                 Code::H3_REQUEST_REJECTED,
                 "the server's SETTINGS do not allow an extended CONNECT with datagrams: it must \
                  send both SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 and SETTINGS_H3_DATAGRAM = 1",
@@ -310,7 +310,7 @@ impl ClientConnection {
         //# Endpoints MUST NOT initiate new requests or promise new pushes on the
         //# connection after receipt of a GOAWAY frame from the peer.
         if self.core.handle.shared.goaway_received().is_some() {
-            return Err(StreamError::Local(goaway_refusal()));
+            return Err(StreamError::from(goaway_refusal()));
         }
 
         match tokio::time::timeout(self.core.handle.idle, self.core.handle.quic.open_bi()).await {
@@ -319,7 +319,7 @@ impl ClientConnection {
                 FrameReader::on_response_stream(recv, self.core.handle.budget()),
             )),
             Ok(Err(error)) => Err(StreamError::Connection(self.core.handle.interpret(error))),
-            Err(_elapsed) => Err(StreamError::Local(Violation::stream(
+            Err(_elapsed) => Err(StreamError::from(Violation::stream(
                 Code::H3_REQUEST_CANCELLED,
                 "no request stream could be opened within one idle timeout",
             ))),
@@ -359,7 +359,7 @@ impl ClientConnection {
             }
             Err(_elapsed) => {
                 drop(guard);
-                return Err(StreamError::Local(Violation::stream(
+                return Err(StreamError::from(Violation::stream(
                     Code::H3_REQUEST_CANCELLED,
                     "the request headers could not be sent within one idle timeout",
                 )));
@@ -396,7 +396,7 @@ fn goaway_refusal() -> Violation {
 /// over the server's SETTINGS has the same code and is not this one, and a reset by the server is a
 /// `RemoteTerminate`, whatever its code.
 pub fn refused_after_goaway(error: &StreamError) -> bool {
-    matches!(error, StreamError::Local(violation) if *violation == goaway_refusal())
+    matches!(error, StreamError::Local(violation) if **violation == goaway_refusal())
 }
 
 /// A CONNECT request whose response has not been read yet.
@@ -503,7 +503,7 @@ impl PendingResponse {
     pub async fn response(mut self) -> Result<ConnectResponse, StreamError> {
         // `frames` is `Some` until this function or the drop takes it, and both take `self`.
         let Some(frames) = self.frames.as_mut() else {
-            return Err(StreamError::Local(Violation::stream(
+            return Err(StreamError::from(Violation::stream(
                 Code::H3_INTERNAL_ERROR,
                 "the response has already been read",
             )));
@@ -519,7 +519,7 @@ impl PendingResponse {
                 }
                 // The drop stops the stream.
                 Err(_elapsed) => {
-                    return Err(StreamError::Local(Violation::stream(
+                    return Err(StreamError::from(Violation::stream(
                         Code::H3_REQUEST_CANCELLED,
                         "no final response arrived within one idle timeout",
                     )));

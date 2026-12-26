@@ -232,6 +232,22 @@ pub enum Frame {
     PushPromise,
 }
 
+/// Payload state for a non-DATA frame that arrived split across QUIC chunks.
+///
+/// Boxed inside [`State::Buffering`] so every `FrameDecoder` does not reserve 56 bytes for a state
+/// that single-chunk frames bypass and DATA tunnels never enter.
+#[derive(Debug)]
+struct Buffering {
+    /// Which frame is being buffered.
+    kind: BufferedKind,
+    /// Payload bytes still to arrive.
+    remaining: usize,
+    /// What has arrived of the payload, in an allocation that grows with it.
+    payload: Vec<u8>,
+    /// The budget share for the whole announced length, held for its `Drop`.
+    _charge: Charge,
+}
+
 /// Where the decoder is in the frame sequence.
 #[derive(Debug)]
 enum State {
@@ -243,16 +259,7 @@ enum State {
         remaining: u64,
     },
     /// Buffering the payload of a frame that has to be seen whole.
-    Buffering {
-        /// Which frame is being buffered.
-        kind: BufferedKind,
-        /// Payload bytes still to arrive.
-        remaining: usize,
-        /// What has arrived of the payload, in an allocation that grows with it.
-        payload: Vec<u8>,
-        /// The budget share for the whole announced length, held for its `Drop`.
-        _charge: Charge,
-    },
+    Buffering(Box<Buffering>),
     /// Discarding the payload of a frame type this server does not know.
     Skipping {
         /// Which frame is being skipped, kept so its end can be announced.
@@ -260,6 +267,19 @@ enum State {
         /// Payload bytes still to discard.
         remaining: u64,
     },
+}
+
+/// What `classify_header` decides for a frame header before any buffering allocation.
+enum Start {
+    /// A DATA frame with `remaining` payload bytes.
+    Data { remaining: u64 },
+    /// A frame whose payload must be seen whole before parsing.
+    Buffered {
+        kind: BufferedKind,
+        remaining: usize,
+    },
+    /// An unknown frame type whose payload is discarded.
+    Skipping { kind: u64, remaining: u64 },
 }
 
 /// An incremental frame decoder, fed chunks as they arrive.
@@ -391,8 +411,30 @@ impl FrameDecoder {
                     let Some((kind, length)) = self.header.take(&mut self.chunk) else {
                         return Ok(None);
                     };
-                    self.state =
-                        begin(self.stream, self.settings_seen, kind, length, &self.budget)?;
+                    match classify_header(self.stream, self.settings_seen, kind, length)? {
+                        Start::Data { remaining } => self.state = State::Data { remaining },
+                        Start::Skipping { kind, remaining } => {
+                            self.state = State::Skipping { kind, remaining };
+                        }
+                        Start::Buffered { kind, remaining } => {
+                            let charge = self.budget.charge(remaining)?;
+                            // Fast path: when the whole payload is already in `self.chunk`, slice
+                            // it zero-copy without allocating `Box<Buffering>` or a `Vec<u8>`.
+                            if self.chunk.len() >= remaining {
+                                let payload = self.chunk.split_to(remaining);
+                                drop(charge);
+                                let frame = parse(self.stream, kind, payload)?;
+                                self.settings_seen |= matches!(frame, Frame::Settings(_));
+                                return Ok(Some(Item::Frame(frame)));
+                            }
+                            self.state = State::Buffering(Box::new(Buffering {
+                                kind,
+                                remaining,
+                                payload: Vec::new(),
+                                _charge: charge,
+                            }));
+                        }
+                    }
                 }
 
                 // A separate arm, so an empty DATA frame cannot be mistaken for "no bytes have
@@ -419,12 +461,10 @@ impl FrameDecoder {
                     return Ok(Some(Item::Data(data)));
                 }
 
-                State::Buffering {
-                    kind,
-                    ref mut remaining,
-                    ref mut payload,
-                    ..
-                } => {
+                State::Buffering(ref mut buf) => {
+                    let kind = buf.kind;
+                    let remaining = &mut buf.remaining;
+                    let payload = &mut buf.payload;
                     let take = (*remaining).min(self.chunk.len());
                     // Our rule, the same on every connection: the allocation grows as the payload
                     // arrives, to twice what has arrived or to what this chunk needs, whichever is
@@ -516,17 +556,12 @@ impl FrameDecoder {
 /// wrong reply to a SETTINGS frame, and the connection would carry on after a MUST-close. The
 /// control stream follows the same ordering with other codes; `misplaced` states which of its rules
 /// are judged from the header.
-///
-/// A frame to be buffered is charged to `budget` here, on its announcement rather than on arrival:
-/// the announcement is the moment the decoder commits to holding that many bytes, and holding them
-/// is what the peer gets out of never sending them (D77). A refused frame is charged nothing.
-fn begin(
+fn classify_header(
     stream: StreamKind,
     settings_seen: bool,
     kind: u64,
     length: u64,
-    budget: &Arc<BufferBudget>,
-) -> Result<State, Error> {
+) -> Result<Start, Error> {
     if RESERVED_HTTP2_TYPES.contains(&kind) {
         //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
         //# These frame types MUST NOT be sent, and their receipt MUST be
@@ -543,14 +578,14 @@ fn begin(
     }
 
     if kind == DATA {
-        return Ok(State::Data { remaining: length });
+        return Ok(Start::Data { remaining: length });
     }
 
     let Some(buffered) = BufferedKind::from_type(kind) else {
         // RFC 9114 §9's rule that unknown values are ignored, quoted in full in `super`'s module
         // comment. Ignoring is what every reader does with the `Item::Skipped` this ends up
         // producing; the payload is discarded here and never buffered.
-        return Ok(State::Skipping {
+        return Ok(Start::Skipping {
             kind,
             remaining: length,
         });
@@ -566,12 +601,32 @@ fn begin(
         .into());
     };
 
-    Ok(State::Buffering {
+    Ok(Start::Buffered {
         kind: buffered,
         remaining,
-        payload: Vec::new(),
-        _charge: budget.charge(remaining)?,
     })
+}
+
+/// Builds the next [`State`] for a frame announced on `stream`, charging `budget` for a buffered
+/// frame (D77). Used directly by unit tests that inspect the transition from a header alone.
+#[cfg(test)]
+fn begin(
+    stream: StreamKind,
+    settings_seen: bool,
+    kind: u64,
+    length: u64,
+    budget: &Arc<BufferBudget>,
+) -> Result<State, Error> {
+    match classify_header(stream, settings_seen, kind, length)? {
+        Start::Data { remaining } => Ok(State::Data { remaining }),
+        Start::Skipping { kind, remaining } => Ok(State::Skipping { kind, remaining }),
+        Start::Buffered { kind, remaining } => Ok(State::Buffering(Box::new(Buffering {
+            kind,
+            remaining,
+            payload: Vec::new(),
+            _charge: budget.charge(remaining)?,
+        }))),
+    }
 }
 
 /// Parses a buffered frame payload read on `stream`.

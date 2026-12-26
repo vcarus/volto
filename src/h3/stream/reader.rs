@@ -17,8 +17,9 @@ pub struct Reader {
     ///
     /// Kept rather than acted on, because the pieces handed out before it may not have reached the
     /// far side of the tunnel yet. [`Self::recv_data`] reports it the next time it is called, which
-    /// a caller does only once it has dealt with those pieces.
-    deferred: Option<frame::Error>,
+    /// a caller does only once it has dealt with those pieces. Boxed so live tunnels do not pay for
+    /// a cold error payload on every `Reader`.
+    deferred: Option<Box<frame::Error>>,
 }
 
 impl Reader {
@@ -45,7 +46,7 @@ impl Reader {
     /// poll it inside a `select!` with a timeout, as a UDP session does.
     pub async fn recv_data(&mut self) -> Result<Option<Bytes>, StreamError> {
         if let Some(error) = self.deferred.take() {
-            return Err(self.report(error));
+            return Err(self.report(*error));
         }
 
         loop {
@@ -95,7 +96,7 @@ impl Reader {
                 Ok(Some(data)) => return Some(data),
                 Ok(None) => {}
                 Err(error) => {
-                    self.deferred = Some(error);
+                    self.deferred = Some(Box::new(error));
                     return None;
                 }
             }

@@ -239,9 +239,9 @@ pub enum ConnectionError {
     /// This endpoint closed the connection: because the peer broke a rule, for a reason of this
     /// endpoint's own, or, with `H3_NO_ERROR`, quietly, because a peer that never authenticated
     /// went silent (D76).
-    Local(Violation),
+    Local(Box<Violation>),
     /// Anything else the QUIC layer reported, including our own local close.
-    Transport(quicapi::ConnectionError),
+    Transport(Box<quicapi::ConnectionError>),
 }
 
 impl From<quicapi::ConnectionError> for ConnectionError {
@@ -270,7 +270,7 @@ impl From<quicapi::ConnectionError> for ConnectionError {
                 code: Code::new(close.error_code.into_inner()),
             },
             quicapi::ConnectionError::TimedOut => Self::Timeout,
-            other => Self::Transport(crate::logfmt::peer_error(other)),
+            other => Self::Transport(Box::new(crate::logfmt::peer_error(other))),
         }
     }
 }
@@ -291,7 +291,7 @@ impl fmt::Display for ConnectionError {
 impl std::error::Error for ConnectionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Transport(error) => Some(error),
+            Self::Transport(error) => Some(&**error),
             _ => None,
         }
     }
@@ -311,7 +311,7 @@ pub enum StreamError {
     /// The connection under the stream ended.
     Connection(ConnectionError),
     /// This endpoint ended the stream, for the reason given.
-    Local(Violation),
+    Local(Box<Violation>),
 }
 
 impl From<ConnectionError> for StreamError {
@@ -322,7 +322,7 @@ impl From<ConnectionError> for StreamError {
 
 impl From<Violation> for StreamError {
     fn from(violation: Violation) -> Self {
-        Self::Local(violation)
+        Self::Local(Box::new(violation))
     }
 }
 
@@ -338,10 +338,10 @@ impl From<Violation> for StreamError {
 ///   `SSL_CTX_set_early_data_enabled` with 0, with RFC 9001 §9.2 quoted beside it, so there is no
 ///   rejection to report. [`super::stream::Writer::stopped`] says the same of its own arm.
 fn internal(error: &impl fmt::Display) -> StreamError {
-    StreamError::Local(Violation::stream(
+    StreamError::Local(Box::new(Violation::stream(
         Code::H3_INTERNAL_ERROR,
         error.to_string(),
-    ))
+    )))
 }
 
 impl From<quicapi::ReadError> for StreamError {
@@ -498,7 +498,25 @@ mod tests {
     fn a_local_close_stays_a_transport_error() {
         assert_matches!(
             ConnectionError::from(quicapi::ConnectionError::LocallyClosed),
-            ConnectionError::Transport(quicapi::ConnectionError::LocallyClosed)
+            ConnectionError::Transport(ref err)
+                if matches!(&**err, quicapi::ConnectionError::LocallyClosed)
+        );
+    }
+
+    /// Cold error payloads stay boxed so `Result<_, ConnectionError>` and `Result<_, StreamError>`
+    /// do not bloat every HTTP/3 future on the hot path.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn error_types_stay_compact() {
+        assert!(
+            std::mem::size_of::<ConnectionError>() <= 16,
+            "ConnectionError grew to {} bytes",
+            std::mem::size_of::<ConnectionError>()
+        );
+        assert!(
+            std::mem::size_of::<StreamError>() <= 24,
+            "StreamError grew to {} bytes",
+            std::mem::size_of::<StreamError>()
         );
     }
 
