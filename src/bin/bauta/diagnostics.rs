@@ -118,22 +118,33 @@ fn write_diagnostics(
 
     writeln!(out, "[log]")?;
     writeln!(out, "level = {}", diagnostics.log_level)?;
-    match &rust_log {
-        RustLogStatus::Unset => writeln!(out, "rust_log = unset")?,
-        RustLogStatus::Overrides => writeln!(out, "rust_log = overrides log.level")?,
-        RustLogStatus::Ignored(reason) => writeln!(out, "rust_log = ignored ({reason})")?,
-        RustLogStatus::Invalid(reason) => writeln!(out, "rust_log = invalid ({reason})")?,
+    writeln!(out, "{}", rust_log.log_line())?;
+    writeln!(out)?;
+
+    writeln!(out, "[derived budgets]")?;
+    let budgets = diagnostics.derived_budgets();
+    writeln!(out, "max_udp_flows = {}", budgets.max_udp_flows)?;
+    writeln!(
+        out,
+        "stream_receive_window_bytes = {}",
+        budgets.stream_receive_window_bytes
+    )?;
+    writeln!(
+        out,
+        "connection_receive_window_bytes = {}",
+        budgets.connection_receive_window_bytes
+    )?;
+    writeln!(out, "send_window_bytes = {}", budgets.send_window_bytes)?;
+    writeln!(out, "idle_timeout_secs = {}", budgets.idle_timeout_secs)?;
+    writeln!(out, "stall_probe_ms = {}", budgets.stall_probe_ms)?;
+    writeln!(out, "stall_detach_ms = {}", budgets.stall_detach_ms)?;
+    if let Some((min, max)) = budgets.randomized_initial_mtu_range {
+        writeln!(out, "randomized_initial_mtu_range = {min}..={max}")?;
     }
     writeln!(out)?;
 
     writeln!(out, "[warnings]")?;
-    let rust_log_warning = match &rust_log {
-        RustLogStatus::Ignored(reason) => Some(format!(
-            "RUST_LOG would be ignored at startup and log.level used: {reason}"
-        )),
-        RustLogStatus::Invalid(reason) => Some(format!("RUST_LOG would refuse startup: {reason}")),
-        RustLogStatus::Unset | RustLogStatus::Overrides => None,
-    };
+    let rust_log_warning = rust_log.warning_line();
     if diagnostics.warnings.is_empty() && rust_log_warning.is_none() {
         writeln!(out, "none")?;
     } else {

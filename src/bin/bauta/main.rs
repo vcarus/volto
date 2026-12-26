@@ -42,6 +42,10 @@ struct Cli {
 }
 
 fn main() -> Result<()> {
+    volto::systemd::install_panic_hook(
+        std::env::var_os(volto::systemd::JOURNAL_STREAM).as_deref(),
+        std::env::var_os("RUST_BACKTRACE").as_deref(),
+    );
     let cli = Cli::parse();
     let loaded = Loaded::load(&cli.config)?;
 
@@ -57,12 +61,8 @@ fn main() -> Result<()> {
     if cli.diagnostics {
         let rust_log_env = std::env::var_os("RUST_LOG");
         let chosen =
-            volto::subscriber::chosen_filter(rust_log_env.as_deref(), &loaded.config.log_level)?;
-        let rust_log = match (rust_log_env.is_some(), chosen.ignored.as_deref()) {
-            (false, _) => RustLogStatus::Unset,
-            (true, Some(reason)) => RustLogStatus::Ignored(reason),
-            (true, None) => RustLogStatus::Overrides,
-        };
+            volto::subscriber::chosen_filter(rust_log_env.as_deref(), &loaded.config.log_level);
+        let rust_log = RustLogStatus::classify(rust_log_env.is_some(), &chosen);
         report_diagnostics(&cli.config, &loaded.diagnostics, rust_log);
         return Ok(());
     }

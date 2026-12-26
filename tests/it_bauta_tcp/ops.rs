@@ -70,6 +70,15 @@ fn diagnostics_prints_redacted_effective_settings_and_derived_mtu() {
         "max_udp_payload_size=1342",
         "username = user1",
         "password = \"<redacted>\"",
+        "[derived budgets]",
+        "max_udp_flows = 128",
+        "stream_receive_window_bytes = 16777216",
+        "connection_receive_window_bytes = 67108864",
+        "send_window_bytes = 10000000",
+        "idle_timeout_secs = 30",
+        "stall_probe_ms = 1500",
+        "stall_detach_ms = 4000",
+        "randomized_initial_mtu_range = 1200..=1342",
         "RLIMIT_NOFILE",
         "the [auth] password and server.obfuscation_key in clear text",
     ] {
@@ -106,12 +115,43 @@ fn diagnostics_prints_redacted_effective_settings_and_derived_mtu() {
         "initial_mtu=1200",
         "mtu_upper_bound=1436",
         "max_udp_payload_size=1472",
+        "[derived budgets]",
+        "max_udp_flows = 128",
+        "stream_receive_window_bytes = 16777216",
+        "connection_receive_window_bytes = 67108864",
+        "send_window_bytes = 10000000",
+        "idle_timeout_secs = 30",
+        "stall_probe_ms = 1500",
+        "stall_detach_ms = 4000",
     ] {
         assert!(
             stdout.contains(expected),
             "missing {expected:?} in plain stdout:\n{stdout}"
         );
     }
+    assert!(
+        !stdout.contains("randomized_initial_mtu_range"),
+        "unmasked config must not report randomized_initial_mtu_range:\n{stdout}"
+    );
+
+    // An invalid `RUST_LOG` that would stop startup still leaves `--diagnostics` exiting 0 and
+    // reports the refusal under `[log]` and `[warnings]`, matching `volto --diagnostics`.
+    let invalid = Command::new(env!("CARGO_BIN_EXE_bauta"))
+        .env_remove("JOURNAL_STREAM")
+        .env("RUST_LOG", "off")
+        .args(["--config", path(&plain), "--diagnostics"])
+        .output()
+        .expect("run bauta with RUST_LOG=off");
+    assert!(invalid.status.success(), "{invalid:?}");
+    let invalid_stdout = String::from_utf8_lossy(&invalid.stdout);
+    assert!(
+        invalid_stdout.contains("rust_log = invalid ("),
+        "{invalid_stdout}"
+    );
+    assert!(
+        invalid_stdout.contains("RUST_LOG would refuse startup:"),
+        "{invalid_stdout}"
+    );
 }
 
 /// `--diagnostics` conflicts with `--check-config`, refuses invalid configuration files, and exits

@@ -136,6 +136,61 @@ pub struct Diagnostics {
     pub warnings: Vec<String>,
 }
 
+/// Matches `CLIENT_STREAM_RECEIVE_WINDOW` in `src/quic/transport.rs` (16 MiB).
+const CLIENT_STREAM_RECEIVE_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Matches `CLIENT_CONNECTION_RECEIVE_WINDOW` in `src/quic/transport.rs` (64 MiB).
+const CLIENT_CONNECTION_RECEIVE_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read-only operational budgets derived from a `bauta` configuration without opening any socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientDerivedBudgets {
+    /// Maximum concurrent UDP flows across all SOCKS5 associations (`crate::client::MAX_UDP_FLOWS`).
+    pub max_udp_flows: usize,
+    /// Per-stream QUIC receive window, in bytes.
+    pub stream_receive_window_bytes: u64,
+    /// Aggregate QUIC connection receive window, in bytes.
+    pub connection_receive_window_bytes: u64,
+    /// Aggregate outbound QUIC send window, in bytes.
+    pub send_window_bytes: u64,
+    /// Advertised QUIC idle timeout, in seconds.
+    pub idle_timeout_secs: u64,
+    /// Unanswered awake time before sending an active keep-alive probe, in milliseconds.
+    pub stall_probe_ms: u64,
+    /// Unanswered awake time before detaching a stalled connection for new requests, in
+    /// milliseconds.
+    pub stall_detach_ms: u64,
+    /// Per-attempt randomized Initial datagram size range `(min, max)` in bytes when
+    /// `server.obfuscation_key` is set, or `None` otherwise.
+    pub randomized_initial_mtu_range: Option<(u16, u16)>,
+}
+
+impl Diagnostics {
+    /// Computes the client's derived operational budgets from this diagnostic summary.
+    pub fn derived_budgets(&self) -> ClientDerivedBudgets {
+        let randomized_initial_mtu_range = self.obfuscation_key_set.then(|| {
+            (
+                crate::config::MIN_INITIAL_MTU,
+                self.transport
+                    .mtu_upper_bound
+                    .min(crate::quic::MAX_RANDOMIZED_INITIAL_MTU),
+            )
+        });
+        ClientDerivedBudgets {
+            max_udp_flows: crate::client::MAX_UDP_FLOWS,
+            stream_receive_window_bytes: CLIENT_STREAM_RECEIVE_WINDOW_BYTES,
+            connection_receive_window_bytes: CLIENT_CONNECTION_RECEIVE_WINDOW_BYTES,
+            send_window_bytes: crate::quic::SEND_WINDOW,
+            idle_timeout_secs: crate::quic::CLIENT_IDLE_TIMEOUT.as_secs(),
+            stall_probe_ms: u64::try_from(crate::client::stall::STALL_PROBE_AFTER.as_millis())
+                .expect("stall probe fits in u64"),
+            stall_detach_ms: u64::try_from(crate::client::stall::STALL_AFTER.as_millis())
+                .expect("stall detach fits in u64"),
+            randomized_initial_mtu_range,
+        }
+    }
+}
+
 /// Secret-safe snapshot of every setting outside `[log]`, used on `SIGHUP` to detect whether any
 /// startup-only setting changed since `bauta` started.
 ///

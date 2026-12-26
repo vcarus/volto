@@ -155,7 +155,7 @@ Validate configuration syntax, TLS material and ECH decoding without opening soc
 /path/to/bauta --check-config --config /path/to/bauta.toml
 ```
 
-Print a redacted support bundle (effective settings, derived MTU bounds, decoded ECH entries, warnings, `RLIMIT_NOFILE` and kernel version) without opening sockets or calling `surge-cli`:
+Print a redacted support bundle (effective settings, derived MTU bounds and operational budgets, decoded ECH entries, warnings, `RLIMIT_NOFILE` and kernel version) without opening sockets or calling `surge-cli`:
 
 ```sh
 /path/to/bauta --diagnostics --config /path/to/bauta.toml
