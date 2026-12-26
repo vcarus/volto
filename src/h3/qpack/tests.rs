@@ -354,3 +354,88 @@ fn arbitrary_bytes_never_panic_the_decoder() {
         let _ = decode(&block, super::super::MAX_FIELD_SECTION_SIZE);
     });
 }
+
+/// Streaming `decode_each` agrees with `decode` on valid, budget-exceeding (`H3_EXCESSIVE_LOAD`),
+/// and malformed field sections, and halts immediately on an early visitor error without parsing
+/// subsequent trailing bytes.
+#[test]
+fn decode_each_matches_decode_and_supports_early_visitor_stop() {
+    let mut valid = BytesMut::new();
+    encode(
+        &mut valid,
+        [
+            (&b":method"[..], &b"CONNECT"[..]),
+            (&b":authority"[..], &b"example.test:443"[..]),
+            (&b"proxy-status"[..], &b"volto"[..]),
+        ],
+    );
+
+    // 1. Valid field section: exact parity with `decode`.
+    let expected = decode(&valid, super::super::MAX_FIELD_SECTION_SIZE).expect("valid");
+    let mut streamed = Vec::new();
+    decode_each(&valid, super::super::MAX_FIELD_SECTION_SIZE, |field| {
+        streamed.push(field);
+        Ok(())
+    })
+    .expect("decode_each valid");
+    assert_eq!(streamed, expected);
+
+    // 2. Budget-exceeding (`H3_EXCESSIVE_LOAD`) and malformed sections (connection + stream).
+    let malformed_cases: [(&[u8], u64); 5] = [
+        (&valid, 64),                      // H3_EXCESSIVE_LOAD (stream-level 431)
+        (&[0x01, 0x00], 1024),             // non-zero Required Insert Count (connection error)
+        (&[0x00, 0x80], 1024),             // Sign bit 1 with zero RIC (connection error)
+        (&[0x00, 0x00, 0x80], 1024),       // dynamic table reference (connection error)
+        (&valid[..valid.len() - 1], 1024), // truncated trailing literal (stream error)
+    ];
+    for (block, budget) in malformed_cases {
+        let dec_err = decode(block, budget).expect_err("decode must fail");
+        let stream_err = decode_each(block, budget, |_| Ok(())).expect_err("decode_each must fail");
+        assert_eq!(stream_err.code(), dec_err.code());
+        assert_eq!(
+            stream_err.is_connection_error(),
+            dec_err.is_connection_error()
+        );
+        assert_eq!(
+            stream_err.is_field_section_too_large(),
+            dec_err.is_field_section_too_large()
+        );
+    }
+
+    // 3. Early visitor stop returns exact prefix and does not parse trailing malformed bytes.
+    for stop_at in 0..expected.len() {
+        let mut prefix = Vec::new();
+        let err = decode_each(&valid, super::super::MAX_FIELD_SECTION_SIZE, |field| {
+            if prefix.len() == stop_at {
+                return Err(Violation::stream(Code::H3_MESSAGE_ERROR, "early stop"));
+            }
+            prefix.push(field);
+            Ok(())
+        })
+        .expect_err("early stop must abort decoding");
+        assert_eq!(err.code(), Code::H3_MESSAGE_ERROR);
+        assert!(!err.is_connection_error());
+        assert_eq!(prefix, expected[..stop_at]);
+    }
+
+    // Append a dynamic-table reference (`0x80`) after the first valid field: stopping on field 1
+    // must return the visitor's `H3_MESSAGE_ERROR` before ever reading the trailing invalid byte.
+    let mut with_bad_tail = BytesMut::new();
+    encode(&mut with_bad_tail, [(&b":method"[..], &b"CONNECT"[..])]);
+    with_bad_tail.extend_from_slice(&[0x80]);
+    assert!(decode(&with_bad_tail, 1024).is_err());
+    let mut seen = Vec::new();
+    let err = decode_each(&with_bad_tail, 1024, |field| {
+        seen.push(field);
+        Err(Violation::stream(
+            Code::H3_MESSAGE_ERROR,
+            "stop after first",
+        ))
+    })
+    .expect_err("visitor stop wins over trailing invalid byte");
+    assert_eq!(err.code(), Code::H3_MESSAGE_ERROR);
+    assert!(!err.is_connection_error());
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].name.as_ref(), b":method");
+    assert_eq!(seen[0].value.as_ref(), b"CONNECT");
+}

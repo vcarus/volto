@@ -169,7 +169,7 @@ const STATIC_TABLE: [(&[u8], &[u8]); 99] = [
 /// `max_section_size` is the value advertised in `SETTINGS_MAX_FIELD_SECTION_SIZE`; a peer that
 /// ignores it is cut off at that point rather than allowed to make this server accumulate fields
 /// for it.
-pub(in crate::h3) fn decode_each(
+pub fn decode_each(
     block: &[u8],
     max_section_size: u64,
     mut on_field: impl FnMut(Field) -> Result<(), Violation>,
