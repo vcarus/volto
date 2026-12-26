@@ -9,7 +9,7 @@ use super::rule::need;
 use super::{MAX_BURST, MAX_DATAGRAM, MAX_WINDOW, add, sub};
 
 /// The most repairs a close leaves for the flow going quiet ([`Encoder::close`]).
-const QUIET: usize = 2;
+pub(crate) const QUIET: usize = 2;
 
 /// The sender of one protected flow: the sources it may still cover, and the open burst.
 ///
@@ -50,6 +50,29 @@ pub(crate) struct Window {
     indexes: Range<usize>,
     /// The repairs a burst sends at least; an index at or past it is extra.
     share: usize,
+}
+
+#[cfg(test)]
+impl Window {
+    /// Sequence number of the first source covered by this window.
+    pub(crate) fn first(&self) -> u32 {
+        self.first
+    }
+
+    /// Number of sources covered by this window.
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Repair index range in the closed burst.
+    pub(crate) fn indexes(&self) -> Range<usize> {
+        self.indexes.clone()
+    }
+
+    /// Base repair share; repair indexes at or above this are marked `extra`.
+    pub(crate) fn share(&self) -> usize {
+        self.share
+    }
 }
 
 /// One repair of a close.
@@ -98,6 +121,24 @@ impl Encoder {
     /// Whether the open burst holds `MAX_BURST` sources and has to be closed before the next push.
     pub(crate) fn is_full(&self) -> bool {
         usize::from(self.sources) == MAX_BURST
+    }
+
+    /// Current unbroken contiguous run length (`0..=MAX_WINDOW`) for formal tests.
+    #[cfg(test)]
+    pub(crate) fn run_for_tests(&self) -> usize {
+        self.run
+    }
+
+    /// Most recently pushed sequence number for formal tests.
+    #[cfg(test)]
+    pub(crate) fn newest_for_tests(&self) -> u32 {
+        self.newest
+    }
+
+    /// Number of sources pushed into the currently open burst for formal tests.
+    #[cfg(test)]
+    pub(crate) fn sources_for_tests(&self) -> u8 {
+        self.sources
     }
 
     /// Adds source `seq`, a datagram of 1 to `MAX_DATAGRAM` bytes pushed at `now`, to the open

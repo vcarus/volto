@@ -31,6 +31,8 @@ pub(crate) use code::key as code_key;
 pub use decoder::Decoder;
 #[cfg(kani)]
 pub(crate) use decoder::{RING_LEN, ring_covers, ring_seq_of, ring_slot};
+#[cfg(any(test, kani))]
+pub(crate) use encoder::QUIET;
 pub(crate) use encoder::{Encoder, Window};
 pub(crate) use rule::{Fates, MOST, repairs};
 #[cfg(kani)]

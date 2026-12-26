@@ -1124,3 +1124,317 @@ async fn model_check_fec_control_loop_state_dormancy_and_epoch() {
         visited.len()
     );
 }
+
+// ---------------------------------------------------------------------------
+// 13. FEC Encoder burst/window & quiet-repair bounds exhaustive BFS (D150, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct EncoderStateKey {
+    /// Bucketed contiguous run length (`0`, `1..=4`, `5..=32`, `33..=63`, `64`).
+    run_bucket: u8,
+    /// Bucketed count of young sources in `run` before the open burst (`0`, `1..=4`, `5..=32`,
+    /// `33..=63`).
+    young_before_bucket: u8,
+    /// `0` when no burst is open, or `planned` in `{1, 2, 4, 16, 32}`.
+    planned: u8,
+    /// Bucketed open-burst source count (`0`, `1`, `2..=4`, `5..=31`, `32`).
+    sources_bucket: u8,
+    /// Whether `newest` has crossed 25-bit wraparound (`SEQ_MASK -> 0`).
+    wrapped: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EncoderOp {
+    Open(u8),
+    PushContig(u8),
+    PushGap,
+    TickWithinAge,
+    TickPastAge,
+    Close,
+}
+
+fn bucket_run(run: usize) -> u8 {
+    match run {
+        0 => 0,
+        1..=4 => 1,
+        5..=32 => 2,
+        33..=63 => 3,
+        _ => 4,
+    }
+}
+
+fn bucket_sources(sources: u8) -> u8 {
+    match sources {
+        0 => 0,
+        1 => 1,
+        2..=4 => 2,
+        5..=31 => 3,
+        _ => 4,
+    }
+}
+
+#[derive(Default)]
+struct EncoderCoverage {
+    saw_wraparound: bool,
+    saw_quiet: bool,
+    saw_window_gt_burst: bool,
+    saw_window_eq_burst: bool,
+    saw_max_window: bool,
+    saw_max_burst: bool,
+    closes_checked: usize,
+}
+
+fn replay_encoder_trace(trace: &[EncoderOp], cov: &mut EncoderCoverage) -> EncoderStateKey {
+    let base_time = Instant::now();
+    let age = Duration::from_millis(100);
+    let payload = [0x5au8; 4];
+
+    let mut enc = Encoder::default();
+    let mut now = base_time;
+    // Start just below `SEQ_MASK` so contiguous pushes immediately exercise 25-bit wraparound.
+    let mut next_seq = SEQ_MASK - 2;
+    let mut has_pushed = false;
+    let mut wrapped = false;
+    let mut open_planned = 0u8;
+    // Shadow contiguous run: `(seq, pushed_at)` ordered oldest to newest, capped at `MAX_WINDOW`.
+    let mut run_log: VecDeque<(u32, Instant)> = VecDeque::new();
+
+    for &op in trace {
+        match op {
+            EncoderOp::Open(planned) => {
+                assert_eq!(open_planned, 0);
+                enc.open(planned);
+                open_planned = planned;
+            }
+            EncoderOp::PushContig(n) => {
+                let remaining = fec::MAX_BURST - usize::from(enc.sources_for_tests());
+                let count = usize::from(n).min(remaining);
+                for _ in 0..count {
+                    let seq = next_seq;
+                    enc.push(seq, &payload, now);
+                    if has_pushed && seq == 0 {
+                        wrapped = true;
+                        cov.saw_wraparound = true;
+                    }
+                    has_pushed = true;
+                    if let Some(&(last_seq, _)) = run_log.back()
+                        && fec::add(last_seq, 1) != seq
+                    {
+                        run_log.clear();
+                    }
+                    run_log.push_back((seq, now));
+                    if run_log.len() > fec::MAX_WINDOW {
+                        run_log.pop_front();
+                    }
+                    next_seq = fec::add(seq, 1);
+                }
+            }
+            EncoderOp::PushGap => {
+                assert_eq!(enc.sources_for_tests(), 0);
+                let seq = fec::add(next_seq, 3);
+                enc.push(seq, &payload, now);
+                if has_pushed && seq < next_seq {
+                    wrapped = true;
+                    cov.saw_wraparound = true;
+                }
+                has_pushed = true;
+                run_log.clear();
+                run_log.push_back((seq, now));
+                next_seq = fec::add(seq, 1);
+            }
+            EncoderOp::TickWithinAge => {
+                now += Duration::from_millis(40);
+            }
+            EncoderOp::TickPastAge => {
+                now += age + Duration::from_millis(1);
+            }
+            EncoderOp::Close => {
+                let burst = usize::from(enc.sources_for_tests());
+                let planned = open_planned;
+                let run = enc.run_for_tests();
+                let newest = enc.newest_for_tests();
+                assert_eq!(run, run_log.len());
+                assert_eq!(newest, run_log.back().unwrap().0);
+
+                let (main, quiet) = enc.close(now, age);
+                open_planned = 0;
+                cov.closes_checked += 1;
+
+                let main_count = main.indexes().len();
+                let quiet_count = quiet.as_ref().map_or(0, |w| w.indexes().len());
+
+                assert!((1..=usize::from(planned)).contains(&main_count));
+                assert!(main_count + quiet_count <= usize::from(planned));
+                assert!(usize::from(planned) <= fec::MAX_BURST);
+                assert!(quiet_count <= fec::QUIET);
+                assert_eq!(main.indexes(), 0..main_count);
+
+                if let Some(ref q) = quiet {
+                    cov.saw_quiet = true;
+                    assert_eq!(q.indexes(), main_count..(main_count + quiet_count));
+                    assert_eq!(q.first(), main.first());
+                    assert_eq!(q.size(), main.size());
+                    assert_eq!(q.share(), 0);
+                }
+
+                assert!(burst <= main.size() && main.size() <= run && run <= fec::MAX_WINDOW);
+                assert_eq!(
+                    fec::add(main.first(), u32::try_from(main.size() - 1).unwrap()),
+                    newest
+                );
+
+                if main.size() > burst {
+                    cov.saw_window_gt_burst = true;
+                } else {
+                    cov.saw_window_eq_burst = true;
+                }
+                if main.size() == fec::MAX_WINDOW {
+                    cov.saw_max_window = true;
+                }
+                if burst == fec::MAX_BURST {
+                    cov.saw_max_burst = true;
+                }
+
+                // Every covered source must belong to the unbroken contiguous run ending at
+                // `newest`, and every source before the current burst must be within `age`.
+                let covered_start = run - main.size();
+                for (offset, &(seq, pushed_at)) in run_log.iter().skip(covered_start).enumerate() {
+                    assert_eq!(seq, fec::add(main.first(), u32::try_from(offset).unwrap()));
+                    let back = main.size() - 1 - offset;
+                    if back >= burst {
+                        assert!(
+                            now.saturating_duration_since(pushed_at) <= age,
+                            "pre-burst source included past age"
+                        );
+                    }
+                }
+                // If the window stopped before the full run, the immediately preceding source must
+                // have expired past `age`.
+                if covered_start > 0 {
+                    let (_, expired_at) = run_log[covered_start - 1];
+                    assert!(
+                        now.saturating_duration_since(expired_at) > age,
+                        "young pre-burst source omitted from window"
+                    );
+                }
+
+                // Verify `repairs()` yields the exact planned index ranges and `extra` flags.
+                let main_repairs: Vec<(u32, u8, u8, bool)> = enc
+                    .repairs(&main)
+                    .map(|r| (r.first, r.size, r.index, r.extra))
+                    .collect();
+                assert_eq!(main_repairs.len(), main_count);
+                for (i, (first, size, index, extra)) in main_repairs.into_iter().enumerate() {
+                    assert_eq!(first, main.first());
+                    assert_eq!(usize::from(size), main.size());
+                    assert_eq!(usize::from(index), i);
+                    assert_eq!(extra, i >= main.share());
+                }
+                if let Some(ref q) = quiet {
+                    let quiet_repairs: Vec<(u32, u8, u8, bool)> = enc
+                        .repairs(q)
+                        .map(|r| (r.first, r.size, r.index, r.extra))
+                        .collect();
+                    assert_eq!(quiet_repairs.len(), quiet_count);
+                    for (offset, (first, size, index, extra)) in
+                        quiet_repairs.into_iter().enumerate()
+                    {
+                        assert_eq!(first, main.first());
+                        assert_eq!(usize::from(size), main.size());
+                        assert_eq!(usize::from(index), main_count + offset);
+                        assert!(extra);
+                    }
+                }
+            }
+        }
+    }
+
+    let burst = usize::from(enc.sources_for_tests());
+    let run = enc.run_for_tests();
+    let young_before = (burst..run)
+        .take_while(|&back| {
+            let (_, pushed_at) = run_log[run - 1 - back];
+            now.saturating_duration_since(pushed_at) <= age
+        })
+        .count();
+
+    EncoderStateKey {
+        run_bucket: bucket_run(run),
+        young_before_bucket: bucket_run(young_before),
+        planned: open_planned,
+        sources_bucket: bucket_sources(enc.sources_for_tests()),
+        wrapped,
+    }
+}
+
+/// Exhaustively explores reachable [`Encoder`] states across representative `open(planned)`
+/// (`planned in {1, 2, 4, 16, 32}`), contiguous and sequence-gap pushes (including 25-bit
+/// `SEQ_MASK -> 0` wraparound), within-age and past-age time advances, and `close(now, age)`,
+/// proving burst/window repair count bounds, quiet-repair invariants, and contiguous age-bounded
+/// window membership at every close (D150, D169).
+#[test]
+fn model_check_fec_encoder_burst_and_window_invariants() {
+    let mut cov = EncoderCoverage::default();
+    let init = replay_encoder_trace(&[], &mut cov);
+    let mut visited: BTreeSet<EncoderStateKey> = BTreeSet::new();
+    let mut queue: VecDeque<(EncoderStateKey, Vec<EncoderOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        let mut ops = Vec::new();
+        if state.planned == 0 {
+            for planned in [1u8, 2, 4, 16, 32] {
+                ops.push(EncoderOp::Open(planned));
+            }
+            if state.young_before_bucket > 0 {
+                ops.push(EncoderOp::TickWithinAge);
+                ops.push(EncoderOp::TickPastAge);
+            }
+        } else {
+            if state.sources_bucket < 4 {
+                ops.push(EncoderOp::PushContig(1));
+                ops.push(EncoderOp::PushContig(4));
+                ops.push(EncoderOp::PushContig(32));
+            }
+            if state.sources_bucket == 0 && state.run_bucket > 0 {
+                ops.push(EncoderOp::PushGap);
+            }
+            if state.sources_bucket > 0 {
+                ops.push(EncoderOp::Close);
+            }
+            if state.young_before_bucket > 0 {
+                ops.push(EncoderOp::TickPastAge);
+            }
+        }
+
+        for op in ops {
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            let next = replay_encoder_trace(&next_trace, &mut cov);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        cov.saw_wraparound
+            && cov.saw_quiet
+            && cov.saw_window_gt_burst
+            && cov.saw_window_eq_burst
+            && cov.saw_max_window
+            && cov.saw_max_burst,
+        "BFS must cover wraparound, quiet repairs, window > burst, window == burst, MAX_WINDOW, \
+         and MAX_BURST"
+    );
+    assert!(
+        visited.len() >= 200 && transitions >= 900 && cov.closes_checked >= 1000,
+        "unexpectedly small Encoder state graph: visited={}, transitions={transitions}, closes={}",
+        visited.len(),
+        cov.closes_checked
+    );
+}

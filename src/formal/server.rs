@@ -4,6 +4,9 @@ use std::time::{Duration, Instant};
 
 use super::peer;
 use crate::auth::Authenticator;
+use crate::config::{
+    FilterRefusal, filter_refusal, normalise_filter, parse_targets, static_directives, target_level,
+};
 use crate::subscriber::Budget;
 use crate::tunnel::udp::budget::{
     CONNECTION_UNANSWERED_MULTIPLIER, DatagramRoom, QUEUED_DATAGRAM_COST, Unanswered,
@@ -1093,5 +1096,240 @@ fn model_check_quota_goaway_drain_invariants() {
     assert!(
         total_visited >= 30 && total_transitions >= 180,
         "unexpectedly small Quota graph: visited={total_visited}, transitions={total_transitions}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Log filter longest-prefix specificity, silencing & normalisation (D169)
+// ---------------------------------------------------------------------------
+
+/// Independent reference model of longest-prefix + last-writer-wins target specificity.
+fn ref_target_level(
+    directives: &[(Option<&str>, tracing::level_filters::LevelFilter)],
+    target: &str,
+) -> Option<tracing::level_filters::LevelFilter> {
+    let mut best: Option<(usize, tracing::level_filters::LevelFilter)> = None;
+    for &(prefix, level) in directives {
+        let matched_len = match prefix {
+            None => Some(0),
+            Some(p) if target.starts_with(p) => Some(p.len() + 1),
+            Some(_) => None,
+        };
+        if let Some(rank) = matched_len
+            && best.is_none_or(|(best_rank, _)| rank >= best_rank)
+        {
+            best = Some((rank, level));
+        }
+    }
+    best.map(|(_, level)| level)
+}
+
+/// Exhaustively explores 1-, 2-, and 3-directive log filter combinations drawn from
+/// `{None, "quinn", "volto", "volto::tunnel", "volto::congestion::record"}` x
+/// `{OFF, ERROR, WARN, INFO, DEBUG, TRACE}` plus bare words and whitespace padding, proving:
+/// - `normalise_filter` is idempotent on every input;
+/// - `parse_directives` and `target_level` match the independent longest-prefix reference model;
+/// - `filter_refusal` accepts iff the filter is non-empty, not a bare non-level typo, and leaves
+///   `"volto"` and every named `"volto:*"` sub-target enabled (`!= OFF`), agreeing with
+///   `parse_targets(...).would_enable(t, &Level::ERROR)` on every combination (D169).
+#[test]
+fn model_check_log_filter_specificity_and_silencing() {
+    use tracing::Level;
+    use tracing::level_filters::LevelFilter;
+
+    const TARGETS: [Option<&str>; 5] = [
+        None,
+        Some("quinn"),
+        Some("volto"),
+        Some("volto::tunnel"),
+        Some("volto::congestion::record"),
+    ];
+    const ALL_LEVELS: [(&str, LevelFilter); 6] = [
+        ("off", LevelFilter::OFF),
+        ("error", LevelFilter::ERROR),
+        ("warn", LevelFilter::WARN),
+        ("info", LevelFilter::INFO),
+        ("debug", LevelFilter::DEBUG),
+        ("trace", LevelFilter::TRACE),
+    ];
+    // For 3-directive combinations, `{off, error, debug}` spans OFF vs two distinct enabled levels
+    // across all 5^3 * 3^3 = 3,375 triples while keeping debug-build runtime well under 1 s.
+    const TRI_LEVELS: [(&str, LevelFilter); 3] = [
+        ("off", LevelFilter::OFF),
+        ("error", LevelFilter::ERROR),
+        ("debug", LevelFilter::DEBUG),
+    ];
+    const PROBE_TARGETS: [&str; 4] = [
+        "volto",
+        "volto::tunnel",
+        "volto::congestion::record",
+        "quinn",
+    ];
+
+    let format_dir = |target: Option<&str>, level_str: &str| -> String {
+        match target {
+            None => level_str.to_owned(),
+            Some(t) => format!("{t}={level_str}"),
+        }
+    };
+
+    let mut checked = 0usize;
+    let mut accepted = 0usize;
+    let mut refused_silences = 0usize;
+
+    let mut verify_combo = |dirs: &[(Option<&str>, &str, LevelFilter)]| {
+        let raw: String = dirs
+            .iter()
+            .map(|&(t, l, _)| format_dir(t, l))
+            .collect::<Vec<_>>()
+            .join(",");
+        let padded = format!(" , {raw} , ");
+        let norm = normalise_filter(&padded);
+        assert_eq!(norm, raw);
+        assert_eq!(
+            normalise_filter(&norm),
+            norm,
+            "normalise_filter must be idempotent for {raw:?}"
+        );
+
+        let parsed = static_directives(&norm);
+        assert_eq!(parsed.len(), dirs.len());
+        let ref_dirs: Vec<(Option<&str>, LevelFilter)> =
+            dirs.iter().map(|&(t, _, l)| (t, l)).collect();
+
+        let targets = parse_targets(&norm).expect("structured combo must build Targets");
+        for probe in PROBE_TARGETS {
+            let expected_level = ref_target_level(&ref_dirs, probe);
+            assert_eq!(target_level(&parsed, probe), expected_level);
+            let expected_error_enabled =
+                expected_level.is_some_and(|level| level != LevelFilter::OFF);
+            assert_eq!(
+                targets.would_enable(probe, &Level::ERROR),
+                expected_error_enabled,
+                "Targets::would_enable mismatch for {raw:?} on {probe}"
+            );
+        }
+
+        let own_silenced = ref_target_level(&ref_dirs, "volto")
+            .is_none_or(|level| level == LevelFilter::OFF)
+            || ref_dirs
+                .iter()
+                .filter_map(|&(t, _)| t)
+                .filter(|t| t.starts_with("volto:"))
+                .any(|sub| {
+                    ref_target_level(&ref_dirs, sub).is_none_or(|level| level == LevelFilter::OFF)
+                });
+
+        let refusal = filter_refusal("log.level", &norm);
+        if own_silenced {
+            assert!(
+                matches!(refusal, Some(FilterRefusal::Silences(_))),
+                "{raw:?} silences own lines but got {refusal:?}"
+            );
+            refused_silences += 1;
+        } else {
+            assert_eq!(refusal, None, "{raw:?} keeps own lines on but was refused");
+            accepted += 1;
+        }
+        checked += 1;
+    };
+
+    // 1-directive combinations (5 * 6 = 30).
+    for &t1 in &TARGETS {
+        for &(l1_str, l1) in &ALL_LEVELS {
+            verify_combo(&[(t1, l1_str, l1)]);
+        }
+    }
+
+    // 2-directive combinations (30 * 30 = 900).
+    for &t1 in &TARGETS {
+        for &(l1_str, l1) in &ALL_LEVELS {
+            for &t2 in &TARGETS {
+                for &(l2_str, l2) in &ALL_LEVELS {
+                    verify_combo(&[(t1, l1_str, l1), (t2, l2_str, l2)]);
+                }
+            }
+        }
+    }
+
+    // 3-directive combinations (15^3 = 3,375).
+    for &t1 in &TARGETS {
+        for &(l1_str, l1) in &TRI_LEVELS {
+            for &t2 in &TARGETS {
+                for &(l2_str, l2) in &TRI_LEVELS {
+                    for &t3 in &TARGETS {
+                        for &(l3_str, l3) in &TRI_LEVELS {
+                            verify_combo(&[(t1, l1_str, l1), (t2, l2_str, l2), (t3, l3_str, l3)]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Bare words and normalisation edge cases.
+    let bare_cases: [(&str, Option<&str>); 12] = [
+        ("", Some("not_a_level")),
+        ("   , , ", Some("not_a_level")),
+        ("off", Some("silences")),
+        ("OFF", Some("silences")),
+        ("0", Some("silences")),
+        ("1", Some("not_a_level")),
+        ("warning", Some("not_a_level")),
+        ("volto", Some("not_a_level")),
+        ("info", None),
+        ("INFO", None),
+        (" debug ", None),
+        ("TRACE", None),
+    ];
+    for (raw, expected) in bare_cases {
+        let norm = normalise_filter(raw);
+        assert_eq!(normalise_filter(&norm), norm);
+        let refusal = filter_refusal("log.level", &norm);
+        match expected {
+            None => assert_eq!(refusal, None, "{raw:?} should be accepted"),
+            Some("silences") => assert!(
+                matches!(refusal, Some(FilterRefusal::Silences(_))),
+                "{raw:?} should be refused as Silences, got {refusal:?}"
+            ),
+            Some("not_a_level") => assert!(
+                matches!(refusal, Some(FilterRefusal::NotALevel(_))),
+                "{raw:?} should be refused as NotALevel, got {refusal:?}"
+            ),
+            _ => unreachable!(),
+        }
+        checked += 1;
+    }
+
+    // Explicit specificity witnesses.
+    assert!(matches!(
+        filter_refusal("log.level", "info,volto=off"),
+        Some(FilterRefusal::Silences(_))
+    ));
+    assert!(matches!(
+        filter_refusal("log.level", "off,volto::tunnel=debug"),
+        Some(FilterRefusal::Silences(_))
+    ));
+    assert!(matches!(
+        filter_refusal("log.level", "volto=off,volto::congestion::record=debug"),
+        Some(FilterRefusal::Silences(_))
+    ));
+    assert!(matches!(
+        filter_refusal("log.level", "volto=info,volto::tunnel=off"),
+        Some(FilterRefusal::Silences(_))
+    ));
+    assert_eq!(filter_refusal("log.level", "off,volto=info"), None);
+    assert_eq!(
+        filter_refusal(
+            "log.level",
+            "volto=info,volto::tunnel=off,volto::tunnel=debug"
+        ),
+        None
+    );
+
+    assert!(
+        checked >= 4300 && accepted >= 1000 && refused_silences >= 1000,
+        "unexpectedly small filter exploration: checked={checked}, accepted={accepted}, \
+         silences={refused_silences}"
     );
 }
