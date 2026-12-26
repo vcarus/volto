@@ -103,7 +103,7 @@ Usernames and passwords must be non-empty, usernames must be unique, at most 32 
 | `answer_before_connect` | bool | `true` | Send TCP CONNECT `200` right after DNS and policy admission before the target TCP handshake completes (failed connects then reset the stream with `H3_CONNECT_ERROR` or `H3_INTERNAL_ERROR`); `false` uses RFC 9114 §4.4 post-connect responses |
 | `max_streams_bidi` | integer | `1024` | Concurrent bidirectional streams (`1..65536`) granted **after** one request on the connection authenticates (connections start at a fixed `16` before authentication) |
 | `max_idle_timeout` | seconds | `60` | QUIC connection idle timeout (`1..3600`); also bounds pre-tunnel handshakes, HEADERS reads and early responses, while unauthenticated connections must authenticate within `2 * max_idle_timeout` |
-| `keep_alive_interval` | seconds | `20` | QUIC keep-alive period (`0` disables); **must be strictly less than `max_idle_timeout / 2`** |
+| `keep_alive_interval` | seconds | `20` | QUIC keep-alive period (`0` disables); **must be strictly less than `max_idle_timeout / 2`**. Values of `30` or higher emit a preflight warning because idle UDP conntrack entries on NATs and L4 UDP DNAT relays typically expire at 30 s even when `max_idle_timeout` is higher |
 | `initial_mtu` | bytes | `1200` | Initial QUIC UDP payload size (`1200..1452`, `1242` in `script/config.example.toml`) sent before path feedback exists |
 | `mtu_discovery` | bool | `true` | Enable upward DPLPMTUD probing (RFC 8899); `false` stops upward probes while keeping black-hole fallback to 1200 bytes |
 | `mtu_upper_bound` | bytes | `1436` | Upper UDP payload ceiling (`initial_mtu..1472`) for DPLPMTUD; ignored when `mtu_discovery = false` |
