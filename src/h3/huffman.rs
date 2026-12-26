@@ -229,6 +229,37 @@ pub fn decode(encoded: &[u8]) -> Result<Vec<u8>, Violation> {
     Ok(out)
 }
 
+/// Encodes `plain` with the RFC 7541 Appendix B Huffman table and returns `(encoded, pad_bits)`,
+/// where `pad_bits` (`0..8`) is the count of trailing `1` EOS-prefix bits appended to reach an
+/// octet boundary. Exposed only through [`crate::h3api`] for the `huffman` fuzz oracle (D78).
+#[doc(hidden)]
+pub fn encode_with_padding(plain: &[u8]) -> (Vec<u8>, u8) {
+    let mut out = Vec::with_capacity(plain.len());
+    let mut acc = 0u64;
+    let mut bits = 0u32;
+
+    for &byte in plain {
+        let (code, len) = CODES[usize::from(byte)];
+        acc = (acc << len) | u64::from(code);
+        bits += u32::from(len);
+        while bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((acc >> bits) & 0xff).expect("masked to one byte"));
+        }
+    }
+
+    let pad_bits = if bits > 0 {
+        let pad = 8 - bits;
+        let last = ((acc << pad) | ((1u64 << pad) - 1)) & 0xff;
+        out.push(u8::try_from(last).expect("masked to one byte"));
+        u8::try_from(pad).expect("pad is 1..=7")
+    } else {
+        0
+    };
+
+    (out, pad_bits)
+}
+
 /// The one error this module produces: a stream error, not a connection one, by our own rule;
 /// `stream_error` in [`super::qpack`] states the reason.
 fn failed(detail: &'static str) -> Violation {
@@ -348,5 +379,16 @@ mod tests {
             assert_eq!(error.code(), Code::QPACK_DECOMPRESSION_FAILED);
             assert!(!error.is_connection_error(), "{error}");
         }
+    }
+
+    #[test]
+    fn encode_with_padding_round_trips_and_reports_exact_pad_bits() {
+        assert_eq!(encode_with_padding(b""), (Vec::new(), 0));
+        // '0' is 5 bits (00000), so 3 bits of all-ones padding follow.
+        assert_eq!(encode_with_padding(b"0"), (vec![0b0000_0111], 3));
+        let all: Vec<u8> = (0..=255u8).collect();
+        let (encoded, pad_bits) = encode_with_padding(&all);
+        assert!(pad_bits < 8);
+        assert_eq!(decode(&encoded).expect("decodes"), all);
     }
 }
