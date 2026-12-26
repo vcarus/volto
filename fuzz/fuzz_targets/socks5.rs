@@ -33,8 +33,8 @@ use std::net::SocketAddr;
 
 use libfuzzer_sys::fuzz_target;
 use volto::client::socks5::{
-    Address, Command, Host, MAX_DOMAIN, MAX_HANDSHAKE, MAX_REPLY, greeting, method_reply,
-    parse_reply, put_udp_header, reply, request, udp_header,
+    Address, Command, Host, HostRef, MAX_DOMAIN, MAX_HANDSHAKE, MAX_REPLY, greeting, method_reply,
+    parse_reply, put_udp_header, reply, request, udp_header, udp_header_ref,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -118,7 +118,23 @@ fn first_answer<T: Debug + PartialEq, E: Debug + PartialEq>(
 
 /// Reads `data` as a datagram from the SOCKS5 client.
 fn datagram(data: &[u8]) {
-    let Ok((address, payload)) = udp_header(data) else {
+    let borrowed = udp_header_ref(data);
+    let owned = udp_header(data);
+    match (&borrowed, &owned) {
+        (Ok((addr_ref, payload_ref)), Ok((addr, payload))) => {
+            assert_eq!(addr_ref.port, addr.port);
+            match (addr_ref.host, &addr.host) {
+                (HostRef::Ip(a), Host::Ip(b)) => assert_eq!(a, *b),
+                (HostRef::Name(a), Host::Name(b)) => assert_eq!(a, &**b),
+                _ => panic!("udp_header_ref and udp_header disagreed on host variant"),
+            }
+            assert_eq!(payload_ref.as_ptr(), payload.as_ptr());
+            assert_eq!(payload_ref.len(), payload.len());
+        }
+        (Err(e1), Err(e2)) => assert_eq!(e1, e2),
+        _ => panic!("udp_header_ref and udp_header disagreed on Ok/Err"),
+    }
+    let Ok((address, payload)) = owned else {
         return;
     };
     let header = data

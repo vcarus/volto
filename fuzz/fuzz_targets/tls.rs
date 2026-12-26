@@ -24,10 +24,13 @@
 //! * 10: static X.509 and private-key DER inspection (`fuzz_inspect_leaf_and_key`) on arbitrary
 //!   bytes and mutated classical/ML-DSA leaf certificates and keys, asserting output invariants
 //!   and an empty AWS-LC error queue after every call.
+//! * 11: RFC 9849 `ECHConfigList` wire parsing (`fuzz_parse_ech_config_list`) on arbitrary bytes
+//!   and mutated real `ECHConfigList` encodings, asserting agreement between `single_config` /
+//!   `ConfigFields::parse` and `summarize_ech_config_list`.
 //!
 //! Every server holds two chains, a classical one and an ML-DSA one (D146), and libssl picks one
-//! from the client's `signature_algorithms`. First bytes `0..=10` select their mode directly;
-//! larger bytes select `byte % 11`.
+//! from the client's `signature_algorithms`. First bytes `0..=11` select their mode directly;
+//! larger bytes select `byte % 12`.
 //!
 //! The oracles besides "no panic and no abort": after every read the provider holds at most
 //! `PROBE_HELD_LIMIT` bytes of its own, and a session never moves back a level.
@@ -46,7 +49,7 @@ use rustls::quic::{ClientConnection, Version};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use volto::tls::{
     EchKey, EchKeySet, ProbeSession, ServerConfig, fuzz_inspect_leaf_and_key,
-    probe_server_config_gated,
+    fuzz_parse_ech_config_list, probe_server_config_gated,
 };
 
 #[path = "tls/common.rs"]
@@ -71,6 +74,7 @@ struct Fixture {
     /// client sent after it.
     plain_retry: (Vec<u8>, Vec<u8>),
     ech_retry: (Vec<u8>, Vec<u8>),
+    ech_list: Vec<u8>,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
     ml_dsa_cert_der: Vec<u8>,
@@ -311,6 +315,7 @@ fn fixture() -> &'static Fixture {
             ml_dsa_hello: first_flight(&ml_dsa_client),
             plain_retry: retry_pair(&plain, &client_config(None, Some(retry_groups()))),
             ech_retry: retry_pair(&ech, &client_config(Some(&ech_list), Some(retry_groups()))),
+            ech_list,
             plain,
             ech,
             gated,
@@ -393,7 +398,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let f = fixture();
-    let mode = if mode <= 10 { mode } else { mode % 11 };
+    let mode = if mode <= 11 { mode } else { mode % 12 };
     match mode {
         0 | 1 => {
             let config = if mode == 0 { &f.plain } else { &f.ech };
@@ -471,6 +476,18 @@ fuzz_target!(|data: &[u8]| {
                     let key = mutated(&f.ml_dsa_key_der, key_flips);
                     fuzz_inspect_leaf_and_key(&leaf, Some(&key));
                 }
+            }
+        }
+        11 => {
+            let Some((&sub, rest)) = rest.split_first() else {
+                fuzz_parse_ech_config_list(&[]);
+                return;
+            };
+            if sub & 1 == 0 {
+                fuzz_parse_ech_config_list(rest);
+            } else {
+                let mutated_list = mutated(&f.ech_list, rest);
+                fuzz_parse_ech_config_list(&mutated_list);
             }
         }
         // 5.

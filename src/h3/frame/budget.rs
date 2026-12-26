@@ -112,9 +112,9 @@ impl BufferBudget {
         }
     }
 
-    /// Bytes currently charged to this connection, for the unit tests.
-    #[cfg(test)]
-    pub(super) fn held(&self) -> usize {
+    /// Bytes currently charged to this connection, for unit tests and fuzz targets.
+    #[doc(hidden)]
+    pub fn held(&self) -> usize {
         self.held.load(Ordering::Relaxed)
     }
 }

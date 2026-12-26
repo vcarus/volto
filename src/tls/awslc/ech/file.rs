@@ -294,6 +294,38 @@ pub fn summarize_ech_config_list(list: &[u8]) -> Result<Vec<EchConfigEntry>> {
     Ok(entries)
 }
 
+/// Fuzz entry point for RFC 9849 `ECHConfigList` and `ECHConfig` wire parsing, exercising
+/// [`summarize_ech_config_list`], [`single_config`], [`ConfigFields::parse`], and
+/// [`check_public_name`] and asserting consistency between the single-config and list parsers.
+#[doc(hidden)]
+pub fn fuzz_parse_ech_config_list(bytes: &[u8]) {
+    let summary = summarize_ech_config_list(bytes);
+    if let Ok(config) = single_config(bytes)
+        && let Ok(fields) = ConfigFields::parse(config)
+    {
+        let _ = check_public_name(&fields.public_name);
+        let entries = summary
+            .as_ref()
+            .expect("valid single ECHConfigList must also pass summarize_ech_config_list");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0],
+            EchConfigEntry::Supported {
+                config_id: fields.config_id,
+                kem: KEM_X25519_HKDF_SHA256,
+                public_name: fields.public_name,
+                max_name_length: fields.max_name_length,
+            }
+        );
+    }
+    if let Ok(fields) = ConfigFields::parse(bytes) {
+        let _ = check_public_name(&fields.public_name);
+    }
+    if let Ok(name) = std::str::from_utf8(bytes) {
+        let _ = check_public_name(name);
+    }
+}
+
 /// What a read off the end of an ECHConfig is reported as.
 const ENDS_EARLY: &str = "the ECHConfig ends early";
 

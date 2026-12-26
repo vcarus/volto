@@ -135,7 +135,8 @@ impl BufferedKind {
 /// the advertised limit can be refused here, but only one whose Huffman-coded literals are longer
 /// than the literals themselves. No encoder sends that, because Huffman coding is optional per
 /// field.
-const MAX_BUFFERED_FRAME: u64 = MAX_FIELD_SECTION_SIZE;
+#[doc(hidden)]
+pub const MAX_BUFFERED_FRAME: u64 = MAX_FIELD_SECTION_SIZE;
 
 /// How many reserved or unknown frames one request stream may make this server skip before it is a
 /// stream error of type H3_EXCESSIVE_LOAD.

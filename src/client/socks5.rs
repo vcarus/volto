@@ -108,15 +108,17 @@ pub enum Host {
 }
 
 /// Borrowed form of [`Address`] for zero-allocation UDP table lookups.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct AddressRef<'a> {
-    pub(crate) host: HostRef<'a>,
-    pub(crate) port: u16,
+pub struct AddressRef<'a> {
+    pub host: HostRef<'a>,
+    pub port: u16,
 }
 
 /// Borrowed form of [`Host`].
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum HostRef<'a> {
+pub enum HostRef<'a> {
     Ip(IpAddr),
     Name(&'a str),
 }
@@ -241,7 +243,8 @@ pub fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
 
 /// Reads the header of a datagram from the SOCKS5 client, returning a borrowed target and the
 /// payload behind it without allocating.
-pub(crate) fn udp_header_ref(datagram: &[u8]) -> Result<(AddressRef<'_>, &[u8]), Unusable> {
+#[doc(hidden)]
+pub fn udp_header_ref(datagram: &[u8]) -> Result<(AddressRef<'_>, &[u8]), Unusable> {
     let Some(&[_, _, fragment]) = datagram.first_chunk::<3>() else {
         return Err(Unusable::Malformed);
     };

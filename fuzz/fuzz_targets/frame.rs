@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use volto::h3::frame::{BufferBudget, Frame, FrameDecoder, Item, StreamKind};
+use volto::h3::frame::{BufferBudget, Frame, FrameDecoder, Item, MAX_BUFFERED_FRAME, StreamKind};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&control, rest)) = data.split_first() else {
@@ -37,7 +37,7 @@ fuzz_target!(|data: &[u8]| {
     let promote = matches!(kind, StreamKind::Request | StreamKind::Response) && control & 0x80 != 0;
 
     let budget = Arc::new(BufferBudget::default());
-    let mut decoder = FrameDecoder::new(kind, budget);
+    let mut decoder = FrameDecoder::new(kind, Arc::clone(&budget));
 
     // One copy of the input, sliced per chunk: a `slice` is a refcount bump, where a copy per chunk
     // would allocate per 1..16 input bytes.
@@ -53,7 +53,12 @@ fuzz_target!(|data: &[u8]| {
 
         decoder.push(chunk);
         loop {
-            match decoder.next_item() {
+            let step = decoder.next_item();
+            assert!(
+                u64::try_from(budget.held()).is_ok_and(|held| held <= MAX_BUFFERED_FRAME),
+                "single FrameDecoder exceeded MAX_BUFFERED_FRAME"
+            );
+            match step {
                 Ok(Some(item)) => {
                     if promote && let Item::Frame(Frame::Headers(_)) = item {
                         decoder.connect_completed();
@@ -66,4 +71,6 @@ fuzz_target!(|data: &[u8]| {
         }
         let _ = decoder.at_frame_boundary();
     }
+    drop(decoder);
+    assert_eq!(budget.held(), 0, "FrameDecoder leaked BufferBudget charge");
 });
