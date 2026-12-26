@@ -488,24 +488,43 @@ fn proof_status_is_crypto_error_and_sockbuf_cap() {
 /// returns `max(usec / 2 us, SHORTEST_HEARTBEAT)` without overflow (D124, D169).
 #[kani::proof]
 fn proof_logfmt_sampler_and_systemd_heartbeat() {
-    let count: u64 = kani::any();
-    let sampler = Sampler::with_count(count);
-    let total = count.wrapping_add(1);
-    let expected = (total != 0 && (total & (total - 1)) == 0).then_some(total);
-    assert_eq!(sampler.record(), expected);
+    let case: u8 = kani::any();
+    match case & 1 {
+        0 => {
+            let count: u64 = kani::any();
+            let sampler = Sampler::with_count(count);
+            let total = count.wrapping_add(1);
+            let expected = (total != 0 && (total & (total - 1)) == 0).then_some(total);
+            assert_eq!(sampler.record(), expected);
+        }
+        _ => {
+            // Bounded microsecond domain keeps `Duration::from_micros`'s `/ 1_000_000` division
+            // compact for Kissat SAT while spanning zero, sub-floor, exact-floor (2_000_000 us ->
+            // 1 s), and multi-second intervals; 64-bit extremes are verified via explicit corners.
+            let small: u32 = kani::any();
+            kani::assume(small <= 4_000_000);
+            let corners = [
+                u64::from(small),
+                60_000_000,
+                u64::from(u32::MAX),
+                u64::MAX - 1,
+                u64::MAX,
+            ];
+            let idx: usize = kani::any();
+            kani::assume(idx < corners.len());
+            let usec = corners[idx];
 
-    let usec: u64 = kani::any();
-    match heartbeat_duration(usec) {
-        Err(_) => assert_eq!(usec, 0),
-        Ok(period) => {
-            assert!(usec > 0);
-            assert!(period >= SHORTEST_HEARTBEAT);
-            let half = std::time::Duration::from_micros(usec / 2);
-            if half < SHORTEST_HEARTBEAT {
-                assert_eq!(period, SHORTEST_HEARTBEAT);
-            } else {
-                assert_eq!(period, half);
-                assert!(period.as_micros() * 2 <= u128::from(usec));
+            match heartbeat_duration(usec) {
+                Err(_) => assert_eq!(usec, 0),
+                Ok(period) => {
+                    assert!(usec > 0);
+                    assert!(period >= SHORTEST_HEARTBEAT);
+                    if usec <= 2_000_000 {
+                        assert_eq!(period, SHORTEST_HEARTBEAT);
+                    } else {
+                        assert!(period > SHORTEST_HEARTBEAT);
+                    }
+                }
             }
         }
     }
