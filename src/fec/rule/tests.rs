@@ -406,3 +406,20 @@ fn loss_only_in_runs_of_40_to_200_asks_for_none() {
         }
     }
 }
+
+/// `Fates::settled` saturates both arrived and lost counts (including skipped gaps) at `u64::MAX`.
+#[test]
+fn fates_settled_saturates_at_u64_max() {
+    let now = Instant::now();
+    let mut fates = Fates::new();
+    fates.window.settled = (u64::MAX, u64::MAX);
+
+    // Arrive seq 0, skip seq 1, then advance past `REORDER` to settle both an arrived entry (0),
+    // a lost pending entry (1), and skipped gaps beyond `REORDER`.
+    fates.arrived(0, now);
+    fates.arrived(2, now);
+    fates.arrived(REORDER + 10, now);
+
+    assert_eq!(fates.settled(), (u64::MAX, u64::MAX));
+    fates.assert_invariants();
+}

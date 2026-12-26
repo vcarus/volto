@@ -783,7 +783,7 @@ impl Receiver {
     ) {
         self.fates.arrived(seq, now);
         for (_, datagram) in self.decoder.source(seq, datagram) {
-            self.counts.recovered += 1;
+            self.counts.recovered = self.counts.recovered.saturating_add(1);
             recovered(datagram);
         }
     }
@@ -806,7 +806,7 @@ impl Receiver {
         else {
             return;
         };
-        self.counts.repairs_received += 1;
+        self.counts.repairs_received = self.counts.repairs_received.saturating_add(1);
         let Some(symbol_len) = body
             .len()
             .checked_add(2)
@@ -823,8 +823,81 @@ impl Receiver {
                     mask_body(direction, fields, rest);
                 })
         {
-            self.counts.recovered += 1;
+            self.counts.recovered = self.counts.recovered.saturating_add(1);
             recovered(datagram);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fec::Encoder;
+
+    /// `ReceiverCounts::recovered` and `repairs_received` saturate at `u64::MAX` instead of
+    /// overflowing on both repair-triggered and source-triggered recoveries.
+    #[test]
+    fn receiver_counts_saturate_at_u64_max() {
+        let keys = Keys::derive(&[7u8; 32]);
+        let direction = Direction::new(&keys, 42, Origin::Client);
+        let now = Instant::now();
+
+        let mut receiver = Receiver::new();
+        receiver.counts.recovered = u64::MAX;
+        receiver.counts.repairs_received = u64::MAX;
+
+        // Burst 1: deliver source 1 then repair, triggering recovery inside `Receiver::repair`.
+        let mut encoder = Encoder::default();
+        encoder.open(2);
+        encoder.push(0, b"alpha-0", now);
+        encoder.push(1, b"beta-1", now);
+        let (window, _) = encoder.close(now, FIRST_AGE);
+        let repair1 = encoder.repairs(&window).next().expect("burst 1 repair");
+        let (len1, raw1) = repair1.symbol.split_at(2);
+        let fields1 = Fields {
+            flow: 1,
+            seq: repair1.first,
+            kind: Kind::Repair {
+                size: repair1.size,
+                index: repair1.index,
+                length: [len1[0], len1[1]],
+            },
+        };
+        let mut body1 = raw1.to_vec();
+        mask_body(&direction, fields1, &mut body1);
+
+        let mut got = Vec::new();
+        receiver.source(1, b"beta-1", now, |d| got.push(d.to_vec()));
+        receiver.repair(&direction, fields1, &body1, |d| got.push(d.to_vec()));
+        assert_eq!(got, vec![b"alpha-0".to_vec()]);
+        assert_eq!(receiver.counts.repairs_received, u64::MAX);
+        assert_eq!(receiver.counts.recovered, u64::MAX);
+
+        // Burst 2: deliver repair first then source 3, triggering recovery inside `Receiver::source`.
+        let mut encoder2 = Encoder::default();
+        encoder2.open(2);
+        encoder2.push(2, b"gamma-2", now);
+        encoder2.push(3, b"delta-3", now);
+        let (window2, _) = encoder2.close(now, FIRST_AGE);
+        let repair2 = encoder2.repairs(&window2).next().expect("burst 2 repair");
+        let (len2, raw2) = repair2.symbol.split_at(2);
+        let fields2 = Fields {
+            flow: 1,
+            seq: repair2.first,
+            kind: Kind::Repair {
+                size: repair2.size,
+                index: repair2.index,
+                length: [len2[0], len2[1]],
+            },
+        };
+        let mut body2 = raw2.to_vec();
+        mask_body(&direction, fields2, &mut body2);
+
+        got.clear();
+        receiver.repair(&direction, fields2, &body2, |d| got.push(d.to_vec()));
+        receiver.source(3, b"delta-3", now, |d| got.push(d.to_vec()));
+        assert_eq!(got, vec![b"gamma-2".to_vec()]);
+        assert_eq!(receiver.counts.repairs_received, u64::MAX);
+        assert_eq!(receiver.counts.recovered, u64::MAX);
     }
 }

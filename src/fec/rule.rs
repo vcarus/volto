@@ -136,14 +136,14 @@ impl PendingWindow {
             let arrived = pending.arrived >> d & 1 == 1;
             on_pending_fate(arrived);
             if arrived {
-                self.settled.0 += 1;
+                self.settled.0 = self.settled.0.saturating_add(1);
             } else {
-                self.settled.1 += 1;
+                self.settled.1 = self.settled.1.saturating_add(1);
             }
             settled_any = true;
         }
         let skipped = ahead.saturating_sub(REORDER);
-        self.settled.1 += u64::from(skipped);
+        self.settled.1 = self.settled.1.saturating_add(u64::from(skipped));
         pending.arrived = pending.arrived.checked_shl(ahead).unwrap_or(0) | 1;
         pending.known = REORDER.min(pending.known + ahead);
         pending.highest = seq;

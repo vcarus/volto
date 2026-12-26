@@ -13,6 +13,21 @@ use crate::quic::obfuscation::Keys;
 use crate::quicapi::AsyncUdpSocket;
 use crate::quicapi::udp::Transmit;
 
+/// Adds `delta` to `now`, halving `delta` on overflow so burst and quiet-repair deadlines clamp
+/// cleanly instead of panicking under `overflow-checks = true`.
+fn saturating_deadline(now: Instant, mut delta: Duration) -> Instant {
+    if let Some(target) = now.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = now.checked_add(delta) {
+            return target;
+        }
+    }
+    now
+}
+
 /// The socket a source went out through, and where to; a burst's repairs follow its last source.
 struct Route {
     socket: Arc<dyn AsyncUdpSocket>,
@@ -244,7 +259,7 @@ impl Sender {
                 self.encoder.open(self.repairs);
                 self.protected_under_ceiling = true;
                 self.pending = Some(Pending {
-                    due: now + BURST_TIME,
+                    due: saturating_deadline(now, BURST_TIME),
                     route: route.to_owned(),
                     paid: 0,
                     stage: Stage::Open,
@@ -297,7 +312,7 @@ impl Sender {
         let framed = self.frame_repairs(&window);
         self.transmit(&pending.route, &framed, &mut pending.paid, now);
         self.pending = quiet.map(|window| Pending {
-            due: now + self.age,
+            due: saturating_deadline(now, self.age),
             stage: Stage::Quiet(window),
             ..pending
         });
