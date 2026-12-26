@@ -165,7 +165,11 @@ thread_local! {
 /// place so re-entrant sends never conflict on an open `RefCell` borrow.
 fn take_send_buf() -> Vec<u8> {
     SEND_BUF
-        .try_with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        })
         .unwrap_or_default()
 }
 
@@ -177,10 +181,10 @@ fn put_send_buf(mut buf: Vec<u8>) {
     }
     buf.clear();
     let _ = SEND_BUF.try_with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if buf.capacity() > slot.capacity() {
-            *slot = buf;
-        }
+        let replaced = cell.try_borrow_mut().ok().and_then(|mut slot| {
+            (buf.capacity() > slot.capacity()).then(|| std::mem::replace(&mut *slot, buf))
+        });
+        drop(replaced);
     });
 }
 
