@@ -239,7 +239,12 @@ fn the_listener_must_be_on_loopback() {
 #[test]
 fn a_fingerprint_is_read_with_or_without_colons_in_either_case() {
     let bare = FINGERPRINT.replace(':', "");
-    for written in [FINGERPRINT.to_owned(), bare.clone(), bare.to_lowercase()] {
+    for written in [
+        FINGERPRINT.to_owned(),
+        FINGERPRINT.to_lowercase(),
+        bare.clone(),
+        bare.to_lowercase(),
+    ] {
         let parsed = parse_fingerprint(&written).expect("a fingerprint");
         assert_eq!(parsed[..2], [0x00, 0x11], "{written}");
         assert_eq!(parsed[31], 0xff, "{written}");
@@ -249,6 +254,10 @@ fn a_fingerprint_is_read_with_or_without_colons_in_either_case() {
 #[test]
 fn a_malformed_fingerprint_is_refused() {
     let bare = FINGERPRINT.replace(':', "");
+    // Misplaced colon keeping exact length 95: swaps colon with following hex digit.
+    let mut swapped_colon = FINGERPRINT.as_bytes().to_vec();
+    swapped_colon.swap(2, 3);
+    let swapped_colon = String::from_utf8(swapped_colon).expect("ascii");
     for written in [
         String::new(),
         bare[..62].to_owned(),
@@ -256,7 +265,12 @@ fn a_malformed_fingerprint_is_refused() {
         bare.replacen('0', "g", 1),
         format!("+{}", &bare[1..]),
         FINGERPRINT.replacen(':', "", 1),
+        format!("{FINGERPRINT}:"),
+        format!(":{FINGERPRINT}"),
+        swapped_colon,
         format!("{}é", &bare[..62]),
+        format!("{}é", &FINGERPRINT[..93]),
+        format!("é{}", &bare[2..]),
     ] {
         assert_eq!(parse_fingerprint(&written), None, "{written}");
     }

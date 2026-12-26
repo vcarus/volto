@@ -136,6 +136,9 @@ const PADDING_PARAMETER: [u8; 2] = (0x4000 | (31 * 100 + 27_u16)).to_be_bytes();
 /// The bytes of [`PADDING_PARAMETER`] before its value: the identifier and a two-byte length.
 const PADDING_HEADER_LEN: usize = 4;
 
+/// Maximum value length representable in a two-byte QUIC variable-length integer (RFC 9000 §16).
+const MAX_TWO_BYTE_VARINT: usize = (1 << 14) - 1;
+
 // The padding parameter's length fits the two-byte variable-length encoding it is written in.
 const _: () = assert!(ml_dsa_hello_len(None) < 1 << 14);
 const _: () = assert!(ml_dsa_hello_len(Some(MlDsaAlgorithm::MlDsa44)) < 1 << 14);
@@ -148,9 +151,32 @@ const _: () = assert!(
 );
 const _: () = assert!(CLASSICAL_RANDOM_PADDING_MAX < 1 << 14);
 
-/// Appends [`PADDING_PARAMETER`] carrying `value_len` zero bytes to `encoded`. `value_len` must
-/// fit the two-byte QUIC varint encoding (`< 2^14`), enforced by the const assertions above.
+/// Returns the zero-byte value length for [`PADDING_PARAMETER`] so that a ClientHello of
+/// `hello_base + encoded_len` bytes reaches at least `min_hello_len` wire bytes, or `None` when no
+/// padding is needed. Clamped to [`MAX_TWO_BYTE_VARINT`] so the two-byte varint length field can
+/// never overflow into its `0x40` prefix bits.
+const fn padding_value_len(
+    encoded_len: usize,
+    hello_base: usize,
+    min_hello_len: usize,
+) -> Option<usize> {
+    let short = min_hello_len.saturating_sub(hello_base.saturating_add(encoded_len));
+    if short == 0 {
+        return None;
+    }
+    let value_len = short.saturating_sub(PADDING_HEADER_LEN);
+    Some(if value_len > MAX_TWO_BYTE_VARINT {
+        MAX_TWO_BYTE_VARINT
+    } else {
+        value_len
+    })
+}
+
+/// Appends [`PADDING_PARAMETER`] carrying `value_len` zero bytes to `encoded`. `value_len` is
+/// clamped to [`MAX_TWO_BYTE_VARINT`] so the two-byte QUIC varint length prefix (`0x40`) is never
+/// corrupted.
 fn append_padding(encoded: &[u8], value_len: usize) -> Vec<u8> {
+    let value_len = value_len.min(MAX_TWO_BYTE_VARINT);
     let mut padded = Vec::with_capacity(encoded.len() + PADDING_HEADER_LEN + value_len);
     padded.extend_from_slice(encoded);
     let [high, low] = u16::try_from(value_len).unwrap_or_default().to_be_bytes();
@@ -171,11 +197,9 @@ fn append_padding(encoded: &[u8], value_len: usize) -> Vec<u8> {
 /// copy as a reference to the outer extension. The server name is not counted, so the ClientHello
 /// is longer than the minimum by the name's extension when it has one.
 fn pad_parameters(encoded: &[u8], hello_base: usize, min_hello_len: usize) -> Vec<u8> {
-    let short = min_hello_len.saturating_sub(hello_base.saturating_add(encoded.len()));
-    if short > 0 {
-        append_padding(encoded, short.saturating_sub(PADDING_HEADER_LEN))
-    } else {
-        encoded.to_vec()
+    match padding_value_len(encoded.len(), hello_base, min_hello_len) {
+        Some(value_len) => append_padding(encoded, value_len),
+        None => encoded.to_vec(),
     }
 }
 
@@ -461,7 +485,7 @@ impl Session {
             } => pad_parameters(
                 encoded,
                 base,
-                min_len + crate::jitter::range_usize(0, spread),
+                min_len.saturating_add(crate::jitter::range_usize(0, spread)),
             ),
             HelloPadding::RandomizedExtra { max_extra } => {
                 append_padding(encoded, crate::jitter::range_usize(0, max_extra))
@@ -608,4 +632,38 @@ unsafe fn leaf_sha256(ssl: *const sys::SSL) -> Option<[u8; FINGERPRINT_LEN]> {
         .as_ref()
         .try_into()
         .ok()
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{MAX_TWO_BYTE_VARINT, PADDING_HEADER_LEN, padding_value_len};
+
+    /// Proves that `padding_value_len` never overflows for arbitrary inputs, always bounds any
+    /// returned value length to the RFC 9000 two-byte varint ceiling (`0x3fff`), and reaches at
+    /// least `min_hello_len` wire bytes whenever `hello_base + encoded_len < min_hello_len` and
+    /// the shortfall fits within `PADDING_HEADER_LEN + MAX_TWO_BYTE_VARINT`.
+    #[kani::proof]
+    fn proof_client_hello_padding_two_byte_varint_bounds() {
+        let encoded_len: usize = kani::any();
+        let hello_base: usize = kani::any();
+        let min_hello_len: usize = kani::any();
+
+        let result = padding_value_len(encoded_len, hello_base, min_hello_len);
+        let current = hello_base.saturating_add(encoded_len);
+        let short = min_hello_len.saturating_sub(current);
+
+        match result {
+            None => {
+                assert!(current >= min_hello_len);
+            }
+            Some(v) => {
+                assert!(v <= MAX_TWO_BYTE_VARINT);
+                assert!(current < min_hello_len);
+                if short <= PADDING_HEADER_LEN + MAX_TWO_BYTE_VARINT {
+                    let wire_len = current.saturating_add(PADDING_HEADER_LEN).saturating_add(v);
+                    assert!(wire_len >= min_hello_len);
+                }
+            }
+        }
+    }
 }

@@ -676,28 +676,36 @@ fn parse_address(text: &str, surge: Surge, socks5_proxy: Option<SocketAddr>) -> 
     })
 }
 
+/// Decodes one ASCII hexadecimal digit to its 4-bit value.
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// The 32 bytes of a fingerprint written as 64 hexadecimal digits, in either case, either without
 /// separators or with a colon between each pair.
 fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
-    let pairs: Vec<&str> = if text.contains(':') {
-        text.split(':').collect()
-    } else {
-        // `get` returns `None` for an odd length and inside a multi-byte character, where slicing
-        // would panic.
-        (0..text.len())
-            .step_by(2)
-            .map(|start| text.get(start..start + 2))
-            .collect::<Option<_>>()?
+    let bytes = text.as_bytes();
+    let step = match bytes.len() {
+        64 => 2,
+        95 => 3,
+        _ => return None,
     };
-    let bytes: Vec<u8> = pairs
-        .iter()
-        .map(|pair| {
-            (pair.len() == 2 && pair.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                .then(|| u8::from_str_radix(pair, 16).ok())
-                .flatten()
-        })
-        .collect::<Option<_>>()?;
-    bytes.try_into().ok()
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pos = i * step;
+        if step == 3 && i < 31 && bytes[pos + 2] != b':' {
+            return None;
+        }
+        let hi = hex_nibble(bytes[pos])?;
+        let lo = hex_nibble(bytes[pos + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 /// The `proxy-authorization` field of HTTP Basic (RFC 7617) for `auth`.

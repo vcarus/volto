@@ -874,3 +874,31 @@ fn randomized_hello_padding_varies_classical_and_ml_dsa_hellos() {
         );
     }
 }
+
+#[test]
+fn padding_value_len_clamps_to_two_byte_varint_and_preserves_prefix() {
+    assert_eq!(super::padding_value_len(100, 1000, 1100), None);
+    assert_eq!(super::padding_value_len(100, 1000, 1102), Some(0));
+    assert_eq!(super::padding_value_len(100, 1000, 1110), Some(6));
+    assert_eq!(
+        super::padding_value_len(0, 0, usize::MAX),
+        Some(super::MAX_TWO_BYTE_VARINT)
+    );
+
+    let padded = super::append_padding(&PARAMS, super::MAX_TWO_BYTE_VARINT + 500);
+    let (_, extra) = padded.split_at(PARAMS.len());
+    assert_eq!(&extra[..2], &super::PADDING_PARAMETER);
+    // Two-byte QUIC varint prefix bits (`0b01`) stay intact at `0x7f, 0xff` (= 16383).
+    assert_eq!(&extra[2..4], &[0x7f, 0xff]);
+    assert_eq!(
+        extra.len(),
+        super::PADDING_HEADER_LEN + super::MAX_TWO_BYTE_VARINT
+    );
+    assert!(
+        quicapi::crypto::TransportParameters::read(
+            quicapi::crypto::Side::Server,
+            &mut std::io::Cursor::new(&padded),
+        )
+        .is_ok()
+    );
+}
