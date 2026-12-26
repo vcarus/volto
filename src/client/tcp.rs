@@ -37,7 +37,7 @@ use crate::h3api::{
     refused_after_goaway,
 };
 use crate::logfmt::or_dash;
-use crate::tunnel::tcp::ready_for_read;
+use crate::tunnel::tcp::{RELAY_BUF_SIZE, ready_for_read};
 
 /// The most bytes from the local client a tunnel keeps a copy of while the server has not answered
 /// its request, so that a request the server rejects can be sent again with them.
@@ -143,7 +143,7 @@ struct Relayed<'a> {
 impl Relayed<'_> {
     /// Counts a chunk of `bytes` and records its relay.
     fn add(&mut self, bytes: usize) {
-        self.bytes += bytes;
+        self.bytes = self.bytes.saturating_add(bytes);
         self.activity.touch();
     }
 }
@@ -465,6 +465,29 @@ async fn send_connect(
     }
 }
 
+/// Prepares `block` and reads the next chunk from `local`.
+///
+/// On the first call (`!*allocated`), peeks one byte before allocating so tunnels that send only
+/// `early` bytes plus EOF (or stay download-only) keep zero upload buffer. Once bytes arrive, the
+/// first allocation reserves [`RELAY_BUF_SIZE`] (16 KiB, matching the server relay's initial
+/// buffer); subsequent refills delegate to [`ready_for_read`] (64 KiB) for bulk upload throughput.
+async fn read_local_block(
+    local: &mut ReadHalf<'_>,
+    block: &mut BytesMut,
+    allocated: &mut bool,
+) -> io::Result<usize> {
+    if !*allocated {
+        let mut probe = [0u8; 1];
+        if local.peek(&mut probe).await? == 0 {
+            return Ok(0);
+        }
+        block.reserve(RELAY_BUF_SIZE);
+        *allocated = true;
+    }
+    ready_for_read(block);
+    local.read_buf(block).await
+}
+
 /// Relays the local client's bytes to the server, and finishes the stream at the client's EOF.
 /// Sends any initial bytes from `replay` first, counts each chunk in `sent`, and keeps blocks in
 /// `replay` until the server has `answered`.
@@ -493,9 +516,11 @@ async fn upload(
     drop(first_early);
     replay.finish_retry();
     let mut block = BytesMut::new();
+    let mut allocated = false;
     loop {
-        ready_for_read(&mut block);
-        let read = local.read_buf(&mut block).await.map_err(Failure::Local)?;
+        let read = read_local_block(local, &mut block, &mut allocated)
+            .await
+            .map_err(Failure::Local)?;
         // A client that has sent its EOF reads it again, so a request sent once more after the EOF
         // is finished here too.
         if read == 0 {
@@ -534,7 +559,7 @@ async fn download(
             let Some(piece) = tunnel.try_recv_data() else {
                 break;
             };
-            bytes += piece.len();
+            bytes = bytes.saturating_add(piece.len());
             batch.push(piece);
         }
         write_batch(local, &mut batch, &mut down.received)
@@ -607,252 +632,4 @@ impl fmt::Display for Outcome<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use tokio::net::TcpListener;
-    use tokio::sync::mpsc::UnboundedReceiver;
-    use tokio::task::JoinHandle;
-
-    use super::super::link::tests::loopback_link;
-    use super::*;
-    use crate::h3api::{Connection, Fields, Violation};
-    use crate::quic::SEND_WINDOW;
-    use crate::quicapi;
-
-    /// How long any one step may take before the test fails rather than waits.
-    const TIMEOUT: Duration = Duration::from_secs(10);
-
-    /// A link to a server on loopback, the server half of each connection the server accepts, in
-    /// order, and the server's task.
-    fn served_link() -> (Link, UnboundedReceiver<Connection>, JoinHandle<()>) {
-        let (server_config, client_config) =
-            crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
-        let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
-            .expect("the server's endpoint");
-        let address = server.local_addr().expect("the server's address");
-        let (halves, accepted) = tokio::sync::mpsc::unbounded_channel();
-        let serving = tokio::spawn(async move {
-            while let Some(incoming) = server.accept().await {
-                let quic = incoming.await.expect("the server side of the handshake");
-                let half = Connection::handshake(quic, TIMEOUT, SEND_WINDOW, Arc::default(), false)
-                    .await
-                    .expect("the server half's handshake");
-                if halves.send(half).is_err() {
-                    return;
-                }
-            }
-        });
-        (loopback_link(address, client_config), accepted, serving)
-    }
-
-    /// The next server half from `accepted`.
-    async fn next_half(accepted: &mut UnboundedReceiver<Connection>) -> Connection {
-        tokio::time::timeout(TIMEOUT, accepted.recv())
-            .await
-            .expect("the server accepts a connection")
-            .expect("the server's accept loop runs")
-    }
-
-    /// A request whose connection received GOAWAY after the link handed it out goes to a second
-    /// connection, once, and does not fail a tunnel whose SOCKS5 client has already been told it
-    /// succeeded.
-    ///
-    /// The window `send_connect` exists for lies between `Link::connection` and the request. The
-    /// test puts the GOAWAY there: it takes the first connection from the link, has the server half
-    /// send GOAWAY, and waits until the connection holds the identifier before the request is sent.
-    #[tokio::test]
-    async fn a_request_refused_after_goaway_goes_to_a_new_connection() {
-        let (link, mut accepted, serving) = served_link();
-
-        let first = link.connection().await.expect("a first connection");
-        let mut first_half = next_half(&mut accepted).await;
-        first_half.shutdown().await.expect("send GOAWAY");
-        let identifier = tokio::time::timeout(TIMEOUT, first.goaway().wait_for(Option::is_some))
-            .await
-            .expect("the GOAWAY arrives")
-            .map(|seen| *seen);
-        assert_eq!(identifier.ok(), Some(Some(0)), "no request was accepted");
-
-        let mut connection = first.clone();
-        // Held until the end, so that no drop resets the request before the server half reads it.
-        let _request = match send_connect(&mut connection, &link, "example.test:443").await {
-            Ok(request) => request,
-            Err(error) => panic!("the request must go to a second connection: {error}"),
-        };
-        assert!(
-            !Arc::ptr_eq(&connection, &first),
-            "the tunnel holds the second connection"
-        );
-        let mut second_half = next_half(&mut accepted).await;
-        tokio::time::timeout(TIMEOUT, second_half.accept())
-            .await
-            .expect("the request reaches the second connection")
-            .expect("the second connection accepts it");
-
-        link.close();
-        serving.abort();
-    }
-
-    /// The `first_byte_ms` field of a `tunnel ended` line, the time to the first byte from the
-    /// server, is no smaller than `response_ms` when the server sent bytes, and absent when it sent
-    /// none.
-    #[tokio::test]
-    async fn the_first_byte_comes_no_sooner_than_the_response() {
-        let (link, mut accepted, serving) = served_link();
-        let connection = link.connection().await.expect("a connection");
-        let mut half = next_half(&mut accepted).await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a listener");
-        let activity = Activity::new();
-
-        for payload in [&b"a response body"[..], b""] {
-            let mut app = TcpStream::connect(listener.local_addr().expect("its address"))
-                .await
-                .expect("the local client's socket");
-            let (mut local, _) = listener.accept().await.expect("the local socket");
-            app.shutdown().await.expect("the local client's EOF");
-            let mut tunnel = Tunnel::new(&activity);
-            let mut connection = connection.clone();
-            let carry = tunnel.carry(
-                &mut connection,
-                &link,
-                "example.com:443",
-                &mut local,
-                Box::new([]),
-            );
-            let answer = async {
-                let request = half.accept().await.expect("a request");
-                let (_, mut stream) = request.resolve().await.expect("a CONNECT");
-                stream
-                    .respond_within(Status::OK, Fields::new())
-                    .await
-                    .expect("the response");
-                let (mut writer, reader) = stream.split();
-                if !payload.is_empty() {
-                    let mut block = BytesMut::zeroed(DATA_HEADER_ROOM);
-                    block.extend_from_slice(payload);
-                    writer.send_data_in_place(block).await.expect("the body");
-                }
-                writer.finish().expect("the end of the body");
-                reader
-            };
-            let (carried, _reader) =
-                tokio::time::timeout(TIMEOUT, async { tokio::join!(carry, answer) })
-                    .await
-                    .expect("the tunnel ends");
-            assert!(carried.is_ok(), "{}", Outcome(&carried));
-            assert_eq!(tunnel.down.received.bytes, payload.len());
-            let answered = tunnel.down.answered.expect("the response's time");
-            if payload.is_empty() {
-                assert_eq!(tunnel.down.first_byte, None, "no byte arrived");
-            } else {
-                let first_byte = tunnel.down.first_byte.expect("the first byte's time");
-                assert!(first_byte >= answered, "{first_byte:?} before {answered:?}");
-            }
-        }
-
-        link.close();
-        serving.abort();
-    }
-
-    /// A retry after `H3_REQUEST_REJECTED` counts all delivered bytes in `tunnel.sent.bytes`, even
-    /// when the initial send on the first connection failed before `sent.add`.
-    #[tokio::test]
-    async fn retry_after_rejection_counts_delivered_early_bytes() {
-        let (link, mut accepted, serving) = served_link();
-        let mut connection = link.connection().await.expect("a first connection");
-        let mut first_half = next_half(&mut accepted).await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a listener");
-        let activity = Activity::new();
-
-        let mut app = TcpStream::connect(listener.local_addr().expect("its address"))
-            .await
-            .expect("the local client's socket");
-        let (mut local, _) = listener.accept().await.expect("the local socket");
-        app.shutdown().await.expect("the local client's EOF");
-
-        let mut tunnel = Tunnel::new(&activity);
-        let carry = tunnel.carry(
-            &mut connection,
-            &link,
-            "example.com:443",
-            &mut local,
-            Box::from(&b"hello"[..]),
-        );
-        let serve = async {
-            let rejected_req = first_half.accept().await.expect("first request");
-            let (_, stream) = rejected_req.resolve().await.expect("first CONNECT");
-            let (mut w, mut r) = stream.split();
-            w.reset(Code::H3_REQUEST_REJECTED);
-            r.stop_receiving(Code::H3_REQUEST_REJECTED);
-            first_half.shutdown().await.expect("send GOAWAY");
-
-            let mut second_half = next_half(&mut accepted).await;
-            let req = second_half.accept().await.expect("retried request");
-            let (_, mut stream) = req.resolve().await.expect("retried CONNECT");
-            stream
-                .respond_within(Status::OK, Fields::new())
-                .await
-                .expect("200 OK");
-            let (mut writer, mut reader) = stream.split();
-            let mut got = Vec::new();
-            while let Some(chunk) = reader.recv_data().await.expect("read body") {
-                got.extend_from_slice(&chunk);
-            }
-            assert_eq!(got, b"hello");
-            writer.finish().expect("finish response");
-            (second_half, reader)
-        };
-        let (carried, (_second_half, _reader)) =
-            tokio::time::timeout(TIMEOUT, async { tokio::join!(carry, serve) })
-                .await
-                .expect("retry completes");
-        assert!(carried.is_ok(), "{}", Outcome(&carried));
-        assert_eq!(tunnel.sent.bytes, 5);
-
-        link.close();
-        serving.abort();
-    }
-
-    /// The `ended` field of a `tunnel ended` line tells a stream failure as `as_client` does, so it
-    /// names the client, not a server, as the side that reset the stream or closed the connection.
-    #[test]
-    fn a_local_ending_is_told_as_this_clients() {
-        let reset = Err(Failure::Stream(StreamError::from(Violation::stream(
-            Code::H3_FRAME_UNEXPECTED,
-            "a frame out of place",
-        ))));
-        assert_eq!(
-            Outcome(&reset).to_string(),
-            "stream failed: stream reset by this client: H3_FRAME_UNEXPECTED: a frame out of place"
-        );
-    }
-
-    /// `Replay` respects its cap, frees held bytes on overshoot or `mark_answered`, and yields
-    /// bytes for at most one retry.
-    #[test]
-    fn replay_enforces_cap_answer_drop_and_single_retry() {
-        let mut r = Replay::with_cap(b"abc", 8);
-        assert_eq!(r.held_len(), 3);
-        r.keep_unanswered(b"defgh");
-        assert_eq!(r.held_len(), 8);
-        let taken = r.take_for_retry().expect("first retry succeeds");
-        assert_eq!(&taken[..], b"abcdefgh");
-        assert_eq!(r.held_len(), 0);
-        assert!(r.take_for_retry().is_none(), "second retry is refused");
-
-        let mut capped = Replay::with_cap(b"1234", 8);
-        capped.keep_unanswered(b"56789");
-        assert_eq!(capped.held_len(), 0);
-        assert!(capped.take_for_retry().is_none());
-
-        let mut answered = Replay::with_cap(b"1234", 8);
-        answered.mark_answered();
-        assert_eq!(answered.held_len(), 0);
-        answered.keep_unanswered(b"56");
-        assert_eq!(answered.held_len(), 0);
-        assert!(answered.take_for_retry().is_none());
-
-        let mut fixed: Replay<FixedReplayBuf<8>> = Replay::with_storage_cap(b"xy", 8);
-        fixed.keep_unanswered(b"zw");
-        assert_eq!(&fixed.take_for_retry().expect("fixed retry")[..], b"xyzw");
-    }
-}
+mod tests;
