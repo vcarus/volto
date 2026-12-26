@@ -287,13 +287,20 @@ impl Router {
                     //
                     // The second choice, bounded by `EARLY_DATAGRAMS` and `EARLY_DATAGRAM_HOLD`.
                     // Expired entries go first, so a full hold is full of datagrams that are still
-                    // current.
+                    // current. Only materialize the 464-byte `Expired` collector when early
+                    // datagrams already exist.
                     let now = now();
-                    let expired = routes.expire(now);
-                    let routed = routes.hold(quarter_stream_id, &decoded.payload, now);
-                    drop(routes);
-                    self.count_expired(expired);
-                    routed
+                    if routes.has_early() {
+                        let expired = routes.expire(now);
+                        let routed = routes.hold(quarter_stream_id, &decoded.payload, now);
+                        drop(routes);
+                        self.count_expired(expired);
+                        routed
+                    } else {
+                        let routed = routes.hold(quarter_stream_id, &decoded.payload, now);
+                        drop(routes);
+                        routed
+                    }
                 }
                 None => {
                     let routed = routes.unroutable(quarter_stream_id);

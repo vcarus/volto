@@ -411,3 +411,19 @@ fn closed_gate_still_blinds_admitted_initial_buffers() {
         "a closed gate must blind every Initial regardless of admission"
     );
 }
+
+/// Saturating addition on `Gate::send_panics` prevents overflow panics inside the `catch_unwind`
+/// recovery branch when the counter is already at `u64::MAX`, and still fails the endpoint.
+#[test]
+fn send_panics_counter_saturates_at_u64_max_without_overflow() {
+    let inner = Arc::new(Panicking::default());
+    let gate = Gate::new(inner.clone(), Expected::new(Names::new(&[])));
+    gate.send_panics.store(u64::MAX, Ordering::Relaxed);
+    inner.panics.store(true, Ordering::Relaxed);
+
+    assert!(gate.try_send(&transmit(&[0x40; 40])).is_ok());
+    assert!(
+        gate.failed.load(Ordering::Relaxed),
+        "saturated send_panics above SEND_PANIC_LIMIT must fail the endpoint"
+    );
+}

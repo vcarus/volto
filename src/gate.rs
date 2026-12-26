@@ -653,7 +653,10 @@ impl AsyncUdpSocket for Gate {
     /// later call reads as it reads any state.
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         catch_unwind(AssertUnwindSafe(|| self.inner.try_send(transmit))).unwrap_or_else(|_| {
-            let caught = self.send_panics.fetch_add(1, Ordering::Relaxed) + 1;
+            let caught = self
+                .send_panics
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
             if caught > SEND_PANIC_LIMIT {
                 self.fail_endpoint(Side::Send);
             }
