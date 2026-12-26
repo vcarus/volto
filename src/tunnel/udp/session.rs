@@ -6,7 +6,6 @@
 //! received into a [`PacketBlock`] and go to the client through [`DatagramPath`], or as DATAGRAM
 //! capsules on the request stream.
 
-#[cfg(test)]
 use std::pin::Pin;
 
 use bytes::Bytes;
@@ -193,7 +192,9 @@ impl<'a> Session<'a> {
             };
 
             let mut touched = false;
-            let mut step = self.handle(event, &mut packets, &mut touched).await;
+            let mut step = self
+                .handle(event, &mut packets, idle.as_mut(), &mut touched)
+                .await;
             let mut handled = 1;
             while let Some(source) = source
                 && burst_continues(handled, step)
@@ -201,7 +202,9 @@ impl<'a> Session<'a> {
                 let Some(event) = self.ready(source, &mut packets) else {
                     break;
                 };
-                step = self.handle(event, &mut packets, &mut touched).await;
+                step = self
+                    .handle(event, &mut packets, idle.as_mut(), &mut touched)
+                    .await;
                 handled += 1;
             }
             if touched {
@@ -289,6 +292,7 @@ impl<'a> Session<'a> {
         &mut self,
         event: Event,
         packets: &mut PacketBlock,
+        idle: Pin<&mut tokio::time::Sleep>,
         touched: &mut bool,
     ) -> Step {
         match event {
@@ -297,7 +301,7 @@ impl<'a> Session<'a> {
             // exists, and the session owns `inbound`. Handled rather than asserted, as an ending
             // neither peer chose, so the record calls it a cut.
             Event::Inbound(None) => Step::Stop(Ended::Cut),
-            Event::Socket(Ok(len)) => self.forward_to_client(packets, len, touched).await,
+            Event::Socket(Ok(len)) => self.forward_to_client(packets, len, idle, touched).await,
             Event::Socket(Err(error)) => {
                 let per_packet = is_per_packet_error(&error);
                 debug!(
@@ -481,6 +485,7 @@ impl<'a> Session<'a> {
         &mut self,
         packets: &mut PacketBlock,
         len: usize,
+        idle: Pin<&mut tokio::time::Sleep>,
         touched: &mut bool,
     ) -> Step {
         // The socket is connected, so this is the target answering: the cap is lifted and what this
@@ -503,16 +508,18 @@ impl<'a> Session<'a> {
         // No datagram path, so capsules are the channel. This is not the RFC 9298 §6.1 oversize
         // case, where a datagram path exists. The capsule header is written into the room in front
         // of the packet. Box the timed capsule write so datagram-mode sessions do not reserve
-        // stack space for `tokio::time::timeout` and `client_stopped`.
+        // stack space for `send_data_in_place` and `client_stopped`.
         let frame = packets.take_capsule();
-        Box::pin(self.send_capsule_to_client(frame, len, touched)).await
+        Box::pin(self.send_capsule_to_client(frame, len, idle, touched)).await
     }
 
-    /// Sends one DATAGRAM capsule on the request stream, bounded by `stall_budget`.
+    /// Sends one DATAGRAM capsule on the request stream, bounded by `stall_budget` using the
+    /// session's pinned `idle` timer.
     async fn send_capsule_to_client(
         &mut self,
         frame: bytes::BytesMut,
         len: usize,
+        mut idle: Pin<&mut tokio::time::Sleep>,
         touched: &mut bool,
     ) -> Step {
         // The one write in this session that can block for as long as the peer likes:
@@ -522,9 +529,18 @@ impl<'a> Session<'a> {
         // it, as with the TCP half-close bound that uses the same knob.
         //
         // `send_data_in_place` is not cancel-safe (see its rustdoc), so an expired write resets the
-        // stream instead of finishing it.
+        // stream instead of finishing it. Reusing `run`'s pinned `idle` avoids allocating a new
+        // timer per capsule; `before_deadline` reconciles `idle` with `self.deadline` on the next
+        // wait.
+        idle.as_mut()
+            .reset(tokio::time::Instant::now() + self.ctx.stall_budget);
         let sent = self.writer.send_data_in_place(frame);
-        match tokio::time::timeout(self.ctx.stall_budget, sent).await {
+        let outcome = tokio::select! {
+            biased;
+            result = sent => Ok(result),
+            () = idle.as_mut() => Err(()),
+        };
+        match outcome {
             Ok(Ok(())) => {
                 self.record.to_client.add(len);
                 // `run` calls `touch()` once after this turn returns, keeping the write's own time

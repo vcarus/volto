@@ -102,9 +102,15 @@ async fn silent(budget: Duration, mut acks: impl FnMut() -> u64) {
     let interval = budget / READS_PER_BUDGET;
     let mut last = acks();
     let mut acked_at = Instant::now();
+    let next_deadline = |now: Instant, acked_at: Instant| (acked_at + budget).min(now + interval);
+
+    // Pin one `Sleep` for the whole wait and reset it per poll instead of allocating a fresh timer
+    // on every `budget / READS_PER_BUDGET` iteration.
+    let sleep = tokio::time::sleep_until(next_deadline(acked_at, acked_at));
+    tokio::pin!(sleep);
 
     loop {
-        tokio::time::sleep_until((acked_at + budget).min(Instant::now() + interval)).await;
+        sleep.as_mut().await;
 
         let now = Instant::now();
         let seen = acks();
@@ -115,6 +121,7 @@ async fn silent(budget: Duration, mut acks: impl FnMut() -> u64) {
         if now >= acked_at + budget {
             return;
         }
+        sleep.as_mut().reset(next_deadline(now, acked_at));
     }
 }
 
