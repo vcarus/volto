@@ -280,9 +280,10 @@ impl AuthGate {
                     );
                 }
                 None => {
+                    let now = tokio::time::Instant::now();
                     sleep
                         .as_mut()
-                        .reset(tokio::time::Instant::now() + RECEIVE_CHECK_INTERVAL);
+                        .reset(now.checked_add(RECEIVE_CHECK_INTERVAL).unwrap_or(now));
                     (&mut sleep).await;
                     continue;
                 }

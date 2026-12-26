@@ -65,9 +65,11 @@ impl Refusals {
     #[cfg(test)]
     pub(crate) const CLASS_COUNT: usize = CLASS_COUNT;
 
-    /// Increments the counter for one refusal class.
+    /// Increments the counter for one refusal class, saturating at `u64::MAX` so cumulative
+    /// readings and `take_interval_deltas` stay monotonic.
     fn inc(&self, class: usize) {
-        self.counters[class].fetch_add(1, Ordering::Relaxed);
+        let _ = self.counters[class]
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1));
     }
 
     /// Records a masked first Initial refused because its timestamp was outside the clock window.
@@ -570,5 +572,16 @@ mod tests {
             snapshot.contains(&format!("refused_handshake_failed={max}")),
             "expected saturating sum in snapshot: {snapshot}"
         );
+    }
+
+    #[test]
+    fn refusals_inc_saturates_at_u64_max() {
+        let refusals = Refusals::default();
+        refusals.counters[MASK_TIME].store(u64::MAX - 1, Ordering::Relaxed);
+        refusals.record_mask_time();
+        refusals.record_mask_time();
+        assert_eq!(refusals.snapshot()[MASK_TIME], u64::MAX);
+        assert_eq!(refusals.take_interval_deltas()[MASK_TIME], u64::MAX);
+        assert_eq!(refusals.take_interval_deltas()[MASK_TIME], 0);
     }
 }
