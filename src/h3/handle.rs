@@ -2,16 +2,16 @@
 //! handle every stream and task holds ([`Handle`]), the view of the peer's SETTINGS
 //! ([`PeerSettings`]), and the handshake both halves run ([`Handle::start`]).
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use bytes::BytesMut;
 use tokio::sync::watch;
 use tracing::debug;
 
 use crate::quicapi;
-use crate::varint::{VARINT_MAX_LEN, len_u64, put_varint, varint_len};
+use crate::varint::{len_u64, put_varint, varint_len};
 
 use super::answers::Answers;
 #[cfg(doc)]
@@ -40,6 +40,60 @@ pub(super) const STREAM_PUSH: u64 = 0x01;
 pub(super) const STREAM_QPACK_ENCODER: u64 = 0x02;
 /// QPACK decoder stream (RFC 9204 §4.2).
 pub(super) const STREAM_QPACK_DECODER: u64 = 0x03;
+
+/// Static 1-byte varint prefaces for the QPACK unidirectional streams so opening them allocates no
+/// buffer.
+const QPACK_ENCODER_PREFACE: [u8; 1] = [0x02];
+const QPACK_DECODER_PREFACE: [u8; 1] = [0x03];
+const _: () = assert!(STREAM_QPACK_ENCODER == 0x02 && STREAM_QPACK_DECODER == 0x03);
+
+/// Stack buffer size for the control stream preface (stream type + SETTINGS header + payload).
+/// Every role and extension combination fits comfortably inside 64 bytes.
+const CONTROL_PREFACE_INLINE_CAP: usize = 64;
+
+/// Encoded control stream preface kept on the stack when it fits inside
+/// [`CONTROL_PREFACE_INLINE_CAP`] and spilled to the heap only if a larger payload ever appears.
+enum ControlPreface {
+    Inline {
+        buf: [u8; CONTROL_PREFACE_INLINE_CAP],
+        len: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+impl ControlPreface {
+    fn encode(settings: &[u8]) -> Self {
+        let payload_len = len_u64(settings.len());
+        let total_len = varint_len(STREAM_CONTROL)
+            + varint_len(frame::SETTINGS)
+            + varint_len(payload_len)
+            + settings.len();
+        if total_len <= CONTROL_PREFACE_INLINE_CAP {
+            let mut buf = [0u8; CONTROL_PREFACE_INLINE_CAP];
+            let mut cursor = &mut buf[..];
+            put_varint(&mut cursor, STREAM_CONTROL);
+            frame::put_header(&mut cursor, frame::SETTINGS, payload_len);
+            cursor[..settings.len()].copy_from_slice(settings);
+            Self::Inline {
+                buf,
+                len: total_len,
+            }
+        } else {
+            let mut buf = Vec::with_capacity(total_len);
+            put_varint(&mut buf, STREAM_CONTROL);
+            frame::put_header(&mut buf, frame::SETTINGS, payload_len);
+            buf.extend_from_slice(settings);
+            Self::Heap(buf)
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(buf) => buf,
+        }
+    }
+}
 
 /// Which end of the connection this endpoint is.
 ///
@@ -338,9 +392,9 @@ impl Handle {
         let ours = Violation::connection(code, reason);
         let (stored, first) = self.shared.record(ours.clone());
         let text = if stored == ours {
-            reason.to_owned()
+            Cow::Borrowed(reason)
         } else {
-            stored.to_string()
+            Cow::Owned(stored.to_string())
         };
         self.quic.close(varint(stored.code()), text.as_bytes());
 
@@ -403,21 +457,13 @@ impl Handle {
         // The control stream goes out first, so that a peer reading streams in the order they
         // arrive sees SETTINGS before anything else.
         let settings = super::settings::settings_payload(self.shared.role, self.shared.extensions);
-        let mut preface = BytesMut::with_capacity(settings.len() + 2 * VARINT_MAX_LEN);
-        put_varint(&mut preface, STREAM_CONTROL);
-        frame::put_header(&mut preface, frame::SETTINGS, len_u64(settings.len()));
-        preface.extend_from_slice(&settings);
+        let preface = ControlPreface::encode(&settings);
 
-        let control = self.open_with(&preface).await?;
+        let control = self.open_with(preface.as_slice()).await?;
 
-        // The QPACK streams carry their type and nothing after it.
-        let typed = |stream_type| {
-            let mut header = BytesMut::with_capacity(varint_len(stream_type));
-            put_varint(&mut header, stream_type);
-            header
-        };
-        let encoder = self.open_with(&typed(STREAM_QPACK_ENCODER)).await?;
-        let decoder = self.open_with(&typed(STREAM_QPACK_DECODER)).await?;
+        // The QPACK streams carry their 1-byte varint type and nothing after it.
+        let encoder = self.open_with(&QPACK_ENCODER_PREFACE).await?;
+        let decoder = self.open_with(&QPACK_DECODER_PREFACE).await?;
 
         Ok([control, encoder, decoder])
     }
@@ -535,5 +581,80 @@ mod tests {
         };
         assert_eq!(close.error_code.into_inner(), 0x10b);
         assert_eq!(&close.reason[..], b"too many authentication failures");
+    }
+
+    /// The control stream preface stays on the stack for every built-in SETTINGS payload, spills to
+    /// the heap past [`CONTROL_PREFACE_INLINE_CAP`], and matches the exact varint wire encoding in
+    /// both paths alongside the static QPACK stream prefaces.
+    #[test]
+    fn critical_stream_prefaces_match_wire_encoding() {
+        let mut expected_qpack = Vec::new();
+        put_varint(&mut expected_qpack, STREAM_QPACK_ENCODER);
+        assert_eq!(&QPACK_ENCODER_PREFACE[..], expected_qpack.as_slice());
+
+        expected_qpack.clear();
+        put_varint(&mut expected_qpack, STREAM_QPACK_DECODER);
+        assert_eq!(&QPACK_DECODER_PREFACE[..], expected_qpack.as_slice());
+
+        for role in [Role::Server, Role::Client] {
+            for (fec, session) in [(false, false), (true, false), (false, true), (true, true)] {
+                let settings =
+                    super::super::settings::settings_payload(role, Extensions { fec, session });
+                let preface = ControlPreface::encode(&settings);
+                assert!(
+                    matches!(preface, ControlPreface::Inline { .. }),
+                    "built-in settings payload must stay inline"
+                );
+                let mut expected = Vec::new();
+                put_varint(&mut expected, STREAM_CONTROL);
+                frame::put_header(&mut expected, frame::SETTINGS, len_u64(settings.len()));
+                expected.extend_from_slice(&settings);
+                assert_eq!(preface.as_slice(), expected.as_slice());
+            }
+        }
+
+        let oversized = vec![0xab; CONTROL_PREFACE_INLINE_CAP];
+        let preface = ControlPreface::encode(&oversized);
+        assert!(
+            matches!(preface, ControlPreface::Heap(_)),
+            "payload exceeding inline cap must spill to the heap"
+        );
+        let mut expected = Vec::new();
+        put_varint(&mut expected, STREAM_CONTROL);
+        frame::put_header(&mut expected, frame::SETTINGS, len_u64(oversized.len()));
+        expected.extend_from_slice(&oversized);
+        assert_eq!(preface.as_slice(), expected.as_slice());
+    }
+
+    /// `close_recording` reports whether its reason won the slot, borrows its static reason on the
+    /// wire when it wins, and falls back to the previously recorded violation when it loses.
+    #[tokio::test]
+    async fn close_recording_reports_first_win_and_keeps_earlier_violation() {
+        let (client, server) = crate::quic::tests::default_loopback_pair().await;
+        let handle = Handle::for_tests(server);
+
+        let (err, first) = handle.close_recording(Code::H3_NO_ERROR, "draining");
+        assert!(first);
+        let ConnectionError::Local(recorded) = err else {
+            panic!("expected local connection error");
+        };
+        assert_eq!(recorded.code(), Code::H3_NO_ERROR);
+
+        let (second_err, second_first) =
+            handle.close_recording(Code::H3_INTERNAL_ERROR, "late close");
+        assert!(!second_first);
+        let ConnectionError::Local(kept) = second_err else {
+            panic!("expected local connection error");
+        };
+        assert_eq!(kept.code(), Code::H3_NO_ERROR);
+
+        let closed = tokio::time::timeout(Duration::from_secs(5), client.closed())
+            .await
+            .expect("the client must see the close");
+        let quicapi::ConnectionError::ApplicationClosed(close) = closed else {
+            panic!("expected an application close, got {closed}");
+        };
+        assert_eq!(close.error_code.into_inner(), 0x100);
+        assert_eq!(&close.reason[..], b"draining");
     }
 }
