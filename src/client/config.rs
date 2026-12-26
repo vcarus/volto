@@ -74,8 +74,7 @@ struct File {
     server: Server,
     auth: Auth,
     socks5: Socks5,
-    #[serde(default)]
-    surge: Surge,
+    surge: Option<Surge>,
     #[serde(default)]
     log: Log,
 }
@@ -342,7 +341,12 @@ impl Loaded {
                 Some(proxy)
             }
         };
-        let address = parse_address(&server.address, file.surge, socks5_proxy)?;
+        let surge_written = file.surge.is_some();
+        let address = parse_address(
+            &server.address,
+            file.surge.unwrap_or_default(),
+            socks5_proxy,
+        )?;
         ensure!(
             crate::names::host_name(&server.sni).is_some(),
             "server.sni = {:?} is not a DNS host name",
@@ -464,15 +468,44 @@ impl Loaded {
             }
         }
 
-        if let Address::Name { cli, .. } = &address
-            && !cli.is_file()
-        {
+        if surge_written && !matches!(address, Address::Name { .. }) {
+            let reason = match &address {
+                Address::Ip(_) => "server.address is an IP literal",
+                Address::Proxied { .. } => "server.socks5_proxy is set",
+                Address::Name { .. } => unreachable!(),
+            };
             warnings.push(format!(
-                "surge.cli = {} does not exist as a file: resolving server.address as a host \
-                 name without server.socks5_proxy invokes surge.cli on every connection attempt, \
-                 which will fail until that program is installed.",
-                cli.display()
+                "[surge] is ignored when {reason}: bauta only invokes surge.cli when \
+                 server.address is a host name without server.socks5_proxy."
             ));
+        }
+
+        if let Address::Name { cli, .. } = &address {
+            if !cli.is_file() {
+                warnings.push(format!(
+                    "surge.cli = {} does not exist as a file: resolving server.address as a host \
+                     name without server.socks5_proxy invokes surge.cli on every connection \
+                     attempt, which will fail until that program is installed.",
+                    cli.display()
+                ));
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Ok(metadata) = std::fs::metadata(cli)
+                        && metadata.permissions().mode() & 0o111 == 0
+                    {
+                        warnings.push(format!(
+                            "surge.cli = {} is not executable (mode {:04o}): resolving \
+                             server.address as a host name without server.socks5_proxy invokes \
+                             surge.cli on every connection attempt, which will fail until execute \
+                             permission is set.",
+                            cli.display(),
+                            metadata.permissions().mode() & 0o7777
+                        ));
+                    }
+                }
+            }
         }
 
         let (address_mode, proxy_overhead, surge_cli) = match &address {

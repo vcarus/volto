@@ -771,6 +771,100 @@ fn missing_surge_cli_warns_for_hostname_address() {
 }
 
 #[test]
+fn ignored_surge_table_warns_for_ip_and_socks5_proxy_only_when_present() {
+    // Absent [surge] with an IP address draws no warning.
+    let no_surge_ip = Loaded::parse(Path::new("bauta.toml"), &file("", "")).expect("valid");
+    assert!(
+        no_surge_ip.config.warnings.is_empty(),
+        "{:?}",
+        no_surge_ip.config.warnings
+    );
+
+    // Explicit [surge] with an IP literal warns that [surge] is ignored.
+    let ip_with_surge = Loaded::parse(
+        Path::new("bauta.toml"),
+        &file("", "[surge]\ncli = \"/opt/surge-cli\"\n"),
+    )
+    .expect("valid with warning");
+    assert_eq!(
+        ip_with_surge.diagnostics.warnings,
+        ip_with_surge.config.warnings
+    );
+    assert!(
+        ip_with_surge
+            .config
+            .warnings
+            .iter()
+            .any(|w| w.contains("[surge] is ignored") && w.contains("IP literal")),
+        "{:?}",
+        ip_with_surge.config.warnings
+    );
+
+    // Explicit [surge] with server.socks5_proxy (even on a hostname) warns that [surge] is ignored.
+    let proxied_with_surge = Loaded::parse(
+        Path::new("bauta.toml"),
+        &file_at(
+            "proxy.example.com:443",
+            "[surge]\ncli = \"/opt/surge-cli\"\n",
+        )
+        .replace(
+            "[server]\n",
+            "[server]\ndatapath = \"socket\"\nsocks5_proxy = \"127.0.0.1:1089\"\n",
+        ),
+    )
+    .expect("valid with warning");
+    assert_eq!(
+        proxied_with_surge.diagnostics.warnings,
+        proxied_with_surge.config.warnings
+    );
+    assert!(
+        proxied_with_surge
+            .config
+            .warnings
+            .iter()
+            .any(|w| w.contains("[surge] is ignored") && w.contains("server.socks5_proxy")),
+        "{:?}",
+        proxied_with_surge.config.warnings
+    );
+}
+
+#[cfg(all(unix, target_os = "macos"))]
+#[test]
+fn non_executable_surge_cli_warns_until_execute_bit_is_set() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = std::env::temp_dir().join(format!("bauta-surge-cli-exec-{}", std::process::id()));
+    std::fs::write(&path, "#!/bin/sh\n").expect("create dummy cli");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    let text = file_at(
+        "proxy.example.com:443",
+        &format!("[surge]\ncli = {:?}\n", path.display().to_string()),
+    );
+    let non_exec = Loaded::parse(Path::new("bauta.toml"), &text).expect("valid with warning");
+    assert_eq!(non_exec.diagnostics.warnings, non_exec.config.warnings);
+    assert!(
+        non_exec
+            .config
+            .warnings
+            .iter()
+            .any(|w| w.contains("is not executable") && w.contains("0644")),
+        "{:?}",
+        non_exec.config.warnings
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    let exec = Loaded::parse(Path::new("bauta.toml"), &text).expect("valid");
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        exec.config.warnings.is_empty(),
+        "{:?}",
+        exec.config.warnings
+    );
+    assert!(exec.diagnostics.warnings.is_empty());
+}
+
+#[test]
 fn startup_stamp_changed_keys_detects_every_non_log_field_without_exposing_secrets() {
     let load = |text: &str| Loaded::parse(Path::new("bauta.toml"), text).expect("valid config");
     let obf_key = crate::config::tests::OBFUSCATION_KEY;
