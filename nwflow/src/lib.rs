@@ -17,6 +17,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -125,8 +126,9 @@ pub enum Event {
     ReceiveError(Option<Error>),
 }
 
-/// The callbacks of one flow. Each runs on the flow's queue, so none may block, and a panic in one
-/// aborts the process.
+/// The callbacks of one flow. Each runs on the flow's queue, so none may block. A panic in any
+/// callback or in `Drop` is caught at the FFI boundary before it can unwind into `libdispatch` or
+/// `Network.framework`, and a callback panic notifies [`Handler::panicked`].
 pub trait Handler: Send + Sync + 'static {
     /// One datagram. The slice is the framework's buffer and lives only for the call.
     fn received(&self, datagram: &[u8]);
@@ -140,6 +142,10 @@ pub trait Handler: Send + Sync + 'static {
     /// The `count` datagrams of one drain have completed, with the error of the last one. Returns
     /// whether to ask for another drain.
     fn sent(&self, count: usize, error: Option<Error>) -> bool;
+    /// Called on the flow's queue when [`Handler::received`], [`Handler::received_all`],
+    /// [`Handler::event`], [`Handler::drain`], or [`Handler::sent`] panics, so the owner can fail
+    /// the flow instead of leaving it half-stalled.
+    fn panicked(&self) {}
 }
 
 /// One open flow. Dropping it cancels the flow and does not wait, so it may happen inside a
@@ -241,16 +247,25 @@ impl Sender<'_> {
     }
 }
 
-/// Calls `f` with the handler behind a callback's `ctx`.
+/// Calls `f` with the handler behind a callback's `ctx` inside `catch_unwind`, returning `failed`
+/// and notifying [`Handler::panicked`] (itself guarded against unwinding) if `f` panics.
 ///
 /// # Safety
 ///
 /// `ctx` is the pointer [`Flow::open`] passed to the shim, and the shim has not yet called
 /// `release`.
-unsafe fn with_handler<H: Handler, R>(ctx: *mut c_void, f: impl FnOnce(&H) -> R) -> R {
+unsafe fn guarded_with_handler<H: Handler, R>(
+    ctx: *mut c_void,
+    failed: R,
+    f: impl FnOnce(&H) -> R,
+) -> R {
     // SAFETY: by the contract, `ctx` came from `Arc::into_raw` and the `Arc` is alive for the
     // duration of this call.
-    f(unsafe { &*ctx.cast_const().cast::<H>() })
+    let handler = unsafe { &*ctx.cast_const().cast::<H>() };
+    catch_unwind(AssertUnwindSafe(|| f(handler))).unwrap_or_else(|_| {
+        let _ = catch_unwind(AssertUnwindSafe(|| handler.panicked()));
+        failed
+    })
 }
 
 /// # Safety
@@ -268,7 +283,7 @@ unsafe extern "C" fn recv<H: Handler>(ctx: *mut c_void, data: *const u8, len: us
         unsafe { std::slice::from_raw_parts(data, len) }
     };
     // SAFETY: the shim passes its `ctx` before `release`.
-    unsafe { with_handler::<H, _>(ctx, |h| h.received(datagram)) };
+    unsafe { guarded_with_handler::<H, ()>(ctx, (), |h| h.received(datagram)) };
 }
 
 /// # Safety
@@ -276,7 +291,7 @@ unsafe extern "C" fn recv<H: Handler>(ctx: *mut c_void, data: *const u8, len: us
 /// `ctx` is the pointer [`Flow::open`] passed to the shim, and `release` has not run.
 unsafe extern "C" fn recv_end<H: Handler>(ctx: *mut c_void) {
     // SAFETY: the shim passes its `ctx` before `release`.
-    unsafe { with_handler::<H, _>(ctx, Handler::received_all) };
+    unsafe { guarded_with_handler::<H, ()>(ctx, (), Handler::received_all) };
 }
 
 /// # Safety
@@ -290,21 +305,25 @@ unsafe extern "C" fn event<H: Handler>(
     code: c_int,
     path: *const ffi::Path,
 ) -> c_int {
-    let error = Error::from_raw(domain, code);
-    let event = match event {
-        // SAFETY: the shim passes a valid path with every ready event, and it lives for the call.
-        ffi::READY => Event::Ready(path_from(unsafe { &*path })),
-        ffi::WAITING => Event::Waiting(error),
-        ffi::FAILED => Event::Failed(error),
-        ffi::VIABLE => Event::Viable(true),
-        ffi::NOT_VIABLE => Event::Viable(false),
-        ffi::RECV_ERROR => Event::ReceiveError(error),
-        ffi::BETTER_PATH => Event::BetterPath(true),
-        ffi::NO_BETTER_PATH => Event::BetterPath(false),
-        _ => return 0,
-    };
-    // SAFETY: the shim passes its `ctx` before `release`.
-    c_int::from(unsafe { with_handler::<H, _>(ctx, |h| h.event(event)) })
+    // SAFETY: the shim passes its `ctx` before `release`, and passes a valid `path` with every
+    // ready event that lives for the call.
+    unsafe {
+        guarded_with_handler::<H, c_int>(ctx, 0, |h| {
+            let error = Error::from_raw(domain, code);
+            let event = match event {
+                ffi::READY => Event::Ready(path_from(&*path)),
+                ffi::WAITING => Event::Waiting(error),
+                ffi::FAILED => Event::Failed(error),
+                ffi::VIABLE => Event::Viable(true),
+                ffi::NOT_VIABLE => Event::Viable(false),
+                ffi::RECV_ERROR => Event::ReceiveError(error),
+                ffi::BETTER_PATH => Event::BetterPath(true),
+                ffi::NO_BETTER_PATH => Event::BetterPath(false),
+                _ => return 0,
+            };
+            c_int::from(h.event(event))
+        })
+    }
 }
 
 /// # Safety
@@ -317,8 +336,9 @@ unsafe extern "C" fn drain<H: Handler>(ctx: *mut c_void, s: *mut ffi::Shim) {
         raw,
         _drain: PhantomData,
     };
-    // SAFETY: the shim passes its `ctx` before `release`.
-    unsafe { with_handler::<H, _>(ctx, |h| h.drain(&mut out)) };
+    // SAFETY: the shim passes its `ctx` before `release`. Returning normally after a panic lets
+    // `shim.c`'s `send_last(s)` submit and release `s->held` inside `nw_connection_batch`.
+    unsafe { guarded_with_handler::<H, ()>(ctx, (), |h| h.drain(&mut out)) };
 }
 
 /// # Safety
@@ -331,18 +351,22 @@ unsafe extern "C" fn sent<H: Handler>(
     code: c_int,
 ) -> c_int {
     // SAFETY: the shim passes its `ctx` before `release`.
-    c_int::from(unsafe {
-        with_handler::<H, _>(ctx, |h| h.sent(count, Error::from_raw(domain, code)))
-    })
+    unsafe {
+        guarded_with_handler::<H, c_int>(ctx, 0, |h| {
+            c_int::from(h.sent(count, Error::from_raw(domain, code)))
+        })
+    }
 }
 
 /// # Safety
 ///
 /// `ctx` is the pointer [`Flow::open`] passed to the shim, and no callback uses it after this one.
 unsafe extern "C" fn release<H: Handler>(ctx: *mut c_void) {
-    // SAFETY: the shim calls this once, after its last callback, with the `ctx` that `Flow::open`
-    // made from `Arc::into_raw`.
-    drop(unsafe { Arc::from_raw(ctx.cast_const().cast::<H>()) });
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the shim calls this once, after its last callback, with the `ctx` that
+        // `Flow::open` made from `Arc::into_raw`.
+        drop(unsafe { Arc::from_raw(ctx.cast_const().cast::<H>()) });
+    }));
 }
 
 fn path_from(raw: &ffi::Path) -> Path {
@@ -411,5 +435,155 @@ mod tests {
             panic!("expected ENXIO for nonexistent interface index");
         };
         assert_eq!(error.raw_os_error(), Some(ENXIO), "{error}");
+    }
+
+    /// Fault-injecting handler that panics in every callback, optionally panics inside
+    /// `panicked()`, and panics in `Drop` when `release` drops its `Arc`.
+    struct Panicking {
+        panicked_calls: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+        panic_in_panicked: bool,
+    }
+
+    impl Handler for Panicking {
+        fn received(&self, _datagram: &[u8]) {
+            panic!("fault in received");
+        }
+        fn received_all(&self) {
+            panic!("fault in received_all");
+        }
+        fn event(&self, _event: Event) -> bool {
+            panic!("fault in event");
+        }
+        fn drain(&self, _out: &mut Sender<'_>) {
+            panic!("fault in drain");
+        }
+        fn sent(&self, _count: usize, _error: Option<Error>) -> bool {
+            panic!("fault in sent");
+        }
+        fn panicked(&self) {
+            self.panicked_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.panic_in_panicked {
+                panic!("secondary fault in panicked");
+            }
+        }
+    }
+
+    impl Drop for Panicking {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            panic!("fault in release drop");
+        }
+    }
+
+    /// Every `extern "C"` trampoline catches panics, returns its safe fallback (`()` or `0`),
+    /// invokes `Handler::panicked` (even if `panicked` itself panics), and `release` catches a
+    /// panicking `Drop`.
+    #[test]
+    fn all_six_ffi_callbacks_catch_panics_and_report_to_handler() {
+        for panic_in_panicked in [false, true] {
+            let panicked_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let handler = Arc::new(Panicking {
+                panicked_calls: panicked_calls.clone(),
+                dropped: dropped.clone(),
+                panic_in_panicked,
+            });
+            let ctx = Arc::into_raw(handler).cast_mut().cast();
+            let payload = [1_u8, 2, 3];
+            let dummy_shim = NonNull::<ffi::Shim>::dangling().as_ptr();
+
+            // SAFETY: `ctx` came from `Arc::into_raw` and remains live until `release` below;
+            // `Panicking::drain` panics before touching `Sender`, so `dummy_shim` is never passed
+            // to `nwshim_send`.
+            unsafe {
+                recv::<Panicking>(ctx, payload.as_ptr(), payload.len());
+                recv_end::<Panicking>(ctx);
+                assert_eq!(
+                    event::<Panicking>(ctx, ffi::VIABLE, 0, 0, std::ptr::null()),
+                    0
+                );
+                drain::<Panicking>(ctx, dummy_shim);
+                assert_eq!(sent::<Panicking>(ctx, 1, 0, 0), 0);
+                assert_eq!(
+                    panicked_calls.load(std::sync::atomic::Ordering::SeqCst),
+                    5,
+                    "each of the five pre-release callbacks must report to panicked()"
+                );
+                release::<Panicking>(ctx);
+            }
+            assert!(
+                dropped.load(std::sync::atomic::Ordering::SeqCst),
+                "release must drop the handler even when Drop panics"
+            );
+        }
+    }
+
+    /// A mid-batch panic inside `drain` after queueing one datagram on a live loopback `Flow`
+    /// returns normally to `shim.c` so `send_last` flushes `s->held` inside `nw_connection_batch`
+    /// and `finalize` frees the shim without aborting.
+    #[test]
+    fn live_flow_drain_mid_batch_panic_flushes_held_datagram_and_closes_cleanly() {
+        use std::net::UdpSocket;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct MidBatchDrainPanic {
+            ready_tx: Mutex<Option<mpsc::Sender<()>>>,
+            panicked_tx: Mutex<Option<mpsc::Sender<()>>>,
+        }
+
+        impl Handler for MidBatchDrainPanic {
+            fn received(&self, _datagram: &[u8]) {}
+            fn received_all(&self) {}
+            fn event(&self, event: Event) -> bool {
+                if matches!(event, Event::Ready(_))
+                    && let Some(tx) = self.ready_tx.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                }
+                false
+            }
+            fn drain(&self, out: &mut Sender<'_>) {
+                out.send(b"held-before-panic");
+                panic!("mid-batch drain fault");
+            }
+            fn sent(&self, _count: usize, _error: Option<Error>) -> bool {
+                false
+            }
+            fn panicked(&self) {
+                if let Some(tx) = self.panicked_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("bind loopback peer");
+        peer.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set peer read timeout");
+        let remote = peer.local_addr().expect("peer local addr");
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (panicked_tx, panicked_rx) = mpsc::channel();
+        let handler = Arc::new(MidBatchDrainPanic {
+            ready_tx: Mutex::new(Some(ready_tx)),
+            panicked_tx: Mutex::new(Some(panicked_tx)),
+        });
+        let flow = Flow::open(remote, None, 4, handler).expect("open loopback flow");
+        ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("flow became ready");
+
+        flow.drain_soon();
+        panicked_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("mid-batch drain panic reported");
+
+        let mut buf = [0_u8; 64];
+        let (len, _) = peer.recv_from(&mut buf).expect("send_last flushed s->held");
+        assert_eq!(&buf[..len], b"held-before-panic");
+        drop(flow);
     }
 }

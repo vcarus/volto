@@ -12,13 +12,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-use tracing::debug;
+use tracing::{debug, error};
 use volto_nwflow::{Error, Event, Flow, Handler, Sender};
 
 use super::{FlowId, Phase, Report, Reports};
+use crate::logfmt::Sampler;
 use crate::quic::Target;
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{AsyncUdpSocket, UdpPoller};
+
+/// Power-of-two sampler for panics caught at the `volto_nwflow` FFI callback boundary (D97, D161).
+static NW_FLOW_PANICS: Sampler = Sampler::new();
 
 /// Datagrams quinn has handed over that no drain has taken yet. A drain runs soon after the first
 /// is queued, and quinn sends at most 20 datagrams per connection in one pass, so a full queue
@@ -256,8 +260,9 @@ impl Shared {
 
     /// Runs `f` under the send lock and refreshes the send hints and `failed` flag before unlock.
     fn with_send<R>(&self, f: impl FnOnce(&mut SendState) -> R) -> R {
-        // A panic in a callback aborts the process, so a poisoned lock is taken as it is: every
-        // update behind it leaves the state consistent.
+        // A callback panic caught by `volto_nwflow` can leave either lock poisoned; `panicked()`
+        // immediately fails the flow so no partial state is used to send again, and recovering the
+        // guard lets `settle` and `Drop` run cleanly.
         let mut send = self
             .send
             .0
@@ -470,6 +475,32 @@ impl Handler for Shared {
 
     fn sent(&self, count: usize, error: Option<Error>) -> bool {
         self.settle(|send| send.sent(count, error))
+    }
+
+    fn panicked(&self) {
+        self.panicked_with(&NW_FLOW_PANICS);
+    }
+}
+
+impl Shared {
+    /// Fails the flow after a callback panic, sampling the error line through `sampler` and waking
+    /// any parked writers or reader so the supervisor replaces the broken flow promptly.
+    fn panicked_with(&self, sampler: &Sampler) {
+        if let Some(panics) = sampler.record() {
+            error!(
+                log_id = "k8n3w5p2",
+                flow = self.id,
+                remote = %self.target.remote,
+                panics,
+                "a Network.framework flow callback stopped on a panic; the flow fails, further \
+                 ones are logged as the count doubles"
+            );
+        }
+        let _ = self.settle(|send| send.give_up("a flow callback panicked"));
+        let reader = self.with_recv(|recv| recv.reader.take());
+        if let Some(reader) = reader {
+            reader.wake();
+        }
     }
 }
 

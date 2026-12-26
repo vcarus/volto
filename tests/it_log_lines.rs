@@ -1296,6 +1296,19 @@ const ACCOUNTED: &[Accounted] = &[
         reason: "Once per client endpoint, in place of the line above, when the plain socket cannot be bound or put under the endpoint. A later attempt that fails to open it reports through `sb751up7`, not here.",
     },
     Accounted {
+        id: "k8n3w5p2",
+        file: "quic/nw/socket.rs",
+        level: Level::Error,
+        message: "a Network.framework flow callback stopped on a panic; the flow fails, further \
+                  ones are logged as the count doubles",
+        fields: &["log_id", "flow", "remote", "panics"],
+        bound: Bound::Sampled,
+        reason: "A panic caught at the Network.framework shim FFI callback boundary fails that \
+                 one `NwSocket` flow and reports `Report::Broken` to the supervisor; \
+                 `NW_FLOW_PANICS` samples the line on powers of two with `panics` carrying the \
+                 running total.",
+    },
+    Accounted {
         id: "8vd0bqqa",
         file: "gate.rs",
         level: Level::Error,

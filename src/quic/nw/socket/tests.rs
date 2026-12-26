@@ -471,3 +471,69 @@ fn send_progresses_while_recv_lock_is_held() {
         (true, true, vec![b"outbound-while-receiving".to_vec()])
     );
 }
+
+#[test]
+fn callback_panic_recovers_poisoned_locks_wakes_waiters_and_reports_broken_flow() {
+    let target = Target {
+        remote: SERVER,
+        interface: None,
+    };
+    let (reports, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let shared = Arc::new(Shared::new(7, target, reports));
+    let _ = shared.event(Event::Ready(Path {
+        interface: "lo0".into(),
+        local: Some("127.0.0.1:50000".parse().unwrap()),
+        max_datagram: 1472,
+    }));
+
+    for _ in 0..SEND_QUEUE {
+        let _ = shared.queue(&transmit(b"queued")).unwrap();
+    }
+    let (writer_wakes, writer_waker) = counter();
+    assert!(!shared.writable(&writer_waker));
+
+    let (reader_wakes, reader_waker) = counter();
+    let mut raw = [0_u8; 16];
+    let mut bufs = [IoSliceMut::new(&mut raw)];
+    let mut metas = [RecvMeta::default(); 1];
+    assert_eq!(shared.read(&mut bufs, &mut metas, Some(&reader_waker)), 0);
+
+    // Poison both locks as a panic inside a callback holding either lock would.
+    let s1 = shared.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = s1.send.0.state.lock().unwrap();
+        panic!("poison send lock");
+    })
+    .join();
+    let s2 = shared.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = s2.recv.0.state.lock().unwrap();
+        panic!("poison recv lock");
+    })
+    .join();
+
+    let _ = inbox.try_recv(); // drain initial Ready report
+    let sampler = crate::logfmt::Sampler::new();
+    let logs = crate::logfmt::captured("error", || {
+        shared.panicked_with(&sampler);
+        shared.panicked_with(&sampler);
+        shared.panicked_with(&sampler);
+    });
+
+    assert_eq!(sampler.seen(), 3);
+    assert_eq!(
+        logs.matches("log_id=\"k8n3w5p2\"").count(),
+        2,
+        "1st and 2nd panics log on doubling schedule, 3rd is suppressed:\n{logs}"
+    );
+    assert_eq!(writer_wakes.0.load(Ordering::SeqCst), 1);
+    assert_eq!(reader_wakes.0.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        inbox.try_recv(),
+        Ok((7, Report::Broken("a flow callback panicked")))
+    ));
+    assert!(
+        inbox.try_recv().is_err(),
+        "give_up reports Broken at most once"
+    );
+}
