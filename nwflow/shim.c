@@ -84,7 +84,7 @@ static void post_receives(nwshim *s) {
  * fail in a row stop after want_posted of them. On a failed connection every receive fails at once,
  * and reposting it made a loop that only the close ended. */
 static void on_receive(nwshim *s, dispatch_data_t content, nw_error_t error) {
-    s->posted--;
+    if (s->posted > 0) s->posted--;
     if (closing(s) || s->failed) return;
     if (content) {
         /* A datagram arrives as one region; the map flattens it only if not. */
@@ -200,6 +200,10 @@ static int is_loopback(const char *ip) {
 nwshim *nwshim_open(const char *remote_ip, uint16_t remote_port, unsigned interface,
                     unsigned recv_outstanding, const struct nwshim_callbacks *cb) {
     if (!remote_ip || !cb || recv_outstanding == 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    if (!cb->recv || !cb->recv_end || !cb->event || !cb->drain || !cb->sent || !cb->release) {
         errno = EINVAL;
         return NULL;
     }
@@ -396,6 +400,10 @@ ssize_t nwshim_sendmsg_x(int fd, const struct iovec *iov, unsigned count) {
         return -1;
     }
     if (count == 0) return 0;
+    if (!iov) {
+        errno = EINVAL;
+        return -1;
+    }
     if (count > SENDMSG_X_MAX) count = SENDMSG_X_MAX;
     struct msghdr_x m[SENDMSG_X_MAX];
     memset(m, 0, count * sizeof m[0]);

@@ -164,4 +164,118 @@ mod tests {
         assert_eq!(sent, 2);
         assert!(usable());
     }
+
+    #[test]
+    fn batch_above_max_caps_at_max_batch_and_keeps_sendmsg_x_usable() {
+        assert!(usable());
+        let (sender, receiver) = pair();
+        // Keep each datagram small (8 bytes total) so the socket send buffer does not truncate
+        // the batch before the 64-message `MAX_BATCH` ceiling.
+        let parts: Vec<(Vec<u8>, Vec<u8>)> = (0..(MAX_BATCH + 5))
+            .map(|nth| {
+                let tag = u8::try_from(nth).unwrap();
+                (vec![tag; 4], vec![0x80 | tag; 4])
+            })
+            .collect();
+        let sent = send(sender.as_fd(), &slices(&parts)).unwrap();
+        assert!(sent > 0 && sent <= MAX_BATCH, "sent {sent} datagrams");
+        assert_arrive(&receiver, &parts[..sent]);
+        assert!(usable());
+    }
+
+    #[test]
+    fn sendmsg_x_rejects_null_iov_with_einval_without_disabling_usable() {
+        const EINVAL: i32 = 22;
+        assert!(usable());
+        let (sender, _receiver) = pair();
+        // SAFETY: `nwshim_sendmsg_x` checks for a null `iov` before reading from it and returns
+        // `-1` with `errno = EINVAL`.
+        let sent = unsafe { ffi::nwshim_sendmsg_x(sender.as_raw_fd(), std::ptr::null(), 1) };
+        assert_eq!(sent, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(EINVAL));
+        assert!(usable());
+    }
+
+    #[test]
+    fn nwshim_open_rejects_null_callbacks_with_einval() {
+        use std::ffi::{c_int, c_void};
+
+        const EINVAL: i32 = 22;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RawCallbacks {
+            ctx: *mut c_void,
+            recv: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize)>,
+            recv_end: Option<unsafe extern "C" fn(*mut c_void)>,
+            event: Option<
+                unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, *const ffi::Path) -> c_int,
+            >,
+            drain: Option<unsafe extern "C" fn(*mut c_void, *mut ffi::Shim)>,
+            sent: Option<unsafe extern "C" fn(*mut c_void, usize, c_int, c_int) -> c_int>,
+            release: Option<unsafe extern "C" fn(*mut c_void)>,
+        }
+
+        unsafe extern "C" fn noop_recv(_: *mut c_void, _: *const u8, _: usize) {}
+        unsafe extern "C" fn noop_recv_end(_: *mut c_void) {}
+        unsafe extern "C" fn noop_event(
+            _: *mut c_void,
+            _: c_int,
+            _: c_int,
+            _: c_int,
+            _: *const ffi::Path,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn noop_drain(_: *mut c_void, _: *mut ffi::Shim) {}
+        unsafe extern "C" fn noop_sent(_: *mut c_void, _: usize, _: c_int, _: c_int) -> c_int {
+            0
+        }
+        unsafe extern "C" fn noop_release(_: *mut c_void) {}
+
+        let ip = c"127.0.0.1";
+        // SAFETY: `nwshim_open` validates `cb` before dereferencing it.
+        let raw = unsafe { ffi::nwshim_open(ip.as_ptr(), 443, 0, 1, std::ptr::null()) };
+        assert!(raw.is_null());
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(EINVAL));
+
+        let complete = RawCallbacks {
+            ctx: std::ptr::null_mut(),
+            recv: Some(noop_recv),
+            recv_end: Some(noop_recv_end),
+            event: Some(noop_event),
+            drain: Some(noop_drain),
+            sent: Some(noop_sent),
+            release: Some(noop_release),
+        };
+        let cases: [(&str, fn(&mut RawCallbacks)); 6] = [
+            ("recv", |cb| cb.recv = None),
+            ("recv_end", |cb| cb.recv_end = None),
+            ("event", |cb| cb.event = None),
+            ("drain", |cb| cb.drain = None),
+            ("sent", |cb| cb.sent = None),
+            ("release", |cb| cb.release = None),
+        ];
+        for (name, clear) in cases {
+            let mut cb = complete;
+            clear(&mut cb);
+            // SAFETY: `RawCallbacks` is `#[repr(C)]` with `Option<extern "C" fn>` fields matching
+            // `struct nwshim_callbacks`; `nwshim_open` rejects any null callback with `EINVAL`.
+            let raw = unsafe {
+                ffi::nwshim_open(
+                    ip.as_ptr(),
+                    443,
+                    0,
+                    1,
+                    (&raw const cb).cast::<ffi::Callbacks>(),
+                )
+            };
+            assert!(raw.is_null(), "expected NULL for missing {name} callback");
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(EINVAL),
+                "expected EINVAL for missing {name} callback"
+            );
+        }
+    }
 }
