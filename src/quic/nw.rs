@@ -48,31 +48,50 @@
 //! * [`socket`]: the socket over one flow.
 //! * [`decide`]: the supervisor's decisions.
 
-mod decide;
+pub(crate) mod decide;
+#[cfg(target_os = "macos")]
 mod socket;
 
-use std::io;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+#[cfg(all(target_os = "macos", test))]
+pub(crate) use volto_nwflow::Error;
+#[cfg(target_os = "macos")]
+pub(crate) use volto_nwflow::{Event, Path};
 
-use anyhow::{Context as _, anyhow};
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::AbortHandle;
-use tracing::{debug, warn};
-use volto_nwflow::Event;
+#[cfg(not(target_os = "macos"))]
+mod platform_types {
+    use std::net::SocketAddr;
 
-use self::decide::{Action, Decide, FIRST_FLOW};
-use self::socket::NwSocket;
-use super::{Binding, Datapath, Target, Under};
-use crate::logfmt::or_dash;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Error {
+        pub domain: i32,
+        pub code: i32,
+    }
 
-type FlowId = u64;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Path {
+        pub interface: String,
+        pub local: Option<SocketAddr>,
+        pub max_datagram: usize,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum Event {
+        Ready(Path),
+        Waiting(Option<Error>),
+        Failed(Option<Error>),
+        Viable(bool),
+        BetterPath(bool),
+        ReceiveError(Option<Error>),
+    }
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) use platform_types::{Error, Event, Path};
+
+pub(crate) type FlowId = u64;
 
 /// What a socket tells the supervisor about its flow.
 #[derive(Debug)]
-enum Report {
+pub(crate) enum Report {
     /// An event of the flow, other than a failed receive.
     Event(Event),
     /// The flow's first datagram arrived.
@@ -81,7 +100,36 @@ enum Report {
     Broken(&'static str),
 }
 
+#[cfg(target_os = "macos")]
+use std::{
+    io,
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
+
+#[cfg(target_os = "macos")]
+use anyhow::{Context as _, anyhow};
+#[cfg(target_os = "macos")]
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::AbortHandle,
+};
+#[cfg(target_os = "macos")]
+use tracing::{debug, warn};
+
+#[cfg(target_os = "macos")]
+use self::decide::{Action, Decide, FIRST_FLOW};
+#[cfg(target_os = "macos")]
+use self::socket::NwSocket;
+#[cfg(target_os = "macos")]
+use crate::logfmt::or_dash;
+#[cfg(target_os = "macos")]
+use crate::quic::{Binding, Datapath, Target, Under};
+
 /// Where a flow is between the framework's ready and waiting states.
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// Neither state has come yet.
@@ -92,25 +140,29 @@ enum Phase {
 
 /// The channel to the supervisor. A send never blocks, and fails only once the supervisor has
 /// fallen back or ended, when nobody needs the report.
+#[cfg(target_os = "macos")]
 type Reports = mpsc::UnboundedSender<(FlowId, Report)>;
 
 /// A target for the supervisor, and where its answer goes.
+#[cfg(target_os = "macos")]
 type Retarget = (Target, oneshot::Sender<anyhow::Result<()>>);
 
 /// The Network.framework datapath of a client endpoint: the supervisor, once the endpoint is on a
 /// first flow.
-pub(crate) struct Flows {
+#[cfg(target_os = "macos")]
+pub(super) struct Flows {
     under: Under,
     /// The endpoint's count of path events, which the supervisor advances.
     path_events: watch::Sender<u64>,
     supervised: Mutex<Option<Supervised>>,
 }
 
+#[cfg(target_os = "macos")]
 impl Flows {
     /// The datapath of `under`'s endpoint, on a first flow to `server` at once. For a server named
     /// by a host name, `None`, the endpoint stays on its plain socket until the first
     /// [`Flows::retarget`] names an address. The supervisor advances `path_events`.
-    pub(crate) fn new(
+    pub(super) fn new(
         under: &Under,
         path_events: &watch::Sender<u64>,
         server: Option<SocketAddr>,
@@ -139,7 +191,7 @@ impl Flows {
 
     /// Moves the endpoint to a first flow to `target` if it has none, and otherwise has the
     /// supervisor move it.
-    pub(crate) async fn retarget(&self, target: Target) -> anyhow::Result<()> {
+    pub(super) async fn retarget(&self, target: Target) -> anyhow::Result<()> {
         let targets = {
             let mut supervised = self
                 .supervised
@@ -161,7 +213,7 @@ impl Flows {
 
     /// The socket after the fallback, and Network.framework before it and while the fallback has
     /// not opened its socket.
-    pub(crate) fn datapath(&self) -> Datapath {
+    pub(super) fn datapath(&self) -> Datapath {
         let supervised = self
             .supervised
             .lock()
@@ -175,6 +227,7 @@ impl Flows {
 
 /// The supervisor's task, aborted when this is dropped: it holds a clone of the endpoint, so it
 /// would otherwise keep the endpoint open.
+#[cfg(target_os = "macos")]
 struct Supervised {
     targets: mpsc::UnboundedSender<Retarget>,
     task: AbortHandle,
@@ -182,6 +235,7 @@ struct Supervised {
     fallen_back: Arc<AtomicBool>,
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Supervised {
     fn drop(&mut self) {
         self.task.abort();
@@ -190,6 +244,7 @@ impl Drop for Supervised {
 
 /// Moves the endpoint to a first flow to `target`, and starts the supervisor that moves it from
 /// then on and advances `path_events`.
+#[cfg(target_os = "macos")]
 fn supervise(
     under: &Under,
     path_events: &watch::Sender<u64>,
@@ -207,6 +262,7 @@ fn supervise(
     })
 }
 
+#[cfg(target_os = "macos")]
 impl Under {
     /// Moves the endpoint to `flow`.
     fn flow(&self, flow: &Arc<NwSocket>) -> io::Result<()> {
@@ -216,6 +272,7 @@ impl Under {
 }
 
 /// The task that carries out [`Decide`]'s actions.
+#[cfg(target_os = "macos")]
 struct Supervisor {
     under: Under,
     reports: Reports,
@@ -229,6 +286,7 @@ struct Supervisor {
     path_events: watch::Sender<u64>,
 }
 
+#[cfg(target_os = "macos")]
 impl Supervisor {
     /// Moves the endpoint to a first flow to `target`, whose socket reports to `reports`.
     fn new(
@@ -406,6 +464,7 @@ impl Supervisor {
 
 /// The endpoint after the fallback: on a plain UDP socket bound for the target, or still on the
 /// last flow when no socket could be opened.
+#[cfg(target_os = "macos")]
 struct Fallen {
     under: Under,
     /// The binding of the plain socket under the endpoint, `None` while there is none.
@@ -413,6 +472,7 @@ struct Fallen {
     fallen_back: Arc<AtomicBool>,
 }
 
+#[cfg(target_os = "macos")]
 impl Fallen {
     /// Moves the endpoint to a plain socket for `target`, as on the plain datapath. With no socket
     /// under the endpoint yet, because the fallback could not open one, it opens one now, also for
@@ -429,6 +489,7 @@ impl Fallen {
 }
 
 /// Sleeps until `tick`, or for ever when there is none.
+#[cfg(target_os = "macos")]
 async fn sleep_until(tick: Option<Instant>) {
     match tick {
         Some(tick) => tokio::time::sleep_until(tick.into()).await,
@@ -436,5 +497,5 @@ async fn sleep_until(tick: Option<Instant>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;

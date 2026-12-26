@@ -10,9 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use volto_nwflow::{Event, Path};
-
-use super::{FlowId, Report};
+use super::{Event, FlowId, Path, Report};
 
 // The four numbers below were chosen from what the first trials saw of the framework. They are not
 // measured optima.
@@ -20,25 +18,25 @@ use super::{FlowId, Report};
 /// How long a flow may go with neither a ready nor a waiting state before it counts as failed: the
 /// framework reported every state within 8 ms of opening a flow, so 3 s of silence is not a slow
 /// start.
-pub(super) const SILENT: Duration = Duration::from_secs(3);
+pub(crate) const SILENT: Duration = Duration::from_secs(3);
 
 /// The wait before the next flow after one fails that has received no datagram, current or
 /// candidate, doubled after each such failure up to [`RETRY_MAX`], so that a network that refuses
 /// every flow is asked again within seconds and not many times a second. The wait is back to 1 s
 /// once the current flow is usable and has received a datagram.
-pub(super) const RETRY_FIRST: Duration = Duration::from_secs(1);
-pub(super) const RETRY_MAX: Duration = Duration::from_secs(8);
+pub(crate) const RETRY_FIRST: Duration = Duration::from_secs(1);
+pub(crate) const RETRY_MAX: Duration = Duration::from_secs(8);
 
 /// Flows that fail in a row, with no datagram received between, before the endpoint moves to the
 /// plain socket for good: with the waits above, five take at least 15 s.
-pub(super) const FAILED_FLOWS: u32 = 5;
+pub(crate) const FAILED_FLOWS: u32 = 5;
 
 /// The id of the flow the endpoint is built on.
-pub(super) const FIRST_FLOW: FlowId = 0;
+pub(crate) const FIRST_FLOW: FlowId = 0;
 
 /// What the supervisor is to do.
 #[derive(Debug, PartialEq)]
-pub(super) enum Action {
+pub(crate) enum Action {
     /// Open a candidate flow.
     Open { id: FlowId, why: &'static str },
     /// Close the candidate.
@@ -59,6 +57,7 @@ pub(super) enum Action {
 }
 
 /// Lifecycle phase of one flow as the supervisor's decisions see it.
+#[cfg_attr(test, derive(Clone))]
 enum FlowPhase {
     /// Opened and waiting for its first ready or waiting state before `silent_until`.
     Opening { silent_until: Instant },
@@ -71,6 +70,7 @@ enum FlowPhase {
 }
 
 /// One flow as the decisions see it.
+#[cfg_attr(test, derive(Clone))]
 struct Flow {
     id: FlowId,
     phase: FlowPhase,
@@ -139,7 +139,8 @@ impl Flow {
 }
 
 /// The supervisor's state.
-pub(super) struct Decide {
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct Decide {
     current: Flow,
     candidate: Option<Flow>,
     next_id: FlowId,
@@ -157,7 +158,7 @@ pub(super) struct Decide {
 
 impl Decide {
     /// The state for an endpoint whose first flow was opened at `now`.
-    pub(super) fn new(now: Instant) -> Self {
+    pub(crate) fn new(now: Instant) -> Self {
         Self {
             current: Flow::new(FIRST_FLOW, now),
             candidate: None,
@@ -173,7 +174,7 @@ impl Decide {
     }
 
     /// When [`Decide::tick`] is next due, if ever.
-    pub(super) fn next_tick(&self) -> Option<Instant> {
+    pub(crate) fn next_tick(&self) -> Option<Instant> {
         let retry = self
             .retry_at
             .filter(|_| self.candidate.is_none() && self.wanted().is_some());
@@ -196,7 +197,7 @@ impl Decide {
     /// Counted, they would void the wait after every attempt that Surge sends to a new address, and
     /// have every first attempt send a second first flight. The first flow opens with the endpoint,
     /// as the first attempt begins, or with the first retarget.
-    pub(super) fn path_event(&mut self, id: FlowId, report: &Report) -> bool {
+    pub(crate) fn path_event(&mut self, id: FlowId, report: &Report) -> bool {
         let Report::Event(event) = report else {
             return false;
         };
@@ -211,7 +212,7 @@ impl Decide {
     }
 
     /// What flow `id` reported. Reports of any other flow are ignored.
-    pub(super) fn report(&mut self, id: FlowId, report: Report, now: Instant) -> Vec<Action> {
+    pub(crate) fn report(&mut self, id: FlowId, report: Report, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
         let is_current = id == self.current.id;
         let flow = if is_current {
@@ -262,7 +263,7 @@ impl Decide {
     }
 
     /// Fails the flows that stayed silent too long, and opens the candidate a retry wait held back.
-    pub(super) fn tick(&mut self, now: Instant) -> Vec<Action> {
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
         let why = "no ready or waiting state within 3 s";
         if self
@@ -286,7 +287,7 @@ impl Decide {
     }
 
     /// An id no flow has had.
-    pub(super) fn new_id(&mut self) -> FlowId {
+    pub(crate) fn new_id(&mut self) -> FlowId {
         let id = self.next_id;
         self.next_id += 1;
         id
@@ -294,7 +295,7 @@ impl Decide {
 
     /// The endpoint moved to flow `id`, opened at `now` to a new target, which is now the current
     /// flow. The candidate goes to the old target, so it is dropped.
-    pub(super) fn retarget(&mut self, id: FlowId, now: Instant) -> Option<Action> {
+    pub(crate) fn retarget(&mut self, id: FlowId, now: Instant) -> Option<Action> {
         self.current = Flow::new(id, now);
         self.retargeted = Some(id);
         self.better_pending = false;
@@ -393,6 +394,84 @@ impl Decide {
         } else {
             self.retry_at = Some(now + self.retry);
             self.retry = (self.retry * 2).min(RETRY_MAX);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod inspect {
+    use std::time::Instant;
+
+    use super::{Decide, Flow, FlowId, FlowPhase, Path};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum PhaseView {
+        Opening { silent_until: Instant },
+        Ready,
+        Waiting,
+        Failed { counted: bool },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct FlowView {
+        pub(crate) id: FlowId,
+        pub(crate) phase: PhaseView,
+        pub(crate) viable: bool,
+        pub(crate) better: bool,
+        pub(crate) path: Option<Path>,
+        pub(crate) carried: bool,
+        pub(crate) saw_trouble: bool,
+    }
+
+    fn flow_view(flow: &Flow) -> FlowView {
+        let phase = match flow.phase {
+            FlowPhase::Opening { silent_until } => PhaseView::Opening { silent_until },
+            FlowPhase::Ready => PhaseView::Ready,
+            FlowPhase::Waiting => PhaseView::Waiting,
+            FlowPhase::Failed { counted, .. } => PhaseView::Failed { counted },
+        };
+        FlowView {
+            id: flow.id,
+            phase,
+            viable: flow.viable,
+            better: flow.better,
+            path: flow.path.clone(),
+            carried: flow.carried,
+            saw_trouble: flow.saw_trouble,
+        }
+    }
+
+    impl Decide {
+        pub(crate) fn current_view(&self) -> FlowView {
+            flow_view(&self.current)
+        }
+
+        pub(crate) fn candidate_view(&self) -> Option<FlowView> {
+            self.candidate.as_ref().map(flow_view)
+        }
+
+        pub(crate) fn better_pending(&self) -> bool {
+            self.better_pending
+        }
+
+        pub(crate) fn failed_in_row(&self) -> u32 {
+            self.failed_in_row
+        }
+
+        pub(crate) fn retry_secs(&self) -> u64 {
+            self.retry.as_secs()
+        }
+
+        pub(crate) fn retry_at(&self) -> Option<Instant> {
+            self.retry_at
+        }
+
+        pub(crate) fn retargeted_id(&self) -> Option<FlowId> {
+            self.retargeted
+        }
+
+        pub(crate) fn is_wanted(&self) -> bool {
+            self.wanted().is_some()
         }
     }
 }

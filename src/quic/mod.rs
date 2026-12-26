@@ -8,8 +8,8 @@ pub(crate) mod clocks;
 mod close;
 pub(crate) mod drivers;
 pub(crate) mod fec;
-#[cfg(target_os = "macos")]
-mod nw;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod nw;
 mod obfuscation;
 mod received;
 mod reload;
