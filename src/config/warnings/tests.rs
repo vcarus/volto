@@ -869,3 +869,183 @@ fn ech_public_name_in_expected_sni_warns_case_insensitively_with_root_dot() {
         clean.warnings()
     );
 }
+
+/// Duplicate `security.expected_sni` entries after root-dot stripping and ASCII case-folding draw
+/// one warning per duplicate naming both spellings, and do not duplicate ECH `public_name` overlap
+/// warnings for the same normalized name.
+#[test]
+fn duplicate_expected_sni_entries_warn_and_deduplicate_ech_overlap() {
+    let classical = Minted::new(
+        &["proxy.example", "cover.example"],
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+    );
+    let ech_path = classical.dir.join("ech.pem");
+    let ech = crate::tls::EchKey::generate("cover.example", 1, 0).expect("ech");
+    crate::tls::write_new_key_file(&ech_path, &ech).expect("write ech");
+
+    let cfg = parse_with_certificate(
+        &classical.cert,
+        &classical.key,
+        &format!(
+            "ech_key = {:?}\n[security]\nexpected_sni = [\
+             \"proxy.example\", \"PROXY.EXAMPLE.\", \"proxy.example.\", \
+             \"cover.example\", \"COVER.EXAMPLE.\"]",
+            ech_path.display().to_string(),
+        ),
+    );
+    let warnings = cfg.warnings();
+
+    let dup_warnings: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.contains("duplicates earlier entry"))
+        .collect();
+    assert_eq!(dup_warnings.len(), 3, "{warnings:?}");
+    assert!(
+        dup_warnings[0].contains("\"PROXY.EXAMPLE.\"")
+            && dup_warnings[0].contains("\"proxy.example\""),
+        "{:?}",
+        dup_warnings[0]
+    );
+    assert!(
+        dup_warnings[1].contains("\"proxy.example.\"")
+            && dup_warnings[1].contains("\"proxy.example\""),
+        "{:?}",
+        dup_warnings[1]
+    );
+    assert!(
+        dup_warnings[2].contains("\"COVER.EXAMPLE.\"")
+            && dup_warnings[2].contains("\"cover.example\""),
+        "{:?}",
+        dup_warnings[2]
+    );
+
+    let ech_overlaps: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.contains("ECH public_name"))
+        .collect();
+    assert_eq!(
+        ech_overlaps.len(),
+        1,
+        "duplicate expected_sni entries must not emit duplicate ECH overlap warnings: {warnings:?}"
+    );
+}
+
+/// Duplicate `server.alpn` entries warn once per duplicated identifier, while distinct entries
+/// draw no duplicate warning.
+#[test]
+fn duplicate_alpn_entries_warn_once_per_identifier() {
+    let warnings = parse(r#"alpn = ["h3", "h3", "h3-29", "h3"]"#).warnings();
+    let dup: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.contains("server.alpn lists") && w.contains("more than once"))
+        .collect();
+    assert_eq!(dup.len(), 1, "{warnings:?}");
+    assert!(dup[0].contains("\"h3\""), "{:?}", dup[0]);
+
+    let clean = parse(r#"alpn = ["h3", "h3-29"]"#).warnings();
+    assert!(
+        !clean.iter().any(|w| w.contains("more than once")),
+        "{clean:?}"
+    );
+}
+
+/// Duplicate `security.denied_ports` entries warn once per duplicated port.
+#[test]
+fn duplicate_denied_ports_warn_once_per_port() {
+    let warnings = parse("[security]\ndenied_ports = [25, 25, 8080, 25]").warnings();
+    let dup: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.contains("security.denied_ports lists port"))
+        .collect();
+    assert_eq!(dup.len(), 1, "{warnings:?}");
+    assert!(dup[0].contains("port 25"), "{:?}", dup[0]);
+
+    let clean = parse("[security]\ndenied_ports = [25, 8080]").warnings();
+    assert!(
+        !clean
+            .iter()
+            .any(|w| w.contains("security.denied_ports lists port")),
+        "{clean:?}"
+    );
+}
+
+/// `limits.max_targets_per_conn` exceeding `limits.max_streams_bidi` draws a warning because each
+/// tunnel consumes one bidirectional stream while `fd_budget` still reserves descriptors for
+/// `max_targets_per_conn`; equality draws no warning.
+#[test]
+fn max_targets_per_conn_exceeding_max_streams_bidi_warns() {
+    let exceeds = parse("[limits]\nmax_targets_per_conn = 512\nmax_streams_bidi = 256").warnings();
+    let found = exceeds
+        .iter()
+        .find(|w| {
+            w.contains("limits.max_targets_per_conn = 512 exceeds limits.max_streams_bidi = 256")
+        })
+        .unwrap_or_else(|| panic!("expected unreachable target limit warning: {exceeds:?}"));
+    assert!(
+        found.contains("bidirectional HTTP/3 stream") && found.contains("fd_budget"),
+        "{found}"
+    );
+
+    let equal = parse("[limits]\nmax_targets_per_conn = 256\nmax_streams_bidi = 256").warnings();
+    assert!(
+        !equal
+            .iter()
+            .any(|w| w.contains("exceeds limits.max_streams_bidi")),
+        "equal limits must not warn: {equal:?}"
+    );
+}
+
+/// `warnings_with_ech` produces the same warnings as `warnings` while reusing the pre-loaded
+/// `EchKeySet` without re-opening ECH files from disk.
+#[test]
+fn warnings_with_ech_matches_warnings_and_reuses_loaded_key_set() {
+    use std::sync::Arc;
+
+    let classical = Minted::new(
+        &["proxy.example", "cover.example", "old-cover.example"],
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+    );
+    let ech_path = classical.dir.join("ech.pem");
+    let ech_prev_path = classical.dir.join("ech-prev.pem");
+    let ech = Arc::new(crate::tls::EchKey::generate("cover.example", 1, 0).expect("ech"));
+    let ech_prev =
+        Arc::new(crate::tls::EchKey::generate("old-cover.example", 2, 0).expect("ech prev"));
+    crate::tls::write_new_key_file(&ech_path, &ech).expect("write ech");
+    crate::tls::write_new_key_file(&ech_prev_path, &ech_prev).expect("write ech prev");
+
+    let cfg = parse_with_certificate(
+        &classical.cert,
+        &classical.key,
+        &format!(
+            "ech_key = {:?}\nech_previous_key = {:?}\n\
+             [security]\nexpected_sni = [\"proxy.example\", \"cover.example\", \"old-cover.example\"]",
+            ech_path.display().to_string(),
+            ech_prev_path.display().to_string(),
+        ),
+    );
+    let key_set = crate::tls::EchKeySet::new(ech)
+        .with_previous(ech_prev)
+        .expect("distinct config_ids");
+
+    let from_disk = cfg.warnings();
+    assert_eq!(cfg.warnings_with_ech(Some(&key_set)), from_disk);
+
+    // Pointing the config at nonexistent ECH paths proves `warnings_with_ech` uses the passed
+    // `EchKeySet` rather than reading disk again.
+    let mut moved = cfg;
+    moved.server.ech_key = Some(classical.dir.join("missing-ech.pem"));
+    moved.server.ech_previous_key = Some(classical.dir.join("missing-ech-prev.pem"));
+    let reused = moved.warnings_with_ech(Some(&key_set));
+    assert!(
+        reused
+            .iter()
+            .any(|w| w.contains("cover.example") && w.contains("server.ech_key")),
+        "{reused:?}"
+    );
+    assert!(
+        reused
+            .iter()
+            .any(|w| w.contains("old-cover.example") && w.contains("server.ech_previous_key")),
+        "{reused:?}"
+    );
+}

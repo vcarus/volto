@@ -37,16 +37,6 @@ impl Config {
     ///
     /// The warnings come in groups, each from its own function, in this order.
     pub fn warnings(&self) -> Vec<String> {
-        let classical = crate::tls::inspect_classical_identity(
-            &self.server.cert,
-            &self.server.key,
-            &self.security.expected_sni,
-        )
-        .ok();
-        let ml_dsa = match (&self.server.ml_dsa_cert, &self.server.ml_dsa_key) {
-            (Some(cert), Some(key)) => crate::tls::inspect_ml_dsa_identity(cert, key).ok(),
-            _ => None,
-        };
         let (ech_key, ech_previous_key) = if self.security.expected_sni.is_empty() {
             (None, None)
         } else {
@@ -61,11 +51,40 @@ impl Config {
                     .and_then(|path| crate::tls::EchKey::load(path).ok()),
             )
         };
+        self.warnings_with_ech_keys(ech_key.as_ref(), ech_previous_key.as_ref())
+    }
+
+    /// [`Self::warnings`] reusing an [`crate::tls::EchKeySet`] the caller already loaded, so
+    /// `SIGHUP` does not re-open the ECH key files from disk after `server_config` builds TLS.
+    pub(crate) fn warnings_with_ech(&self, ech: Option<&crate::tls::EchKeySet>) -> Vec<String> {
+        self.warnings_with_ech_keys(
+            ech.map(|set| set.current().as_ref()),
+            ech.and_then(|set| set.previous().map(std::sync::Arc::as_ref)),
+        )
+    }
+
+    /// Inspects the configured TLS chains and runs the warning checks with caller-supplied ECH
+    /// keys.
+    fn warnings_with_ech_keys(
+        &self,
+        ech_key: Option<&crate::tls::EchKey>,
+        ech_previous_key: Option<&crate::tls::EchKey>,
+    ) -> Vec<String> {
+        let classical = crate::tls::inspect_classical_identity(
+            &self.server.cert,
+            &self.server.key,
+            &self.security.expected_sni,
+        )
+        .ok();
+        let ml_dsa = match (&self.server.ml_dsa_cert, &self.server.ml_dsa_key) {
+            (Some(cert), Some(key)) => crate::tls::inspect_ml_dsa_identity(cert, key).ok(),
+            _ => None,
+        };
         self.warnings_with_inspections(
             classical.as_ref(),
             ml_dsa.as_ref(),
-            ech_key.as_ref(),
-            ech_previous_key.as_ref(),
+            ech_key,
+            ech_previous_key,
         )
     }
 
@@ -229,6 +248,36 @@ impl Config {
             ));
         }
 
+        let mut seen_alpn = std::collections::HashSet::with_capacity(self.server.alpn.len());
+        let mut warned_alpn = std::collections::HashSet::new();
+        for id in &self.server.alpn {
+            if !seen_alpn.insert(id.as_str()) && warned_alpn.insert(id.as_str()) {
+                warnings.push(format!(
+                    "server.alpn lists \"{id}\" more than once; duplicate ALPN entries have no \
+                     effect and usually indicate a copy-paste mistake."
+                ));
+            }
+        }
+
+        // Deduplicate after root-relative ASCII case-folding so duplicate entries warn once each
+        // and do not emit duplicate ECH public_name overlap warnings for the same normalized name.
+        let mut seen_sni: std::collections::HashMap<String, &str> =
+            std::collections::HashMap::with_capacity(self.security.expected_sni.len());
+        let mut unique_sni: Vec<&str> = Vec::with_capacity(self.security.expected_sni.len());
+        for entry in &self.security.expected_sni {
+            let normalized = crate::names::root_relative(entry).to_ascii_lowercase();
+            if let Some(earlier) = seen_sni.get(&normalized) {
+                warnings.push(format!(
+                    "security.expected_sni lists \"{entry}\", which duplicates earlier entry \
+                     \"{earlier}\" (SNI matching is ASCII case-insensitive and ignores a \
+                     trailing root dot); remove the duplicate entry."
+                ));
+            } else {
+                seen_sni.insert(normalized, entry.as_str());
+                unique_sni.push(entry.as_str());
+            }
+        }
+
         // Reuse the single inspection of each configured certificate/key pair for SAN coverage
         // (classical only, D146), validity-window ordering, and private-key pairing. Unreadable
         // keys stay silent so unprivileged `--check-config` runs on `0640 root:volto` keys draw no
@@ -277,7 +326,7 @@ impl Config {
             }
         }
 
-        if !self.security.expected_sni.is_empty() {
+        if !unique_sni.is_empty() {
             for (setting, key) in [
                 ("server.ech_key", ech_key),
                 ("server.ech_previous_key", ech_previous_key),
@@ -286,7 +335,7 @@ impl Config {
                     continue;
                 };
                 let public_name = crate::names::root_relative(key.public_name());
-                for entry in &self.security.expected_sni {
+                for entry in &unique_sni {
                     if crate::names::root_relative(entry).eq_ignore_ascii_case(public_name) {
                         warnings.push(format!(
                             "security.expected_sni contains \"{entry}\", which matches the ECH \
@@ -329,6 +378,31 @@ impl Config {
             if self.security.denied_ports.contains(port) {
                 warnings.push(format!("security.denied_ports contains {port}: {reason}"));
             }
+        }
+
+        let mut seen_ports =
+            std::collections::HashSet::with_capacity(self.security.denied_ports.len());
+        let mut warned_ports = std::collections::HashSet::new();
+        for &port in &self.security.denied_ports {
+            if !seen_ports.insert(port) && warned_ports.insert(port) {
+                warnings.push(format!(
+                    "security.denied_ports lists port {port} more than once; duplicate port \
+                     entries have no effect."
+                ));
+            }
+        }
+
+        if self.limits.max_targets_per_conn > self.limits.max_streams_bidi {
+            warnings.push(format!(
+                "limits.max_targets_per_conn = {} exceeds limits.max_streams_bidi = {}: every \
+                 TCP CONNECT and CONNECT-UDP tunnel occupies one bidirectional HTTP/3 stream, so \
+                 a connection can never use more than {} concurrent tunnels while fd_budget still \
+                 reserves descriptors for max_targets_per_conn. Raise limits.max_streams_bidi or \
+                 lower limits.max_targets_per_conn.",
+                self.limits.max_targets_per_conn,
+                self.limits.max_streams_bidi,
+                self.limits.max_streams_bidi
+            ));
         }
     }
 

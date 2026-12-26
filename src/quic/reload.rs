@@ -205,8 +205,9 @@ impl ReloadHandle {
 
         // Rendered before the guard is taken, because it opens and parses the certificate chains a
         // second time (see `Config::warnings`), and the drain and every accept wait for the guard.
-        // The strings are logged after the swap.
-        let warnings = config.warnings();
+        // Reuses `ech` so the ECH key files are not re-opened from disk. The strings are logged
+        // after the swap.
+        let warnings = config.warnings_with_ech(ech.as_deref());
 
         // Held from the latch read through the last write, because reading the latch and then
         // re-opening the listener is the race D22 forbids. Every parse is before it and every
