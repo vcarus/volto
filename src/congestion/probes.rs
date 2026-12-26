@@ -463,3 +463,186 @@ mod tests {
         assert!(c.probes.probe_due && c.probes.repeat);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::super::base_loss::Closed;
+    use super::{CONFIRM_INTERVALS, ProbeSchedule};
+
+    /// Proves over all symbolic [`ProbeSchedule`] states (`confirm` is `None` or
+    /// `Some(1..=CONFIRM_INTERVALS)`) and all symbolic transition inputs across `on_probe_start`,
+    /// `on_unprotected_handoff`, `after_startup_interval`, `count_confirm`, and `on_reading` (all
+    /// 6 [`Closed`] variants with unconstrained `u64` fields) that no panic or overflow occurs,
+    /// `confirm` stays within `None | Some(1..=CONFIRM_INTERVALS)`, and every D117/D150 rule holds
+    /// exactly (D117, D150, D169).
+    #[kani::proof]
+    fn proof_probe_schedule_transitions_and_bounds() {
+        let has_confirm: bool = kani::any();
+        let confirm = if has_confirm {
+            let left: usize = kani::any();
+            kani::assume(left >= 1 && left <= CONFIRM_INTERVALS);
+            Some(left)
+        } else {
+            None
+        };
+        let initial = ProbeSchedule {
+            probe_due: kani::any(),
+            repeat: kani::any(),
+            confirm,
+        };
+
+        // 1. `on_probe_start` clears only `probe_due`.
+        let mut s = initial;
+        s.on_probe_start();
+        assert!(!s.probe_due);
+        assert!(s.repeat == initial.repeat);
+        assert!(s.confirm == initial.confirm);
+
+        // 2. `on_unprotected_handoff` establishes `(probe_due = true, repeat = true, confirm = None)`.
+        let mut s = initial;
+        s.on_unprotected_handoff();
+        assert!(s.probe_due && s.repeat && s.confirm.is_none());
+
+        // 3. `after_startup_interval` arms `(probe_due, repeat)` iff startup just ended with no
+        // kept reading and loss at or above `early_probe_ppm`.
+        let startup_ended: bool = kani::any();
+        let was_ended: bool = kani::any();
+        let has_reading_startup: bool = kani::any();
+        let startup_lost_ppm: u64 = kani::any();
+        let startup_early_ppm: u64 = kani::any();
+        let mut s = initial;
+        s.after_startup_interval(
+            startup_ended,
+            was_ended,
+            has_reading_startup,
+            startup_lost_ppm,
+            startup_early_ppm,
+        );
+        let armed = startup_ended
+            && !was_ended
+            && !has_reading_startup
+            && startup_lost_ppm >= startup_early_ppm;
+        assert!(s.probe_due == (initial.probe_due || armed));
+        assert!(s.repeat == (initial.repeat || armed));
+        assert!(s.confirm == initial.confirm);
+
+        // 4. `count_confirm(true)` is an exact no-op; `count_confirm(false)` decrements `Some(k > 1)`
+        // and fires `(confirm = None, probe_due = true)` on `Some(1)`.
+        let mut s_probing = initial;
+        s_probing.count_confirm(true);
+        assert!(
+            s_probing.probe_due == initial.probe_due
+                && s_probing.repeat == initial.repeat
+                && s_probing.confirm == initial.confirm
+        );
+
+        let mut s_idle = initial;
+        s_idle.count_confirm(false);
+        assert!(s_idle.repeat == initial.repeat);
+        match initial.confirm {
+            None => {
+                assert!(s_idle.confirm.is_none());
+                assert!(s_idle.probe_due == initial.probe_due);
+            }
+            Some(left) if left <= 1 => {
+                assert!(s_idle.confirm.is_none());
+                assert!(s_idle.probe_due);
+            }
+            Some(left) => {
+                assert!(s_idle.confirm == Some(left - 1));
+                assert!(s_idle.probe_due == initial.probe_due);
+            }
+        }
+        assert!(
+            s_idle
+                .confirm
+                .is_none_or(|c| c >= 1 && c <= CONFIRM_INTERVALS)
+        );
+
+        // 5. `on_reading` across all 6 `Closed` variants with unconstrained `u64` inputs.
+        let variant: u8 = kani::any();
+        kani::assume(variant < 6);
+        let own: u64 = kani::any();
+        let lost_ppm: u64 = kani::any();
+        let ratio_ppm: u64 = kani::any();
+        let share_ppm: u64 = kani::any();
+        let sent_ppm: u64 = kani::any();
+        let cleared: bool = kani::any();
+        let closed = match variant {
+            0 => Closed::No,
+            1 => Closed::Kept {
+                ratio_ppm,
+                share_ppm,
+            },
+            2 => Closed::Short {
+                own,
+                lost_ppm,
+                ratio_ppm,
+                cleared,
+            },
+            3 => Closed::Unverified {
+                ratio_ppm: if kani::any() { Some(ratio_ppm) } else { None },
+                sent_ppm: if kani::any() { Some(sent_ppm) } else { None },
+            },
+            4 => Closed::Cleared {
+                ratio_ppm,
+                sent_ppm,
+            },
+            _ => Closed::Dropped { cleared },
+        };
+        let was_zero: bool = kani::any();
+        let base_ppm: u64 = kani::any();
+        let has_reading: bool = kani::any();
+        let least: u64 = kani::any();
+        let early_probe_ppm: u64 = kani::any();
+
+        let mut s = initial;
+        s.on_reading(
+            closed,
+            was_zero,
+            base_ppm,
+            has_reading,
+            least,
+            early_probe_ppm,
+        );
+
+        assert!(s.confirm.is_none_or(|c| c >= 1 && c <= CONFIRM_INTERVALS));
+        if has_reading {
+            assert!(!s.repeat);
+        }
+
+        match closed {
+            Closed::Kept { .. } => {
+                let expected_confirm = if was_zero && base_ppm >= early_probe_ppm {
+                    Some(CONFIRM_INTERVALS)
+                } else {
+                    initial.confirm
+                };
+                assert!(s.confirm == expected_confirm);
+                assert!(s.probe_due == initial.probe_due);
+                assert!(s.repeat == (initial.repeat && !has_reading));
+            }
+            Closed::Unverified { .. } | Closed::Cleared { .. } => {
+                assert!(s.confirm == initial.confirm);
+                assert!(s.probe_due == initial.probe_due);
+                assert!(!s.repeat);
+            }
+            Closed::Short { own, lost_ppm, .. } => {
+                assert!(s.confirm == initial.confirm);
+                if initial.repeat {
+                    let qualifies = own.saturating_mul(4) >= least && lost_ppm >= early_probe_ppm;
+                    assert!(s.probe_due == (initial.probe_due || qualifies));
+                    assert!(s.repeat == (qualifies && !has_reading));
+                } else {
+                    assert!(s.probe_due == initial.probe_due);
+                    assert!(!s.repeat);
+                }
+            }
+            Closed::No | Closed::Dropped { .. } => {
+                assert!(s.confirm == initial.confirm);
+                assert!(s.probe_due == initial.probe_due);
+                assert!(s.repeat == (initial.repeat && !has_reading));
+            }
+        }
+    }
+}

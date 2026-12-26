@@ -583,5 +583,88 @@ impl BaseLoss {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{BOUND_PPM, BaseLoss, OUTAGE_PPM, READINGS};
+
+    /// Proves over 5 unconstrained symbolic `u64` readings pushed sequentially into
+    /// [`BaseLoss::default`] (zero `Instant`, zero `share_ppm`, zero heap) that `push` accepts
+    /// iff `p < OUTAGE_PPM`, rejected pushes leave ring state and `ppm()` unchanged, kept pushes
+    /// reset `empty == 0`, `len <= READINGS`, `next < READINGS`, `ppm() <= BOUND_PPM`, a 5th kept
+    /// reading overwrites the oldest slot (`p0`), and `clear_unprotected` resets `has_reading()`
+    /// and `ppm()` to zero (D117, D150, D169).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_base_loss_ring_outage_and_bound_invariants() {
+        let mut base = BaseLoss::default();
+        assert!(!base.has_reading());
+        assert!(base.ppm() == 0);
+        assert!(base.len == 0 && base.next == 0);
+
+        let p0: u64 = kani::any();
+        let p1: u64 = kani::any();
+        let p2: u64 = kani::any();
+        let p3: u64 = kani::any();
+        let p4: u64 = kani::any();
+        let inputs = [p0, p1, p2, p3, p4];
+
+        let mut step = 0usize;
+        while step < 5 {
+            let p = inputs[step];
+            base.empty = kani::any();
+            let prev_readings = base.readings;
+            let prev_len = base.len;
+            let prev_next = base.next;
+            let prev_ppm = base.ppm();
+            let prev_empty = base.empty;
+
+            let kept = base.push(p);
+            assert!(kept == (p < OUTAGE_PPM));
+            if kept {
+                assert!(base.empty == 0);
+                assert!(base.has_reading());
+            } else {
+                assert!(
+                    base.readings[0] == prev_readings[0]
+                        && base.readings[1] == prev_readings[1]
+                        && base.readings[2] == prev_readings[2]
+                        && base.readings[3] == prev_readings[3]
+                );
+                assert!(base.len == prev_len);
+                assert!(base.next == prev_next);
+                assert!(base.ppm() == prev_ppm);
+                assert!(base.empty == prev_empty);
+            }
+            assert!(base.len <= READINGS);
+            assert!(base.next < READINGS);
+            assert!(base.ppm() <= BOUND_PPM);
+
+            if step == 3 && p0 < OUTAGE_PPM && p1 < OUTAGE_PPM && p2 < OUTAGE_PPM && p3 < OUTAGE_PPM
+            {
+                assert!(base.len == READINGS);
+                assert!(base.ppm() == p0.min(p1).min(p2).min(p3).min(BOUND_PPM));
+            }
+            if step == 4
+                && p0 < OUTAGE_PPM
+                && p1 < OUTAGE_PPM
+                && p2 < OUTAGE_PPM
+                && p3 < OUTAGE_PPM
+                && p4 < OUTAGE_PPM
+            {
+                assert!(base.len == READINGS);
+                assert!(base.readings[0] == p4);
+                assert!(base.ppm() == p1.min(p2).min(p3).min(p4).min(BOUND_PPM));
+            }
+
+            step += 1;
+        }
+
+        base.clear_unprotected();
+        assert!(!base.has_reading());
+        assert!(base.ppm() == 0);
+        assert!(base.len == 0 && base.next == 0 && base.empty == 0);
+    }
+}
+
 #[cfg(test)]
 mod tests;
