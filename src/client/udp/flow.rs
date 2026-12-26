@@ -32,6 +32,8 @@
 //! (`Link::after_rejection`). The payloads its capsules carried are not sent again: each is a UDP
 //! datagram, which the path may lose. The payloads still in the queue go on the new request.
 
+use std::fmt::Write as _;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -43,7 +45,7 @@ use super::FLOW_TIMEOUT;
 use crate::capsule::{self, CapsuleDecoder, UdpCapsule};
 use crate::client::as_client::AsClient;
 use crate::client::link::{Link, rejected};
-use crate::client::socks5::Address;
+use crate::client::socks5::{Address, Host};
 use crate::datagram::UdpPayloadBuf;
 use crate::h3api::{
     ClientConnection, Code, ConnectResponse, ExtendedConnect, FieldValue, Fields, Reader, Status,
@@ -63,6 +65,41 @@ pub(in crate::client) fn request_fields(credentials: &Fields) -> Fields {
     fields
 }
 
+/// Formats `ip` into a 40-byte stack ASCII buffer (covering the 39-byte maximum IPv6 literal)
+/// without allocating.
+fn format_ip_stack(ip: IpAddr, buf: &mut [u8; 40]) -> Option<&str> {
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    std::io::Write::write_fmt(&mut cursor, format_args!("{ip}")).ok()?;
+    let len = usize::try_from(cursor.position()).ok()?;
+    std::str::from_utf8(&buf[..len]).ok()
+}
+
+/// Exact byte length of `crate::percent::encode_template_host(host)`, matching RFC 3986 §2.3
+/// unreserved characters so [`template_path`] sizes its output buffer once.
+fn encoded_template_host_len(host: &str) -> usize {
+    let escaped = host
+        .bytes()
+        .filter(|&b| {
+            !matches!(
+                b,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+            )
+        })
+        .count();
+    host.len() + escaped * 2
+}
+
+/// Decimal digit count of a nonzero `u16` port (`1..=65535`).
+fn port_digits(port: u16) -> usize {
+    match port {
+        1..=9 => 1,
+        10..=99 => 2,
+        100..=999 => 3,
+        1000..=9999 => 4,
+        _ => 5,
+    }
+}
+
 /// The path of the default template filled in for `target`, or `None` for a target the template
 /// cannot name.
 ///
@@ -76,7 +113,6 @@ pub(in crate::client) fn request_fields(credentials: &Fields) -> Fields {
 ///
 /// `$PROXY_HOST:$PROXY_PORT` is the request's `:authority`, so the path is the rest.
 fn template_path(target: &Address) -> Option<String> {
-    let host = target.host.to_string();
     //= https://www.rfc-editor.org/rfc/rfc9298#section-3
     //# *  both the "target_host" and "target_port" variables MUST NOT be
     //#    empty.
@@ -84,11 +120,33 @@ fn template_path(target: &Address) -> Option<String> {
     //= https://www.rfc-editor.org/rfc/rfc9298#section-3
     //# *  "target_port" MUST represent an integer between 1 and 65535
     //#    inclusive.
-    if host.is_empty() || target.port == 0 {
+    if target.port == 0 {
         return None;
     }
-    let host = crate::percent::encode_template_host(&host);
-    Some(format!("{WELL_KNOWN_PREFIX}{host}/{}/", target.port))
+    let mut ip_buf = [0u8; 40];
+    let host = match &target.host {
+        Host::Name(name) => {
+            if name.is_empty() {
+                return None;
+            }
+            name.as_ref()
+        }
+        Host::Ip(ip) => format_ip_stack(*ip, &mut ip_buf)?,
+    };
+    let cap = WELL_KNOWN_PREFIX.len()
+        + encoded_template_host_len(host)
+        + 1
+        + port_digits(target.port)
+        + 1;
+    let mut out = String::with_capacity(cap);
+    out.push_str(WELL_KNOWN_PREFIX);
+    let _ = write!(
+        out,
+        "{}/{}/",
+        crate::percent::encode_template_host(host),
+        target.port
+    );
+    Some(out)
 }
 
 /// Whether a response with `status` and `fields` opens the tunnel.
@@ -576,7 +634,6 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
-    use crate::client::socks5::Host;
 
     /// The server's template parser reads back the target the client names, for each kind of host.
     #[test]
@@ -611,6 +668,59 @@ mod tests {
             port: 0,
         };
         assert_eq!(template_path(&target), None);
+    }
+
+    #[test]
+    fn a_target_with_empty_host_has_no_path() {
+        let target = Address {
+            host: Host::Name("".into()),
+            port: 53,
+        };
+        assert_eq!(template_path(&target), None);
+    }
+
+    /// Single-allocation `template_path` matches the reference percent-encoded formatting
+    /// byte-for-byte and pre-sizes capacity exactly across names, IPv4, and IPv6 literals.
+    #[test]
+    fn template_path_matches_reference_and_pre_sizes_capacity() {
+        let cases = [
+            (Host::Name("dns.example.test".into()), 1),
+            (Host::Name("AZaz09-._~".into()), 53),
+            (Host::Name("a/b c%d:e".into()), 443),
+            (Host::Name("café.example".into()), 8443),
+            (Host::Ip(Ipv4Addr::LOCALHOST.into()), 53),
+            (Host::Ip(Ipv4Addr::BROADCAST.into()), 65535),
+            (Host::Ip(Ipv6Addr::LOCALHOST.into()), 53),
+            (
+                Host::Ip(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into()),
+                443,
+            ),
+            (
+                Host::Ip(
+                    Ipv6Addr::new(
+                        0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+                    )
+                    .into(),
+                ),
+                65535,
+            ),
+            (Host::Ip(Ipv4Addr::BROADCAST.to_ipv6_mapped().into()), 12345),
+        ];
+        for (host, port) in cases {
+            let target = Address { host, port };
+            let expected = format!(
+                "{WELL_KNOWN_PREFIX}{}/{}/",
+                crate::percent::encode_template_host(&target.host.to_string()),
+                target.port
+            );
+            let actual = template_path(&target).expect("valid target");
+            assert_eq!(actual, expected, "{target}");
+            assert_eq!(
+                actual.capacity(),
+                actual.len(),
+                "exact pre-sizing avoids reallocation for {target}"
+            );
+        }
     }
 
     #[test]
