@@ -327,7 +327,7 @@ pub struct WithheldLines(Arc<Budget>);
 
 /// Sums per-ID withheld counts with saturation so extreme values never overflow under
 /// `overflow-checks = true` (D97).
-pub(super) fn sum_withheld(withheld: &[u64; BEFORE_AUTHENTICATION.len()]) -> u64 {
+pub(crate) fn sum_withheld(withheld: &[u64; BEFORE_AUTHENTICATION.len()]) -> u64 {
     withheld.iter().copied().fold(0u64, u64::saturating_add)
 }
 
