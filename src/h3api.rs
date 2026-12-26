@@ -50,6 +50,8 @@ pub use crate::h3::connection::{
     Closer, Connection, DatagramDrops, DatagramReceiver, DriverWaker, DropCounts, PeerSettings,
 };
 pub use crate::h3::error::{Code, ConnectionError, StreamError, Violation};
+#[cfg(kani)]
+pub(crate) use crate::h3::frame::{DATA as FRAME_DATA, HEADERS as FRAME_HEADERS, put_header};
 pub use crate::h3::frame::{DATA_HEADER_ROOM, READ_AHEAD_CHUNKS};
 /// RFC 7541 Appendix B Huffman decoder and encoder for the `huffman` fuzz oracle (D78).
 #[doc(hidden)]
@@ -60,6 +62,8 @@ pub use crate::h3::huffman::{
 pub(crate) use crate::h3::message::CONNECTION_SPECIFIC_FIELDS;
 pub use crate::h3::message::{FieldValue, Fields, Method, Request, Status};
 pub use crate::h3::settings::Extensions;
+#[cfg(kani)]
+pub(crate) use crate::h3::settings::Seen as SettingsSeen;
 pub use crate::h3::stream::{Reader, Resolver, RespondError, Stream, Writer};
 pub use crate::h3::{MAX_FIELD_SECTION_SIZE, varint};
 

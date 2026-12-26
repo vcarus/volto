@@ -299,7 +299,7 @@ pub(crate) fn credential_values(fields: &Fields) -> usize {
 ///
 /// A value with no space in it is a scheme with no token or a token with no scheme. The field codec
 /// trims the whitespace around a value, so `Basic ` arrives as `Basic` and is the first of the two.
-fn basic_token(value: &str) -> Result<&str, Denied> {
+pub(crate) fn basic_token(value: &str) -> Result<&str, Denied> {
     let (scheme, token) = value.split_once(' ').ok_or(Denied::Malformed(
         "credentials are not an auth scheme followed by a token",
     ))?;

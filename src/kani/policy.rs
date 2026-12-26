@@ -1,5 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
+use crate::auth::{Denied, basic_token};
+use crate::h3api::SettingsSeen;
 use crate::policy::{Policy, is_dns_blackhole, routed_form, v4_mask, v6_mask};
 use crate::tunnel::admit::own_address_probes_array;
 
@@ -301,4 +303,55 @@ fn proof_default_deny_private_and_blackhole() {
         assert_eq!(is_dns_blackhole(&buf[..1]), u0);
         assert_eq!(is_dns_blackhole(&buf[..2]), u0 && u1);
     }
+}
+
+/// Proves over symbolic `0..=16`-byte ASCII strings that `auth::basic_token` is total, accepts iff
+/// the input begins with case-insensitive `"Basic "` (6-byte prefix), and returns the exact
+/// leading-space-trimmed suffix byte slice; and proves over 4 symbolic `u64` setting IDs that
+/// `SettingsSeen` (within its 16-entry inline array, zero `HashSet` spill) returns `false` on the
+/// `k`-th ID iff `id_k` equals one of `id_0..id_{k-1}` (D3, D78, D169).
+#[kani::proof]
+#[kani::unwind(18)]
+fn proof_auth_basic_token_and_h3_settings_inline_seen() {
+    // 1. `auth::basic_token` over 0..=16 ASCII bytes.
+    let raw: [u8; 16] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+    let mut i = 0;
+    while i < len {
+        kani::assume(raw[i] < 0x80);
+        i += 1;
+    }
+    let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
+    let has_basic_prefix = len >= 6 && raw[..5].eq_ignore_ascii_case(b"basic") && raw[5] == b' ';
+
+    match basic_token(text) {
+        Ok(token) => {
+            assert!(has_basic_prefix);
+            let mut start = 6;
+            while start < len && raw[start] == b' ' {
+                start += 1;
+            }
+            assert_eq!(token.as_bytes(), &raw[start..len]);
+            if !token.is_empty() {
+                assert_ne!(token.as_bytes()[0], b' ');
+            }
+        }
+        Err(Denied::Malformed(_)) => {
+            assert!(!has_basic_prefix);
+        }
+        Err(_) => unreachable!("basic_token only produces Denied::Malformed"),
+    }
+
+    // 2. `h3::settings::Seen` inline duplicate detection across 4 symbolic `u64` setting IDs.
+    let ids: [u64; 4] = kani::any();
+    let mut seen = SettingsSeen::new();
+
+    assert!(seen.insert(ids[0]));
+    assert_eq!(seen.insert(ids[1]), ids[1] != ids[0]);
+    assert_eq!(seen.insert(ids[2]), ids[2] != ids[0] && ids[2] != ids[1]);
+    assert_eq!(
+        seen.insert(ids[3]),
+        ids[3] != ids[0] && ids[3] != ids[1] && ids[3] != ids[2]
+    );
 }

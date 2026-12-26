@@ -100,7 +100,7 @@ pub struct Settings {
 const SEEN_INLINE_CAP: usize = 16;
 
 /// Duplicate-identifier set used by [`parse_settings`].
-enum Seen {
+pub(crate) enum Seen {
     Inline {
         ids: [u64; SEEN_INLINE_CAP],
         len: usize,
@@ -110,7 +110,7 @@ enum Seen {
 
 impl Seen {
     /// Starts inline with no identifiers recorded.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::Inline {
             ids: [0; SEEN_INLINE_CAP],
             len: 0,
@@ -118,7 +118,7 @@ impl Seen {
     }
 
     /// Records `id` and returns `false` if it was already present.
-    fn insert(&mut self, id: u64) -> bool {
+    pub(crate) fn insert(&mut self, id: u64) -> bool {
         match self {
             Self::Inline { ids, len } => {
                 if ids[..*len].contains(&id) {

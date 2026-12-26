@@ -13,7 +13,9 @@ use crate::datagram::{
     self, CONTEXT_ID_UDP_PAYLOAD, DecodeError, MAX_QUARTER_STREAM_ID, MAX_UDP_PAYLOAD,
     UDP_PAYLOAD_PREFIX_MAX, put_udp_payload_prefix, quarter_stream_id, udp_payload_prefix_len,
 };
+use crate::h3api::{DATA_HEADER_ROOM, FRAME_DATA, FRAME_HEADERS, put_header};
 use crate::hello;
+use crate::names::root_relative;
 use crate::tunnel::udp::budget::{
     CONNECTION_UNANSWERED_MULTIPLIER, DatagramRoom, QUEUED_DATAGRAM_COST, Unanswered,
 };
@@ -505,4 +507,72 @@ fn proof_udp_budget_unanswered_and_datagram_room_bounds() {
         room.get(),
         next_space.saturating_sub(next_len.saturating_add(QUEUED_DATAGRAM_COST))
     );
+}
+
+/// Proves over symbolic `kind in {DATA, HEADERS}` and `payload_len < 2^30` on a stack buffer
+/// `[u8; 16]` (zero heap allocation) that the in-place sealing room arithmetic of
+/// `DATA_HEADER_ROOM = 5` satisfies `start <= DATA_HEADER_ROOM`, `DATA_HEADER_ROOM - start == 1 +
+/// varint_len(payload_len)`, and round-trips `(kind, payload_len)` via `put_header` and
+/// `peek_varint`; and proves over symbolic `0..=8`-byte ASCII slices that `names::root_relative`
+/// is total, strips at most one trailing `'.'`, and satisfies `s.len() - root_relative(s).len() <=
+/// 1` (D78, D106, D169).
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_h3_seal_header_room_and_names_root_relative() {
+    // 1. In-place HTTP/3 frame header sealing room arithmetic on a 16-byte stack buffer.
+    let kind = if kani::any::<bool>() {
+        FRAME_DATA
+    } else {
+        FRAME_HEADERS
+    };
+    let payload_len: u64 = kani::any();
+    kani::assume(payload_len < (1u64 << 30));
+
+    assert_eq!(varint_len(kind), 1);
+    let header_len = varint_len(kind) + varint_len(payload_len);
+    let start = DATA_HEADER_ROOM
+        .checked_sub(header_len)
+        .expect("payload below 2^30 fits in DATA_HEADER_ROOM");
+    assert!(start <= DATA_HEADER_ROOM);
+    assert_eq!(DATA_HEADER_ROOM - start, 1 + varint_len(payload_len));
+
+    let mut buf = [0u8; 16];
+    {
+        let mut room = &mut buf[start..DATA_HEADER_ROOM];
+        put_header(&mut room, kind, payload_len);
+        assert!(room.is_empty());
+    }
+    let header = &buf[start..DATA_HEADER_ROOM];
+    let (dec_kind, kind_used) = peek_varint(header).expect("type varint must decode");
+    assert_eq!(dec_kind, kind);
+    assert_eq!(kind_used, 1);
+    let (dec_len, len_used) = peek_varint(&header[kind_used..]).expect("length varint must decode");
+    assert_eq!(dec_len, payload_len);
+    assert_eq!(kind_used + len_used, header.len());
+
+    // 2. `names::root_relative` totality and single-trailing-dot stripping over 0..=8 ASCII bytes.
+    let raw: [u8; 8] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+    let mut i = 0;
+    while i < len {
+        kani::assume(raw[i] < 0x80);
+        i += 1;
+    }
+    let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
+    let rel = root_relative(text);
+
+    assert!(rel.len() <= text.len());
+    assert!(text.len() - rel.len() <= 1);
+    if len > 0 && raw[len - 1] == b'.' {
+        assert_eq!(rel.len(), len - 1);
+        assert_eq!(rel.as_bytes(), &raw[..len - 1]);
+    } else {
+        assert_eq!(rel, text);
+    }
+    assert_eq!(root_relative(".."), ".");
+    assert_eq!(root_relative("a."), "a");
+    assert_eq!(root_relative("."), "");
+    assert_eq!(root_relative("a"), "a");
+    assert_eq!(root_relative(""), "");
 }
