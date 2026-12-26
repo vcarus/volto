@@ -650,3 +650,518 @@ fn receive_error_and_failure_atomics_saturate_at_max() {
         "saturated receive failures must not re-report Broken"
     );
 }
+
+/// Exhaustive BFS model check of `SendState` across bounded low-queue/in-flight-headroom and
+/// full-queue/writer-wakeup state spaces (D141, D169).
+#[test]
+fn model_check_nw_socket_send_state_lifecycle_and_drain_conservation() {
+    use std::collections::{BTreeSet, VecDeque};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum PhaseKey {
+        Opening,
+        Ready,
+        Waiting,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum LinkKey {
+        Active { phase: PhaseKey, viable: bool },
+        Failed,
+    }
+
+    impl LinkKey {
+        fn to_link(self) -> Link {
+            match self {
+                Self::Active { phase, viable } => Link::Active {
+                    phase: match phase {
+                        PhaseKey::Opening => Phase::Opening,
+                        PhaseKey::Ready => Phase::Ready,
+                        PhaseKey::Waiting => Phase::Waiting,
+                    },
+                    viable,
+                },
+                Self::Failed => Link::Failed,
+            }
+        }
+
+        fn from_link(link: &Link) -> Self {
+            match *link {
+                Link::Active { phase, viable } => Self::Active {
+                    phase: match phase {
+                        Phase::Opening => PhaseKey::Opening,
+                        Phase::Ready => PhaseKey::Ready,
+                        Phase::Waiting => PhaseKey::Waiting,
+                    },
+                    viable,
+                },
+                Link::Failed => Self::Failed,
+            }
+        }
+
+        fn expected_mode(self) -> Mode {
+            match self {
+                Self::Active {
+                    phase: PhaseKey::Ready,
+                    viable: true,
+                } => Mode::Send,
+                Self::Active {
+                    phase: PhaseKey::Opening,
+                    viable: true,
+                } => Mode::Hold,
+                Self::Active { .. } | Self::Failed => Mode::Drop,
+            }
+        }
+    }
+
+    let send_err = Some(Error {
+        domain: 1,
+        code: 65,
+    });
+    let msgsize_err = Some(Error {
+        domain: 1,
+        code: rustix::io::Errno::MSGSIZE.raw_os_error(),
+    });
+    let ready_path = || path("en0", "192.0.2.1:5000");
+
+    // Pass 1: low-queue (`0..=2`), in-flight headroom near `IN_FLIGHT` (`IN_FLIGHT - 2..=IN_FLIGHT`),
+    // and full `0..=FAILED_DRAINS` failure streak accounting.
+    const BASE_IN_FLIGHT: usize = IN_FLIGHT - 2;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct LowState {
+        link: LinkKey,
+        queued: u8,
+        in_flight_delta: u8,
+        drain_scheduled: bool,
+        drain_failures: u8,
+    }
+
+    let build_low = |s: LowState| {
+        let mut state = SendState::new();
+        state.link = s.link.to_link();
+        for _ in 0..s.queued {
+            state.outbound.push_back(Vec::new());
+        }
+        state.in_flight = BASE_IN_FLIGHT + usize::from(s.in_flight_delta);
+        state.drain_scheduled = s.drain_scheduled;
+        state.drain_failures = u32::from(s.drain_failures);
+        state
+    };
+
+    let init_low = LowState {
+        link: LinkKey::Active {
+            phase: PhaseKey::Opening,
+            viable: true,
+        },
+        queued: 0,
+        in_flight_delta: 0,
+        drain_scheduled: false,
+        drain_failures: 0,
+    };
+    let mut visited_low = BTreeSet::new();
+    let mut queue_low = VecDeque::new();
+    visited_low.insert(init_low);
+    queue_low.push_back(init_low);
+
+    let mut saw_failed_drains_break = false;
+    let mut saw_msgsize_excluded = false;
+    let mut saw_sent_ok_reset = false;
+    let mut saw_failed_absorption = false;
+
+    while let Some(cur) = queue_low.pop_front() {
+        let probe = build_low(cur);
+        assert_eq!(probe.mode(), cur.link.expected_mode());
+        assert!(probe.in_flight <= IN_FLIGHT);
+
+        let mut push_low = |next: &SendState| {
+            assert_eq!(next.mode(), LinkKey::from_link(&next.link).expected_mode());
+            assert!(next.in_flight <= IN_FLIGHT);
+            let encoded = LowState {
+                link: LinkKey::from_link(&next.link),
+                queued: u8::try_from(next.outbound.len()).unwrap(),
+                in_flight_delta: u8::try_from(next.in_flight - BASE_IN_FLIGHT).unwrap(),
+                drain_scheduled: next.drain_scheduled,
+                drain_failures: u8::try_from(next.drain_failures.min(FAILED_DRAINS)).unwrap(),
+            };
+            if visited_low.insert(encoded) {
+                queue_low.push_back(encoded);
+            }
+        };
+
+        // 1. Queue (bounded at 2 in Send/Hold; always exercised in Drop to check `no_path`).
+        if cur.queued < 2 || cur.link.expected_mode() == Mode::Drop {
+            let mut st = build_low(cur);
+            let ask = st.queue(b"p", &mut None).unwrap();
+            if cur.link.expected_mode() == Mode::Drop {
+                assert!(!ask);
+                assert_eq!(st.outbound.len(), usize::from(cur.queued));
+                assert_eq!(st.counts.no_path, 1);
+                assert_eq!(st.drain_scheduled, cur.drain_scheduled);
+            } else {
+                assert_eq!(st.outbound.len(), usize::from(cur.queued) + 1);
+                assert_eq!(st.counts.no_path, 0);
+                let expect_ask = cur.link.expected_mode() == Mode::Send
+                    && !cur.drain_scheduled
+                    && usize::from(cur.in_flight_delta) < 2;
+                assert_eq!(ask, expect_ask);
+                assert_eq!(st.drain_scheduled, cur.drain_scheduled || expect_ask);
+            }
+            push_low(&st);
+        }
+
+        // 2. TakeInto: always clears `drain_scheduled` and respects `IN_FLIGHT`.
+        {
+            let mut st = build_low(cur);
+            let mut batch = Vec::new();
+            let writers = st.take_into(&mut batch);
+            assert!(writers.is_empty());
+            assert!(!st.drain_scheduled);
+            assert_eq!(st.counts.no_path, 0);
+            let headroom = 2 - usize::from(cur.in_flight_delta);
+            let expect_taken = if cur.link.expected_mode() == Mode::Send {
+                usize::from(cur.queued).min(headroom)
+            } else {
+                0
+            };
+            assert_eq!(batch.len(), expect_taken);
+            assert_eq!(st.outbound.len(), usize::from(cur.queued) - expect_taken);
+            assert_eq!(
+                st.in_flight,
+                BASE_IN_FLIGHT + usize::from(cur.in_flight_delta) + expect_taken
+            );
+            push_low(&st);
+        }
+
+        // 3. SentOk / SentMsgSize / SentErr when at least one bounded in-flight slot is occupied.
+        if cur.in_flight_delta > 0 {
+            let mut ok = build_low(cur);
+            let report = ok.sent(1, None);
+            assert!(report.is_none());
+            assert_eq!(
+                ok.in_flight,
+                BASE_IN_FLIGHT + usize::from(cur.in_flight_delta) - 1
+            );
+            assert_eq!(ok.drain_failures, 0);
+            assert_eq!(ok.counts.send_errors, 0);
+            assert_eq!(ok.counts.too_big, 0);
+            if cur.drain_failures > 0 {
+                saw_sent_ok_reset = true;
+            }
+            push_low(&ok);
+
+            let mut big = build_low(cur);
+            let report = big.sent(1, msgsize_err);
+            assert!(report.is_none());
+            assert_eq!(
+                big.in_flight,
+                BASE_IN_FLIGHT + usize::from(cur.in_flight_delta) - 1
+            );
+            assert_eq!(big.drain_failures, u32::from(cur.drain_failures));
+            assert_eq!(big.counts.too_big, 1);
+            assert_eq!(big.counts.send_errors, 0);
+            assert_eq!(LinkKey::from_link(&big.link), cur.link);
+            if u32::from(cur.drain_failures) == FAILED_DRAINS - 1 {
+                saw_msgsize_excluded = true;
+            }
+            push_low(&big);
+
+            let mut err = build_low(cur);
+            let report = err.sent(1, send_err);
+            assert_eq!(
+                err.in_flight,
+                BASE_IN_FLIGHT + usize::from(cur.in_flight_delta) - 1
+            );
+            assert_eq!(err.counts.send_errors, 1);
+            assert_eq!(err.counts.too_big, 0);
+            let next_failures = u32::from(cur.drain_failures) + 1;
+            assert_eq!(err.drain_failures, next_failures);
+            if next_failures >= FAILED_DRAINS {
+                assert_eq!(LinkKey::from_link(&err.link), LinkKey::Failed);
+                if cur.link != LinkKey::Failed {
+                    assert!(matches!(report, Some(Report::Broken(_))));
+                    saw_failed_drains_break = true;
+                } else {
+                    assert!(report.is_none());
+                }
+            } else {
+                assert!(report.is_none());
+                assert_eq!(LinkKey::from_link(&err.link), cur.link);
+            }
+            push_low(&err);
+        }
+
+        // 4. Flow events: Ready, Waiting, Viable(false), Viable(true), Failed.
+        for ev in [
+            Event::Ready(ready_path()),
+            Event::Waiting(None),
+            Event::Viable(false),
+            Event::Viable(true),
+            Event::Failed(send_err),
+        ] {
+            let mut st = build_low(cur);
+            let report = st.event(ev);
+            if cur.link == LinkKey::Failed {
+                assert!(report.is_none());
+                assert_eq!(LinkKey::from_link(&st.link), LinkKey::Failed);
+                saw_failed_absorption = true;
+            } else {
+                assert!(matches!(report, Some(Report::Event(_))));
+            }
+            assert_eq!(st.counts.no_path, 0);
+            push_low(&st);
+        }
+
+        // 5. Fail: forces `Link::Failed`, drops queued datagrams into `no_path`.
+        {
+            let mut st = build_low(cur);
+            let writers = st.fail();
+            assert!(writers.is_empty());
+            assert_eq!(LinkKey::from_link(&st.link), LinkKey::Failed);
+            assert_eq!(st.mode(), Mode::Drop);
+            assert!(st.outbound.is_empty());
+            assert_eq!(st.counts.no_path, u64::from(cur.queued));
+            push_low(&st);
+        }
+
+        // 6. Settle: drops queue in Drop mode, ensures drain liveness in Send mode.
+        {
+            let mut st = build_low(cur);
+            let (ask, writers) = st.settle();
+            assert!(writers.is_empty());
+            match cur.link.expected_mode() {
+                Mode::Drop => {
+                    assert!(!ask);
+                    assert!(st.outbound.is_empty());
+                    assert_eq!(st.counts.no_path, u64::from(cur.queued));
+                }
+                Mode::Send => {
+                    assert_eq!(st.counts.no_path, 0);
+                    let need_drain = cur.queued > 0 && usize::from(cur.in_flight_delta) < 2;
+                    assert_eq!(ask, need_drain && !cur.drain_scheduled);
+                    if need_drain {
+                        assert!(st.drain_scheduled, "Send settle must ensure drain liveness");
+                    }
+                }
+                Mode::Hold => {
+                    assert!(!ask);
+                    assert_eq!(st.counts.no_path, 0);
+                    assert_eq!(st.outbound.len(), usize::from(cur.queued));
+                }
+            }
+            push_low(&st);
+        }
+    }
+
+    assert!(visited_low.len() > 200, "explored {}", visited_low.len());
+    assert!(saw_failed_drains_break);
+    assert!(saw_msgsize_excluded);
+    assert!(saw_sent_ok_reset);
+    assert!(saw_failed_absorption);
+
+    // Pass 2: full-queue boundary (`0`, `SEND_QUEUE - 1`, `SEND_QUEUE`) and writer wakeup
+    // conservation with `in_flight` in `{IN_FLIGHT - 1, IN_FLIGHT}`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum FullQueue {
+        Empty,
+        NearlyFull,
+        Full,
+    }
+
+    impl FullQueue {
+        fn len(self) -> usize {
+            match self {
+                Self::Empty => 0,
+                Self::NearlyFull => SEND_QUEUE - 1,
+                Self::Full => SEND_QUEUE,
+            }
+        }
+
+        fn from_len(len: usize) -> Self {
+            if len == 0 {
+                Self::Empty
+            } else if len == SEND_QUEUE - 1 {
+                Self::NearlyFull
+            } else if len == SEND_QUEUE {
+                Self::Full
+            } else {
+                panic!("unexpected full-queue model length {len}");
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct FullState {
+        link: LinkKey,
+        queue: FullQueue,
+        in_flight_full: bool,
+        writer_parked: bool,
+        drain_scheduled: bool,
+    }
+
+    let build_full = |s: FullState| {
+        let mut state = SendState::new();
+        state.link = s.link.to_link();
+        for _ in 0..s.queue.len() {
+            state.outbound.push_back(Vec::new());
+        }
+        state.in_flight = if s.in_flight_full {
+            IN_FLIGHT
+        } else {
+            IN_FLIGHT - 1
+        };
+        state.drain_scheduled = s.drain_scheduled;
+        let (ctr, waker) = counter();
+        if s.writer_parked {
+            assert!(!state.writable(&waker));
+            assert!(!state.writable(&waker), "duplicate waker must deduplicate");
+            assert_eq!(state.writers.len(), 1);
+        }
+        (state, ctr, waker)
+    };
+
+    let init_full = FullState {
+        link: LinkKey::Active {
+            phase: PhaseKey::Opening,
+            viable: true,
+        },
+        queue: FullQueue::NearlyFull,
+        in_flight_full: false,
+        writer_parked: false,
+        drain_scheduled: false,
+    };
+    let mut visited_full = BTreeSet::new();
+    let mut queue_full = VecDeque::new();
+    visited_full.insert(init_full);
+    queue_full.push_back(init_full);
+
+    let mut saw_would_block = false;
+    let mut saw_drain_wakeup = false;
+    let mut saw_drop_wakeup = false;
+
+    while let Some(cur) = queue_full.pop_front() {
+        // Conservation: a writer is never parked while the queue has room.
+        assert!(!cur.writer_parked || cur.queue == FullQueue::Full);
+
+        let mut push_full = |next: &SendState| {
+            let next_q = FullQueue::from_len(next.outbound.len());
+            assert!(
+                next.writers.is_empty() || next_q == FullQueue::Full,
+                "writers must not remain parked once queue has room"
+            );
+            let encoded = FullState {
+                link: LinkKey::from_link(&next.link),
+                queue: next_q,
+                in_flight_full: next.in_flight == IN_FLIGHT,
+                writer_parked: !next.writers.is_empty(),
+                drain_scheduled: next.drain_scheduled,
+            };
+            if visited_full.insert(encoded) {
+                queue_full.push_back(encoded);
+            }
+        };
+
+        // 1. Queue at NearlyFull / Full (skip Empty so we stay at the full-queue boundary).
+        if cur.queue != FullQueue::Empty {
+            let (mut st, _, _) = build_full(cur);
+            let res = st.queue(b"p", &mut None);
+            if cur.link.expected_mode() == Mode::Drop {
+                assert!(!res.unwrap());
+                assert_eq!(st.counts.no_path, 1);
+                assert_eq!(st.outbound.len(), cur.queue.len());
+            } else if cur.queue == FullQueue::Full {
+                assert_eq!(res.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                assert_eq!(st.counts.no_path, 0);
+                saw_would_block = true;
+            } else {
+                let _ = res.unwrap();
+                assert_eq!(st.outbound.len(), SEND_QUEUE);
+            }
+            push_full(&st);
+        }
+
+        // 2. Writable registration / deduplication.
+        {
+            let (mut st, _, waker) = build_full(cur);
+            let room = st.writable(&waker);
+            assert_eq!(room, cur.queue != FullQueue::Full);
+            if !room {
+                assert_eq!(st.writers.len(), 1);
+            }
+            push_full(&st);
+        }
+
+        // 3. TakeInto from Full or Empty (drains at most 1 because `in_flight >= IN_FLIGHT - 1`).
+        if cur.queue != FullQueue::NearlyFull {
+            let (mut st, ctr, _) = build_full(cur);
+            let mut batch = Vec::new();
+            let woken = st.take_into(&mut batch);
+            assert!(!st.drain_scheduled);
+            let drained = cur.link.expected_mode() == Mode::Send
+                && cur.queue == FullQueue::Full
+                && !cur.in_flight_full;
+            assert_eq!(batch.len(), usize::from(drained));
+            woken.into_iter().for_each(Waker::wake);
+            let expect_wake = usize::from(drained && cur.writer_parked);
+            assert_eq!(ctr.0.load(Ordering::Relaxed), expect_wake);
+            if expect_wake == 1 {
+                saw_drain_wakeup = true;
+            }
+            push_full(&st);
+        }
+
+        // 4. SentOk frees the single bounded headroom slot.
+        if cur.in_flight_full {
+            let (mut st, _, _) = build_full(cur);
+            assert!(st.sent(1, None).is_none());
+            assert_eq!(st.in_flight, IN_FLIGHT - 1);
+            push_full(&st);
+        }
+
+        // 5. Events, Fail, and Settle.
+        for ev in [
+            Event::Ready(ready_path()),
+            Event::Waiting(None),
+            Event::Viable(false),
+            Event::Viable(true),
+            Event::Failed(send_err),
+        ] {
+            let (mut st, _, _) = build_full(cur);
+            let _ = st.event(ev);
+            push_full(&st);
+        }
+        {
+            let (mut st, ctr, _) = build_full(cur);
+            let woken = st.fail();
+            woken.into_iter().for_each(Waker::wake);
+            let expect_wake = usize::from(cur.writer_parked && cur.queue != FullQueue::Empty);
+            assert_eq!(ctr.0.load(Ordering::Relaxed), expect_wake);
+            assert_eq!(st.counts.no_path, u64::try_from(cur.queue.len()).unwrap());
+            assert!(st.outbound.is_empty());
+            if expect_wake == 1 {
+                saw_drop_wakeup = true;
+            }
+            push_full(&st);
+        }
+        {
+            let (mut st, ctr, _) = build_full(cur);
+            let (_, woken) = st.settle();
+            woken.into_iter().for_each(Waker::wake);
+            let dropped = cur.link.expected_mode() == Mode::Drop && cur.queue != FullQueue::Empty;
+            let expect_wake = usize::from(dropped && cur.writer_parked);
+            assert_eq!(ctr.0.load(Ordering::Relaxed), expect_wake);
+            if dropped {
+                assert_eq!(st.counts.no_path, u64::try_from(cur.queue.len()).unwrap());
+                assert!(st.outbound.is_empty());
+            } else {
+                assert_eq!(st.counts.no_path, 0);
+            }
+            push_full(&st);
+        }
+    }
+
+    assert!(visited_full.len() > 50, "explored {}", visited_full.len());
+    assert!(saw_would_block);
+    assert!(saw_drain_wakeup);
+    assert!(saw_drop_wakeup);
+}

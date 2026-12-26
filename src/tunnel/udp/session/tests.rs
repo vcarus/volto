@@ -523,3 +523,203 @@ async fn capsule_write_stop_sending_propagates_client_code_to_upload_half() {
     );
     drop(client);
 }
+
+/// Exhaustive BFS model check of two concurrent CONNECT-UDP sessions sharing one `Unanswered`
+/// connection budget (`per_session = 2`, `per_connection = 3`), verifying amplification accounting,
+/// exact target-reply refund freeing shared credit for the sibling session, oversized abort,
+/// drop without refund, and `burst_continues` termination against `BURST` (RFC 9298 §7, D84,
+/// D169).
+#[test]
+fn model_check_udp_session_amplification_and_burst_invariants() {
+    use std::collections::{BTreeSet, VecDeque};
+
+    use crate::tunnel::udp::budget::Unanswered;
+
+    const PER_SESSION: u32 = 2;
+    const PER_CONNECTION: u32 = 3;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum SessionSlot {
+        Unanswered(u8),
+        Uncounted,
+        ClosedBudget,
+        ClosedMalformed,
+        ClosedDropped,
+    }
+
+    impl SessionSlot {
+        fn to_amp(self) -> Option<Amplification> {
+            match self {
+                Self::Unanswered(c) => Some(Amplification::Unanswered {
+                    charged: u32::from(c),
+                }),
+                Self::Uncounted => Some(Amplification::Uncounted),
+                Self::ClosedBudget | Self::ClosedMalformed | Self::ClosedDropped => None,
+            }
+        }
+
+        fn active_charged(self) -> u32 {
+            match self {
+                Self::Unanswered(c) => u32::from(c),
+                _ => 0,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct State {
+        sessions: [SessionSlot; 2],
+        remaining: u8,
+        permanently_spent: u8,
+    }
+
+    let build_budget = |remaining: u8| {
+        let budget = Unanswered::new(PER_SESSION);
+        let drain = budget.total() - u32::from(remaining);
+        for _ in 0..drain {
+            assert!(budget.charge());
+        }
+        assert_eq!(budget.remaining(), u32::from(remaining));
+        budget
+    };
+
+    let check_burst = |step: Step| {
+        assert_eq!(burst_continues(1, step), step == Step::Continue);
+        assert_eq!(burst_continues(BURST - 1, step), step == Step::Continue);
+        assert!(!burst_continues(BURST, step));
+    };
+
+    let init = State {
+        sessions: [SessionSlot::Unanswered(0), SessionSlot::Unanswered(0)],
+        remaining: u8::try_from(PER_CONNECTION).unwrap(),
+        permanently_spent: 0,
+    };
+
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    let mut saw_sibling_credit_freed = false;
+    let mut saw_budget_abort = false;
+    let mut saw_per_session_mute = false;
+    let mut saw_oversized_abort = false;
+
+    while let Some(cur) = queue.pop_front() {
+        let active_charged = cur.sessions[0].active_charged() + cur.sessions[1].active_charged();
+        assert_eq!(
+            u32::from(cur.remaining) + u32::from(cur.permanently_spent) + active_charged,
+            PER_CONNECTION,
+            "connection unanswered budget must be conserved: {cur:?}"
+        );
+        assert!(u32::from(cur.remaining) <= PER_CONNECTION);
+
+        let mut push = |next: State| {
+            let next_active = next.sessions[0].active_charged() + next.sessions[1].active_charged();
+            assert_eq!(
+                u32::from(next.remaining) + u32::from(next.permanently_spent) + next_active,
+                PER_CONNECTION
+            );
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        };
+
+        for idx in 0..2 {
+            let Some(amp) = cur.sessions[idx].to_amp() else {
+                continue;
+            };
+
+            // 1. ClientPacket: mirrors `Session::forward_to_target`.
+            {
+                let budget = build_budget(cur.remaining);
+                let mut next = cur;
+                let step = match amp {
+                    Amplification::Uncounted => Step::Continue,
+                    Amplification::Unanswered { charged } if charged == budget.per_session() => {
+                        saw_per_session_mute = true;
+                        Step::Continue
+                    }
+                    Amplification::Unanswered { charged } => {
+                        if budget.charge() {
+                            next.sessions[idx] =
+                                SessionSlot::Unanswered(u8::try_from(charged + 1).unwrap());
+                            next.remaining = u8::try_from(budget.remaining()).unwrap();
+                            Step::Continue
+                        } else {
+                            assert_eq!(cur.remaining, 0);
+                            saw_budget_abort = true;
+                            next.sessions[idx] = SessionSlot::ClosedBudget;
+                            next.permanently_spent += u8::try_from(charged).unwrap();
+                            Step::Aborted(
+                                Ended::UnansweredBudget,
+                                h3api::Code::H3_REQUEST_CANCELLED,
+                            )
+                        }
+                    }
+                };
+                check_burst(step);
+                assert_eq!(u32::from(next.remaining), budget.remaining());
+                push(next);
+            }
+
+            // 2. TargetReply: exact refund and permanent `Uncounted` transition.
+            {
+                let budget = build_budget(cur.remaining);
+                let mut next = cur;
+                let mut slot_amp = amp;
+                if let Amplification::Unanswered { charged } =
+                    std::mem::replace(&mut slot_amp, Amplification::Uncounted)
+                {
+                    budget.refund(charged);
+                    if cur.remaining == 0
+                        && charged > 0
+                        && matches!(cur.sessions[1 - idx], SessionSlot::Unanswered(c) if u32::from(c) < PER_SESSION)
+                    {
+                        saw_sibling_credit_freed = true;
+                    }
+                }
+                assert_eq!(slot_amp, Amplification::Uncounted);
+                next.sessions[idx] = SessionSlot::Uncounted;
+                next.remaining = u8::try_from(budget.remaining()).unwrap();
+                check_burst(Step::Continue);
+                push(next);
+            }
+
+            // 3. OversizedAbort: mirrors `Session::oversized` (no refund of prior charges).
+            {
+                let mut next = cur;
+                let lost = cur.sessions[idx].active_charged();
+                next.sessions[idx] = SessionSlot::ClosedMalformed;
+                next.permanently_spent += u8::try_from(lost).unwrap();
+                let step = Step::Aborted(Ended::Malformed, h3api::Code::H3_DATAGRAM_ERROR);
+                check_burst(step);
+                saw_oversized_abort = true;
+                push(next);
+            }
+
+            // 4. SessionDrop: closes without a target reply (no refund of prior charges).
+            {
+                let mut next = cur;
+                let lost = cur.sessions[idx].active_charged();
+                next.sessions[idx] = SessionSlot::ClosedDropped;
+                next.permanently_spent += u8::try_from(lost).unwrap();
+                check_burst(Step::Stop(Ended::Finished));
+                push(next);
+            }
+        }
+    }
+
+    assert!(visited.len() > 50, "explored {} states", visited.len());
+    assert!(saw_sibling_credit_freed);
+    assert!(saw_budget_abort);
+    assert!(saw_per_session_mute);
+    assert!(saw_oversized_abort);
+
+    // Uncapped (`per_session == 0`) sessions start `Uncounted` and never spend or abort.
+    let uncapped = Unanswered::new(0);
+    assert_eq!(uncapped.per_session(), 0);
+    assert!(uncapped.charge());
+    uncapped.refund(5);
+    assert!(uncapped.charge());
+}
