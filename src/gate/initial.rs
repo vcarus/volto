@@ -414,19 +414,12 @@ pub(super) fn visit_crypto_frames<'a>(
     Some(())
 }
 
-/// Appends an Initial packet's CRYPTO frames into `out`, returning `None` if frame parsing fails.
-pub(super) fn crypto_frames_into<'a>(
-    payload: &'a [u8],
-    out: &mut Vec<(u64, &'a [u8])>,
-) -> Option<()> {
-    visit_crypto_frames(payload, |offset, bytes| out.push((offset, bytes)))
-}
-
 /// Walks an Initial packet's frames and returns its CRYPTO frames, each as its offset and data, in
 /// the order they came.
+#[cfg(test)]
 pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     let mut fragments = Vec::new();
-    crypto_frames_into(payload, &mut fragments)?;
+    visit_crypto_frames(payload, |offset, bytes| fragments.push((offset, bytes)))?;
     Some(fragments)
 }
 

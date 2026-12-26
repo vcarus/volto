@@ -7,8 +7,7 @@ use std::net::SocketAddr;
 use super::hold::{Dropped, HOLD_HELLO_BYTES};
 use super::initial::{
     INITIAL_PACKET_TYPE, InitialHeader, LONG_HEADER_FORM, LONG_PACKET_TYPE, Opened, QUIC_V1,
-    Refused, Stream, coalesced_frames, crypto_frames, crypto_frames_into, decrypt, fragment_range,
-    visit_crypto_frames,
+    Refused, Stream, coalesced_frames, decrypt, fragment_range, visit_crypto_frames,
 };
 use super::replay::Replay;
 use super::{
@@ -16,6 +15,51 @@ use super::{
 };
 use crate::hello::{self, Ech, Message};
 use crate::quicapi::ConnectionId;
+
+/// Stack-inline collector for the CRYPTO frames extracted from one Initial datagram.
+///
+/// Almost every Initial datagram carries one CRYPTO frame (or two to four with coalesced
+/// Initials); keeping up to four entries inline avoids a per-datagram `Vec` allocation on the ECH
+/// full-flight hold path while overflowing cleanly to the heap for larger frame counts.
+pub(super) enum FlightFragments<'a> {
+    Inline {
+        items: [(u64, &'a [u8]); 4],
+        len: usize,
+    },
+    Heap(Vec<(u64, &'a [u8])>),
+}
+
+impl<'a> FlightFragments<'a> {
+    fn new() -> Self {
+        Self::Inline {
+            items: [(0, &[]); 4],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, item: (u64, &'a [u8])) {
+        match self {
+            Self::Inline { items, len } if *len < items.len() => {
+                items[*len] = item;
+                *len += 1;
+            }
+            Self::Inline { items, len } => {
+                let mut vec = Vec::with_capacity(items.len() * 2);
+                vec.extend_from_slice(&items[..*len]);
+                vec.push(item);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(item),
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[(u64, &'a [u8])] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
 
 /// The CRYPTO frames the hold reads from one datagram: those of its first packet, `frames`, and
 /// those of the Initial packets of the same flight coalesced behind it, `more`, in that order.
@@ -25,10 +69,13 @@ use crate::quicapi::ConnectionId;
 pub(super) fn flight_fragments<'a>(
     frames: &'a [u8],
     more: &'a [Opened],
-) -> Option<Vec<(u64, &'a [u8])>> {
-    let mut fragments = crypto_frames(frames)?;
+) -> Option<FlightFragments<'a>> {
+    let mut fragments = FlightFragments::new();
+    visit_crypto_frames(frames, |offset, bytes| fragments.push((offset, bytes)))?;
     for opened in more {
-        crypto_frames_into(&opened.frames, &mut fragments)?;
+        visit_crypto_frames(&opened.frames, |offset, bytes| {
+            fragments.push((offset, bytes));
+        })?;
     }
     Some(fragments)
 }
@@ -391,4 +438,76 @@ pub(super) fn judge_flight(
         Ech::Absent if policy.names.is_empty() => Ok(()),
         Ech::Absent => by_name(&policy.names, hello::server_name(body)).map_err(Dropped::from),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::BytesMut;
+
+    use super::*;
+    use crate::gate::initial::Packet;
+
+    fn crypto_frame(offset: u8, data: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0x06, offset, u8::try_from(data.len()).expect("short")];
+        frame.extend_from_slice(data);
+        frame
+    }
+
+    fn opened(frames: &[u8]) -> Opened {
+        Opened {
+            frames: BytesMut::from(frames),
+            packet: Packet {
+                number: 0,
+                number_length: 1,
+                reserved: 0,
+                scid: 0..0,
+                token: 0..0,
+            },
+        }
+    }
+
+    /// `flight_fragments` keeps 0..=4 CRYPTO frames inline on the stack and overflows to the heap
+    /// for 5+ frames while preserving exact arrival order across coalesced packets.
+    #[test]
+    fn flight_fragments_preserves_order_across_inline_and_heap_overflow() {
+        for count in 0usize..=8 {
+            let mut first = Vec::new();
+            let mut second = Vec::new();
+            let mut expected = Vec::new();
+            for i in 0..count {
+                let offset = u8::try_from(i * 4).expect("small");
+                let byte = u8::try_from(b'a' + u8::try_from(i).expect("small")).expect("ascii");
+                let frame = crypto_frame(offset, &[byte, byte]);
+                if i < 3 {
+                    first.extend_from_slice(&frame);
+                } else {
+                    second.extend_from_slice(&frame);
+                }
+                expected.push((u64::from(offset), vec![byte, byte]));
+            }
+            let more = if second.is_empty() {
+                Vec::new()
+            } else {
+                vec![opened(&second)]
+            };
+            let collected = flight_fragments(&first, &more).expect("valid CRYPTO frames");
+            if count <= 4 {
+                assert!(
+                    matches!(collected, FlightFragments::Inline { len, .. } if len == count),
+                    "count {count} must stay inline"
+                );
+            } else {
+                assert!(
+                    matches!(collected, FlightFragments::Heap(ref v) if v.len() == count),
+                    "count {count} must spill to heap"
+                );
+            }
+            let actual: Vec<(u64, Vec<u8>)> = collected
+                .as_slice()
+                .iter()
+                .map(|&(off, bytes)| (off, bytes.to_vec()))
+                .collect();
+            assert_eq!(actual, expected, "count {count}");
+        }
+    }
 }

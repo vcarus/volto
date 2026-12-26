@@ -199,7 +199,22 @@ impl EchKey {
             return false;
         };
 
-        let mut aad = body.to_vec();
+        // Typical outer ClientHellos fit within 4 KiB and encrypted inner ClientHello payloads fit
+        // within 1 KiB; keep both on the stack so pre-QUIC ECH verification under quinn's
+        // EndpointDriver lock allocates nothing on the common path.
+        const AAD_STACK: usize = 4096;
+        const INNER_STACK: usize = 1024;
+
+        let mut aad_stack = [0u8; AAD_STACK];
+        let mut aad_heap = Vec::new();
+        let aad: &mut [u8] = if body.len() <= AAD_STACK {
+            let slice = &mut aad_stack[..body.len()];
+            slice.copy_from_slice(body);
+            slice
+        } else {
+            aad_heap.extend_from_slice(body);
+            &mut aad_heap[..]
+        };
         aad[ech.payload.clone()].fill(0);
 
         // SAFETY: EVP_HPKE_CTX_new takes no arguments and returns a new owned context or null,
@@ -208,7 +223,14 @@ impl EchKey {
         else {
             return false;
         };
-        let mut inner = Zeroizing::new(vec![0u8; payload.len()]);
+        let mut inner_stack = Zeroizing::new([0u8; INNER_STACK]);
+        let mut inner_heap = Zeroizing::new(Vec::new());
+        let inner: &mut [u8] = if payload.len() <= INNER_STACK {
+            &mut inner_stack[..payload.len()]
+        } else {
+            inner_heap.resize(payload.len(), 0);
+            &mut inner_heap[..]
+        };
         let mut written = 0usize;
         // SAFETY: `ctx` is a fresh context owned here; `self.hpke` is an initialised key that
         // AWS-LC only reads; `kdf` and `aead` are static tables; `enc`, `self.info`, `payload` and

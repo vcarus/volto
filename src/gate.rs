@@ -215,7 +215,7 @@ pub use hold::Dropped;
 use hold::{Arrival, Memory};
 pub(crate) use initial::{DCID_LENGTH_OFFSET, LONG_HEADER_FORM, QUIC_V1};
 use initial::{INITIAL_PACKET_TYPE, LONG_PACKET_TYPE};
-use judge::{Classified, classify, flight_fragments, judge};
+use judge::{Classified, FlightFragments, classify, flight_fragments, judge};
 #[doc(hidden)]
 pub use judge::{Refusal, Verdict};
 pub(crate) use policy::Expected;
@@ -610,7 +610,10 @@ fn screen_one(
             };
             memory.take(
                 &arrival,
-                fragments.as_deref().map_err(Dropped::clone),
+                fragments
+                    .as_ref()
+                    .map(FlightFragments::as_slice)
+                    .map_err(Dropped::clone),
                 report,
             )
         }

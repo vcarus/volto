@@ -170,8 +170,9 @@ pub fn held_fragments(datagram: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
     let fragments = flight_fragments(&first.frames, &more)?;
     Some(
         fragments
-            .into_iter()
-            .map(|(offset, bytes)| (offset, bytes.to_vec()))
+            .as_slice()
+            .iter()
+            .map(|&(offset, bytes)| (offset, bytes.to_vec()))
             .collect(),
     )
 }

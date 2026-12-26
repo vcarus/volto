@@ -295,3 +295,103 @@ fn public_names_a_client_would_ignore_are_refused() {
         );
     }
 }
+
+/// Seals a synthetic outer ClientHello body of `body_len` bytes carrying an ECH payload of
+/// `payload_len` bytes (plaintext plus 16-byte AES-128-GCM tag) under `key`, exercising both the
+/// stack fast path and the heap fallback of [`EchKey::opens`].
+fn seal_synthetic_ech(key: &EchKey, body_len: usize, payload_len: usize) -> (Vec<u8>, EchOuter) {
+    const TAG_LEN: usize = 16;
+    assert!(payload_len >= TAG_LEN);
+    assert!(body_len >= 32 + payload_len);
+    let peer_pub = &key.config()[9..41];
+    let mut enc = [0u8; 32];
+    let mut enc_len = 0usize;
+    let plaintext = vec![0x5au8; payload_len - TAG_LEN];
+    let mut body = vec![0xa5u8; body_len];
+    let enc_range = 0..32;
+    let payload_range = (body_len - payload_len)..body_len;
+
+    // SAFETY: `ctx` is a fresh owned HPKE context; the KEM/KDF/AEAD pointers are static AWS-LC
+    // tables; `peer_pub` (32 bytes), `key.info`, `plaintext`, and `aad` are valid readable slices,
+    // and `enc` and `ciphertext` are valid writable buffers of the lengths passed beside them.
+    let sealed = unsafe {
+        let ctx = HpkeCtx::from_ptr(sys::EVP_HPKE_CTX_new(), "EVP_HPKE_CTX_new").expect("ctx");
+        assert_eq!(
+            sys::EVP_HPKE_CTX_setup_sender(
+                ctx.as_ptr(),
+                enc.as_mut_ptr(),
+                &mut enc_len,
+                enc.len(),
+                sys::EVP_hpke_x25519_hkdf_sha256(),
+                sys::EVP_hpke_hkdf_sha256(),
+                sys::EVP_hpke_aes_128_gcm(),
+                peer_pub.as_ptr(),
+                peer_pub.len(),
+                key.info.as_ptr(),
+                key.info.len(),
+            ),
+            1
+        );
+        assert_eq!(enc_len, 32);
+        body[enc_range.clone()].copy_from_slice(&enc);
+        body[payload_range.clone()].fill(0);
+        let mut ciphertext = vec![0u8; payload_len];
+        let mut out_len = 0usize;
+        assert_eq!(
+            sys::EVP_HPKE_CTX_seal(
+                ctx.as_ptr(),
+                ciphertext.as_mut_ptr(),
+                &mut out_len,
+                ciphertext.len(),
+                plaintext.as_ptr(),
+                plaintext.len(),
+                body.as_ptr(),
+                body.len(),
+            ),
+            1
+        );
+        assert_eq!(out_len, payload_len);
+        ciphertext
+    };
+    body[payload_range.clone()].copy_from_slice(&sealed);
+    let ech = EchOuter {
+        kdf: 0x0001,
+        aead: 0x0001,
+        config_id: key.config_id(),
+        enc: enc_range,
+        payload: payload_range,
+    };
+    (body, ech)
+}
+
+/// [`EchKey::opens`] succeeds and detects tampering identically across the stack fast path
+/// (`body.len() <= 4096`, `payload.len() <= 1024`), exact stack boundaries, and heap fallbacks.
+#[test]
+fn ech_opens_matches_across_stack_fast_path_and_heap_fallbacks() {
+    let key = EchKey::generate("public.example", 7, 0).expect("generate");
+    for (body_len, payload_len) in [
+        (256, 64),
+        (4096, 1024),
+        (4097, 64),
+        (2048, 1025),
+        (5000, 1500),
+    ] {
+        let (mut body, ech) = seal_synthetic_ech(&key, body_len, payload_len);
+        assert!(
+            key.opens(&body, &ech),
+            "authentic ECH must open for body={body_len}, payload={payload_len}"
+        );
+        body[32] ^= 0x01;
+        assert!(
+            !key.opens(&body, &ech),
+            "tampered AAD must fail for body={body_len}, payload={payload_len}"
+        );
+        body[32] ^= 0x01;
+        let last = body.len() - 1;
+        body[last] ^= 0x01;
+        assert!(
+            !key.opens(&body, &ech),
+            "tampered payload must fail for body={body_len}, payload={payload_len}"
+        );
+    }
+}

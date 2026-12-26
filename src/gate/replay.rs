@@ -3,8 +3,35 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::net::SocketAddr;
+
+/// Pass-through `u64` hasher for [`Replay`]'s tables.
+///
+/// Keys inserted into `current` and `previous` are already 64-bit SipHash-1-3 tags computed under
+/// [`Replay::keys`] (a per-instance 128-bit random secret), which are uniform across both
+/// SwissTable's low `h1` bucket bits and top-7 `h2` control bits. Skipping a second SipHash pass
+/// avoids hashing the tag two or three extra times per ECH handshake.
+#[derive(Default)]
+struct TagHasher(u64);
+
+impl Hasher for TagHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+type TagMap = HashMap<u64, u64, BuildHasherDefault<TagHasher>>;
 
 /// How many admitted ECH flights the replay record holds at most.
 ///
@@ -42,20 +69,20 @@ const GENERATION: usize = REPLAY_ENTRIES / 2;
 /// seen again from its own address is a retransmission, which comes within seconds of the
 /// original, while an entry leaves the previous map only after at least 2^19 new flights. Copying
 /// forward would let a peer keep its entries for as long as it sends them again.
-pub(super) struct Replay {
+pub(crate) struct Replay {
     keys: RandomState,
     /// `enc` tag to address tag, for the entries recorded since the last change of places.
-    current: HashMap<u64, u64>,
+    current: TagMap,
     /// The same, for the [`GENERATION`] entries recorded before that.
-    previous: HashMap<u64, u64>,
+    previous: TagMap,
 }
 
 impl Replay {
     pub(super) fn new() -> Self {
         Self {
             keys: RandomState::new(),
-            current: HashMap::new(),
-            previous: HashMap::new(),
+            current: TagMap::default(),
+            previous: TagMap::default(),
         }
     }
 
