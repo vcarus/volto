@@ -209,11 +209,28 @@ enum State {
     Refused(Instant),
 }
 
+/// Adds `delta` to `base`, clamping cleanly when `base + delta` overflows `Instant`'s range.
+///
+/// Halving `delta` until `checked_add` succeeds keeps every expiry monotonic and far in the future
+/// without panicking under `overflow-checks = true`.
+fn saturating_deadline(base: Instant, mut delta: Duration) -> Instant {
+    if let Some(target) = base.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = base.checked_add(delta) {
+            return target;
+        }
+    }
+    base
+}
+
 impl Entry {
     /// When the entry leaves the table, unless it is used before.
     fn expiry(&self) -> Instant {
         match self.state {
-            State::Open(..) => self.used + FLOW_TIMEOUT,
+            State::Open(..) => saturating_deadline(self.used, FLOW_TIMEOUT),
             State::Refused(until) => until,
         }
     }
@@ -303,7 +320,7 @@ impl Table {
             self.entries.remove(&oldest);
         }
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
         permit.touch(now);
         let entry = Entry {
             id,
@@ -386,7 +403,7 @@ impl Table {
                 return;
             }
         };
-        entry.state = State::Refused(now + hold);
+        entry.state = State::Refused(saturating_deadline(now, hold));
         entry.used = now;
         // A failure held for `RETRY_AFTER` can expire before the time the timer is set for.
         self.timer.by(entry.expiry());

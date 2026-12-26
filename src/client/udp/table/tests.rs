@@ -432,3 +432,47 @@ async fn an_empty_tables_timer_does_not_fire() {
     assert_eq!(table.next_expiry(), None);
     assert!(tokio::time::timeout(wait, table.due()).await.is_err());
 }
+
+/// Flow ids are opaque generation keys starting at `0`, so reaching `u64::MAX` wraps back to `0`
+/// without panicking under `overflow-checks = true`.
+#[tokio::test]
+async fn next_id_wraps_cleanly_at_u64_max() {
+    let now = Instant::now();
+    let mut table = Table {
+        next_id: u64::MAX,
+        ..Table::default()
+    };
+
+    let (first, _first_flow) = open(&mut table, 1, now);
+    let (second, _second_flow) = open(&mut table, 2, now);
+    assert_eq!(first, u64::MAX);
+    assert_eq!(second, 0);
+    assert_eq!(table.next_id, 1);
+
+    table.ended(&target(1), first, Outcome::Ended, now);
+    assert_eq!(table.deliver(target_ref(1), b"", now), Delivery::NoFlow);
+    assert_eq!(table.deliver(target_ref(2), b"", now), Delivery::Queued);
+}
+
+/// Extreme hold durations clamp to the farthest representable `Instant` instead of panicking.
+#[tokio::test]
+async fn saturating_deadline_clamps_extreme_refusal_hold() {
+    let now = Instant::now();
+    assert_eq!(saturating_deadline(now, FLOW_TIMEOUT), now + FLOW_TIMEOUT);
+    let far = saturating_deadline(now, Duration::MAX);
+    assert!(far > now);
+
+    let mut table = Table::default();
+    let (id, _flow) = open(&mut table, 1, now);
+    let entry = table
+        .entries
+        .get_mut(as_key(&target_ref(1)))
+        .expect("opened entry");
+    assert_eq!(entry.id, id);
+    entry.state = State::Refused(far);
+    assert_eq!(entry.expiry(), far);
+
+    table.expire(now);
+    assert_eq!(table.deliver(target_ref(1), b"", now), Delivery::Refused);
+    assert_eq!(table.next_expiry(), Some(far));
+}
