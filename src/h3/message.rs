@@ -830,3 +830,82 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves with zero heap allocation and zero dynamic slice equality over arbitrary 4-byte
+    /// inputs (`len <= 4`) that `Status::parse` accepts iff `len == 3` with ASCII digits in
+    /// `100..=999` and round-trips through `as_str`, `field_name` matches `is_lowercase_token` and
+    /// rejects empty slices, uppercase ASCII, control bytes `<= 0x20`, `0x7f`, and non-ASCII
+    /// `>= 0x80`, and `is_field_value` rejects `NUL`, `CR`, `LF`, non-HTAB control bytes `< 0x20`,
+    /// and `DEL` (D169).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_h3_status_token_and_field_value_syntax() {
+        let case: u8 = kani::any();
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let slice = &raw[..len];
+
+        match case & 1 {
+            0 => {
+                let valid = len == 3
+                    && (b'1'..=b'9').contains(&raw[0])
+                    && raw[1].is_ascii_digit()
+                    && raw[2].is_ascii_digit();
+                match Status::parse(slice) {
+                    Some(status) => {
+                        assert!(valid);
+                        let bytes = status.as_str().as_bytes();
+                        assert_eq!(bytes.len(), 3);
+                        assert_eq!(bytes[0], raw[0]);
+                        assert_eq!(bytes[1], raw[1]);
+                        assert_eq!(bytes[2], raw[2]);
+                        let code = u16::from(bytes[0] - b'0') * 100
+                            + u16::from(bytes[1] - b'0') * 10
+                            + u16::from(bytes[2] - b'0');
+                        assert!((100..=999).contains(&code));
+                        assert_eq!(status.is_informational(), raw[0] == b'1');
+                        assert_eq!(status.is_successful(), raw[0] == b'2');
+                    }
+                    None => assert!(!valid),
+                }
+            }
+            _ => {
+                let parsed = field_name(slice);
+                assert_eq!(parsed.is_some(), is_lowercase_token(slice));
+                let fv = is_field_value(slice);
+                if len == 0 {
+                    assert!(parsed.is_none());
+                    assert!(fv);
+                } else {
+                    let idx: usize = kani::any();
+                    kani::assume(idx < len);
+                    let b = raw[idx];
+                    if parsed.is_some() {
+                        assert!(is_tchar(b));
+                        assert!(!b.is_ascii_uppercase());
+                        assert!(b > 0x20 && b < 0x7f);
+                    }
+                    if b.is_ascii_uppercase() || b <= 0x20 || b >= 0x7f {
+                        assert!(parsed.is_none());
+                    }
+                    let bad_fv = b == 0x00
+                        || b == b'\r'
+                        || b == b'\n'
+                        || (b < 0x20 && b != b'\t')
+                        || b == 0x7f;
+                    if fv {
+                        assert!(!bad_fv);
+                    }
+                    if bad_fv {
+                        assert!(!fv);
+                    }
+                }
+            }
+        }
+    }
+}

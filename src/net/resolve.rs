@@ -326,7 +326,7 @@ const RESERVED_LOOKUP_CEILING: usize = 1024;
 // A `u32` is always a `usize` on both supported targets, and a `const fn` may not call `TryFrom` to
 // say so.
 #[allow(clippy::as_conversions)]
-const fn reserved_lookups(max_connections: u32) -> usize {
+pub(crate) const fn reserved_lookups(max_connections: u32) -> usize {
     // `0` is "uncapped", so the ceiling is the answer.
     if max_connections == 0 || max_connections as usize > RESERVED_LOOKUP_CEILING {
         RESERVED_LOOKUP_CEILING

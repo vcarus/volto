@@ -25,6 +25,8 @@ pub(crate) use host::{AddressProber, connected_udp_socket};
 pub use host::{fd_limits, max_open_files};
 #[cfg(test)]
 pub(crate) use resolve::StandIn;
+#[cfg(kani)]
+pub(crate) use resolve::reserved_lookups;
 pub use resolve::{
     BURST_LOOKUPS, ConnectionResolver, Family, OtherFamily, ResolverBudget, SHARED_LOOKUPS,
     blocking_pool_size,

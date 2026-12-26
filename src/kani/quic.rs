@@ -5,6 +5,7 @@ use crate::gate::hold::alike::{Numbers, expand};
 use crate::gate::initial::{InitialHeader, fragment_range, words, zero_run};
 use crate::hello::MAX_INITIAL_FLIGHT;
 use crate::logfmt::Sampler;
+use crate::net::{SHARED_LOOKUPS, blocking_pool_size, reserved_lookups};
 use crate::quic::obfuscation::mask::{
     Header as MaskHeader, IV_LEN as MASK_IV_LEN, header as mask_header, is_long as mask_is_long,
     past_head as mask_past_head, split as mask_split,
@@ -14,7 +15,7 @@ use crate::quic::unauthenticated::{
     UNAUTHENTICATED_RECEIVE_TOTAL, budget_trip,
 };
 use crate::quic::{
-    FD_HEADROOM, Held, fd_budget, is_crypto_error, is_crypto_error_raw,
+    FD_HEADROOM, Held, fd_budget, is_crypto_error, is_crypto_error_raw, received_forms,
     socket_buffer_was_capped_with,
 };
 use crate::quicapi::TransportErrorCode;
@@ -526,6 +527,58 @@ fn proof_logfmt_sampler_and_systemd_heartbeat() {
                         assert!(period > SHORTEST_HEARTBEAT);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Proves with zero heap allocation and zero symbolic division that:
+/// - over all `max_connections: u32`, `reserved_lookups` and `blocking_pool_size` never overflow,
+///   are monotonically non-decreasing for capped counts `1 <= c1 <= c2` with uncapped `0` at the
+///   ceiling, and satisfy `blocking_pool_size(c) >= SHARED_LOOKUPS` (D90);
+/// - over fixed 8-byte receive buffers (`len <= 8`) and power-of-two GSO strides in `[1, 2, 4, 8]`,
+///   `quic::received::forms` stays in bounds and returns `(long, short)` counts summing to the
+///   exact segment count (D169).
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_dns_blocking_pool_and_received_forms_bounds() {
+    let case: u8 = kani::any();
+    match case & 1 {
+        0 => {
+            let c1: u32 = kani::any();
+            let c2: u32 = kani::any();
+            let r1 = reserved_lookups(c1);
+            let p1 = blocking_pool_size(c1);
+            assert!((1..=1024).contains(&r1));
+            assert!(p1 >= SHARED_LOOKUPS);
+            assert!(p1 >= r1 + SHARED_LOOKUPS);
+            assert!(reserved_lookups(0) >= r1);
+            assert!(blocking_pool_size(0) >= p1);
+            if c1 >= 1 && c1 <= c2 {
+                assert!(r1 <= reserved_lookups(c2));
+                assert!(p1 <= blocking_pool_size(c2));
+            }
+        }
+        _ => {
+            let buf: [u8; 8] = kani::any();
+            let len: usize = kani::any();
+            kani::assume(len <= 8);
+            let shift = u32::from(kani::any::<u8>() & 3);
+            let stride = 1usize << shift;
+            let mut meta = RecvMeta::default();
+            meta.len = len;
+            meta.stride = stride;
+            let (long, short) = received_forms(&buf[..len], &meta);
+            let expected = if len == 0 {
+                0u64
+            } else {
+                u64::try_from(((len - 1) >> shift) + 1).unwrap()
+            };
+            assert_eq!(long + short, expected);
+            if len > 0 && stride >= len {
+                let is_long = (buf[0] & crate::gate::LONG_HEADER_FORM) != 0;
+                assert_eq!(long, u64::from(is_long));
+                assert_eq!(short, u64::from(!is_long));
             }
         }
     }

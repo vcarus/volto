@@ -259,7 +259,7 @@ impl fmt::Debug for Recorded {
 
 /// How many of the datagrams in `meta`'s entry of `buf` are in the long header form, and how many
 /// in the short header form. An entry holds one datagram per `stride` bytes.
-fn forms(buf: &[u8], meta: &RecvMeta) -> (u64, u64) {
+pub(crate) fn forms(buf: &[u8], meta: &RecvMeta) -> (u64, u64) {
     let entry = buf.get(..meta.len).unwrap_or(buf);
     let stride = if meta.stride == 0 {
         entry.len().max(1)

@@ -36,6 +36,8 @@ pub use fec::{FecFlow, FecReceiving, FecRoom, fec_messages};
 pub use obfuscation::Unmasking;
 #[cfg(test)]
 pub(crate) use received::Stamps;
+#[cfg(kani)]
+pub(crate) use received::forms as received_forms;
 pub(crate) use received::{Gap, Received};
 pub use reload::ReloadHandle;
 pub use server::Server;
