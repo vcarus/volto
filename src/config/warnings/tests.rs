@@ -674,3 +674,75 @@ fn an_alpn_list_without_h3_is_allowed_but_warned_about() {
         "the default list must draw no warning: {default:?}"
     );
 }
+
+/// A certificate whose `not_after` is not strictly after `not_before` draws a handshake warning
+/// naming the setting, file path, and both timestamps, without reading the wall clock.
+#[test]
+fn an_inverted_or_zero_length_certificate_validity_window_warns() {
+    let dir = std::env::temp_dir().join(format!(
+        "volto-warning-validity-window-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    for (label, before, after, expects_warning) in [
+        (
+            "inverted",
+            rcgen::date_time_ymd(2030, 6, 1),
+            rcgen::date_time_ymd(2025, 6, 1),
+            true,
+        ),
+        (
+            "zero-length",
+            rcgen::date_time_ymd(2028, 3, 15),
+            rcgen::date_time_ymd(2028, 3, 15),
+            true,
+        ),
+        (
+            "ordered",
+            rcgen::date_time_ymd(2025, 1, 1),
+            rcgen::date_time_ymd(2030, 1, 1),
+            false,
+        ),
+    ] {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["proxy.example".to_owned()]).expect("params");
+        params.not_before = before;
+        params.not_after = after;
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+        let cert = params.self_signed(&key).expect("self-signed");
+
+        let cert_path = dir.join(format!("{label}-cert.pem"));
+        let key_path = dir.join(format!("{label}-key.pem"));
+        std::fs::write(&cert_path, cert.pem()).expect("write cert");
+        std::fs::write(&key_path, key.serialize_pem()).expect("write key");
+
+        let mut cfg = parse("");
+        cfg.server.cert = cert_path.clone();
+        cfg.server.key = key_path;
+
+        let warnings = cfg.warnings();
+        let validity = warnings
+            .iter()
+            .find(|w| w.contains("invalid validity window"));
+        if expects_warning {
+            let warning = validity.unwrap_or_else(|| {
+                panic!("{label}: expected validity window warning, got {warnings:?}")
+            });
+            assert!(
+                warning.contains("server.cert")
+                    && warning.contains(&cert_path.display().to_string())
+                    && warning.contains("not_before")
+                    && warning.contains("not_after"),
+                "{label}: {warning}"
+            );
+        } else {
+            assert!(
+                validity.is_none(),
+                "{label}: unexpected validity warning: {warnings:?}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

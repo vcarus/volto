@@ -27,11 +27,11 @@ impl Config {
     /// exists and so they can be asserted on in tests. A warning logged during `load()` would be
     /// written to a subscriber that has not been installed yet, which is nowhere.
     ///
-    /// On Unix this calls `std::fs::metadata` on up to four configured private key paths, and when
-    /// `security.expected_sni` is not empty it also opens and parses `server.cert`, so it performs
-    /// blocking filesystem I/O and not only a walk over the parsed configuration.
-    /// `ReloadHandle::reload` calls it before it takes the lock on the live generation for that
-    /// reason.
+    /// On Unix this calls `std::fs::metadata` on up to four configured private key paths, and it
+    /// also opens and parses each configured certificate chain to check `security.expected_sni`
+    /// coverage and certificate validity-window ordering, so it performs blocking filesystem I/O
+    /// and not only a walk over the parsed configuration. `ReloadHandle::reload` calls it before
+    /// it takes the lock on the live generation for that reason.
     ///
     /// The warnings come in groups, each from its own function, in this order.
     pub fn warnings(&self) -> Vec<String> {
@@ -178,21 +178,39 @@ impl Config {
             ));
         }
 
-        // Check the classical leaf certificate against `expected_sni`; see the item doc comment.
-        let pair = crate::tls::Pair::Classical;
-        if !self.security.expected_sni.is_empty()
-            && let Ok(certs) = crate::tls::load_certs(pair, &self.server.cert)
-            && let Some(leaf) = certs.first()
-        {
-            for name in crate::tls::names_not_covered(leaf, &self.security.expected_sni) {
+        // Check every configured certificate chain for an inverted or zero-length validity window,
+        // and check the classical leaf against `expected_sni`; see the item doc comment.
+        for (pair, cert_path, _) in self.server.pairs() {
+            let Ok(certs) = crate::tls::load_certs(pair, cert_path) else {
+                continue;
+            };
+            let Some(leaf) = certs.first() else {
+                continue;
+            };
+            if pair == crate::tls::Pair::Classical && !self.security.expected_sni.is_empty() {
+                for name in crate::tls::names_not_covered(leaf, &self.security.expected_sni) {
+                    warnings.push(format!(
+                        "security.expected_sni names \"{name}\", which {} = {} does not \
+                         cover: a client that verifies the certificate by that name fails its \
+                         handshake, and one that sends any other name is dropped by the SNI \
+                         gate without a reply. Check the name for a typo, or that the \
+                         certificate was issued for it.",
+                        pair.cert(),
+                        cert_path.display()
+                    ));
+                }
+            }
+            if let Ok(meta) = crate::tls::inspect_leaf(leaf)
+                && !meta.window_ordered
+            {
                 warnings.push(format!(
-                    "security.expected_sni names \"{name}\", which {} = {} does not \
-                     cover: a client that verifies the certificate by that name fails its \
-                     handshake, and one that sends any other name is dropped by the SNI \
-                     gate without a reply. Check the name for a typo, or that the \
-                     certificate was issued for it.",
+                    "{} = {} has an invalid validity window: not_before ({}) is not before \
+                     not_after ({}): every client that checks certificate validity will refuse \
+                     the handshake.",
                     pair.cert(),
-                    self.server.cert.display()
+                    cert_path.display(),
+                    meta.not_before,
+                    meta.not_after
                 ));
             }
         }

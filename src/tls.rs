@@ -36,7 +36,7 @@ pub use awslc::{
 };
 pub(crate) use awslc::{ClientInitialKeys, HandshakeData, client_initial_keys, ended_on_panic};
 pub use awslc::{
-    ClientSettings, EchConfigEntry, EchKey, EchKeySet, MlDsaAlgorithm, MlDsaIdentity,
+    ClientSettings, EchConfigEntry, EchKey, EchKeySet, KeyMatch, MlDsaAlgorithm, MlDsaIdentity,
     client_config, summarize_ech_config_list,
 };
 
@@ -201,6 +201,86 @@ fn load_key(pair: Pair, path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         Err(error) => Err(refused(error))
             .with_context(|| format!("failed to parse {name} = {}", path.display())),
     }
+}
+
+/// Static metadata read from a configured certificate chain and its private key without consulting
+/// the wall clock.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityInspection {
+    /// Number of PEM `CERTIFICATE` blocks in the chain.
+    pub chain_len: usize,
+    /// Upper-case colon-separated SHA-256 fingerprint of the leaf DER.
+    pub leaf_sha256: String,
+    /// Human-readable public-key algorithm of the leaf certificate.
+    pub leaf_algorithm: String,
+    /// Leaf `notBefore` formatted as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub not_before: String,
+    /// Leaf `notAfter` formatted as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub not_after: String,
+    /// Whether `not_before < not_after` according to `ASN1_TIME_to_posix`.
+    pub window_ordered: bool,
+    /// Expected SNI names not covered by the leaf (populated for `Pair::Classical` when
+    /// `expected_sni` is non-empty).
+    pub uncovered_sni: Vec<String>,
+    /// Whether the configured private key matches the leaf certificate.
+    pub key_match: KeyMatch,
+}
+
+/// Inspects `server.cert` and `server.key` without consulting the wall clock, reporting SNI
+/// coverage against `expected_sni` and private-key pairing.
+#[doc(hidden)]
+pub fn inspect_classical_identity(
+    cert_path: &Path,
+    key_path: &Path,
+    expected_sni: &[String],
+) -> Result<IdentityInspection> {
+    inspect_identity(Pair::Classical, cert_path, key_path, expected_sni)
+}
+
+/// Inspects `server.ml_dsa_cert` and `server.ml_dsa_key` without consulting the wall clock.
+#[doc(hidden)]
+pub fn inspect_ml_dsa_identity(cert_path: &Path, key_path: &Path) -> Result<IdentityInspection> {
+    inspect_identity(Pair::MlDsa, cert_path, key_path, &[])
+}
+
+/// Shared implementation of [`inspect_classical_identity`] and [`inspect_ml_dsa_identity`].
+fn inspect_identity(
+    pair: Pair,
+    cert_path: &Path,
+    key_path: &Path,
+    expected_sni: &[String],
+) -> Result<IdentityInspection> {
+    let certs = load_certs(pair, cert_path)?;
+    let leaf = &certs[0];
+    let key_der = load_key(pair, key_path).map_err(|error| format!("{error:#}"));
+    let (metadata, key_match) = awslc::inspect_leaf_and_key(
+        leaf.as_ref(),
+        key_der
+            .as_ref()
+            .map(|bytes| bytes.as_slice())
+            .map_err(Clone::clone),
+    )?;
+    let uncovered_sni = if pair == Pair::Classical && !expected_sni.is_empty() {
+        names_not_covered(leaf, expected_sni)
+    } else {
+        Vec::new()
+    };
+    Ok(IdentityInspection {
+        chain_len: certs.len(),
+        leaf_sha256: metadata.sha256,
+        leaf_algorithm: metadata.algorithm,
+        not_before: metadata.not_before,
+        not_after: metadata.not_after,
+        window_ordered: metadata.window_ordered,
+        uncovered_sni,
+        key_match,
+    })
+}
+
+/// Extracts static metadata from a DER-encoded leaf certificate without touching any private key.
+pub(crate) fn inspect_leaf(leaf: &CertificateDer<'_>) -> Result<awslc::LeafMetadata> {
+    awslc::inspect_leaf_der(leaf.as_ref())
 }
 
 /// Fills `out` from AWS-LC's random number generator.

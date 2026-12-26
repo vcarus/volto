@@ -8,12 +8,12 @@ use std::ptr;
 use std::str::FromStr;
 
 use anyhow::{Result, bail, ensure};
-use aws_lc_rs::digest;
 use aws_lc_sys as sys;
 use zeroize::Zeroizing;
 
 use super::ech::{pem_block, pem_block_len};
 use super::ffi::{self, Extension, KeyCtx, OpensslBytes, PrivateKey, X509};
+use super::inspect::{asn1_time_rfc3339, sha256_fingerprint};
 
 /// One of the three FIPS 204 ML-DSA parameter sets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
@@ -174,12 +174,7 @@ impl MlDsaIdentity {
     /// The SHA-256 fingerprint of the certificate, in the form `openssl x509 -fingerprint -sha256`
     /// prints: upper-case hexadecimal pairs separated by colons.
     pub fn fingerprint(&self) -> String {
-        digest::digest(&digest::SHA256, &self.cert)
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect::<Vec<_>>()
-            .join(":")
+        sha256_fingerprint(&self.cert)
     }
 
     /// When the certificate expires, as RFC 3339 writes a UTC time (`2036-12-08T10:00:00Z`).
@@ -358,22 +353,9 @@ fn private_key_der(key: &PrivateKey) -> Result<OpensslBytes> {
 
 /// The notAfter of `cert`, as RFC 3339 writes a UTC time.
 fn not_after(cert: &X509) -> Result<String> {
-    // SAFETY: `sys::tm` is a C struct of integers and a raw pointer (`tm_zone`), for which all
-    // zeros is a valid value.
-    let mut tm: sys::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: X509_get0_notAfter returns the certificate's own time, and ASN1_TIME_to_tm writes
-    // the calendar fields of `tm`.
-    let rc = unsafe { sys::ASN1_TIME_to_tm(sys::X509_get0_notAfter(cert.as_ptr()), &mut tm) };
-    ffi::check(rc, "ASN1_TIME_to_tm")?;
-    Ok(format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    ))
+    // SAFETY: `X509_get0_notAfter` returns a borrowed pointer into `cert`, which stays alive for
+    // the call to `asn1_time_rfc3339`.
+    unsafe { asn1_time_rfc3339(sys::X509_get0_notAfter(cert.as_ptr())) }
 }
 
 #[cfg(test)]

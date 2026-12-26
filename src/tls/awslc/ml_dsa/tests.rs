@@ -1,5 +1,6 @@
 //! The certificate and key [`MlDsaIdentity::generate`] makes, read back from DER and PEM.
 
+use aws_lc_rs::digest;
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
