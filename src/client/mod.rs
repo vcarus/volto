@@ -45,12 +45,15 @@ use tracing::{debug, error, info, warn};
 
 use config::Config;
 use link::Link;
+#[cfg(any(test, kani))]
+pub(crate) use link::{FIRST_RETRY_DELAY, LAST_RETRY_DELAY};
 #[cfg(test)]
 pub(crate) use link::{
-    EVENT_FLIGHT_SPACING, EVENT_FLIGHTS, FlightPlan, MAX_HANDSHAKE_FLIGHTS, SILENT_FLIGHTS_AT,
+    EVENT_FLIGHT_SPACING, EVENT_FLIGHTS, FlightPlan, LinkAsker, LinkState, MAX_HANDSHAKE_FLIGHTS,
+    SILENT_FLIGHTS_AT,
 };
 #[cfg(kani)]
-pub(crate) use link::{FIRST_RETRY_DELAY, LAST_RETRY_DELAY, next_retry_delay, retry_jitter_bounds};
+pub(crate) use link::{next_retry_delay, retry_jitter_bounds};
 #[cfg(kani)]
 pub(crate) use proxy::{mtu_overhead, mtu_overhead_for_header_len};
 use quiet::Activity;
@@ -63,7 +66,11 @@ pub(crate) use stall::{
 #[cfg(kani)]
 pub(crate) use tcp::{FixedReplayBuf, Replay};
 #[cfg(test)]
-pub(crate) use udp::{Permit as UdpPermit, Permits as UdpPermits};
+pub(crate) use udp::{
+    FLOW_TIMEOUT as UDP_FLOW_TIMEOUT, Outcome as UdpOutcome, Permit as UdpPermit,
+    Permits as UdpPermits, RETRY_AFTER as UDP_RETRY_AFTER, Table as UdpTable,
+    TestPermits as UdpTestPermits,
+};
 
 /// `bauta`'s own version, which follows Semantic Versioning.
 ///

@@ -30,12 +30,12 @@ pub(crate) fn next_retry_delay(before: Option<Duration>) -> Duration {
 
 /// Inclusive jitter window (`60%..=100%`) for a retry backoff `delay`.
 pub(crate) fn retry_jitter_bounds(delay: Duration) -> (Duration, Duration) {
-    (delay * 3 / 5, delay)
+    (delay.saturating_mul(3) / 5, delay)
 }
 
 /// The connection and the record of failed attempts.
 #[derive(Default)]
-pub(super) enum State {
+pub(crate) enum State {
     /// No active connection and no active outage (initial state or after GOAWAY / close).
     #[default]
     Idle,
@@ -55,7 +55,7 @@ pub(super) enum State {
 
 impl State {
     /// Gives `asker` no connection. A request is counted against the run of failures.
-    pub(super) fn refuse(&mut self, asker: Asker) -> Option<Arc<ClientConnection>> {
+    pub(crate) fn refuse(&mut self, asker: Asker) -> Option<Arc<ClientConnection>> {
         if asker == Asker::Request
             && let Self::Failing { outage, .. } = self
         {
@@ -72,7 +72,7 @@ impl State {
     }
 
     /// Drops any retry wait that no longer holds and returns whether a wait is still active now.
-    pub(super) fn retry_waiting(&mut self, path_events: u64, now: Reading) -> bool {
+    pub(crate) fn retry_waiting(&mut self, path_events: u64, now: Reading) -> bool {
         let Self::Failing { retry, .. } = self else {
             return false;
         };
@@ -81,7 +81,7 @@ impl State {
     }
 
     /// Records a failed attempt and returns `Some(reason)` when the failure should be logged.
-    pub(super) fn record_failure(
+    pub(crate) fn record_failure(
         &mut self,
         asker: Asker,
         path_events: u64,
@@ -134,9 +134,25 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(super) fn logged(&self) -> Option<&str> {
+    pub(crate) fn logged(&self) -> Option<&str> {
         match self {
             Self::Failing { logged, .. } => Some(logged.as_str()),
+            Self::Idle | Self::Connected(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retry_delay(&self) -> Option<Duration> {
+        match self {
+            Self::Failing { retry, .. } => retry.map(|wait| wait.delay),
+            Self::Idle | Self::Connected(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outage_counts(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Failing { outage, .. } => Some((outage.attempts, outage.refused)),
             Self::Idle | Self::Connected(_) => None,
         }
     }
@@ -144,7 +160,7 @@ impl State {
 
 /// The connection new tunnels go to, the sleep rule that may close it, and the stall rule that may
 /// hand new requests to a replacement connection, stored and cleared together.
-pub(super) struct Current {
+pub(crate) struct Current {
     pub(super) connection: Arc<ClientConnection>,
     pub(super) rule: Arc<SleepRule>,
     pub(super) stall: Arc<StallRule>,
@@ -154,7 +170,7 @@ pub(super) struct Current {
 /// moved and the machine has not slept since the attempt began, because a failure says nothing
 /// about a path that came after it.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Retry {
+pub(crate) struct Retry {
     /// When the next attempt may start.
     pub(super) at: Instant,
     /// The wait that came before it.
@@ -192,7 +208,7 @@ impl Retry {
 
 /// What asks the link for a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Asker {
+pub(crate) enum Asker {
     /// A tunnel or a UDP flow.
     Request,
     /// The client as it starts to serve ([`super::Link::open_at_start`]).
@@ -202,7 +218,7 @@ pub(super) enum Asker {
 /// A run of failed attempts, which the next connection's line and the line written at the stop
 /// report.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::client) struct Outage {
+pub(crate) struct Outage {
     /// When the first attempt of the run failed.
     since: Instant,
     /// The attempts of the run, all failed.

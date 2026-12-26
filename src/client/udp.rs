@@ -44,17 +44,26 @@ use super::link::Link;
 use super::quiet::Activity;
 use super::socks5::{self, Address, Unusable};
 use crate::datagram::{Count, MAX_UDP_PAYLOAD, UdpPayloadBuf};
+#[cfg(test)]
+pub(crate) use flow::Outcome;
+#[cfg(not(test))]
+use flow::Outcome;
+use flow::Reply;
 pub(super) use flow::request_fields;
-use flow::{Outcome, Reply};
 #[cfg(test)]
 pub(crate) use permits::Permit;
 pub(crate) use permits::Permits;
 use permits::{Evictions, Owner};
-use table::{Delivery, Table};
+use table::Delivery;
+#[cfg(not(test))]
+use table::Table;
+#[cfg(test)]
+pub(crate) use table::{RETRY_AFTER, Table, TestPermits};
 
 /// How long a flow may carry nothing in either direction before it ends, and how long a target the
 /// server answered 4xx stays refused: the server's default `limits.udp_session_timeout`.
-const FLOW_TIMEOUT: Duration = Duration::from_secs(crate::config::DEFAULT_UDP_SESSION_TIMEOUT);
+pub(crate) const FLOW_TIMEOUT: Duration =
+    Duration::from_secs(crate::config::DEFAULT_UDP_SESSION_TIMEOUT);
 
 /// The payloads each queue of an association holds: the queue into each flow, and the one that
 /// carries every flow's replies back.

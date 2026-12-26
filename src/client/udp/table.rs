@@ -122,15 +122,29 @@ const MAX_ENTRIES: usize = 256;
 /// Our choice. Datagrams to such a target then open at most one request every 5 s, where without a
 /// wait each datagram would open one. A failure that has passed costs at most 5 s more, which is
 /// within the time a resolver waits before it repeats a query.
-const RETRY_AFTER: Duration = Duration::from_secs(5);
+pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// The flows of one association.
-#[derive(Default)]
-pub(super) struct Table {
+#[cfg_attr(not(test), derive(Default))]
+pub(crate) struct Table {
     entries: HashMap<Target, Entry>,
     /// The id the next flow gets.
     next_id: u64,
     timer: Timer,
+    #[cfg(test)]
+    max_entries: usize,
+}
+
+#[cfg(test)]
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_id: 0,
+            timer: Timer::default(),
+            max_entries: MAX_ENTRIES,
+        }
+    }
 }
 
 /// The table's one timer, kept for the table's life.
@@ -251,7 +265,7 @@ impl Table {
     }
 
     /// Whether `target` currently has an open flow entry.
-    pub(super) fn is_open(&self, target: AddressRef<'_>) -> bool {
+    pub(crate) fn is_open(&self, target: AddressRef<'_>) -> bool {
         matches!(
             self.entries.get(as_key(&target)),
             Some(Entry {
@@ -279,7 +293,11 @@ impl Table {
         permit: Permit,
         now: Instant,
     ) -> u64 {
-        if self.entries.len() >= MAX_ENTRIES
+        #[cfg(test)]
+        let max_entries = self.max_entries;
+        #[cfg(not(test))]
+        let max_entries = MAX_ENTRIES;
+        if self.entries.len() >= max_entries
             && let Some(oldest) = self.oldest(false)
         {
             self.entries.remove(&oldest);
@@ -337,7 +355,7 @@ impl Table {
     }
 
     /// Records that a payload from `target` crossed its flow.
-    pub(super) fn used(&mut self, target: &Address, now: Instant) {
+    pub(crate) fn used(&mut self, target: &Address, now: Instant) {
         if let Some(entry) = self.entries.get_mut(as_key(target)) {
             entry.used = now;
             if let State::Open(_, permit) = &entry.state {
@@ -352,7 +370,7 @@ impl Table {
     /// that ended with [`Outcome::Failed`] for [`RETRY_AFTER`], so it is not asked again for every
     /// payload. After [`Outcome::Ended`] the entry leaves at once. A flow that has already left the
     /// table, or been followed by another, changes nothing.
-    pub(super) fn ended(&mut self, target: &Address, id: u64, outcome: Outcome, now: Instant) {
+    pub(crate) fn ended(&mut self, target: &Address, id: u64, outcome: Outcome, now: Instant) {
         let Some(entry) = self
             .entries
             .get_mut(as_key(target))
@@ -393,9 +411,74 @@ impl Table {
 
     /// Takes out every entry whose time has passed, which ends its flow, and sets the timer to the
     /// earliest expiry left.
-    pub(super) fn expire(&mut self, now: Instant) {
+    pub(crate) fn expire(&mut self, now: Instant) {
         self.entries.retain(|_, entry| now < entry.expiry());
         self.timer.set(self.next_expiry());
+    }
+
+    /// Creates a table with an explicit entry cap for bounded exhaustive model checking.
+    #[cfg(test)]
+    pub(crate) fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            ..Self::default()
+        }
+    }
+
+    /// Opens a flow for `target` at `now` using a reusable test permit pool for model checking.
+    #[cfg(test)]
+    pub(crate) fn open_for_test(
+        &mut self,
+        target: Arc<Address>,
+        now: Instant,
+        pool: &TestPermits,
+    ) -> u64 {
+        let permit = pool.0.free(&pool.1, now).expect("a free permit");
+        let (queue, _rx) = mpsc::channel(1);
+        self.open(target, queue, permit, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_id(&self, target: AddressRef<'_>) -> Option<u64> {
+        self.entries.get(as_key(&target)).map(|entry| entry.id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_refused(&self, target: AddressRef<'_>) -> bool {
+        matches!(
+            self.entries.get(as_key(&target)),
+            Some(Entry {
+                state: State::Refused(..),
+                ..
+            })
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timer_deadline(&self) -> Option<Instant> {
+        self.timer.armed.then(|| self.timer.sleep.deadline())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_expiry_for_test(&self) -> Option<Instant> {
+        self.next_expiry()
+    }
+}
+
+/// Reusable permit pool for bounded exhaustive model checking of [`Table`].
+#[cfg(test)]
+pub(crate) struct TestPermits(Arc<super::permits::Permits>, super::permits::Owner);
+
+#[cfg(test)]
+impl TestPermits {
+    pub(crate) fn new(count: usize) -> Self {
+        let (owner, _evictions) = mpsc::unbounded_channel();
+        Self(Arc::new(super::permits::Permits::new(count)), owner)
     }
 }
 

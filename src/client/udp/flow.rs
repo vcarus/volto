@@ -130,7 +130,7 @@ pub(super) struct Reply {
 
 /// How a flow ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Outcome {
+pub(crate) enum Outcome {
     /// The target cannot be named in a request, or the server answered 4xx. Asking again would get
     /// the same answer.
     Refused,

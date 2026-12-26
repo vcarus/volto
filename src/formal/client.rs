@@ -1,14 +1,19 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::client::socks5::{Address, AddressRef, Host, HostRef};
 use crate::client::{
-    EVENT_FLIGHT_SPACING, EVENT_FLIGHTS, FlightPlan, MAX_HANDSHAKE_FLIGHTS, SILENT_FLIGHTS_AT,
-    STALL_AFTER, STALL_PROBE_AFTER, StallInner, StallStepOutcome, UdpPermit, UdpPermits,
+    EVENT_FLIGHT_SPACING, EVENT_FLIGHTS, FIRST_RETRY_DELAY, FlightPlan, LAST_RETRY_DELAY,
+    LinkAsker, LinkState, MAX_HANDSHAKE_FLIGHTS, SILENT_FLIGHTS_AT, STALL_AFTER,
+    STALL_PROBE_AFTER, StallInner, StallStepOutcome, UDP_FLOW_TIMEOUT, UDP_RETRY_AFTER, UdpOutcome,
+    UdpPermit, UdpPermits, UdpTable, UdpTestPermits,
 };
+use crate::quic::clocks::{MEASURABLE_SLEEP, Reading};
 
 // ---------------------------------------------------------------------------
 // 9. client::stall::Inner active probe & parallel replacement state machine
@@ -652,6 +657,596 @@ fn model_check_handshake_flight_plan_bounds() {
     assert!(
         visited.len() >= 20 && transitions >= 40,
         "unexpectedly small FlightPlan state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 12. client::link::State retry ladder, outage accounting, and log dedup
+// ---------------------------------------------------------------------------
+
+const RETRY_LADDER: [Duration; 6] = [
+    FIRST_RETRY_DELAY,
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    LAST_RETRY_DELAY,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RetryInvalidation {
+    Valid,
+    PathChanged,
+    Slept,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RetrySpec {
+    /// Index into [`RETRY_LADDER`] (`0..=5`).
+    ladder: u8,
+    /// Whether `path_events` changed or the machine slept since this retry wait was armed.
+    invalidation: RetryInvalidation,
+    /// Whether awake time has advanced past [`LAST_RETRY_DELAY`] so the wait expired.
+    expired: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LinkPhase {
+    Idle,
+    Failing {
+        logged_reason: u8,
+        retry: Option<RetrySpec>,
+    },
+}
+
+impl LinkPhase {
+    fn expected_retry_delay(self) -> Option<Duration> {
+        match self {
+            Self::Idle => None,
+            Self::Failing { retry, .. } => retry.map(|r| RETRY_LADDER[usize::from(r.ladder)]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LinkOp {
+    Fail { asker: LinkAsker, reason: u8 },
+    Refuse(LinkAsker),
+    CheckWaiting,
+    PathEvent,
+    SleepJump,
+    TickPastRetry,
+    Recover,
+}
+
+fn reason_label(reason: u8) -> &'static str {
+    if reason == 0 { "alpha" } else { "beta" }
+}
+
+fn step_link_spec(phase: LinkPhase, op: LinkOp) -> LinkPhase {
+    match op {
+        LinkOp::Fail { asker, reason } => match phase {
+            LinkPhase::Idle => LinkPhase::Failing {
+                logged_reason: reason,
+                retry: (asker == LinkAsker::Request).then_some(RetrySpec {
+                    ladder: 0,
+                    invalidation: RetryInvalidation::Valid,
+                    expired: false,
+                }),
+            },
+            LinkPhase::Failing { retry, .. } => {
+                let next_retry = if asker == LinkAsker::Request {
+                    let next_ladder = retry.map_or(0, |r| (r.ladder + 1).min(5));
+                    Some(RetrySpec {
+                        ladder: next_ladder,
+                        invalidation: RetryInvalidation::Valid,
+                        expired: false,
+                    })
+                } else {
+                    retry
+                };
+                LinkPhase::Failing {
+                    logged_reason: reason,
+                    retry: next_retry,
+                }
+            }
+        },
+        LinkOp::Refuse(_) => phase,
+        LinkOp::CheckWaiting => match phase {
+            LinkPhase::Idle => LinkPhase::Idle,
+            LinkPhase::Failing {
+                logged_reason,
+                retry,
+            } => LinkPhase::Failing {
+                logged_reason,
+                retry: retry.filter(|r| r.invalidation == RetryInvalidation::Valid),
+            },
+        },
+        LinkOp::PathEvent => match phase {
+            LinkPhase::Idle => LinkPhase::Idle,
+            LinkPhase::Failing {
+                logged_reason,
+                retry,
+            } => LinkPhase::Failing {
+                logged_reason,
+                retry: retry.map(|mut r| {
+                    if r.invalidation == RetryInvalidation::Valid {
+                        r.invalidation = RetryInvalidation::PathChanged;
+                    }
+                    r
+                }),
+            },
+        },
+        LinkOp::SleepJump => match phase {
+            LinkPhase::Idle => LinkPhase::Idle,
+            LinkPhase::Failing {
+                logged_reason,
+                retry,
+            } => LinkPhase::Failing {
+                logged_reason,
+                retry: retry.map(|mut r| {
+                    if r.invalidation == RetryInvalidation::Valid {
+                        r.invalidation = RetryInvalidation::Slept;
+                    }
+                    r
+                }),
+            },
+        },
+        LinkOp::TickPastRetry => match phase {
+            LinkPhase::Idle => LinkPhase::Idle,
+            LinkPhase::Failing {
+                logged_reason,
+                retry,
+            } => LinkPhase::Failing {
+                logged_reason,
+                retry: retry.map(|mut r| {
+                    r.expired = true;
+                    r
+                }),
+            },
+        },
+        LinkOp::Recover => LinkPhase::Idle,
+    }
+}
+
+async fn replay_link_trace(trace: &[LinkOp], expected: LinkPhase) {
+    let mut state = LinkState::Idle;
+    let mut spec = LinkPhase::Idle;
+    let mut path_events = 0u64;
+    let mut total_clock = Duration::ZERO;
+    let mut attempts = 0u64;
+    let mut refused = 0u64;
+
+    for &op in trace {
+        let next_spec = step_link_spec(spec, op);
+        match op {
+            LinkOp::Fail { asker, reason } => {
+                let prev_retry = state.retry_delay();
+                let prev_logged = state.logged().map(str::to_owned);
+                let label = reason_label(reason);
+                let reading = Reading::new(Instant::now(), Some(total_clock));
+                let emitted = state
+                    .record_failure(asker, path_events, reading, label.to_owned())
+                    .map(str::to_owned);
+
+                let should_log = prev_logged.as_deref() != Some(label);
+                assert_eq!(emitted.as_deref(), should_log.then_some(label));
+                assert_eq!(state.logged(), Some(label));
+
+                attempts += 1;
+                assert_eq!(state.outage_counts(), Some((attempts, refused)));
+                if asker == LinkAsker::Start {
+                    assert_eq!(
+                        state.retry_delay(),
+                        prev_retry,
+                        "Asker::Start must never arm or alter Retry"
+                    );
+                } else {
+                    assert_eq!(state.retry_delay(), next_spec.expected_retry_delay());
+                }
+            }
+            LinkOp::Refuse(asker) => {
+                assert!(state.refuse(asker).is_none());
+                if asker == LinkAsker::Request && !matches!(spec, LinkPhase::Idle) {
+                    refused += 1;
+                }
+                if matches!(spec, LinkPhase::Idle) {
+                    assert_eq!(state.outage_counts(), None);
+                } else {
+                    assert_eq!(state.outage_counts(), Some((attempts, refused)));
+                }
+            }
+            LinkOp::CheckWaiting => {
+                let reading = Reading::new(Instant::now(), Some(total_clock));
+                let waiting = state.retry_waiting(path_events, reading);
+                let expected_waiting = matches!(
+                    spec,
+                    LinkPhase::Failing { retry: Some(r), .. }
+                        if r.invalidation == RetryInvalidation::Valid && !r.expired
+                );
+                assert_eq!(waiting, expected_waiting);
+                assert_eq!(state.retry_delay(), next_spec.expected_retry_delay());
+            }
+            LinkOp::PathEvent => {
+                path_events += 1;
+            }
+            LinkOp::SleepJump => {
+                total_clock += MEASURABLE_SLEEP;
+            }
+            LinkOp::TickPastRetry => {
+                tokio::time::advance(LAST_RETRY_DELAY).await;
+                total_clock += LAST_RETRY_DELAY;
+            }
+            LinkOp::Recover => {
+                state = LinkState::Idle;
+                attempts = 0;
+                refused = 0;
+                assert_eq!(state.outage_counts(), None);
+                assert_eq!(state.logged(), None);
+                assert_eq!(state.retry_delay(), None);
+            }
+        }
+        spec = next_spec;
+    }
+
+    assert_eq!(spec, expected);
+    assert_eq!(state.retry_delay(), expected.expected_retry_delay());
+}
+
+/// Exhaustively explores all reachable states of [`LinkState`] across `Idle`/`Failing`,
+/// `Asker::{Start, Request}`, path-event increments, measurable-sleep jumps, retry expiry ticks,
+/// and failure-reason changes, proving that `Asker::Start` never arms `Retry` or increments
+/// `outage.refused`, path or sleep invalidation clears the active retry wait so backoff restarts
+/// at [`FIRST_RETRY_DELAY`], and failure log deduplication fires iff entering `Failing` or when
+/// the failure reason changes (D169).
+#[test]
+fn model_check_link_state_retry_and_outage_invariants() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("paused runtime");
+
+    rt.block_on(async {
+        let ops = [
+            LinkOp::Fail {
+                asker: LinkAsker::Start,
+                reason: 0,
+            },
+            LinkOp::Fail {
+                asker: LinkAsker::Start,
+                reason: 1,
+            },
+            LinkOp::Fail {
+                asker: LinkAsker::Request,
+                reason: 0,
+            },
+            LinkOp::Fail {
+                asker: LinkAsker::Request,
+                reason: 1,
+            },
+            LinkOp::Refuse(LinkAsker::Start),
+            LinkOp::Refuse(LinkAsker::Request),
+            LinkOp::CheckWaiting,
+            LinkOp::PathEvent,
+            LinkOp::SleepJump,
+            LinkOp::TickPastRetry,
+            LinkOp::Recover,
+        ];
+
+        let mut visited: BTreeSet<LinkPhase> = BTreeSet::new();
+        let mut queue: VecDeque<(LinkPhase, Vec<LinkOp>)> = VecDeque::new();
+        visited.insert(LinkPhase::Idle);
+        queue.push_back((LinkPhase::Idle, Vec::new()));
+
+        let mut transitions = 0usize;
+        while let Some((phase, trace)) = queue.pop_front() {
+            for op in ops {
+                let next = step_link_spec(phase, op);
+                let mut next_trace = trace.clone();
+                next_trace.push(op);
+                replay_link_trace(&next_trace, next).await;
+                transitions += 1;
+                if visited.insert(next) {
+                    queue.push_back((next, next_trace));
+                }
+            }
+        }
+
+        assert!(
+            visited.len() >= 70 && transitions >= 750,
+            "unexpectedly small LinkState graph: visited={}, transitions={transitions}",
+            visited.len()
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 11. client::udp::Table LRU eviction, generation isolation, and timer bound
+// ---------------------------------------------------------------------------
+
+const UDP_TABLE_CAP: usize = 2;
+const UDP_TARGETS: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UdpSlotKind {
+    Open,
+    Refused,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UdpSlotSpec {
+    Empty,
+    Present {
+        kind: UdpSlotKind,
+        /// Recency rank among live entries (`0` = oldest, `1` = newer).
+        rank: u8,
+        /// Whether a stale prior generation id exists for this target.
+        has_stale: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct UdpTableSpec([UdpSlotSpec; UDP_TARGETS]);
+
+#[derive(Clone, Copy, Debug)]
+enum UdpTableOp {
+    Open(u8),
+    Used(u8),
+    EndCurrent(u8, UdpOutcome),
+    EndStale(u8, UdpOutcome),
+    ExpireShort,
+    ExpireLong,
+}
+
+struct RefUdpEntry {
+    id: u64,
+    kind: UdpSlotKind,
+    used: Instant,
+    expiry: Instant,
+}
+
+fn udp_target(id: u8) -> Arc<Address> {
+    Arc::new(Address {
+        host: Host::Ip(Ipv4Addr::new(192, 0, 2, 1).into()),
+        port: 1000 + u16::from(id),
+    })
+}
+
+fn udp_target_ref(id: u8) -> AddressRef<'static> {
+    AddressRef {
+        host: HostRef::Ip(Ipv4Addr::new(192, 0, 2, 1).into()),
+        port: 1000 + u16::from(id),
+    }
+}
+
+fn abstract_udp_table(
+    entries: &BTreeMap<u8, RefUdpEntry>,
+    stale_ids: &[Option<u64>; UDP_TARGETS],
+) -> UdpTableSpec {
+    let mut order: Vec<(u8, Instant)> = entries.iter().map(|(&t, e)| (t, e.used)).collect();
+    order.sort_by_key(|&(_, used)| used);
+
+    let mut slots = [UdpSlotSpec::Empty; UDP_TARGETS];
+    for (rank, (t, _)) in order.into_iter().enumerate() {
+        let entry = &entries[&t];
+        slots[usize::from(t)] = UdpSlotSpec::Present {
+            kind: entry.kind,
+            rank: u8::try_from(rank).unwrap(),
+            has_stale: entry.kind == UdpSlotKind::Open
+                && stale_ids[usize::from(t)].is_some_and(|old| old != entry.id),
+        };
+    }
+    UdpTableSpec(slots)
+}
+
+fn replay_udp_table_trace(
+    targets: &[Arc<Address>; UDP_TARGETS],
+    pool: &UdpTestPermits,
+    trace: &[UdpTableOp],
+) -> UdpTableSpec {
+    let mut table = UdpTable::with_capacity(UDP_TABLE_CAP);
+    let mut entries: BTreeMap<u8, RefUdpEntry> = BTreeMap::new();
+    let mut stale_ids: [Option<u64>; UDP_TARGETS] = [None; UDP_TARGETS];
+    let mut now = Instant::now();
+
+    for &op in trace {
+        match op {
+            UdpTableOp::Open(t) => {
+                now += Duration::from_secs(1);
+                if let Some(prev) = entries.get(&t) {
+                    stale_ids[usize::from(t)] = Some(prev.id);
+                }
+                if entries.len() >= UDP_TABLE_CAP
+                    && let Some((&oldest_t, oldest_entry)) =
+                        entries.iter().min_by_key(|(_, e)| e.used)
+                {
+                    stale_ids[usize::from(oldest_t)] = Some(oldest_entry.id);
+                    entries.remove(&oldest_t);
+                }
+                let id = table.open_for_test(targets[usize::from(t)].clone(), now, pool);
+                entries.insert(
+                    t,
+                    RefUdpEntry {
+                        id,
+                        kind: UdpSlotKind::Open,
+                        used: now,
+                        expiry: now + UDP_FLOW_TIMEOUT,
+                    },
+                );
+            }
+            UdpTableOp::Used(t) => {
+                now += Duration::from_secs(1);
+                table.used(&targets[usize::from(t)], now);
+                if let Some(entry) = entries.get_mut(&t) {
+                    entry.used = now;
+                    if entry.kind == UdpSlotKind::Open {
+                        entry.expiry = now + UDP_FLOW_TIMEOUT;
+                    }
+                }
+            }
+            UdpTableOp::EndCurrent(t, outcome) => {
+                now += Duration::from_secs(1);
+                if let Some(entry) = entries.get(&t) {
+                    let id = entry.id;
+                    table.ended(&targets[usize::from(t)], id, outcome, now);
+                    match outcome {
+                        UdpOutcome::Ended => {
+                            entries.remove(&t);
+                        }
+                        UdpOutcome::Refused => {
+                            let entry = entries.get_mut(&t).unwrap();
+                            entry.kind = UdpSlotKind::Refused;
+                            entry.used = now;
+                            entry.expiry = now + UDP_FLOW_TIMEOUT;
+                        }
+                        UdpOutcome::Failed => {
+                            let entry = entries.get_mut(&t).unwrap();
+                            entry.kind = UdpSlotKind::Failed;
+                            entry.used = now;
+                            entry.expiry = now + UDP_RETRY_AFTER;
+                        }
+                    }
+                }
+            }
+            UdpTableOp::EndStale(t, outcome) => {
+                let old_id = stale_ids[usize::from(t)].expect("stale id present");
+                let before_id = table.entry_id(udp_target_ref(t));
+                let before_open = table.is_open(udp_target_ref(t));
+                let before_refused = table.is_refused(udp_target_ref(t));
+                let before_len = table.len();
+                assert_ne!(before_id, Some(old_id));
+
+                table.ended(&targets[usize::from(t)], old_id, outcome, now);
+
+                assert_eq!(table.entry_id(udp_target_ref(t)), before_id);
+                assert_eq!(table.is_open(udp_target_ref(t)), before_open);
+                assert_eq!(table.is_refused(udp_target_ref(t)), before_refused);
+                assert_eq!(table.len(), before_len);
+            }
+            UdpTableOp::ExpireShort => {
+                now += UDP_RETRY_AFTER;
+                table.expire(now);
+                entries.retain(|_, entry| now < entry.expiry);
+                let min_expiry = entries.values().map(|e| e.expiry).min();
+                assert_eq!(table.timer_deadline(), min_expiry);
+            }
+            UdpTableOp::ExpireLong => {
+                now += UDP_FLOW_TIMEOUT;
+                table.expire(now);
+                entries.retain(|_, entry| now < entry.expiry);
+                assert!(entries.is_empty());
+                assert_eq!(table.len(), 0);
+                assert_eq!(table.timer_deadline(), None);
+            }
+        }
+
+        // Core invariants checked after every single transition.
+        assert!(table.len() <= UDP_TABLE_CAP);
+        assert_eq!(table.len(), entries.len());
+        for t in 0..u8::try_from(UDP_TARGETS).unwrap() {
+            let tref = udp_target_ref(t);
+            match entries.get(&t) {
+                None => {
+                    assert_eq!(table.entry_id(tref), None);
+                    assert!(!table.is_open(tref));
+                    assert!(!table.is_refused(tref));
+                }
+                Some(entry) => {
+                    assert_eq!(table.entry_id(tref), Some(entry.id));
+                    assert_eq!(table.is_open(tref), entry.kind == UdpSlotKind::Open);
+                    assert_eq!(
+                        table.is_refused(tref),
+                        matches!(entry.kind, UdpSlotKind::Refused | UdpSlotKind::Failed)
+                    );
+                }
+            }
+        }
+
+        let min_expiry = entries.values().map(|e| e.expiry).min();
+        assert_eq!(table.next_expiry_for_test(), min_expiry);
+        if let Some(earliest) = min_expiry {
+            let deadline = table
+                .timer_deadline()
+                .expect("timer must be armed whenever table is non-empty");
+            assert!(
+                deadline <= earliest,
+                "armed timer deadline {deadline:?} exceeded earliest live expiry {earliest:?}"
+            );
+        }
+    }
+
+    abstract_udp_table(&entries, &stale_ids)
+}
+
+/// Exhaustively explores [`UdpTable`] at capacity 2 across 3 distinct targets, `open`, `used`,
+/// `ended(id)` (including stale prior generation ids after replacement or eviction),
+/// `Refused`/`Failed` holds, and short/long `expire(now)` ticks, proving the LRU capacity bound
+/// `len <= max_entries`, generation isolation (late `ended(old_id)` never clobbers a newer flow),
+/// and the timer earliest-expiry invariant at every reachable state (D169).
+#[test]
+fn model_check_udp_table_generation_and_timer_invariants() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    let _guard = rt.enter();
+
+    let targets = [udp_target(0), udp_target(1), udp_target(2)];
+    let pool = UdpTestPermits::new(UDP_TABLE_CAP + 2);
+    let init = replay_udp_table_trace(&targets, &pool, &[]);
+    let mut visited: BTreeSet<UdpTableSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(UdpTableSpec, Vec<UdpTableOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let outcomes = [UdpOutcome::Ended, UdpOutcome::Failed, UdpOutcome::Refused];
+    let mut transitions = 0usize;
+
+    while let Some((spec, trace)) = queue.pop_front() {
+        let mut ops = Vec::new();
+        let mut any_present = false;
+        for t in 0..u8::try_from(UDP_TARGETS).unwrap() {
+            ops.push(UdpTableOp::Open(t));
+            if let UdpSlotSpec::Present {
+                kind, has_stale, ..
+            } = spec.0[usize::from(t)]
+            {
+                any_present = true;
+                if kind == UdpSlotKind::Open {
+                    ops.push(UdpTableOp::Used(t));
+                    for outcome in outcomes {
+                        ops.push(UdpTableOp::EndCurrent(t, outcome));
+                    }
+                }
+                if has_stale {
+                    for outcome in outcomes {
+                        ops.push(UdpTableOp::EndStale(t, outcome));
+                    }
+                }
+            }
+        }
+        if any_present {
+            ops.push(UdpTableOp::ExpireShort);
+            ops.push(UdpTableOp::ExpireLong);
+        }
+
+        for op in ops {
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            let next = replay_udp_table_trace(&targets, &pool, &next_trace);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 80 && transitions >= 600,
+        "unexpectedly small UdpTable state graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }

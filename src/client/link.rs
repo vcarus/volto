@@ -61,6 +61,8 @@ pub(super) use self::state::Outage;
 #[cfg(test)]
 use self::state::Retry;
 use self::state::{Asker, Current, Failed, Progress, State, Step};
+#[cfg(test)]
+pub(crate) use self::state::{Asker as LinkAsker, State as LinkState};
 #[cfg(any(test, kani))]
 pub(crate) use self::state::{FIRST_RETRY_DELAY, LAST_RETRY_DELAY};
 #[cfg(kani)]
