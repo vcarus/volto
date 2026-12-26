@@ -211,8 +211,9 @@ impl AsyncUdpSocket for Socks5Socket {
                 if raw_meta.addr != self.relay_addr {
                     continue;
                 }
-                let start = idx * slot;
-                let datagram = &buffers[start..start + raw_meta.len.min(slot)];
+                let start = idx.saturating_mul(slot);
+                let end = start.saturating_add(raw_meta.len.min(slot));
+                let datagram = &buffers[start..end];
                 let Ok((_, payload)) = udp_header_ref(datagram) else {
                     continue;
                 };

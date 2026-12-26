@@ -198,8 +198,10 @@ impl Client {
     ) -> crate::quic::Stopped {
         let mut tunnels = JoinSet::new();
         let activity = Arc::new(Activity::new());
-        // Once a quiet stop is asked for, its required silence; `stop_deadline` holds its limit.
+        // Once a quiet stop is asked for, its required silence; `stop_deadline` holds its limit
+        // when `Instant::now().checked_add(requested.limit)` fits in `Instant`.
         let mut asked: Option<Duration> = None;
+        let mut deadline_armed = false;
         let stop_deadline = tokio::time::sleep_until(Instant::now());
         let link = self.link.clone();
         let opening = tokio::spawn(async move { link.open_at_start().await });
@@ -236,9 +238,10 @@ impl Client {
                         "bauta stops when its tunnels have been quiet, or when the limit has passed"
                     );
                     activity.watch();
-                    stop_deadline
-                        .as_mut()
-                        .reset(Instant::now() + requested.limit);
+                    if let Some(deadline) = Instant::now().checked_add(requested.limit) {
+                        stop_deadline.as_mut().reset(deadline);
+                        deadline_armed = true;
+                    }
                     asked = Some(requested.silence);
                 }
                 () = std::future::ready(()), if asked.is_some() && tunnels.is_empty() => {
@@ -247,7 +250,7 @@ impl Client {
                 () = activity.quiet_for(silence), if asked.is_some() => {
                     break crate::quic::Stopped::Shutdown;
                 }
-                () = &mut stop_deadline, if asked.is_some() => {
+                () = &mut stop_deadline, if deadline_armed => {
                     info!(
                         log_id = "k3v8pq2d",
                         connections = tunnels.len(),
@@ -391,6 +394,70 @@ mod tests {
         let waited = start.elapsed();
         assert!(
             waited >= LIMIT && waited <= LIMIT + Duration::from_millis(1),
+            "{waited:?}"
+        );
+    }
+
+    /// A quiet stop with `limit: Duration::MAX` leaves the limit deadline disarmed instead of
+    /// overflowing `Instant`, and still exits once `silence` elapses.
+    #[tokio::test]
+    async fn a_quiet_stop_with_max_limit_waits_for_silence_without_overflow() {
+        const SILENCE: Duration = Duration::from_secs(3600);
+        let (_, tls) = crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+        let config = Config {
+            server: config::Address::Ip((Ipv4Addr::LOCALHOST, 9).into()),
+            sni: "localhost".to_owned(),
+            tls,
+            datapath: Datapath::Socket,
+            obfuscation_key: None,
+            fec: None,
+            initial_rtt: crate::config::Limits::default().initial_rtt(),
+            credentials: Fields::new(),
+            listen: (Ipv4Addr::LOCALHOST, 0).into(),
+            log_level: "info".to_owned(),
+            warnings: Vec::new(),
+        };
+        let client = Client::bind(config).await.expect("bind the client");
+        let listen = client.local_addr().expect("the listener's address");
+        let (ask, asked) = oneshot::channel();
+        let run = tokio::spawn(client.run(std::future::pending(), async {
+            asked.await.expect("a quiet stop")
+        }));
+
+        let mut socks = TcpStream::connect(listen)
+            .await
+            .expect("reach the listener");
+        socks
+            .write_all(&[5, 1, 0])
+            .await
+            .expect("send the greeting");
+        let mut method = [0; 2];
+        socks
+            .read_exact(&mut method)
+            .await
+            .expect("read the method");
+        socks
+            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .expect("send UDP ASSOCIATE");
+        let mut reply = [0; 10];
+        socks.read_exact(&mut reply).await.expect("read the reply");
+        assert_eq!(reply[..2], [5, 0], "an association");
+
+        tokio::time::pause();
+        let start = Instant::now();
+        ask.send(QuietStop {
+            silence: SILENCE,
+            limit: Duration::MAX,
+        })
+        .expect("the client runs");
+        assert_eq!(
+            run.await.expect("the run ends"),
+            crate::quic::Stopped::Shutdown
+        );
+        let waited = start.elapsed();
+        assert!(
+            waited >= SILENCE && waited <= SILENCE + Duration::from_millis(1),
             "{waited:?}"
         );
     }

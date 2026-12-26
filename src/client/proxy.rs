@@ -259,7 +259,7 @@ impl Inner {
 
     /// Marks the new association live and spawns the task that watches `control` for closure.
     fn install(self: &Arc<Self>, state: &mut State, mut control: TcpStream) {
-        state.generation += 1;
+        state.generation = state.generation.wrapping_add(1);
         let generation = state.generation;
         state.last_heal_error = None;
         self.alive.store(true, Ordering::Release);
