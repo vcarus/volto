@@ -1,6 +1,18 @@
 use std::path::Path;
 
-use super::{Config, EXAMPLE_PLACEHOLDER_PASSWORD};
+use super::{Config, EXAMPLE_PLACEHOLDER_PASSWORD, Limits};
+
+impl Limits {
+    /// Configured UDP socket receive buffer size in bytes, or `0` to keep the OS default.
+    pub fn socket_recv_buffer(&self) -> usize {
+        self.socket_recv_buffer
+    }
+
+    /// Configured UDP socket send buffer size in bytes, or `0` to keep the OS default.
+    pub fn socket_send_buffer(&self) -> usize {
+        self.socket_send_buffer
+    }
+}
 
 /// Ports that `security.denied_ports` may hold but that clients depend on.
 ///

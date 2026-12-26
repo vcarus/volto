@@ -91,8 +91,9 @@ fn write_diagnostics(
     writeln!(out)?;
 
     let (soft, hard) = volto::net::fd_limits();
+    let budgets = DerivedBudgets::from_config(config);
     writeln!(out, "[derived budgets]")?;
-    write_derived_budgets(out, config, soft)?;
+    write_derived_budgets(out, &budgets, soft)?;
     writeln!(out)?;
 
     writeln!(out, "[warnings]")?;
@@ -124,11 +125,11 @@ fn write_diagnostics(
         "these two are this process's own limits, not the service's \
          (the service's are in /proc/<MainPID>/limits)"
     )?;
-    write_service_fd_limits(out)?;
+    write_service_fd_limits(out, budgets.fd_budget)?;
     writeln!(out)?;
 
     writeln!(out, "[udp socket buffers]")?;
-    write_udp_buffer_sysctls(out)?;
+    write_udp_buffer_sysctls(out, config)?;
     writeln!(out)?;
 
     writeln!(out, "[operating system]")?;
@@ -237,10 +238,9 @@ fn write_ech_key_line(
 /// this process's soft `RLIMIT_NOFILE`.
 fn write_derived_budgets(
     out: &mut dyn Write,
-    config: &Config,
+    budgets: &DerivedBudgets,
     fd_soft_limit: Option<u64>,
 ) -> io::Result<()> {
-    let budgets = DerivedBudgets::from_config(config);
     let fd_status = match fd_soft_limit {
         None => "unlimited".to_owned(),
         Some(soft) if soft >= budgets.fd_budget => {
@@ -301,6 +301,42 @@ fn write_derived_budgets(
     )
 }
 
+/// Formats one Linux `net.core.*` buffer sysctl line, annotating whether the kernel ceiling caps
+/// or satisfies the configured socket buffer request when `requested > 0` and `raw_value` parses.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn format_sysctl_buffer_line(
+    key: &str,
+    raw_value: &str,
+    setting_name: &str,
+    requested: usize,
+) -> String {
+    let trimmed = raw_value.trim();
+    if requested > 0
+        && let Ok(actual) = trimmed.parse::<usize>()
+    {
+        if actual < requested {
+            return format!("net.core.{key} = {trimmed} (caps {setting_name} = {requested})");
+        }
+        return format!("net.core.{key} = {trimmed} (sufficient for {setting_name} = {requested})");
+    }
+    format!("net.core.{key} = {trimmed}")
+}
+
+/// Formats one running service's `/proc/<pid>/limits` soft `Max open files` line with a verdict
+/// against `fd_budget`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn format_service_soft_fd_line(pid: u32, soft: Option<u64>, fd_budget: u64) -> String {
+    let verdict = match soft {
+        None => format!("sufficient for fd_budget = {fd_budget}"),
+        Some(limit) if limit >= fd_budget => format!("sufficient for fd_budget = {fd_budget}"),
+        Some(_) => format!("below fd_budget = {fd_budget}"),
+    };
+    format!(
+        "service pid {pid} Max open files soft = {} ({verdict})",
+        or_unlimited(soft)
+    )
+}
+
 /// The four `net.core` values `docs/deployment.md` tells an operator to look at.
 ///
 /// Read as files rather than by shelling out to `sysctl`, so the bundle does not depend on a binary
@@ -308,11 +344,28 @@ fn write_derived_budgets(
 /// the equivalent ceiling is `kern.ipc.maxsockbuf` and the two are not comparable enough to print
 /// side by side.
 #[cfg(target_os = "linux")]
-fn write_udp_buffer_sysctls(out: &mut dyn Write) -> io::Result<()> {
+fn write_udp_buffer_sysctls(out: &mut dyn Write, config: &Config) -> io::Result<()> {
     for key in ["rmem_default", "rmem_max", "wmem_default", "wmem_max"] {
         let path = format!("/proc/sys/net/core/{key}");
         match std::fs::read_to_string(&path) {
-            Ok(value) => writeln!(out, "net.core.{key} = {}", value.trim())?,
+            Ok(value) => {
+                let line = match key {
+                    "rmem_max" => format_sysctl_buffer_line(
+                        key,
+                        &value,
+                        "limits.socket_recv_buffer",
+                        config.limits.socket_recv_buffer(),
+                    ),
+                    "wmem_max" => format_sysctl_buffer_line(
+                        key,
+                        &value,
+                        "limits.socket_send_buffer",
+                        config.limits.socket_send_buffer(),
+                    ),
+                    _ => format!("net.core.{key} = {}", value.trim()),
+                };
+                writeln!(out, "{line}")?;
+            }
             Err(error) => writeln!(out, "net.core.{key} = unreadable ({error})")?,
         }
     }
@@ -321,7 +374,7 @@ fn write_udp_buffer_sysctls(out: &mut dyn Write) -> io::Result<()> {
 
 /// The same section where `/proc/sys/net/core` does not exist.
 #[cfg(not(target_os = "linux"))]
-fn write_udp_buffer_sysctls(out: &mut dyn Write) -> io::Result<()> {
+fn write_udp_buffer_sysctls(out: &mut dyn Write, _config: &Config) -> io::Result<()> {
     writeln!(
         out,
         "not available on this platform (net.core.* is Linux only)"
@@ -343,7 +396,7 @@ fn write_udp_buffer_sysctls(out: &mut dyn Write) -> io::Result<()> {
 /// Nothing here can fail the run: every read that fails is reported as a line of its own. The error
 /// returned is a failed write to `out`.
 #[cfg(target_os = "linux")]
-fn write_service_fd_limits(out: &mut dyn Write) -> io::Result<()> {
+fn write_service_fd_limits(out: &mut dyn Write, fd_budget: u64) -> io::Result<()> {
     let entries = match std::fs::read_dir("/proc") {
         Ok(entries) => entries,
         Err(error) => {
@@ -396,11 +449,7 @@ fn write_service_fd_limits(out: &mut dyn Write) -> io::Result<()> {
         match std::fs::read_to_string(&path) {
             Ok(limits) => match volto::net::max_open_files(&limits) {
                 Some((soft, hard)) => {
-                    writeln!(
-                        out,
-                        "service pid {pid} Max open files soft = {}",
-                        or_unlimited(soft)
-                    )?;
+                    writeln!(out, "{}", format_service_soft_fd_line(pid, soft, fd_budget))?;
                     writeln!(
                         out,
                         "service pid {pid} Max open files hard = {}",
@@ -420,9 +469,78 @@ fn write_service_fd_limits(out: &mut dyn Write) -> io::Result<()> {
 
 /// The same lines where there is no `/proc` to walk.
 #[cfg(not(target_os = "linux"))]
-fn write_service_fd_limits(out: &mut dyn Write) -> io::Result<()> {
+fn write_service_fd_limits(out: &mut dyn Write, _fd_budget: u64) -> io::Result<()> {
     writeln!(
         out,
         "the service's own limits are not available on this platform (/proc is Linux only)"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_soft_fd_line_reports_verdict_against_fd_budget() {
+        assert_eq!(
+            format_service_soft_fd_line(42, Some(65536), 65600),
+            "service pid 42 Max open files soft = 65536 (below fd_budget = 65600)"
+        );
+        assert_eq!(
+            format_service_soft_fd_line(42, Some(65600), 65600),
+            "service pid 42 Max open files soft = 65600 (sufficient for fd_budget = 65600)"
+        );
+        assert_eq!(
+            format_service_soft_fd_line(42, Some(131072), 65600),
+            "service pid 42 Max open files soft = 131072 (sufficient for fd_budget = 65600)"
+        );
+        assert_eq!(
+            format_service_soft_fd_line(42, None, 65600),
+            "service pid 42 Max open files soft = unlimited (sufficient for fd_budget = 65600)"
+        );
+    }
+
+    #[test]
+    fn sysctl_buffer_line_reports_cap_sufficiency_and_passthrough() {
+        assert_eq!(
+            format_sysctl_buffer_line(
+                "rmem_max",
+                "212992\n",
+                "limits.socket_recv_buffer",
+                2_097_152
+            ),
+            "net.core.rmem_max = 212992 (caps limits.socket_recv_buffer = 2097152)"
+        );
+        assert_eq!(
+            format_sysctl_buffer_line(
+                "wmem_max",
+                "2097152\n",
+                "limits.socket_send_buffer",
+                2_097_152
+            ),
+            "net.core.wmem_max = 2097152 (sufficient for limits.socket_send_buffer = 2097152)"
+        );
+        assert_eq!(
+            format_sysctl_buffer_line(
+                "rmem_max",
+                " 4194304 \n",
+                "limits.socket_recv_buffer",
+                2_097_152
+            ),
+            "net.core.rmem_max = 4194304 (sufficient for limits.socket_recv_buffer = 2097152)"
+        );
+        assert_eq!(
+            format_sysctl_buffer_line("rmem_max", "212992\n", "limits.socket_recv_buffer", 0),
+            "net.core.rmem_max = 212992"
+        );
+        assert_eq!(
+            format_sysctl_buffer_line(
+                "wmem_max",
+                "not-a-number\n",
+                "limits.socket_send_buffer",
+                2_097_152
+            ),
+            "net.core.wmem_max = not-a-number"
+        );
+    }
 }
