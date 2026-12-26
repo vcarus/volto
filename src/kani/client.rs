@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
+use crate::client::config::TransportLimits;
 use crate::client::socks5::{Address, Host, MAX_DOMAIN, MAX_UDP_HEADER, put_udp_header};
 use crate::client::{
     FIRST_RETRY_DELAY, FixedReplayBuf, LAST_RETRY_DELAY, Replay, STALL_AFTER, STALL_PROBE_AFTER,
@@ -405,4 +406,41 @@ fn proof_link_retry_jitter_totality_and_bounds() {
             assert!(low <= high);
         }
     }
+}
+
+/// Proves over all `(fec: bool, proxy_overhead: u16)` with zero heap allocation that
+/// `TransportLimits::derive` preserves `MIN_INITIAL_MTU <= initial_mtu <= mtu_upper_bound <=
+/// max_udp_payload_size <= MAX_MTU_UPPER_BOUND`, pins `max_udp_payload_size == mtu_upper_bound`
+/// whenever `fec` or `proxy_overhead > 0`, and is monotone non-increasing in both `fec` and
+/// `proxy_overhead` (D81, D164, D169).
+#[kani::proof]
+fn proof_client_transport_limits_mtu_invariants() {
+    let fec: bool = kani::any();
+    let proxy_overhead: u16 = kani::any();
+    let limits = TransportLimits::derive(fec, proxy_overhead);
+
+    assert_eq!(limits.proxy_overhead, proxy_overhead);
+    assert!(MIN_INITIAL_MTU <= limits.initial_mtu);
+    assert!(limits.initial_mtu <= limits.mtu_upper_bound);
+    assert!(limits.mtu_upper_bound <= limits.max_udp_payload_size);
+    assert!(limits.max_udp_payload_size <= MAX_MTU_UPPER_BOUND);
+    if fec || proxy_overhead > 0 {
+        assert_eq!(limits.max_udp_payload_size, limits.mtu_upper_bound);
+    } else {
+        assert_eq!(limits.max_udp_payload_size, MAX_MTU_UPPER_BOUND);
+    }
+
+    let without_fec = TransportLimits::derive(false, proxy_overhead);
+    let with_fec = TransportLimits::derive(true, proxy_overhead);
+    assert!(with_fec.initial_mtu <= without_fec.initial_mtu);
+    assert!(with_fec.mtu_upper_bound <= without_fec.mtu_upper_bound);
+    assert!(with_fec.max_udp_payload_size <= without_fec.max_udp_payload_size);
+
+    let overhead_hi: u16 = kani::any();
+    kani::assume(proxy_overhead <= overhead_hi);
+    let at_lo = TransportLimits::derive(fec, proxy_overhead);
+    let at_hi = TransportLimits::derive(fec, overhead_hi);
+    assert!(at_hi.initial_mtu <= at_lo.initial_mtu);
+    assert!(at_hi.mtu_upper_bound <= at_lo.mtu_upper_bound);
+    assert!(at_hi.max_udp_payload_size <= at_lo.max_udp_payload_size);
 }

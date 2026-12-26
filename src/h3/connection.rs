@@ -389,5 +389,45 @@ fn next_request_id(last_accepted: Option<u64>) -> u64 {
     })
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{GOAWAY_MAX_LEN, REQUEST_STREAM_STEP, encode_goaway, frame, next_request_id};
+    use crate::varint::{VARINT_MAX, peek_varint};
+
+    /// Proves over symbolic `last_accepted: Option<u64>` and `identifier <= VARINT_MAX` that
+    /// `next_request_id` is total, bounded by `VARINT_MAX`, returns `0` for `None`, returns
+    /// `id + 4` when `id <= VARINT_MAX - 4`, and is monotone, and that stack-only `encode_goaway`
+    /// emits a `3..=GOAWAY_MAX_LEN`-byte frame whose type, length, and decoded varint payload
+    /// round-trip identically (D169). Kept inside `src/h3/` so HTTP/3 internals stay behind
+    /// `src/h3api.rs` (D78).
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn proof_h3_goaway_next_request_id_and_stack_encoding() {
+        let last_accepted: Option<u64> = kani::any();
+        let next = next_request_id(last_accepted);
+        assert!(next <= VARINT_MAX);
+        match last_accepted {
+            None => assert_eq!(next, 0),
+            Some(id) if id <= VARINT_MAX - REQUEST_STREAM_STEP => {
+                assert_eq!(next, id + REQUEST_STREAM_STEP);
+            }
+            Some(_) => assert_eq!(next, VARINT_MAX),
+        }
+
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        kani::assume(a <= b);
+        assert!(next_request_id(Some(a)) <= next_request_id(Some(b)));
+
+        let identifier: u64 = kani::any();
+        kani::assume(identifier <= VARINT_MAX);
+        let (buf, len) = encode_goaway(identifier);
+        assert!((3..=GOAWAY_MAX_LEN).contains(&len));
+        assert_eq!(u64::from(buf[0]), frame::GOAWAY);
+        assert_eq!(usize::from(buf[1]), len - 2);
+        assert_eq!(peek_varint(&buf[2..len]), Some((identifier, len - 2)));
+    }
+}
+
 #[cfg(test)]
 mod tests;

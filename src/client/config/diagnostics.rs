@@ -79,7 +79,7 @@ pub struct TransportLimits {
 impl TransportLimits {
     /// Computes the client's effective MTU limits using the same rules as
     /// `crate::quic::client_limits` and `crate::quic::client::endpoint_config`.
-    pub(super) fn derive(fec: bool, proxy_overhead: u16) -> Self {
+    pub(crate) fn derive(fec: bool, proxy_overhead: u16) -> Self {
         let limits = crate::quic::client_limits(fec, proxy_overhead);
         let mtu_upper_bound = limits.mtu_upper_bound();
         let max_udp_payload_size = if fec || proxy_overhead > 0 {
