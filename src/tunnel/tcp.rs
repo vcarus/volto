@@ -109,10 +109,10 @@ where
         later,
         resolve,
         ..
-    } = tunnel::admit_target(&host, port, ctx, stream, Fields::new).await?;
+    } = tunnel::admit_target(host, port, ctx, stream, Fields::new).await?;
     let later = later.map(|other| {
         tunnel::later_addresses(other, &ctx.resolver, None, |addresses| {
-            tunnel::usable_addresses(ctx, stream_id, &host, port, addresses).addresses
+            tunnel::usable_addresses(ctx, stream_id, host, port, addresses).addresses
         })
     });
 
@@ -354,7 +354,7 @@ pub(crate) fn too_long(authority: &str, stream_id: u64) -> bool {
 /// one host one answer. What is left here is the authority's own syntax: no userinfo, and a port
 /// after the last colon unless the host is an IP literal, whose brackets keep its colons apart from
 /// the port's.
-pub fn split_authority(authority: &str) -> Result<(String, u16), &'static str> {
+pub fn split_authority(authority: &str) -> Result<(&str, u16), &'static str> {
     if authority.contains('@') {
         return Err("userinfo is not allowed in a CONNECT authority");
     }
@@ -378,7 +378,7 @@ pub fn split_authority(authority: &str) -> Result<(String, u16), &'static str> {
     // RFC 3986 §3.2.3's `port = *DIGIT`: see [`tunnel::parse_port`].
     let port = tunnel::parse_port(port)?;
 
-    Ok((host.to_owned(), port))
+    Ok((host, port))
 }
 
 #[cfg(test)]

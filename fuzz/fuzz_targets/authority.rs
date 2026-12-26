@@ -32,11 +32,11 @@ fuzz_target!(|data: &[u8]| {
 
     if mode & 1 == 1 {
         if let Ok((host, port)) = split_authority(rest) {
-            check(&host, port);
+            check(host, port);
             // The host is a slice of what the client sent, never something assembled here:
             // `example.com]:443` must not be dialled as `example.com`.
             assert!(
-                rest.contains(&host),
+                rest.contains(host),
                 "the dialled host {host:?} is not part of {rest:?}"
             );
         }

@@ -90,14 +90,21 @@ pub fn build_request(section: Vec<Field>) -> Result<Request, Violation> {
         }
         let authority =
             authority.ok_or_else(|| malformed("a CONNECT request without :authority"))?;
+        uri_authority(&authority)?;
+        let authority = owned_ascii(authority, || {
+            malformed("an :authority that is not an authority")
+        })?;
 
-        (None, Some(uri_authority(&authority)?.into()), None, None)
+        (None, Some(authority), None, None)
     } else {
         target_form(scheme, authority, target, protocol.as_deref(), &fields)?
     };
 
     let protocol = protocol
-        .map(|protocol| connect_protocol(&protocol).map(Into::into))
+        .map(|protocol| {
+            connect_protocol(&protocol)?;
+            owned_ascii(protocol, || malformed("a :protocol that is not a token"))
+        })
         .transpose()?;
 
     Ok(Request {
@@ -153,11 +160,16 @@ fn target_form(
     //# fields are present, they MUST contain the same value.
     //
     // One table for both request shapes; the doc above says why.
-    let named = match (authority.as_deref(), fields.get("host")) {
-        (Some(authority), Some(host)) if authority != host.as_bytes() => {
+    let authority = match (authority, fields.get("host")) {
+        (Some(authority), Some(host)) if &*authority != host.as_bytes() => {
             return Err(malformed(":authority and Host disagree"));
         }
-        (Some(authority), _) => authority,
+        (Some(authority), _) => {
+            uri_authority(&authority)?;
+            owned_ascii(authority, || {
+                malformed("an :authority that is not an authority")
+            })?
+        }
         //= https://www.rfc-editor.org/rfc/rfc9298#section-3.4
         //# The :authority pseudo-header field SHALL contain the authority of
         //# the UDP proxy.
@@ -167,17 +179,25 @@ fn target_form(
         (None, _) if protocol == Some(b"connect-udp".as_slice()) => {
             return Err(malformed("a connect-udp request without :authority"));
         }
-        (None, Some(host)) => host.as_bytes(),
+        (None, Some(host)) => uri_authority(host.as_bytes())?.into(),
         (None, None) => return Err(malformed("a request with neither :authority nor Host")),
     };
 
-    let (path, query) = split_target(&target, protocol.is_some())?;
-    Ok((
-        Some(uri_scheme(&scheme)?.into()),
-        Some(uri_authority(named)?.into()),
-        Some(path.into()),
-        query.map(Into::into),
-    ))
+    uri_scheme(&scheme)?;
+    let scheme = owned_ascii(scheme, || malformed("a :scheme that is not a URI scheme"))?;
+
+    let (path, query) = {
+        let (path, query) = split_target(&target, protocol.is_some())?;
+        if let Some(query) = query {
+            (Box::from(path), Some(Box::from(query)))
+        } else {
+            // No `?` split: reuse an owned `:path` buffer without a second heap copy.
+            let path = owned_ascii(target, || malformed("a :path that is not valid UTF-8"))?;
+            (path, None)
+        }
+    };
+
+    Ok((Some(scheme), Some(authority), Some(path), query))
 }
 
 /// Checks a `:protocol` value (RFC 8441 §4).
@@ -312,6 +332,20 @@ fn split_target(target: &[u8], extended: bool) -> Result<(&str, Option<&str>), V
 /// each caller returns instead.
 fn ascii(bytes: &[u8], invalid: impl Fn() -> Violation) -> Result<&str, Violation> {
     std::str::from_utf8(bytes).map_err(|_| invalid())
+}
+
+/// Converts a validated ASCII `Cow<'static, [u8]>` into a `Box<str>`, reusing an owned buffer
+/// without allocating a second copy.
+fn owned_ascii(
+    bytes: Cow<'static, [u8]>,
+    invalid: impl Fn() -> Violation,
+) -> Result<Box<str>, Violation> {
+    match bytes {
+        Cow::Borrowed(bytes) => ascii(bytes, invalid).map(Box::from),
+        Cow::Owned(bytes) => String::from_utf8(bytes)
+            .map(String::into_boxed_str)
+            .map_err(|_| invalid()),
+    }
 }
 
 /// Whether `byte` is an RFC 3986 §3.3 `pchar`, or the "%" one begins with.

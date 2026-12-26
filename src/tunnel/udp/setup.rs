@@ -196,6 +196,11 @@ where
     Some((socket, inbound))
 }
 
+/// Pre-built `Capsule-Protocol: ?1` field list for CONNECT-UDP 2xx responses (zero heap
+/// allocation).
+static CAPSULE_FIELDS: [(&str, FieldValue); 1] =
+    [("capsule-protocol", FieldValue::from_static("?1"))];
+
 /// The response fields of a CONNECT-UDP 2xx.
 ///
 /// RFC 9297 §3.4 says a response that uses the Capsule Protocol SHOULD carry
@@ -203,9 +208,7 @@ where
 /// it, since the body is a capsule sequence rather than a representation. Sending only the one
 /// field satisfies both.
 fn capsule_fields() -> Fields {
-    let mut fields = Fields::new();
-    fields.append("capsule-protocol", FieldValue::from_static("?1"));
-    fields
+    Fields::from_static(&CAPSULE_FIELDS)
 }
 
 /// The debug line for one address a socket could not be opened to.

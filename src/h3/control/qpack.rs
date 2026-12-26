@@ -43,11 +43,15 @@ impl QpackStream {
 
 /// The most continuation bytes an instruction's prefixed integer may run to.
 ///
-/// RFC 9204 §4.1.1 requires decoding integers "up to and including 62 bits long", which a 5- or
-/// 6-bit prefix reaches in nine continuation bytes of seven bits each. A tenth is a value no
-/// conformant encoder produces, and this server's own rule is to end the stream there rather than
-/// read on forever.
+/// RFC 9204 §4.1.1 requires decoding integers "up to and including 62 bits long", which a 6-bit
+/// prefix reaches in nine continuation bytes of seven bits each (`shift` from 0 to 56). A tenth
+/// continuation byte, or any value above `VARINT_MAX` (2^62 - 1), is refused immediately rather
+/// than letting an overlong `0x80` chain run forever.
+#[cfg(test)]
 pub(super) const MAX_INTEGER_CONTINUATION: usize = 9;
+
+/// Largest bit shift accepted on a continuation byte (the ninth byte, at `7 * 8 = 56`).
+const MAX_INTEGER_SHIFT: u32 = 56;
 
 /// Where the peer's QPACK stream stands between two bytes.
 ///
@@ -61,35 +65,51 @@ pub(super) enum QpackProgress {
     #[default]
     Instruction,
     /// The next byte continues the prefixed integer that the last accepted instruction started.
-    /// `continuation` is how many continuation bytes of that integer have been read so far.
-    Integer { continuation: usize },
+    /// `value` accumulates the decoded integer from the prefix (63 for a 6-bit Stream Cancellation
+    /// whose prefix bits are all ones) and `shift` is the bit position of the next 7-bit group.
+    Integer { value: u64, shift: u32 },
 }
 
 impl QpackProgress {
     /// Judges one byte of the peer's QPACK stream and advances the state.
     ///
     /// A byte is either a continuation of the integer the last instruction started, in which case
-    /// only its top bit matters and the `continuation` count of [`Self::Integer`] counts it, or the
-    /// first byte of a new instruction, which [`qpack_instruction`] judges.
+    /// both the continuation-length ceiling (`shift <= 56`) and the exact RFC 9204 §4.1.1 62-bit
+    /// ceiling (`value <= VARINT_MAX`) are enforced, or the first byte of a new instruction, which
+    /// [`qpack_instruction`] judges.
     pub(super) fn take(&mut self, kind: QpackStream, byte: u8) -> Result<(), Violation> {
         match *self {
-            Self::Integer { continuation } => {
-                let continuation = continuation + 1;
-                if continuation > MAX_INTEGER_CONTINUATION {
+            Self::Integer { value, shift } => {
+                if shift > MAX_INTEGER_SHIFT {
                     return Err(Violation::connection(
                         kind.code(),
                         "an integer past 62 bits",
                     ));
                 }
+                let low = u64::from(byte & 0x7f);
+                let added = low
+                    .checked_shl(shift)
+                    .filter(|&shifted| (shifted >> shift) == low)
+                    .and_then(|shifted| value.checked_add(shifted))
+                    .filter(|&total| total <= crate::varint::VARINT_MAX)
+                    .ok_or_else(|| Violation::connection(kind.code(), "an integer past 62 bits"))?;
                 *self = if byte & 0b1000_0000 != 0 {
-                    Self::Integer { continuation }
+                    Self::Integer {
+                        value: added,
+                        shift: shift + 7,
+                    }
                 } else {
                     Self::Instruction
                 };
             }
             Self::Instruction => {
                 if qpack_instruction(kind, byte)? {
-                    *self = Self::Integer { continuation: 0 };
+                    // Stream Cancellation (§4.4.2) is the only instruction whose integer continues;
+                    // its 6-bit prefix is all ones (63).
+                    *self = Self::Integer {
+                        value: 63,
+                        shift: 0,
+                    };
                 }
             }
         }

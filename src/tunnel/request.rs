@@ -412,7 +412,7 @@ mod tests {
         for (shape, authority, target_host, expected) in shapes {
             let connect = tcp::split_authority(authority)
                 .ok()
-                .map(|(host, port)| (host, port == 443));
+                .map(|(host, port)| (host.to_owned(), port == 443));
             let template = udp::parse_target(
                 &format!("{}{target_host}/443/", udp::WELL_KNOWN_PREFIX),
                 None,

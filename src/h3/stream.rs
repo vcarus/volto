@@ -379,14 +379,16 @@ impl Stream {
     /// request.
     async fn respond_with(&mut self, status: Status, fields: Fields) -> Result<(), StreamError> {
         // RFC 9114 §4.3.2: `:status` is the one pseudo-header a response has, and it comes before
-        // every regular field (§4.3).
-        let frame = headers_frame(
-            std::iter::once((&b":status"[..], status.as_str().as_bytes())).chain(
-                fields
-                    .iter()
-                    .map(|(name, value)| (name.as_bytes(), value.as_bytes())),
-            ),
-        );
+        // every regular field (§4.3). Hot constant responses reuse pre-encoded static frames.
+        let frame = writer::static_response_frame(status, &fields).unwrap_or_else(|| {
+            headers_frame(
+                std::iter::once((&b":status"[..], status.as_str().as_bytes())).chain(
+                    fields
+                        .iter()
+                        .map(|(name, value)| (name.as_bytes(), value.as_bytes())),
+                ),
+            )
+        });
         let mut guard = writer::ResetOnDrop::new(&mut self.writer.send, None);
         let written = guard.send().write_chunk(frame).await;
         guard.disarm();

@@ -258,11 +258,13 @@ impl Authenticator {
     }
 }
 
+/// Pre-built `Proxy-Authenticate` field list for 407 responses (zero heap allocation).
+static CHALLENGE_FIELDS: [(&str, FieldValue); 1] =
+    [(PROXY_AUTHENTICATE, FieldValue::from_static(CHALLENGE))];
+
 /// The `Proxy-Authenticate` field a 407 response carries.
 pub(crate) fn challenge_fields() -> Fields {
-    let mut fields = Fields::new();
-    fields.append(PROXY_AUTHENTICATE, FieldValue::from_static(CHALLENGE));
-    fields
+    Fields::from_static(&CHALLENGE_FIELDS)
 }
 
 /// Whether a field carries credentials, and so must never be logged verbatim.

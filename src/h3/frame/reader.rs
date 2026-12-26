@@ -42,6 +42,16 @@ use crate::quicapi;
 /// read one chunk at a time, since a tunnel buffers no frame and counts no skip.
 pub const READ_AHEAD_CHUNKS: usize = 32;
 
+/// How a [`FrameReader`] ended, once it has.
+///
+/// `Clean` covers a peer FIN at a frame boundary and a local [`FrameReader::stop`] without a heap
+/// allocation; only an error ending boxes [`Error`].
+enum Ended {
+    Open,
+    Clean,
+    Error(Box<Error>),
+}
+
 /// A `FrameDecoder` wired to a QUIC receive stream.
 ///
 /// All of the awaiting happens in one place, the read from quinn ([`quinn::RecvStream::read_chunk`]
@@ -66,11 +76,11 @@ pub struct FrameReader {
     /// before, a slot-full at a time after.
     recv: Recv,
     decoder: FrameDecoder,
-    /// How the stream ended, once it has: `Ok` for an end with nothing more to read, the error
-    /// otherwise. The first ending is the answer to every later call, because quinn answers a read
-    /// after a reset or a stop as a clean end, and a decoder that refused a frame is out of step
-    /// with the stream. Boxed, so every type that holds a reader grows by one pointer.
-    ended: Option<Box<Result<(), Error>>>,
+    /// How the stream ended, once it has: [`Ended::Clean`] for an end with nothing more to read,
+    /// [`Ended::Error`] otherwise. The first ending is the answer to every later call, because
+    /// quinn answers a read after a reset or a stop as a clean end, and a decoder that refused a
+    /// frame is out of step with the stream.
+    ended: Ended,
 }
 
 impl FrameReader {
@@ -132,7 +142,7 @@ impl FrameReader {
         Self {
             recv: Recv::new(recv),
             decoder: FrameDecoder::new(stream, budget),
-            ended: None,
+            ended: Ended::Open,
         }
     }
 
@@ -156,7 +166,9 @@ impl FrameReader {
     pub(crate) fn stop(&mut self, code: Code) {
         self.recv.stop(super::super::varint(code));
         self.decoder.discard_chunk();
-        self.ended.get_or_insert_with(|| Box::new(Ok(())));
+        if matches!(self.ended, Ended::Open) {
+            self.ended = Ended::Clean;
+        }
     }
 
     /// Whether quinn has more of this stream to give, without taking it.
@@ -197,7 +209,7 @@ impl FrameReader {
                 return Ok(Some(item));
             }
             // An error ending has been repeated by `try_next`, so this one is clean.
-            if self.ended.is_some() {
+            if !matches!(self.ended, Ended::Open) {
                 return Ok(None);
             }
 
@@ -205,21 +217,22 @@ impl FrameReader {
             // request has been accepted gets; a slot-full once it is on. Neither touches `self`
             // until it completes, so dropping this future here loses nothing. Each read is charged
             // to tokio's cooperative budget; the doc above says why.
-            let ending = match cooperative(self.recv.read()).await {
+            self.ended = match cooperative(self.recv.read()).await {
                 Ok(Some(Taken::Chunk(chunk))) => {
                     self.decoder.push(chunk);
                     continue;
                 }
                 Ok(Some(Taken::Ahead)) => continue,
-                Ok(None) if self.decoder.at_frame_boundary() => Ok(()),
-                Ok(None) => Err(Violation::connection(
-                    Code::H3_FRAME_ERROR,
-                    "the stream ended part-way through a frame",
-                )
-                .into()),
-                Err(error) => Err(error.into()),
+                Ok(None) if self.decoder.at_frame_boundary() => Ended::Clean,
+                Ok(None) => Ended::Error(Box::new(
+                    Violation::connection(
+                        Code::H3_FRAME_ERROR,
+                        "the stream ended part-way through a frame",
+                    )
+                    .into(),
+                )),
+                Err(error) => Ended::Error(Box::new(error.into())),
             };
-            self.ended = Some(Box::new(ending));
         }
     }
 
@@ -232,14 +245,16 @@ impl FrameReader {
     /// order. Once the stream has ended, an error ending is repeated here as [`Self::next`] repeats
     /// it.
     pub(in crate::h3) fn try_next(&mut self) -> Result<Option<Item>, Error> {
-        if let Some(ended) = &self.ended {
-            return (**ended).clone().map(|()| None);
+        match &self.ended {
+            Ended::Open => {}
+            Ended::Clean => return Ok(None),
+            Ended::Error(error) => return Err((**error).clone()),
         }
         loop {
             let decoded = self
                 .decoder
                 .next_item()
-                .inspect_err(|error| self.ended = Some(Box::new(Err(error.clone()))))?;
+                .inspect_err(|error| self.ended = Ended::Error(Box::new(error.clone())))?;
             if let Some(item) = decoded {
                 return Ok(Some(item));
             }

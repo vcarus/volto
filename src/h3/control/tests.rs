@@ -344,46 +344,156 @@ fn a_qpack_integer_past_the_continuation_limit_ends_the_connection() {
     );
 }
 
-/// The other side of the same boundary: an integer that ends exactly at the limit is accepted, and
-/// leaves a stream ready for the next instruction.
+/// The other side of the same boundary: an integer equal to `2^62 - 1` (RFC 9204 §4.1.1's exact
+/// 62-bit ceiling) is accepted, while `2^62` in nine continuation bytes and a 10-byte overlong
+/// `0x80` chain are both rejected with `QPACK_DECODER_STREAM_ERROR`.
 #[test]
 fn a_qpack_integer_that_ends_at_the_limit_is_accepted() {
-    // The same instruction, carried on by nine continuation bytes that do not end it, which is
-    // `MAX_INTEGER_CONTINUATION` exactly.
-    let mut running = vec![0x7f];
-    running.extend_from_slice(&[0xff; MAX_INTEGER_CONTINUATION]);
-
-    let progress = judge_qpack(QpackStream::Decoder, &[&running])
-        .expect("an integer of nine continuation bytes is inside the limit");
-    assert_eq!(
-        progress,
-        QpackProgress::Integer {
-            continuation: MAX_INTEGER_CONTINUATION
-        },
-        "the ninth continuation byte is counted and allowed"
-    );
-
-    // Carried on by eight continuation bytes and ended by a ninth.
-    let mut ended = vec![0x7f];
-    ended.extend_from_slice(&[0xff; MAX_INTEGER_CONTINUATION - 1]);
-    let progress = judge_qpack(QpackStream::Decoder, &[&ended])
-        .expect("an integer of eight continuation bytes is inside the limit");
-    assert_eq!(
-        progress,
-        QpackProgress::Integer {
-            continuation: MAX_INTEGER_CONTINUATION - 1
-        },
-        "eight continuation bytes are counted"
-    );
-    ended.push(0x00);
-
-    let progress = judge_qpack(QpackStream::Decoder, &[&ended])
-        .expect("an integer of nine continuation bytes is inside the limit");
+    // 2^62 - 1 = 0x3fff_ffff_ffff_ffff; minus 6-bit prefix 63 = 0x3fff_ffff_ffff_ffc0.
+    // Encoded in 9 continuation bytes: 0xc0, 7 x 0xff, 0x3f.
+    let max_62_bit = [0x7f, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f];
+    let progress = judge_qpack(QpackStream::Decoder, &[&max_62_bit])
+        .expect("2^62 - 1 is inside RFC 9204 §4.1.1's 62-bit ceiling");
     assert_eq!(
         progress,
         QpackProgress::Instruction,
         "a continuation byte with its top bit clear ends the integer"
     );
+
+    // 2^62 = 0x4000_0000_0000_0000; minus 63 = 0x3fff_ffff_ffff_ffc1.
+    // Still 9 continuation bytes, but the decoded value exceeds 2^62 - 1 by 1.
+    let overflow_62_bit = [0x7f, 0xc1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f];
+    let error = judge_qpack(QpackStream::Decoder, &[&overflow_62_bit])
+        .expect_err("2^62 in 9 continuation bytes exceeds 62 bits");
+    assert_eq!(error.code(), Code::QPACK_DECODER_STREAM_ERROR);
+    assert!(error.is_connection_error());
+
+    // 10 overlong `0x80` continuation bytes (value stays 63, but exceeds MAX_INTEGER_CONTINUATION).
+    let mut overlong = vec![0x7f];
+    overlong.extend_from_slice(&[0x80; MAX_INTEGER_CONTINUATION + 1]);
+    let error = judge_qpack(QpackStream::Decoder, &[&overlong])
+        .expect_err("10 continuation bytes exceed MAX_INTEGER_CONTINUATION");
+    assert_eq!(error.code(), Code::QPACK_DECODER_STREAM_ERROR);
+    assert!(error.is_connection_error());
+}
+
+/// Exhaustive parity check between frame-header placement (`FrameDecoder` / `frame::placement`)
+/// and `Control::accept` across all `(Role, StreamKind, settings_seen, frame_type)` combinations
+/// for the 7 known frame types, 4 reserved HTTP/2 types, and GREASE types.
+#[test]
+fn control_accept_matches_frame_placement_exhaustively() {
+    use crate::h3::frame::{
+        CANCEL_PUSH, DATA, FrameDecoder, GOAWAY, HEADERS, MAX_PUSH_ID, PUSH_PROMISE, SETTINGS,
+        StreamKind, put_header,
+    };
+
+    let frame_types: &[u64] = &[
+        DATA,
+        HEADERS,
+        CANCEL_PUSH,
+        SETTINGS,
+        PUSH_PROMISE,
+        GOAWAY,
+        MAX_PUSH_ID,
+        // 4 reserved HTTP/2 frame types (RFC 9114 §7.2.8, §11.2.1).
+        0x02,
+        0x06,
+        0x08,
+        0x09,
+        // GREASE / unknown frame types (RFC 9114 §7.2.8, §9).
+        0x21,
+        0x1f * 3 + 0x21,
+        0x1f * 100 + 0x21,
+    ];
+
+    for (role, stream_kind) in [
+        (Role::Server, StreamKind::ServerControl),
+        (Role::Client, StreamKind::ClientControl),
+    ] {
+        for settings_seen in [false, true] {
+            for &frame_type in frame_types {
+                let mut decoder = FrameDecoder::new(stream_kind, BufferBudget::unshared());
+                if settings_seen {
+                    decoder.push(Bytes::from_static(&[0x04, 0x00]));
+                    let first = decoder.next_item().expect("empty SETTINGS parses");
+                    assert!(matches!(first, Some(Item::Frame(Frame::Settings(_)))));
+                }
+
+                // Minimal syntactically valid payload for each frame type.
+                let payload: &[u8] = match frame_type {
+                    CANCEL_PUSH | GOAWAY | MAX_PUSH_ID | PUSH_PROMISE => &[0x00],
+                    _ => &[],
+                };
+                let mut wire = bytes::BytesMut::new();
+                put_header(&mut wire, frame_type, crate::varint::len_u64(payload.len()));
+                wire.extend_from_slice(payload);
+                decoder.push(wire.freeze());
+                let decoded = decoder.next_item();
+
+                // Reserved HTTP/2 frame types are rejected at the frame layer before placement and
+                // have no `Item` representation.
+                if matches!(frame_type, 0x02 | 0x06 | 0x08 | 0x09) {
+                    let err = decoded.expect_err("reserved HTTP/2 frame must be rejected");
+                    let frame::Error::Protocol(v) = err else {
+                        panic!("expected protocol violation for reserved {frame_type:#x}");
+                    };
+                    assert_eq!(v.code(), Code::H3_FRAME_UNEXPECTED);
+                    assert!(v.is_connection_error());
+                    continue;
+                }
+
+                let item = match frame_type {
+                    DATA => Item::Data(Bytes::new()),
+                    HEADERS => Item::Frame(Frame::Headers(Bytes::new())),
+                    CANCEL_PUSH => Item::Frame(Frame::CancelPush(0)),
+                    SETTINGS => settings(false),
+                    PUSH_PROMISE => Item::Frame(Frame::PushPromise),
+                    GOAWAY => Item::Frame(Frame::Goaway(0)),
+                    MAX_PUSH_ID => Item::Frame(Frame::MaxPushId(0)),
+                    other => Item::Skipped { kind: other },
+                };
+
+                let mut shared = Shared::default();
+                shared.role = role;
+                let mut control = Control::default();
+                let accepted = control.accept(item, settings_seen, &shared);
+
+                match decoded {
+                    Err(frame::Error::Protocol(placement_err)) => {
+                        let control_err = accepted.expect_err(&format!(
+                            "Control::accept must reject {frame_type:#x} for {role:?} \
+                             settings_seen={settings_seen} just as placement did"
+                        ));
+                        assert_eq!(
+                            control_err.code(),
+                            placement_err.code(),
+                            "code mismatch for {role:?} settings_seen={settings_seen} \
+                             frame_type={frame_type:#x}"
+                        );
+                        assert!(control_err.is_connection_error());
+                    }
+                    Err(frame::Error::Stream(err)) => {
+                        panic!("unexpected stream error: {err}");
+                    }
+                    Ok(Some(_)) => {
+                        if frame_type == CANCEL_PUSH {
+                            let err = accepted.expect_err("CANCEL_PUSH is H3_ID_ERROR");
+                            assert_eq!(err.code(), Code::H3_ID_ERROR);
+                            assert!(err.is_connection_error());
+                        } else {
+                            accepted.unwrap_or_else(|err| {
+                                panic!(
+                                    "Control::accept rejected {frame_type:#x} for {role:?} \
+                                     settings_seen={settings_seen}: {err}"
+                                )
+                            });
+                        }
+                    }
+                    Ok(None) => panic!("incomplete frame for {frame_type:#x}"),
+                }
+            }
+        }
+    }
 }
 
 #[test]

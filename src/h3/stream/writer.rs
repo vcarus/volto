@@ -7,6 +7,7 @@ use tokio::sync::watch;
 use crate::h3::error::{Code, StreamError, Violation};
 use crate::h3::frame::{self, FrameReader};
 use crate::h3::handle::Handle;
+use crate::h3::message::{Fields, Status};
 use crate::h3::{qpack, varint};
 use crate::quicapi;
 
@@ -47,6 +48,43 @@ impl Drop for ResetOnDrop<'_> {
         if let Some(frames) = self.frames.take() {
             frames.stop(Code::H3_REQUEST_CANCELLED);
         }
+    }
+}
+
+/// Pre-encoded HTTP/3 HEADERS frames for the five hot constant responses.
+///
+/// Each constant matches [`headers_frame`] byte-for-byte (verified by unit test), skipping the
+/// 256-byte `BytesMut` allocation and the 99-entry static-table scan on the hot path.
+const HEADERS_200: &[u8] = &[0x01, 0x03, 0x00, 0x00, 0xd9];
+const HEADERS_200_CAPSULE: &[u8] = &[
+    0x01, 0x18, 0x00, 0x00, 0xd9, 0x27, 0x09, b'c', b'a', b'p', b's', b'u', b'l', b'e', b'-', b'p',
+    b'r', b'o', b't', b'o', b'c', b'o', b'l', 0x02, b'?', b'1',
+];
+const HEADERS_400: &[u8] = &[0x01, 0x04, 0x00, 0x00, 0xff, 0x04];
+const HEADERS_501: &[u8] = &[0x01, 0x08, 0x00, 0x00, 0x5f, 0x09, 0x03, b'5', b'0', b'1'];
+const HEADERS_407_BASIC: &[u8] = &[
+    0x01, 0x30, 0x00, 0x00, 0x5f, 0x09, 0x03, b'4', b'0', b'7', 0x27, 0x0b, b'p', b'r', b'o', b'x',
+    b'y', b'-', b'a', b'u', b't', b'h', b'e', b'n', b't', b'i', b'c', b'a', b't', b'e', 0x13, b'B',
+    b'a', b's', b'i', b'c', b' ', b'r', b'e', b'a', b'l', b'm', b'=', b'"', b'p', b'r', b'o', b'x',
+    b'y', b'"',
+];
+
+/// Returns a pre-encoded `Bytes::from_static` HTTP/3 HEADERS frame for the five hot constant
+/// responses, or `None` for any other `(status, fields)` combination.
+pub(super) fn static_response_frame(status: Status, fields: &Fields) -> Option<Bytes> {
+    match (status, fields.len(), fields.iter().next()) {
+        (Status::OK, 0, None) => Some(Bytes::from_static(HEADERS_200)),
+        (Status::OK, 1, Some(("capsule-protocol", value))) if value.as_bytes() == b"?1" => {
+            Some(Bytes::from_static(HEADERS_200_CAPSULE))
+        }
+        (Status::BAD_REQUEST, 0, None) => Some(Bytes::from_static(HEADERS_400)),
+        (Status::NOT_IMPLEMENTED, 0, None) => Some(Bytes::from_static(HEADERS_501)),
+        (Status::PROXY_AUTHENTICATION_REQUIRED, 1, Some(("proxy-authenticate", value)))
+            if value.as_bytes() == b"Basic realm=\"proxy\"" =>
+        {
+            Some(Bytes::from_static(HEADERS_407_BASIC))
+        }
+        _ => None,
     }
 }
 
@@ -255,5 +293,49 @@ impl Writer {
         // Fails only if the stream is already finished or reset, which needs no reporting: either
         // way nothing more will be sent on it.
         let _ = self.send.reset(varint(code));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::h3::message::FieldValue;
+
+    #[test]
+    fn static_response_frames_match_dynamic_encoder_byte_for_byte() {
+        let cases: [(Status, &[(&str, &str)]); 5] = [
+            (Status::OK, &[]),
+            (Status::OK, &[("capsule-protocol", "?1")]),
+            (Status::BAD_REQUEST, &[]),
+            (Status::NOT_IMPLEMENTED, &[]),
+            (
+                Status::PROXY_AUTHENTICATION_REQUIRED,
+                &[("proxy-authenticate", "Basic realm=\"proxy\"")],
+            ),
+        ];
+
+        for (status, pairs) in cases {
+            let mut fields = Fields::new();
+            for (name, value) in pairs {
+                fields.append(*name, FieldValue::parse(value.as_bytes()).expect("valid"));
+            }
+            let fast = static_response_frame(status, &fields)
+                .unwrap_or_else(|| panic!("expected fast path for {status} {pairs:?}"));
+            let encoded = headers_frame(
+                std::iter::once((&b":status"[..], status.as_str().as_bytes())).chain(
+                    fields
+                        .iter()
+                        .map(|(name, value)| (name.as_bytes(), value.as_bytes())),
+                ),
+            );
+            assert_eq!(fast, encoded, "mismatch for {status} {pairs:?}");
+        }
+
+        // Non-matching status or extra fields fall back to the dynamic encoder.
+        assert!(static_response_frame(Status::FORBIDDEN, &Fields::new()).is_none());
+        let mut two = Fields::new();
+        two.append("capsule-protocol", FieldValue::from_static("?1"));
+        two.append("x-other", FieldValue::from_static("1"));
+        assert!(static_response_frame(Status::OK, &two).is_none());
     }
 }

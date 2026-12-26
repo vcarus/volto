@@ -162,7 +162,9 @@ const STATIC_TABLE: [(&[u8], &[u8]); 99] = [
 /// for it.
 pub fn decode(block: &[u8], max_section_size: u64) -> Result<Vec<Field>, Violation> {
     let mut reader = Reader::new(block);
-    let mut fields = Vec::new();
+    // Standard CONNECT and CONNECT-UDP field sections carry 3 to 7 lines, so pre-sizing avoids
+    // repeated Vec reallocations while leaving empty blocks allocation-free.
+    let mut fields = Vec::with_capacity(if block.is_empty() { 0 } else { 8 });
     let mut size = 0u64;
 
     // 4.5.1. Encoded Field Section Prefix.
@@ -496,3 +498,45 @@ fn put_string(out: &mut BytesMut, prefix_bits: u32, flags: u8, value: &[u8]) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use bytes::BytesMut;
+
+    use super::{Reader, put_int};
+
+    /// Proves over all QPACK prefix widths (`3, 4, 6, 7, 8`) that (a) `put_int` followed by
+    /// `Reader::take_int` round-trips every `u64` value and its flag bits, and (b)
+    /// `Reader::take_int` on any bounded 12-byte buffer is total and never panics or overflows.
+    #[kani::proof]
+    #[kani::unwind(13)]
+    fn proof_qpack_prefixed_int_roundtrip_and_totality() {
+        const PREFIXES: [u32; 5] = [3, 4, 6, 7, 8];
+        let idx: usize = kani::any();
+        kani::assume(idx < PREFIXES.len());
+        let prefix_bits = PREFIXES[idx];
+
+        let value: u64 = kani::any();
+        let raw_flags: u8 = kani::any();
+        let expected_flags = if prefix_bits == 8 {
+            0
+        } else {
+            raw_flags & ((1u8 << (8 - prefix_bits)) - 1)
+        };
+
+        let mut encoded = BytesMut::with_capacity(12);
+        put_int(&mut encoded, prefix_bits, expected_flags, value);
+        assert!((1..=11).contains(&encoded.len()));
+
+        let mut reader = Reader::new(&encoded);
+        let decoded = reader.take_int(prefix_bits);
+        assert_eq!(decoded, Ok((expected_flags, value)));
+        assert!(reader.buf.is_empty());
+
+        let raw: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let mut arbitrary = Reader::new(&raw[..len]);
+        let _ = arbitrary.take_int(prefix_bits);
+    }
+}

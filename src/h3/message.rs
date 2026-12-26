@@ -145,28 +145,44 @@ impl fmt::Display for Method {
     }
 }
 
+/// Backing storage of a [`FieldValue`]: a static literal (zero heap allocation) or an owned buffer
+/// decoded from the wire or built at runtime.
+#[derive(Clone)]
+enum ValueBytes {
+    Static(&'static [u8]),
+    Owned(Vec<u8>),
+}
+
 /// The value of one field line.
 ///
 /// Bytes rather than a `str`: RFC 9110 §5.5 admits `obs-text` (%x80-FF) into a field value, so one
 /// is not necessarily UTF-8. The single place this server reads a value as text is credentials,
 /// which uses [`Self::to_str`] and handles a value that is not UTF-8.
-#[derive(Clone, PartialEq, Eq)]
-pub struct FieldValue(Vec<u8>);
+#[derive(Clone)]
+pub struct FieldValue(ValueBytes);
+
+impl PartialEq for FieldValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for FieldValue {}
 
 impl FieldValue {
-    /// Wraps a value this server authored.
+    /// Wraps a value this server authored, without allocating on the heap.
     ///
     /// # Panics
     ///
     /// On an octet no field value may carry. The `'static` bound makes that acceptable: the
-    /// argument is a literal in this tree, so a panic here is a bug found by the first test that
-    /// sends the field, never something a peer can provoke.
-    pub fn from_static(value: &'static str) -> Self {
+    /// argument is a literal in this tree, so a panic here is a bug found at compile time (in a
+    /// `const`) or by the first test that sends the field, never something a peer can provoke.
+    pub const fn from_static(value: &'static str) -> Self {
         assert!(
             is_field_value(value.as_bytes()),
-            "{value:?} is not a field value"
+            "static string is not a valid HTTP field value"
         );
-        Self(value.as_bytes().to_vec())
+        Self(ValueBytes::Static(value.as_bytes()))
     }
 
     /// Reads a value that arrived from a peer, or one built at runtime.
@@ -182,7 +198,7 @@ impl FieldValue {
     /// space would turn a request that every other HTTP/3 implementation accepts into a stream
     /// error.
     pub fn parse(value: &[u8]) -> Option<Self> {
-        is_field_value(value).then(|| Self(value.to_vec()))
+        is_field_value(value).then(|| Self(ValueBytes::Owned(value.to_vec())))
     }
 
     /// [`Self::parse`] for a value that is already an owned buffer.
@@ -191,7 +207,7 @@ impl FieldValue {
     /// rejected buffer is zeroized before returning `None`.
     pub(crate) fn from_vec(mut value: Vec<u8>) -> Option<Self> {
         if is_field_value(&value) {
-            Some(Self(value))
+            Some(Self(ValueBytes::Owned(value)))
         } else {
             zeroize::Zeroize::zeroize(&mut value);
             None
@@ -200,28 +216,34 @@ impl FieldValue {
 
     /// The value as it appears on the wire.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        match &self.0 {
+            ValueBytes::Static(bytes) => bytes,
+            ValueBytes::Owned(bytes) => bytes,
+        }
     }
 
     /// The value as text, or `None` if it is not UTF-8.
     pub fn to_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.0).ok()
+        std::str::from_utf8(self.as_bytes()).ok()
     }
 
     /// How many octets the value is.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.as_bytes().len()
     }
 
     /// Whether the value is the empty string, which is a legal field value.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.as_bytes().is_empty()
     }
 }
 
 impl zeroize::Zeroize for FieldValue {
     fn zeroize(&mut self) {
-        self.0.zeroize();
+        match &mut self.0 {
+            ValueBytes::Static(bytes) => *bytes = b"",
+            ValueBytes::Owned(bytes) => bytes.zeroize(),
+        }
     }
 }
 
@@ -229,7 +251,7 @@ impl zeroize::ZeroizeOnDrop for FieldValue {}
 
 impl Drop for FieldValue {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.0);
+        zeroize::Zeroize::zeroize(self);
     }
 }
 
@@ -238,10 +260,44 @@ impl fmt::Debug for FieldValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.to_str() {
             Some(text) => fmt::Debug::fmt(text, f),
-            None => write!(f, "{:?}", self.0),
+            None => write!(f, "{:?}", self.as_bytes()),
         }
     }
 }
+
+/// Backing storage of [`Fields`]: either a static slice of constant response fields (zero heap
+/// allocation) or an owned list grown by decoding or [`Fields::append`].
+#[derive(Debug, Clone)]
+enum FieldsRepr {
+    Static(&'static [(&'static str, FieldValue)]),
+    Owned(Vec<(Box<str>, FieldValue)>),
+}
+
+/// Iterator over the `(name, value)` pairs of a [`Fields`] list.
+enum FieldsIter<'a> {
+    Static(std::slice::Iter<'a, (&'static str, FieldValue)>),
+    Owned(std::slice::Iter<'a, (Box<str>, FieldValue)>),
+}
+
+impl<'a> Iterator for FieldsIter<'a> {
+    type Item = (&'a str, &'a FieldValue);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Static(iter) => iter.next().map(|(name, value)| (*name, value)),
+            Self::Owned(iter) => iter.next().map(|(name, value)| (&**name, value)),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Static(iter) => iter.size_hint(),
+            Self::Owned(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for FieldsIter<'_> {}
 
 /// The field lines of a request or a response, in the order they arrived.
 ///
@@ -252,13 +308,37 @@ impl fmt::Debug for FieldValue {
 /// Names are compared without regard to case. On the wire they are lowercase already, because RFC
 /// 9114 §4.2 makes an uppercase one malformed and [`super::request`] enforces it. The case folding
 /// keeps a lookup correct without depending on that rule being enforced elsewhere.
-#[derive(Debug, Clone, Default)]
-pub struct Fields(Vec<(Box<str>, FieldValue)>);
+#[derive(Debug, Clone)]
+pub struct Fields(FieldsRepr);
+
+impl Default for Fields {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Fields {
     /// An empty field section.
-    pub fn new() -> Self {
-        Self(Vec::new())
+    pub const fn new() -> Self {
+        Self(FieldsRepr::Static(&[]))
+    }
+
+    /// Wraps a constant field list authored by this server, without allocating on the heap.
+    ///
+    /// # Panics
+    ///
+    /// If any name is not a lowercase RFC 9110 §5.6.2 token (RFC 9114 §4.2). The `'static` bound
+    /// makes a panic a compile-time or test-time bug rather than something a peer can provoke.
+    pub const fn from_static(fields: &'static [(&'static str, FieldValue)]) -> Self {
+        let mut i = 0;
+        while i < fields.len() {
+            assert!(
+                is_lowercase_token(fields[i].0.as_bytes()),
+                "static field name is not a lowercase HTTP token"
+            );
+            i += 1;
+        }
+        Self(FieldsRepr::Static(fields))
     }
 
     /// Adds a field, keeping every value a repeated name already had.
@@ -274,21 +354,33 @@ impl Fields {
             field_name(name.as_bytes()).is_some(),
             "{name:?} is not a field name"
         );
-        self.0.push((name, value));
+        let owned = match &mut self.0 {
+            FieldsRepr::Owned(vec) => vec,
+            FieldsRepr::Static(slice) => {
+                let mut vec = Vec::with_capacity(slice.len() + 1);
+                for (static_name, static_value) in *slice {
+                    vec.push((Box::from(*static_name), static_value.clone()));
+                }
+                self.0 = FieldsRepr::Owned(vec);
+                match &mut self.0 {
+                    FieldsRepr::Owned(vec) => vec,
+                    FieldsRepr::Static(_) => unreachable!(),
+                }
+            }
+        };
+        owned.push((name, value));
     }
 
     /// The first value of `name`, or `None` if there is none.
     pub fn get(&self, name: &str) -> Option<&FieldValue> {
-        self.0
-            .iter()
+        self.iter()
             .find(|(field, _)| field.eq_ignore_ascii_case(name))
             .map(|(_, value)| value)
     }
 
     /// Every value of `name`, in the order they arrived.
     pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a FieldValue> {
-        self.0
-            .iter()
+        self.iter()
             .filter(move |(field, _)| field.eq_ignore_ascii_case(name))
             .map(|(_, value)| value)
     }
@@ -300,28 +392,34 @@ impl Fields {
 
     /// Every field line, in the order they arrived.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &FieldValue)> {
-        self.0.iter().map(|(name, value)| (&**name, value))
+        match &self.0 {
+            FieldsRepr::Static(slice) => FieldsIter::Static(slice.iter()),
+            FieldsRepr::Owned(vec) => FieldsIter::Owned(vec.iter()),
+        }
     }
 
     /// How many field lines there are, counting a repeated name once per value.
     pub fn len(&self) -> usize {
-        self.0.len()
+        match &self.0 {
+            FieldsRepr::Static(slice) => slice.len(),
+            FieldsRepr::Owned(vec) => vec.len(),
+        }
     }
 
     /// Whether there are no field lines at all.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
     }
 }
 
 impl<N: Into<Box<str>>> FromIterator<(N, FieldValue)> for Fields {
     fn from_iter<I: IntoIterator<Item = (N, FieldValue)>>(fields: I) -> Self {
-        Self(
+        Self(FieldsRepr::Owned(
             fields
                 .into_iter()
                 .map(|(name, value)| (name.into(), value))
                 .collect(),
-        )
+        ))
     }
 }
 
@@ -427,17 +525,54 @@ pub(crate) const CONNECTION_SPECIFIC_FIELDS: [&str; 6] = [
 /// Whether `byte` is an RFC 9110 §5.6.2 `tchar`.
 ///
 /// Every VCHAR except the delimiters: DQUOTE and `(),/:;<=>?@[\]{}`.
-fn is_tchar(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+const fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Whether `bytes` is a non-empty lowercase RFC 9110 §5.6.2 `token` (RFC 9114 §4.2).
+const fn is_lowercase_token(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_tchar(bytes[i]) || bytes[i].is_ascii_uppercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Whether every octet of `value` may appear in a field value.
 ///
 /// The set [`FieldValue::parse`] documents, and the one place it is decided.
-fn is_field_value(value: &[u8]) -> bool {
-    value
-        .iter()
-        .all(|byte| matches!(byte, 0x21..=0x7e | 0x80..=0xff | b' ' | b'\t'))
+const fn is_field_value(value: &[u8]) -> bool {
+    let mut i = 0;
+    while i < value.len() {
+        if !matches!(value[i], 0x21..=0x7e | 0x80..=0xff | b' ' | b'\t') {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -652,6 +787,38 @@ mod tests {
         value.zeroize();
         assert!(value.is_empty());
 
+        let mut static_value = FieldValue::from_static("?1");
+        assert_eq!(static_value, FieldValue::parse(b"?1").expect("valid"));
+        static_value.zeroize();
+        assert!(static_value.is_empty());
+
         assert_eq!(FieldValue::from_vec(b"Basic bad\r\n".to_vec()), None);
+    }
+
+    #[test]
+    fn static_fields_stay_compact_and_promote_on_append() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<Fields>(), 24);
+
+        static STATIC: [(&str, FieldValue); 1] =
+            [("capsule-protocol", FieldValue::from_static("?1"))];
+        let mut fields = Fields::from_static(&STATIC);
+        assert_eq!(fields.len(), 1);
+        assert!(!fields.is_empty());
+        assert_eq!(
+            fields.get("Capsule-Protocol").map(FieldValue::as_bytes),
+            Some(&b"?1"[..])
+        );
+
+        fields.append("x-extra", FieldValue::from_static("ok"));
+        assert_eq!(fields.len(), 2);
+        let pairs: Vec<(&str, &[u8])> = fields
+            .iter()
+            .map(|(name, value)| (name, value.as_bytes()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("capsule-protocol", &b"?1"[..]), ("x-extra", &b"ok"[..])]
+        );
     }
 }

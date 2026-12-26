@@ -9,23 +9,17 @@ use tokio::net::TcpStream;
 
 #[test]
 fn accepts_host_and_port() {
-    assert_eq!(
-        split_authority("example.com:443"),
-        Ok(("example.com".to_owned(), 443))
-    );
-    assert_eq!(
-        split_authority("192.0.2.1:8080"),
-        Ok(("192.0.2.1".to_owned(), 8080))
-    );
+    assert_eq!(split_authority("example.com:443"), Ok(("example.com", 443)));
+    assert_eq!(split_authority("192.0.2.1:8080"), Ok(("192.0.2.1", 8080)));
 }
 
 #[test]
 fn accepts_bracketed_ipv6() {
     assert_eq!(
         split_authority("[2001:db8::1]:443"),
-        Ok(("2001:db8::1".to_owned(), 443))
+        Ok(("2001:db8::1", 443))
     );
-    assert_eq!(split_authority("[::1]:53"), Ok(("::1".to_owned(), 53)));
+    assert_eq!(split_authority("[::1]:53"), Ok(("::1", 53)));
 }
 
 #[test]
@@ -78,10 +72,7 @@ fn rejects_a_port_with_a_leading_zero() {
         split_authority("example.com:0"),
         Err("port must not be zero")
     );
-    assert_eq!(
-        split_authority("example.com:80"),
-        Ok(("example.com".to_owned(), 80))
-    );
+    assert_eq!(split_authority("example.com:80"), Ok(("example.com", 80)));
 }
 
 #[test]
