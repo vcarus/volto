@@ -1,0 +1,352 @@
+use super::*;
+
+fn settings(pairs: &[(u64, u64)]) -> Vec<u8> {
+    let mut payload = BytesMut::new();
+    for (identifier, value) in pairs {
+        put_varint(&mut payload, *identifier);
+        put_varint(&mut payload, *value);
+    }
+    payload.to_vec()
+}
+
+#[test]
+fn the_advertised_settings_are_the_ones_surge_checks_for() {
+    let payload = settings_payload(Role::Server, Extensions::default());
+    let mut rest = &payload[..];
+    let mut found = std::collections::HashMap::new();
+
+    while !rest.is_empty() {
+        let (identifier, value, used) = peek_two(rest).expect("a whole pair");
+        rest = &rest[used..];
+        assert!(found.insert(identifier, value).is_none(), "duplicate");
+    }
+
+    assert_eq!(found.get(&SETTING_ENABLE_CONNECT_PROTOCOL), Some(&1));
+    assert_eq!(found.get(&SETTING_H3_DATAGRAM), Some(&1));
+    assert_eq!(
+        found.get(&SETTING_MAX_FIELD_SECTION_SIZE),
+        Some(&MAX_FIELD_SECTION_SIZE)
+    );
+    assert_eq!(found.get(&SETTING_QPACK_MAX_TABLE_CAPACITY), Some(&0));
+    assert_eq!(found.get(&SETTING_QPACK_BLOCKED_STREAMS), Some(&0));
+}
+
+/// What this server sends must survive its own parser, reserved-identifier and duplicate rules
+/// included.
+#[test]
+fn our_own_settings_parse() {
+    for fec in [false, true] {
+        for session in [false, true] {
+            let extensions = Extensions { fec, session };
+            let parsed = parse_settings(Role::Server, &settings_payload(Role::Server, extensions))
+                .expect("parses");
+            assert!(parsed.datagrams);
+            assert_eq!(parsed.fec, fec);
+            assert_eq!(parsed.session, session);
+        }
+    }
+}
+
+/// Each role's payload, byte for byte. Private settings are appended in order (`fec`, then
+/// `session`), and the bytes before them are those without either.
+#[test]
+fn each_payload_is_these_bytes() {
+    const SERVER: &[u8] = &[
+        0x01, 0x00, 0x07, 0x00, 0x06, 0x80, 0x01, 0x00, 0x00, 0x08, 0x01, 0x33, 0x01, 0x41, 0x19,
+        0x00,
+    ];
+    const CLIENT: &[u8] = &[
+        0x01, 0x00, 0x07, 0x00, 0x06, 0x80, 0x01, 0x00, 0x00, 0x33, 0x01, 0x41, 0x19, 0x00,
+    ];
+    const FEC: &[u8] = &[0xa0, 0x8b, 0x74, 0xdd, 0x01];
+    const SESSION: &[u8] = &[0xa7, 0xc4, 0x91, 0xe3, 0x01];
+    for (role, bytes) in [(Role::Server, SERVER), (Role::Client, CLIENT)] {
+        assert_eq!(
+            &settings_payload(role, Extensions::default())[..],
+            bytes,
+            "{role:?}"
+        );
+        assert_eq!(
+            &settings_payload(
+                role,
+                Extensions {
+                    fec: true,
+                    session: false,
+                }
+            )[..],
+            [bytes, FEC].concat(),
+            "{role:?}"
+        );
+        assert_eq!(
+            &settings_payload(
+                role,
+                Extensions {
+                    fec: false,
+                    session: true,
+                }
+            )[..],
+            [bytes, SESSION].concat(),
+            "{role:?}"
+        );
+        assert_eq!(
+            &settings_payload(
+                role,
+                Extensions {
+                    fec: true,
+                    session: true,
+                }
+            )[..],
+            [bytes, FEC, SESSION].concat(),
+            "{role:?}"
+        );
+    }
+}
+
+/// The private settings are read as 1 or as absent; a value other than 1 asks for nothing, and a
+/// repeat is refused as any repeated identifier is.
+#[test]
+fn the_fec_setting_is_one_or_absent() {
+    for (value, fec) in [(0, false), (1, true), (2, false)] {
+        for role in [Role::Server, Role::Client] {
+            let parsed =
+                parse_settings(role, &settings(&[(SETTING_VOLTO_FEC, value)])).expect("parses");
+            assert_eq!(parsed.fec, fec, "{role:?} {value}");
+        }
+    }
+    assert!(!parse_settings(Role::Server, &[]).expect("parses").fec);
+    let error = parse_settings(
+        Role::Server,
+        &settings(&[(SETTING_VOLTO_FEC, 1), (SETTING_VOLTO_FEC, 1)]),
+    )
+    .expect_err("refused");
+    assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
+}
+
+/// `SETTING_VOLTO_SESSION` is read as 1 or as absent, and a repeat is refused with
+/// `H3_SETTINGS_ERROR`.
+#[test]
+fn the_session_setting_is_one_or_absent() {
+    for (value, session) in [(0, false), (1, true), (2, false)] {
+        for role in [Role::Server, Role::Client] {
+            let parsed =
+                parse_settings(role, &settings(&[(SETTING_VOLTO_SESSION, value)])).expect("parses");
+            assert_eq!(parsed.session, session, "{role:?} {value}");
+        }
+    }
+    assert!(!parse_settings(Role::Server, &[]).expect("parses").session);
+    let error = parse_settings(
+        Role::Server,
+        &settings(&[(SETTING_VOLTO_SESSION, 1), (SETTING_VOLTO_SESSION, 1)]),
+    )
+    .expect_err("refused");
+    assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
+}
+
+/// The private identifiers are not of the reserved form RFC 9114 §7.2.4.1 gives grease.
+#[test]
+fn the_fec_setting_is_not_grease() {
+    assert_ne!((SETTING_VOLTO_FEC - 0x21) % 0x1f, 0);
+    assert_ne!((SETTING_VOLTO_SESSION - 0x21) % 0x1f, 0);
+}
+
+#[test]
+fn a_peer_that_enables_datagrams_is_recognised() {
+    assert!(
+        parse_settings(Role::Server, &settings(&[(SETTING_H3_DATAGRAM, 1)]))
+            .expect("parses")
+            .datagrams
+    );
+    assert!(
+        !parse_settings(Role::Server, &settings(&[(SETTING_H3_DATAGRAM, 0)]))
+            .expect("parses")
+            .datagrams
+    );
+    // Absent means absent: RFC 9297 §2.1.1 defaults it to off.
+    assert!(!parse_settings(Role::Server, &[]).expect("parses").datagrams);
+}
+
+#[test]
+fn unknown_and_grease_settings_are_ignored() {
+    let parsed = parse_settings(
+        Role::Server,
+        &settings(&[(0x1f * 3 + 0x21, 0), (0x4242, 99), (SETTING_H3_DATAGRAM, 1)]),
+    )
+    .expect("parses");
+    assert!(parsed.datagrams);
+}
+
+/// RFC 9114 §11.2.2 lists 0x00 as Reserved, but HTTP/2 never defined it, so §7.2.4.1's MUST does
+/// not reach it and §7.2.4's MUST to ignore an identifier not understood does. The client half
+/// reads a server's SETTINGS with the same parser and ignores it too.
+#[test]
+fn setting_identifier_zero_is_ignored() {
+    for role in [Role::Server, Role::Client] {
+        let parsed = parse_settings(role, &settings(&[(0x00, 7), (SETTING_H3_DATAGRAM, 1)]))
+            .unwrap_or_else(|error| panic!("{role:?}: {error}"));
+        assert!(parsed.datagrams, "{role:?}");
+    }
+}
+
+#[test]
+fn reserved_http2_setting_identifiers_are_refused() {
+    for identifier in RESERVED_HTTP2_SETTINGS {
+        let error =
+            parse_settings(Role::Server, &settings(&[(identifier, 0)])).expect_err("refused");
+        assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
+        assert!(error.is_connection_error());
+    }
+}
+
+#[test]
+fn a_repeated_setting_identifier_is_refused() {
+    let error = parse_settings(
+        Role::Server,
+        &settings(&[(SETTING_H3_DATAGRAM, 1), (SETTING_H3_DATAGRAM, 1)]),
+    )
+    .expect_err("refused");
+    assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
+}
+
+/// Duplicate tracking stays inline through `SEEN_INLINE_CAP` distinct identifiers, promotes to
+/// `Seen::Overflow` on the next distinct identifier, and still catches duplicates inserted before
+/// or after promotion.
+#[test]
+fn seen_promotes_past_inline_cap_and_catches_duplicates_across_boundary() {
+    let base: u64 = 0x1000;
+    let mut seen = Seen::new();
+    for offset in 0..u64::try_from(SEEN_INLINE_CAP).expect("small") {
+        assert!(seen.insert(base + offset));
+    }
+    assert!(matches!(
+        seen,
+        Seen::Inline {
+            len: SEEN_INLINE_CAP,
+            ..
+        }
+    ));
+    // Duplicate while still inline must fail without promoting.
+    assert!(!seen.insert(base));
+    assert!(matches!(
+        seen,
+        Seen::Inline {
+            len: SEEN_INLINE_CAP,
+            ..
+        }
+    ));
+
+    // The 17th distinct identifier promotes to `Overflow`.
+    let overflow_id = base + u64::try_from(SEEN_INLINE_CAP).expect("small");
+    assert!(seen.insert(overflow_id));
+    assert!(matches!(seen, Seen::Overflow(_)));
+    // Duplicates from both the inline prefix and the overflow suffix are caught.
+    assert!(!seen.insert(base));
+    assert!(!seen.insert(overflow_id - 1));
+    assert!(!seen.insert(overflow_id));
+
+    // End-to-end through `parse_settings`: 17 distinct pairs succeed, including a known setting
+    // past the inline boundary.
+    let mut pairs: Vec<(u64, u64)> = (0..u64::try_from(SEEN_INLINE_CAP).expect("small"))
+        .map(|offset| (base + offset, offset))
+        .collect();
+    pairs.push((SETTING_H3_DATAGRAM, 1));
+    let parsed = parse_settings(Role::Server, &settings(&pairs)).expect("parses");
+    assert!(parsed.datagrams);
+
+    // Repeating an inline-inserted identifier after promotion is refused.
+    let mut repeat_inline = pairs.clone();
+    repeat_inline.push((base, 99));
+    let error = parse_settings(Role::Server, &settings(&repeat_inline)).expect_err("refused");
+    assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
+
+    // Repeating an overflow-inserted identifier is refused.
+    let mut repeat_overflow = pairs;
+    repeat_overflow.push((SETTING_H3_DATAGRAM, 0));
+    let error = parse_settings(Role::Server, &settings(&repeat_overflow)).expect_err("refused");
+    assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
+}
+
+/// RFC 9297 §2.1.1 states the H3_DATAGRAM rule as a MUST on the receiver, so a value outside
+/// {0, 1} ends the connection.
+#[test]
+fn a_datagram_setting_with_another_value_is_refused() {
+    let error =
+        parse_settings(Role::Server, &settings(&[(SETTING_H3_DATAGRAM, 2)])).expect_err("refused");
+    assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
+    assert!(error.is_connection_error());
+
+    // A setting whose value this server does not constrain is untouched.
+    assert!(
+        parse_settings(
+            Role::Server,
+            &settings(&[(SETTING_MAX_FIELD_SECTION_SIZE, 1 << 40)])
+        )
+        .is_ok()
+    );
+}
+
+/// RFC 8441 §3: "Receipt of this parameter by a server does not have any impact." A value it never
+/// defined is ignored with the rest of it, rather than costing the peer its tunnels.
+#[test]
+fn enable_connect_protocol_is_ignored_whatever_its_value_is() {
+    for value in [0, 1, 2, crate::varint::VARINT_MAX] {
+        let parsed = parse_settings(
+            Role::Server,
+            &settings(&[
+                (SETTING_ENABLE_CONNECT_PROTOCOL, value),
+                (SETTING_H3_DATAGRAM, 1),
+            ]),
+        )
+        .unwrap_or_else(|error| panic!("value {value} must be ignored, got {error}"));
+        assert!(parsed.datagrams, "the rest of the frame must still apply");
+    }
+}
+
+/// A server logs a value other than 0 or 1 under this module's target as the parser reads it, so
+/// the line is written even when a later pair gets the frame refused. A client writes no such
+/// line.
+#[test]
+fn a_server_logs_an_enable_connect_protocol_outside_0_and_1_as_it_parses() {
+    const LINE: &str = "ignoring SETTINGS_ENABLE_CONNECT_PROTOCOL";
+    let payload = settings(&[
+        (SETTING_ENABLE_CONNECT_PROTOCOL, 2),
+        (SETTING_H3_DATAGRAM, 1),
+        (SETTING_H3_DATAGRAM, 1),
+    ]);
+
+    let mut refused = None;
+    let logged = crate::logfmt::captured("volto::h3::settings=debug", || {
+        refused = Some(parse_settings(Role::Server, &payload));
+    });
+    assert!(refused.expect("parsed").is_err(), "the repeated pair");
+    assert!(logged.contains(LINE), "{logged}");
+    assert!(logged.contains("value=2"), "{logged}");
+
+    let logged = crate::logfmt::captured("volto::h3::settings=debug", || {
+        let _ = parse_settings(Role::Client, &payload);
+    });
+    assert!(!logged.contains(LINE), "{logged}");
+}
+
+/// RFC 9114 §7.1 answers a payload that ends before its fields do, whatever the frame type;
+/// §7.2.4's H3_SETTINGS_ERROR is for what the settings say, not for a frame that was cut short.
+#[test]
+fn a_settings_payload_that_ends_mid_pair_is_a_frame_error() {
+    let mut payload = settings(&[(SETTING_H3_DATAGRAM, 1)]);
+    payload.pop();
+    let error = parse_settings(Role::Server, &payload).expect_err("refused");
+    assert_eq!(error.code(), Code::H3_FRAME_ERROR);
+    assert!(error.is_connection_error());
+
+    // An identifier with no value at all is the same fault.
+    let error = parse_settings(Role::Server, &[0x33]).expect_err("refused");
+    assert_eq!(error.code(), Code::H3_FRAME_ERROR);
+}
+
+/// The parser is fed bytes from an unauthenticated peer, so it may reject anything but must never
+/// panic.
+#[test]
+fn arbitrary_bytes_never_panic_the_settings_parser() {
+    proptest::proptest!(|(payload: Vec<u8>)| {
+        let _ = parse_settings(Role::Server, &payload);
+    });
+}
