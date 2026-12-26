@@ -260,33 +260,41 @@ impl Config {
             ));
         }
 
-        let mut seen_alpn = std::collections::HashSet::with_capacity(self.server.alpn.len());
-        let mut warned_alpn = std::collections::HashSet::new();
-        for id in &self.server.alpn {
-            if !seen_alpn.insert(id.as_str()) && warned_alpn.insert(id.as_str()) {
-                warnings.push(format!(
-                    "server.alpn lists \"{id}\" more than once; duplicate ALPN entries have no \
-                     effect and usually indicate a copy-paste mistake."
-                ));
+        if self.server.alpn.len() > 1 {
+            let mut seen_alpn = std::collections::HashSet::with_capacity(self.server.alpn.len());
+            let mut warned_alpn = std::collections::HashSet::new();
+            for id in &self.server.alpn {
+                if !seen_alpn.insert(id.as_str()) && warned_alpn.insert(id.as_str()) {
+                    warnings.push(format!(
+                        "server.alpn lists \"{id}\" more than once; duplicate ALPN entries have \
+                         no effect and usually indicate a copy-paste mistake."
+                    ));
+                }
             }
         }
 
         // Deduplicate after root-relative ASCII case-folding so duplicate entries warn once each
         // and do not emit duplicate ECH public_name overlap warnings for the same normalized name.
-        let mut seen_sni: std::collections::HashMap<String, &str> =
-            std::collections::HashMap::with_capacity(self.security.expected_sni.len());
-        let mut unique_sni: Vec<&str> = Vec::with_capacity(self.security.expected_sni.len());
-        for entry in &self.security.expected_sni {
-            let normalized = crate::names::root_relative(entry).to_ascii_lowercase();
-            if let Some(earlier) = seen_sni.get(&normalized) {
-                warnings.push(format!(
-                    "security.expected_sni lists \"{entry}\", which duplicates earlier entry \
-                     \"{earlier}\" (SNI matching is ASCII case-insensitive and ignores a \
-                     trailing root dot); remove the duplicate entry."
-                ));
-            } else {
-                seen_sni.insert(normalized, entry.as_str());
-                unique_sni.push(entry.as_str());
+        // Skip map and vector allocations when `expected_sni` is empty (the default) or singleton.
+        let mut unique_sni: Vec<&str> = Vec::new();
+        if self.security.expected_sni.len() == 1 {
+            unique_sni.push(self.security.expected_sni[0].as_str());
+        } else if self.security.expected_sni.len() > 1 {
+            let mut seen_sni: std::collections::HashMap<String, &str> =
+                std::collections::HashMap::with_capacity(self.security.expected_sni.len());
+            unique_sni.reserve(self.security.expected_sni.len());
+            for entry in &self.security.expected_sni {
+                let normalized = crate::names::root_relative(entry).to_ascii_lowercase();
+                if let Some(earlier) = seen_sni.get(&normalized) {
+                    warnings.push(format!(
+                        "security.expected_sni lists \"{entry}\", which duplicates earlier entry \
+                         \"{earlier}\" (SNI matching is ASCII case-insensitive and ignores a \
+                         trailing root dot); remove the duplicate entry."
+                    ));
+                } else {
+                    seen_sni.insert(normalized, entry.as_str());
+                    unique_sni.push(entry.as_str());
+                }
             }
         }
 

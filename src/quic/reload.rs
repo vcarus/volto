@@ -223,24 +223,23 @@ impl ReloadHandle {
 
         // Past this point nothing can fail, so the swaps cannot half-apply. The gate's policy goes
         // first; "The order of the swaps" above says why each goes where it does. The bound of the
-        // FEC layer goes before them all: lowered early, it only frames less.
-        if let Some(flows) = &self.fec {
+        // FEC layer goes before them all: lowered early, it only frames less. Format any ceiling
+        // warning after releasing `LiveSlot` so no heap allocation happens under the lock.
+        let raised_fec_ceiling = self.fec.as_ref().and_then(|flows| {
             let configured = usize::from(config.limits.mtu_upper_bound());
             let active = flows.largest();
-            if configured > active {
-                warnings.push(format!(
-                    "limits.mtu_upper_bound was raised to {configured} above the active FEC \
-                     layer ceiling {active}; a reload cannot raise the FEC ceiling while \
-                     server.fec is enabled. Restart to apply the higher ceiling."
-                ));
-            }
             flows.lower_largest(configured);
-        }
+            (configured > active).then_some((configured, active))
+        });
         self.expected.set(policy);
         *slot = live;
         // The endpoint's copy goes last, so it never holds a configuration the slot does not hold.
         self.endpoint.set_server_config(Some((*slot.quic).clone()));
         drop(slot);
+
+        if let Some((configured, active)) = raised_fec_ceiling {
+            warnings.push(fec_ceiling_raised_warning(configured, active));
+        }
 
         self.report(path, &config, ech.as_ref(), warnings);
         Ok(config)
@@ -369,5 +368,69 @@ impl ReloadHandle {
         // a raised `limits.max_connections`, so the check `Server::bind` runs belongs here too. An
         // operator raising a quota during an incident is the case D19 wrote it for.
         warn_if_fd_budget_is_tight(&config.limits);
+    }
+}
+
+/// Formats the warning emitted when a reload raises `limits.mtu_upper_bound` above the active FEC
+/// layer ceiling.
+fn fec_ceiling_raised_warning(configured: usize, active: usize) -> String {
+    format!(
+        "limits.mtu_upper_bound was raised to {configured} above the active FEC \
+         layer ceiling {active}; a reload cannot raise the FEC ceiling while \
+         server.fec is enabled. Restart to apply the higher ceiling."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fec_ceiling_raised_warning_names_configured_and_active_bounds() {
+        let warning = fec_ceiling_raised_warning(1450, 1350);
+        assert!(
+            warning.contains("1450")
+                && warning.contains("1350")
+                && warning.contains("server.fec is enabled"),
+            "{warning}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_lowers_fec_ceiling_and_refuses_to_raise_it() {
+        let minted =
+            crate::config::tests::Minted::new(&["localhost"], &rcgen::PKCS_ECDSA_P256_SHA256);
+        let config_path = minted.dir.join("volto.toml");
+        let key_line = format!("obfuscation_key = \"{}=\"\n", "A".repeat(43));
+        let write_config = |mtu_upper_bound: u16| {
+            std::fs::write(
+                &config_path,
+                format!(
+                    "[server]\nlisten = \"127.0.0.1:0\"\ncert = {:?}\nkey = {:?}\n\
+                     {key_line}fec = true\n[limits]\nmtu_upper_bound = {mtu_upper_bound}\n",
+                    minted.cert.display().to_string(),
+                    minted.key.display().to_string(),
+                ),
+            )
+            .expect("write config");
+        };
+
+        write_config(1400);
+        let initial = Arc::new(Config::load(&config_path).expect("load initial config"));
+        let server = super::super::Server::bind(initial).expect("bind server with fec");
+        let handle = server.reload_handle();
+        let flows = handle.fec.as_ref().expect("fec flows active");
+        assert_eq!(flows.largest(), 1400);
+
+        // Lowering `mtu_upper_bound` shrinks the active FEC ceiling.
+        write_config(1350);
+        handle.reload(&config_path).expect("reload lowering mtu");
+        assert_eq!(flows.largest(), 1350);
+
+        // Raising `mtu_upper_bound` succeeds but cannot raise the active FEC ceiling.
+        write_config(1450);
+        let reloaded = handle.reload(&config_path).expect("reload raising mtu");
+        assert_eq!(reloaded.limits.mtu_upper_bound(), 1450);
+        assert_eq!(flows.largest(), 1350);
     }
 }

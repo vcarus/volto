@@ -986,6 +986,74 @@ fn duplicate_alpn_entries_warn_once_per_identifier() {
         !clean.iter().any(|w| w.contains("more than once")),
         "{clean:?}"
     );
+
+    // Singleton ALPN lists skip duplicate-tracking allocations and draw no duplicate warning.
+    let single_h3 = parse(r#"alpn = ["h3"]"#).warnings();
+    assert!(
+        !single_h3.iter().any(|w| w.contains("more than once")),
+        "{single_h3:?}"
+    );
+    let single_other = parse(r#"alpn = ["h3-29"]"#).warnings();
+    assert!(
+        !single_other.iter().any(|w| w.contains("more than once")),
+        "{single_other:?}"
+    );
+    assert!(
+        single_other
+            .iter()
+            .any(|w| w.contains("does not offer \"h3\"")),
+        "{single_other:?}"
+    );
+}
+
+/// Empty and singleton `security.expected_sni` lists skip duplicate-map allocations while keeping
+/// empty lists quiet and checking singleton entries against ECH `public_name`.
+#[test]
+fn empty_and_single_expected_sni_behave_identically_without_dedup_map() {
+    let classical = Minted::new(&["cover.example"], &rcgen::PKCS_ECDSA_P256_SHA256);
+    let ech_path = classical.dir.join("ech.pem");
+    let ech = crate::tls::EchKey::generate("cover.example", 1, 0).expect("ech");
+    crate::tls::write_new_key_file(&ech_path, &ech).expect("write ech");
+
+    let empty = parse_with_certificate(
+        &classical.cert,
+        &classical.key,
+        &format!(
+            "ech_key = {:?}\n[security]\nexpected_sni = []",
+            ech_path.display().to_string(),
+        ),
+    )
+    .warnings();
+    assert!(
+        !empty
+            .iter()
+            .any(|w| w.contains("duplicates earlier entry") || w.contains("ECH public_name")),
+        "{empty:?}"
+    );
+
+    let single = parse_with_certificate(
+        &classical.cert,
+        &classical.key,
+        &format!(
+            "ech_key = {:?}\n[security]\nexpected_sni = [\"COVER.EXAMPLE.\"]",
+            ech_path.display().to_string(),
+        ),
+    )
+    .warnings();
+    assert!(
+        !single
+            .iter()
+            .any(|w| w.contains("duplicates earlier entry")),
+        "{single:?}"
+    );
+    assert_eq!(
+        single
+            .iter()
+            .filter(|w| w.contains("ECH public_name"))
+            .count(),
+        1,
+        "singleton expected_sni must still detect ECH public_name overlap: {single:?}"
+    );
 }
 
 /// Duplicate `security.denied_ports` entries warn once per duplicated port.
