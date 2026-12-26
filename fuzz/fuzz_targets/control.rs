@@ -6,9 +6,10 @@
 //! half) and, in the wire mode, the first chunk length in its top four bits. The rest is the input
 //! of the mode:
 //!
-//! * 0, the wire: bytes of the control stream, cut into chunks of 1 to 16 bytes, through the
-//!   `FrameDecoder` of the role's control stream, and each item it hands out into `accept`, with
-//!   whether a SETTINGS frame came before it, as `serve_control` does.
+//! * 0, the wire: bytes of the control stream, fed both as a single chunk and cut into chunks of 1
+//!   to 16 bytes into independent `(FrameDecoder, ControlRules, BufferBudget)` instances, asserting
+//!   identical decoded frame sequences, terminal `goaway()` and `max_push_id()` states, identical
+//!   error classification, and `budget.held() == 0` after dropping both decoders.
 //! * 1, decoded frames: records of a kind byte and a value, built into items directly, so that a
 //!   value near the varint limit and every pairing of an item with "SETTINGS seen" is reached
 //!   without the fuzzer spelling a frame. Bit 7 of the kind byte is "SETTINGS seen", bit 6 takes
@@ -39,9 +40,13 @@ use std::sync::Arc;
 use bytes::{BufMut, Bytes, BytesMut};
 use libfuzzer_sys::fuzz_target;
 use volto::h3::ControlRules;
-use volto::h3::frame::{BufferBudget, Frame, FrameDecoder, Item, StreamKind, put_header};
+use volto::h3::error::Code;
+use volto::h3::frame::{
+    BufferBudget, Error as FrameError, Frame, FrameDecoder, Item, StreamKind, put_header,
+};
 use volto::h3::settings::{
     SETTING_ENABLE_CONNECT_PROTOCOL, SETTING_H3_DATAGRAM, SETTING_VOLTO_FEC, SETTING_VOLTO_SESSION,
+    Settings,
 };
 use volto::varint::{VARINT_MAX, put_varint};
 
@@ -60,8 +65,8 @@ fn control_kind(client: bool) -> StreamKind {
 }
 
 /// Applies `item` and checks the verdict against the rules stated in the module documentation.
-/// Returns whether the item was accepted.
-fn apply(rules: &mut ControlRules, client: bool, item: Item, seen: bool) -> bool {
+/// Returns `Ok(())` when the item was accepted, or `Err(code)` with the HTTP/3 violation code.
+fn apply(rules: &mut ControlRules, client: bool, item: Item, seen: bool) -> Result<(), Code> {
     let goaway_before = rules.goaway();
     let push_before = rules.max_push_id();
     let what = format!("{item:?}");
@@ -73,13 +78,12 @@ fn apply(rules: &mut ControlRules, client: bool, item: Item, seen: bool) -> bool
         Item::Skipped { .. } => Some(('s', 0)),
         _ => None,
     };
-    let accepted = rules.control(item, seen).is_ok();
-    if !accepted {
-        return false;
+    if let Err(violation) = rules.control(item, seen) {
+        return Err(violation.code());
     }
     if !seen {
         assert!(settings, "{what} accepted before SETTINGS");
-        return true;
+        return Ok(());
     }
     match shape {
         Some(('g', value)) => {
@@ -109,36 +113,127 @@ fn apply(rules: &mut ControlRules, client: bool, item: Item, seen: bool) -> bool
         Some(_) => {}
         None => panic!("{what} accepted after SETTINGS"),
     }
-    true
+    Ok(())
 }
 
-/// The control stream's bytes through the role's decoder, as `serve_control` reads them.
-fn wire(client: bool, first_chunk: usize, data: &[u8]) {
+/// Comparable summary of one decoded control-stream item for chunk-split differential checking.
+#[derive(Debug, PartialEq, Eq)]
+enum DecodedControlItem {
+    Settings(Settings),
+    Goaway(u64),
+    CancelPush(u64),
+    MaxPushId(u64),
+    PushPromise,
+    Headers(usize),
+    Data(usize),
+    Skipped(u64),
+}
+
+fn summarise_item(item: &Item) -> DecodedControlItem {
+    match item {
+        Item::Frame(Frame::Settings(settings)) => DecodedControlItem::Settings(*settings),
+        Item::Frame(Frame::Goaway(id)) => DecodedControlItem::Goaway(*id),
+        Item::Frame(Frame::CancelPush(id)) => DecodedControlItem::CancelPush(*id),
+        Item::Frame(Frame::MaxPushId(id)) => DecodedControlItem::MaxPushId(*id),
+        Item::Frame(Frame::PushPromise) => DecodedControlItem::PushPromise,
+        Item::Frame(Frame::Headers(bytes)) => DecodedControlItem::Headers(bytes.len()),
+        Item::Data(bytes) => DecodedControlItem::Data(bytes.len()),
+        Item::Skipped { kind } => DecodedControlItem::Skipped(*kind),
+    }
+}
+
+/// Terminal outcome of driving a control-stream byte sequence through `FrameDecoder` and
+/// `ControlRules`.
+#[derive(Debug, PartialEq, Eq)]
+enum ControlStop {
+    Eof,
+    DecodeError(Option<Code>),
+    RuleError(Code),
+}
+
+/// Complete observable trace of one control-stream decode run.
+#[derive(Debug, PartialEq, Eq)]
+struct ControlTrace {
+    items: Vec<DecodedControlItem>,
+    stop: ControlStop,
+    goaway: Option<u64>,
+    max_push_id: Option<u64>,
+}
+
+/// Runs `chunks` through a fresh `(FrameDecoder, ControlRules, BufferBudget)` triple and asserts
+/// zero retained budget after dropping the decoder.
+fn run_wire(client: bool, chunks: &[Bytes]) -> ControlTrace {
     let mut rules = ControlRules::new(client);
-    let mut decoder = FrameDecoder::new(control_kind(client), Arc::new(BufferBudget::default()));
-    let all = Bytes::copy_from_slice(data);
-    let mut chunk_len = first_chunk;
-    let mut offset = 0;
+    let budget = Arc::new(BufferBudget::default());
+    let mut decoder = FrameDecoder::new(control_kind(client), Arc::clone(&budget));
+    let mut items = Vec::new();
     let mut seen = false;
-    while offset < all.len() {
-        let take = chunk_len.min(all.len() - offset);
-        decoder.push(all.slice(offset..offset + take));
-        offset += take;
-        chunk_len = (chunk_len % 16) + 1;
+    let mut stop = ControlStop::Eof;
+
+    'chunks: for chunk in chunks {
+        if !chunk.is_empty() {
+            decoder.push(chunk.clone());
+        }
         loop {
             match decoder.next_item() {
                 Ok(Some(item)) => {
+                    items.push(summarise_item(&item));
                     let settings = matches!(item, Item::Frame(Frame::Settings(_)));
-                    if !apply(&mut rules, client, item, seen) {
-                        return;
+                    if let Err(code) = apply(&mut rules, client, item, seen) {
+                        stop = ControlStop::RuleError(code);
+                        break 'chunks;
                     }
                     seen |= settings;
                 }
                 Ok(None) => break,
-                Err(_) => return,
+                Err(err) => {
+                    let code = match err {
+                        FrameError::Protocol(violation) => Some(violation.code()),
+                        FrameError::Stream(_) => None,
+                    };
+                    stop = ControlStop::DecodeError(code);
+                    break 'chunks;
+                }
             }
         }
     }
+
+    drop(decoder);
+    assert_eq!(
+        budget.held(),
+        0,
+        "BufferBudget leaked bytes after dropping FrameDecoder"
+    );
+
+    ControlTrace {
+        items,
+        stop,
+        goaway: rules.goaway(),
+        max_push_id: rules.max_push_id(),
+    }
+}
+
+/// The control stream's bytes through the role's decoder, compared between a single chunk and
+/// fuzz-derived chunk boundaries as `serve_control` reads them.
+fn wire(client: bool, first_chunk: usize, data: &[u8]) {
+    let all = Bytes::copy_from_slice(data);
+    let single = run_wire(client, std::slice::from_ref(&all));
+
+    let mut chunks = Vec::new();
+    let mut chunk_len = first_chunk;
+    let mut offset = 0;
+    while offset < all.len() {
+        let take = chunk_len.min(all.len() - offset);
+        chunks.push(all.slice(offset..offset + take));
+        offset += take;
+        chunk_len = (chunk_len % 16) + 1;
+    }
+    let chunked = run_wire(client, &chunks);
+
+    assert_eq!(
+        chunked, single,
+        "control stream chunk-split diverged from single-chunk decode (client={client}, first_chunk={first_chunk})"
+    );
 }
 
 /// A SETTINGS frame with `payload`, read by the role's decoder; `None` when the decoder refuses it.
@@ -188,7 +283,7 @@ fn decoded(client: bool, mut data: &[u8]) {
             6 => Item::Frame(Frame::Headers(Bytes::new())),
             _ => Item::Data(Bytes::new()),
         };
-        if !apply(&mut rules, client, item, seen) {
+        if apply(&mut rules, client, item, seen).is_err() {
             return;
         }
     }
