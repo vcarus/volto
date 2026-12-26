@@ -186,7 +186,7 @@ fn unbatch_slot_datagrams(len: usize, stride: usize, entry: usize) -> usize {
 /// `meta.stride == meta.len <= caller_buf_len`, and preserves exact prefix bytes in arrival order
 /// (D169).
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(8)]
 fn proof_unbatch_hand_up_in_bounds() {
     let raw: [u8; 16] = kani::any();
     let entry: usize = kani::any();
