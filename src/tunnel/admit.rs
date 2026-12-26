@@ -317,15 +317,22 @@ pub(super) fn sift(
         .filter(|address| policy.allows_address(address.ip()))
     {
         match is_the_proxys_own(address, &mut holds) {
-            Ok(false) => usable
-                .addresses
-                .push(match policy::canonical(address.ip()) {
-                    ipv4 @ std::net::IpAddr::V4(_) => {
-                        std::net::SocketAddr::new(ipv4, address.port())
-                    }
-                    std::net::IpAddr::V6(_) => address,
-                }),
-            Ok(true) => usable.own += 1,
+            Ok(false) => {
+                // Reserve once on the first admitted address so all-denied targets allocate zero
+                // bytes while multi-address DNS results avoid repeated Vec growth reallocations.
+                if usable.addresses.is_empty() {
+                    usable.addresses.reserve(addresses.len());
+                }
+                usable
+                    .addresses
+                    .push(match policy::canonical(address.ip()) {
+                        ipv4 @ std::net::IpAddr::V4(_) => {
+                            std::net::SocketAddr::new(ipv4, address.port())
+                        }
+                        std::net::IpAddr::V6(_) => address,
+                    });
+            }
+            Ok(true) => usable.own = usable.own.saturating_add(1),
             Err(error) => usable.unknown.push((address, error)),
         }
     }

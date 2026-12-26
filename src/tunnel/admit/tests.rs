@@ -563,3 +563,41 @@ async fn judge_from_reports_zero_for_literals_and_anchors_hostnames_on_started()
     assert_eq!(host.deadline, Some(started + ms(100)));
     assert_eq!(host.resolve, ms(40));
 }
+
+/// All-denied target sets allocate zero capacity in `Usable::addresses`, while multi-address
+/// admission reserves the input length once so `Vec` never grows through `0 -> 4 -> 8`.
+#[test]
+fn sift_reserves_lazily_zero_when_denied_and_exact_on_multi_address() {
+    let closed = crate::policy::Policy::new(&crate::config::Security {
+        allow_private_networks: false,
+        ..crate::config::Security::default()
+    });
+    let denied = sift(
+        &closed,
+        &[at("127.0.0.1"), at("10.0.0.1"), at("224.0.0.1")],
+        |_| Ok(false),
+    );
+    assert!(denied.addresses.is_empty());
+    assert_eq!(denied.addresses.capacity(), 0);
+
+    let open = crate::policy::Policy::new(&crate::config::Security {
+        allow_private_networks: true,
+        ..crate::config::Security::default()
+    });
+    let own_only = sift(&open, &[at("192.0.2.1"), at("192.0.2.2")], |_| Ok(true));
+    assert!(own_only.addresses.is_empty());
+    assert_eq!(own_only.addresses.capacity(), 0);
+    assert_eq!(own_only.own, 2);
+
+    let six = [
+        at("192.0.2.1"),
+        at("192.0.2.2"),
+        at("192.0.2.3"),
+        at("192.0.2.4"),
+        at("192.0.2.5"),
+        at("192.0.2.6"),
+    ];
+    let admitted = sift(&open, &six, |_| Ok(false));
+    assert_eq!(admitted.addresses.len(), 6);
+    assert_eq!(admitted.addresses.capacity(), 6);
+}
