@@ -1561,3 +1561,317 @@ async fn bench_concurrent_tunnels() {
         max_rss_bytes().saturating_sub(baseline) as f64 / 1024.0 / at_once as f64,
     );
 }
+
+// ---------------------------------------------------------------------------
+// Scenario: mixed TCP bulk + UDP flow + paced short TCP CONNECT probes (D136)
+// ---------------------------------------------------------------------------
+
+/// A continuous TCP source that streams 64 KiB chunks until the client closes the tunnel.
+async fn spawn_tcp_continuous_source() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind continuous tcp source");
+    let addr = listener.local_addr().expect("continuous tcp source addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let chunk = vec![0x5au8; 64 * 1024];
+                while socket.write_all(&chunk).await.is_ok() {}
+            });
+        }
+    });
+    addr
+}
+
+/// A short-exchange TCP target: reads `req_len` bytes, writes `resp_len` bytes, and closes cleanly.
+async fn spawn_tcp_probe_target(req_len: usize, resp_len: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind probe target");
+    let addr = listener.local_addr().expect("probe target addr");
+    let resp = Arc::new(vec![0xa5u8; resp_len]);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let resp = resp.clone();
+            tokio::spawn(async move {
+                let mut req = vec![0u8; req_len];
+                if socket.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                let _ = socket.write_all(&resp).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// A bidirectional UDP target answering each incoming datagram with one `reply_len`-byte datagram.
+async fn spawn_udp_reply_target(reply_len: usize) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind udp reply target");
+    let addr = socket.local_addr().expect("udp reply target addr");
+    let reply = vec![0x3cu8; reply_len];
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        while let Ok((_, from)) = socket.recv_from(&mut buf).await {
+            let _ = socket.send_to(&reply, from).await;
+        }
+    });
+    addr
+}
+
+struct MixedRep {
+    wall_s: f64,
+    proxy_cpu_s: Option<f64>,
+    allocs: u64,
+    bulk_bytes: u64,
+    udp_packets: u64,
+    ttfb_us: Vec<u64>,
+    rtt_us: Vec<u64>,
+}
+
+fn percentile_ms(samples: &[u64], pct: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let idx = (((sorted.len() - 1) as f64) * pct).round() as usize;
+    sorted[idx.min(sorted.len() - 1)] as f64 / 1000.0
+}
+
+fn median_f64(mut values: Vec<f64>) -> f64 {
+    values.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    }
+}
+
+async fn run_mixed_tcp_udp(duration: Duration) -> MixedRep {
+    const UDP_IN_FLIGHT: usize = 64;
+    const UDP_DOWN_BYTES: usize = 1200;
+    const UDP_UP_BYTES: usize = 40;
+    const PROBE_REQ_BYTES: usize = 512;
+    const PROBE_RESP_BYTES: usize = 16 * 1024;
+    const PROBE_INTERVAL: Duration = Duration::from_millis(10);
+
+    let server = start_proxy(ALLOW_PRIVATE);
+    let bulk_target = spawn_tcp_continuous_source().await;
+    let udp_target = spawn_udp_reply_target(UDP_DOWN_BYTES).await;
+    let probe_target = spawn_tcp_probe_target(PROBE_REQ_BYTES, PROBE_RESP_BYTES).await;
+    let probe_authority = probe_target.to_string();
+
+    let mut client = H3Client::connect(&server).await;
+    let mut bulk_stream = open_tcp_tunnel(&mut client, &bulk_target.to_string()).await;
+    let (qsid, _udp_stream) = open_udp_session(&mut client, &server, udp_target).await;
+    let udp_quic = client.quic.clone();
+    let udp_req = datagram::encode_udp_payload(qsid, &[0x11u8; UDP_UP_BYTES]);
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let bulk_bytes = Arc::new(AtomicU64::new(0));
+    let udp_packets = Arc::new(AtomicU64::new(0));
+
+    let window = Window::open();
+
+    // (a) Bulk TCP download saturating SEND_WINDOW.
+    let bulk_counter = bulk_bytes.clone();
+    let mut bulk_stop = stop_rx.clone();
+    let bulk_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = bulk_stop.changed() => break,
+                chunk = bulk_stream.recv_data() => {
+                    match chunk {
+                        Ok(Some(buf)) => {
+                            bulk_counter.fetch_add(buf.remaining() as u64, Ordering::Relaxed);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    });
+
+    // (b) Bidirectional UDP flow (`1200 B` down / `40 B` up, `IN_FLIGHT = 64`).
+    let udp_counter = udp_packets.clone();
+    let mut udp_stop = stop_rx.clone();
+    let udp_task = tokio::spawn(async move {
+        for _ in 0..UDP_IN_FLIGHT {
+            if udp_quic.send_datagram(udp_req.clone()).is_err() {
+                break;
+            }
+        }
+        loop {
+            tokio::select! {
+                biased;
+                _ = udp_stop.changed() => break,
+                raw = udp_quic.read_datagram() => {
+                    let Ok(raw) = raw else { break };
+                    if let Ok(decoded) = datagram::decode(raw)
+                        && decoded.quarter_stream_id == qsid
+                    {
+                        udp_counter.fetch_add(1, Ordering::Relaxed);
+                        let _ = udp_quic.send_datagram(udp_req.clone());
+                    }
+                }
+            }
+        }
+    });
+
+    // (c) Paced (`10 ms`) short TCP CONNECT exchange probes (`512 B` req / `16 KiB` resp).
+    let probe_req = Bytes::from(vec![0x42u8; PROBE_REQ_BYTES]);
+    let mut ttfb_us = Vec::new();
+    let mut rtt_us = Vec::new();
+    let deadline = Instant::now() + duration;
+    let mut next_tick = tokio::time::Instant::now();
+    while Instant::now() < deadline {
+        tokio::time::sleep_until(next_tick).await;
+        next_tick += PROBE_INTERVAL;
+        if Instant::now() >= deadline {
+            break;
+        }
+        let t0 = Instant::now();
+        let mut stream = open_tcp_tunnel(&mut client, &probe_authority).await;
+        let ttfb = t0.elapsed().as_micros() as u64;
+        stream
+            .send_data(probe_req.clone())
+            .await
+            .expect("send probe request");
+        stream.finish().expect("finish probe request");
+        let body = read_to_end(&mut stream).await;
+        assert_eq!(body.len(), PROBE_RESP_BYTES, "probe response truncated");
+        let rtt = t0.elapsed().as_micros() as u64;
+        ttfb_us.push(ttfb);
+        rtt_us.push(rtt);
+    }
+
+    let _ = stop_tx.send(true);
+    let _ = bulk_task.await;
+    let _ = udp_task.await;
+    let totals = window.close();
+
+    drop(_udp_stream);
+    drop(client);
+    drop(server);
+
+    MixedRep {
+        wall_s: totals.wall.as_secs_f64(),
+        proxy_cpu_s: totals.proxy_cpu.map(|cpu| cpu.as_secs_f64()),
+        allocs: totals.allocs,
+        bulk_bytes: bulk_bytes.load(Ordering::Relaxed),
+        udp_packets: udp_packets.load(Ordering::Relaxed),
+        ttfb_us,
+        rtt_us,
+    }
+}
+
+/// Mixed-workload head-of-line benchmark on a single HTTP/3 connection: 1 bulk TCP download
+/// saturating `SEND_WINDOW`, 1 bidirectional UDP flow (`1200 B` down / `40 B` up, `IN_FLIGHT =
+/// 64`), and paced (`10 ms`) short TCP `CONNECT` probes (`512 B` req / `16 KiB` resp) measuring
+/// response TTFB (`ANSWER_ROOM`, D136) and full RTT.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_mixed_tcp_udp() {
+    let _bench = begin("mixed_tcp_udp");
+    let window_dur = seconds().unwrap_or(Duration::from_secs(5));
+
+    // 1 s warm-up.
+    let _ = run_mixed_tcp_udp(Duration::from_secs(1)).await;
+
+    let mut results = Vec::new();
+    for i in 0..reps() {
+        let rep = run_mixed_tcp_udp(window_dur).await;
+        let bulk_mbs = rep.bulk_bytes as f64 / 1e6 / rep.wall_s.max(1e-9);
+        let udp_pps = rep.udp_packets as f64 / rep.wall_s.max(1e-9);
+        let proxy_cpu = rep
+            .proxy_cpu_s
+            .map_or_else(|| "n/a".to_owned(), |s| format!("{s:.3} s"));
+        println!(
+            "bench mixed_tcp_udp rep{}: bulk {:.1} MB/s, udp {:.0} pkt/s, probes {}, \
+             ttfb p50/p95/p99 {:.2}/{:.2}/{:.2} ms, rtt p50/p99 {:.2}/{:.2} ms, \
+             proxy-cpu {proxy_cpu}, allocs {}",
+            i + 1,
+            bulk_mbs,
+            udp_pps,
+            rep.ttfb_us.len(),
+            percentile_ms(&rep.ttfb_us, 0.50),
+            percentile_ms(&rep.ttfb_us, 0.95),
+            percentile_ms(&rep.ttfb_us, 0.99),
+            percentile_ms(&rep.rtt_us, 0.50),
+            percentile_ms(&rep.rtt_us, 0.99),
+            rep.allocs,
+        );
+        results.push(rep);
+    }
+
+    if results.len() > 1 {
+        let bulk_mbs = median_f64(
+            results
+                .iter()
+                .map(|r| r.bulk_bytes as f64 / 1e6 / r.wall_s.max(1e-9))
+                .collect(),
+        );
+        let udp_pps = median_f64(
+            results
+                .iter()
+                .map(|r| r.udp_packets as f64 / r.wall_s.max(1e-9))
+                .collect(),
+        );
+        let probes = median_f64(results.iter().map(|r| r.ttfb_us.len() as f64).collect());
+        let ttfb_p50 = median_f64(
+            results
+                .iter()
+                .map(|r| percentile_ms(&r.ttfb_us, 0.50))
+                .collect(),
+        );
+        let ttfb_p95 = median_f64(
+            results
+                .iter()
+                .map(|r| percentile_ms(&r.ttfb_us, 0.95))
+                .collect(),
+        );
+        let ttfb_p99 = median_f64(
+            results
+                .iter()
+                .map(|r| percentile_ms(&r.ttfb_us, 0.99))
+                .collect(),
+        );
+        let rtt_p50 = median_f64(
+            results
+                .iter()
+                .map(|r| percentile_ms(&r.rtt_us, 0.50))
+                .collect(),
+        );
+        let rtt_p99 = median_f64(
+            results
+                .iter()
+                .map(|r| percentile_ms(&r.rtt_us, 0.99))
+                .collect(),
+        );
+        let proxy_cpu = if results.iter().all(|r| r.proxy_cpu_s.is_some()) {
+            format!(
+                "{:.3} s",
+                median_f64(
+                    results
+                        .iter()
+                        .map(|r| r.proxy_cpu_s.expect("checked"))
+                        .collect()
+                )
+            )
+        } else {
+            "n/a".to_owned()
+        };
+        let allocs = median_f64(results.iter().map(|r| r.allocs as f64).collect());
+        println!(
+            "bench mixed_tcp_udp median: bulk {bulk_mbs:.1} MB/s, udp {udp_pps:.0} pkt/s, \
+             probes {probes:.0}, ttfb p50/p95/p99 {ttfb_p50:.2}/{ttfb_p95:.2}/{ttfb_p99:.2} ms, \
+             rtt p50/p99 {rtt_p50:.2}/{rtt_p99:.2} ms, proxy-cpu {proxy_cpu}, allocs {allocs:.0}"
+        );
+    }
+}

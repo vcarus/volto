@@ -362,11 +362,11 @@ pub(crate) struct Totals {
     pub(crate) cpu: Duration,
     /// Involuntary context switches of the whole process in the window.
     involuntary: u64,
-    allocs: u64,
+    pub(crate) allocs: u64,
     alloc_bytes: u64,
     rss_delta: u64,
     /// The proxy threads' share of `cpu`, where it could be read.
-    proxy_cpu: Option<Duration>,
+    pub(crate) proxy_cpu: Option<Duration>,
     /// `bauta`'s threads' share of `cpu`, as `proxy_cpu`, in a window around a `bauta`, and `None`
     /// in any other.
     bauta_cpu: Option<Option<Duration>>,
