@@ -126,31 +126,34 @@ async fn finish(cli: &Path, (command, child): (String, tokio::process::Child)) -
 /// address. An IPv4-mapped address becomes the IPv4 address it carries, as in `server.address`.
 #[cfg(any(target_os = "macos", test))]
 fn first_address(text: &str) -> Result<Option<IpAddr>> {
-    let v4 = addresses::<Ipv4Addr>(text, "A")?;
-    let v6 = addresses::<Ipv6Addr>(text, "AAAA")?;
-    Ok(v4
-        .first()
-        .map(|&a| a.into())
-        .or(v6.first().map(Ipv6Addr::to_canonical)))
+    let v4 = first_record::<Ipv4Addr>(text, "A: ")?;
+    let v6 = first_record::<Ipv6Addr>(text, "AAAA: ")?;
+    Ok(v4.map(IpAddr::V4).or_else(|| v6.map(|a| a.to_canonical())))
 }
 
-/// The addresses on the line `record: `, which lists them separated by `, `, or says `(none)`.
+/// The first address on the line starting with `prefix`, validating every `, `-separated entry (or
+/// `(none)`) without allocating a label or address vector.
 #[cfg(any(target_os = "macos", test))]
-fn addresses<T: FromStr>(text: &str, record: &str) -> Result<Vec<T>> {
-    let label = format!("{record}: ");
+fn first_record<T: FromStr>(text: &str, prefix: &str) -> Result<Option<T>> {
     let list = text
         .lines()
-        .find_map(|line| line.strip_prefix(&label))
-        .with_context(|| format!("expected a line `{label}` from `dns lookup`"))?;
+        .find_map(|line| line.strip_prefix(prefix))
+        .with_context(|| format!("expected a line `{prefix}` from `dns lookup`"))?;
     if list == "(none)" {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    list.split(", ")
-        .map(|item| item.parse().ok())
-        .collect::<Option<_>>()
-        .with_context(|| {
-            format!("expected addresses separated by `, ` or `(none)` after `{label}`, and found {list:?}")
-        })
+    let mut first = None;
+    for item in list.split(", ") {
+        let parsed = item.parse::<T>().ok().with_context(|| {
+            format!(
+                "expected addresses separated by `, ` or `(none)` after `{prefix}`, and found {list:?}"
+            )
+        })?;
+        if first.is_none() {
+            first = Some(parsed);
+        }
+    }
+    Ok(first)
 }
 
 /// The primary interface of IPv6 or of IPv4, from what `dump summary` printed.
@@ -260,6 +263,7 @@ mod tests {
                 "separated by `, `",
             ),
             ("A: 2001:db8::10\nAAAA: (none)\n", "separated by `, `"),
+            ("A: 192.0.2.10, bad\nAAAA: (none)\n", "separated by `, `"),
             ("A: (none)\nAAAA: 192.0.2.10\n", "separated by `, `"),
             ("A: \nAAAA: (none)\n", "separated by `, `"),
         ] {

@@ -59,7 +59,7 @@ impl State {
         if asker == Asker::Request
             && let Self::Failing { outage, .. } = self
         {
-            outage.refused += 1;
+            outage.refused = outage.refused.saturating_add(1);
         }
         None
     }
@@ -97,7 +97,7 @@ impl State {
                 if asker == Asker::Request {
                     *retry = Some(Retry::after(*retry, path_events, began));
                 }
-                outage.attempts += 1;
+                outage.attempts = outage.attempts.saturating_add(1);
                 if *logged != reason {
                     *logged = reason;
                     Some(logged.as_str())
