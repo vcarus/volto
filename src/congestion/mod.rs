@@ -108,10 +108,12 @@ use min_rtt::{Arrivals, LowSamples};
 use probes::ProbeSchedule;
 #[cfg(test)]
 pub(crate) use probes::{CONFIRM_INTERVALS, ProbeSchedule};
-#[cfg(kani)]
+#[cfg(any(test, kani))]
 pub(crate) use rate::DeliveryRate;
-#[cfg(not(kani))]
+#[cfg(not(any(test, kani)))]
 use rate::DeliveryRate;
+#[cfg(test)]
+pub(crate) use rate::SAMPLES as RATE_SAMPLES;
 use rate::Sample;
 use record::Counted;
 pub(crate) use record::Record;

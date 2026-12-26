@@ -12,10 +12,23 @@ pub(super) const RECOVERED: usize = 128;
 
 /// Recovered datagrams waiting for a receive slot, one per slot, with a bounded pool of reusable
 /// payload buffers so steady-state recovery avoids per-packet heap allocations.
-#[derive(Default)]
-pub(super) struct Queue {
+#[cfg_attr(not(test), derive(Default))]
+pub(crate) struct Queue {
     recovered: VecDeque<Queued>,
     spare: Vec<Vec<u8>>,
+    #[cfg(test)]
+    cap: usize,
+}
+
+#[cfg(test)]
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            recovered: VecDeque::new(),
+            spare: Vec::new(),
+            cap: RECOVERED,
+        }
+    }
 }
 
 struct Queued {
@@ -24,13 +37,35 @@ struct Queued {
 }
 
 impl Queue {
-    pub(super) fn is_empty(&self) -> bool {
+    /// Builds a queue with a smaller capacity bound for exhaustive BFS model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn with_capacity_for_tests(cap: usize) -> Self {
+        assert!(cap > 0, "queue capacity must be positive");
+        Self {
+            recovered: VecDeque::new(),
+            spare: Vec::new(),
+            cap,
+        }
+    }
+
+    fn cap(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.cap
+        }
+        #[cfg(not(test))]
+        {
+            RECOVERED
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
         self.recovered.is_empty()
     }
 
     /// Queues `bytes`, recovered as from `meta`'s address, dropping the oldest at the bound.
-    pub(super) fn recovered(&mut self, mut meta: RecvMeta, bytes: &[u8]) {
-        let mut buf = if self.recovered.len() == RECOVERED {
+    pub(crate) fn recovered(&mut self, mut meta: RecvMeta, bytes: &[u8]) {
+        let mut buf = if self.recovered.len() == self.cap() {
             self.recovered
                 .pop_front()
                 .map(|q| q.bytes)
@@ -46,9 +81,9 @@ impl Queue {
         self.recovered.push_back(Queued { meta, bytes: buf });
     }
 
-    /// Returns `buf` to the spare pool when below the [`RECOVERED`] bound.
+    /// Returns `buf` to the spare pool when below the capacity bound.
     fn recycle(&mut self, mut buf: Vec<u8>) {
-        if self.spare.len() < RECOVERED {
+        if self.spare.len() < self.cap() {
             buf.clear();
             self.spare.push(buf);
         }
@@ -58,7 +93,7 @@ impl Queue {
     /// first `count` hold what the socket gave, and those left as entries of no bytes are free too.
     /// A datagram longer than its slot's buffer is dropped, which a buffer quinn sized for its
     /// largest datagram never makes happen.
-    pub(super) fn deliver(
+    pub(crate) fn deliver(
         &mut self,
         bufs: &mut [IoSliceMut<'_>],
         metas: &mut [RecvMeta],
@@ -88,8 +123,14 @@ impl Queue {
 
     /// How many recovered datagrams the queue holds, for the tests.
     #[cfg(test)]
-    pub(super) fn recovered_len(&self) -> usize {
+    pub(crate) fn recovered_len(&self) -> usize {
         self.recovered.len()
+    }
+
+    /// How many recycled payload buffers the spare pool holds, for the tests.
+    #[cfg(test)]
+    pub(crate) fn spare_len(&self) -> usize {
+        self.spare.len()
     }
 }
 

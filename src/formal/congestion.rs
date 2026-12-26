@@ -2,9 +2,9 @@ use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::congestion::{
-    Arrivals, BaseLoss, CONFIRM_INTERVALS, CWND_GAIN_PERMILLE, Closed, EMPTY_PROBES,
+    Arrivals, BaseLoss, CONFIRM_INTERVALS, CWND_GAIN_PERMILLE, Closed, DeliveryRate, EMPTY_PROBES,
     GAIN_FLOOR_PERMILLE, GAIN_MAX_WAIT, Gain, LowSamples, MIN_WINDOW_PACKETS, ProbeSchedule,
-    READINGS, SENDS_PER_SILENCE, SILENCE, Silence, Startup, step_recovery_window,
+    RATE_SAMPLES, READINGS, SENDS_PER_SILENCE, SILENCE, Silence, Startup, step_recovery_window,
 };
 
 // ---------------------------------------------------------------------------
@@ -1837,6 +1837,425 @@ fn model_check_recovery_lifecycle_and_floor() {
     assert!(
         visited.len() >= 20 && transitions >= 2_000,
         "unexpectedly small recovery state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 16. congestion::rate::DeliveryRate filter expiry, app-limited guard & resume (D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct RateRef {
+    started: Option<u32>,
+    bytes: u64,
+    app_limited: bool,
+    last_app_limited: Option<u32>,
+    sent: Option<u32>,
+    earliest: Option<u32>,
+    idle: bool,
+    samples: [u64; RATE_SAMPLES],
+    stored_at: [usize; RATE_SAMPLES],
+    next: usize,
+    intervals: usize,
+}
+
+impl Default for RateRef {
+    fn default() -> Self {
+        Self {
+            started: None,
+            bytes: 0,
+            app_limited: false,
+            last_app_limited: None,
+            sent: None,
+            earliest: None,
+            idle: false,
+            samples: [0; RATE_SAMPLES],
+            stored_at: [0; RATE_SAMPLES],
+            next: 0,
+            intervals: 0,
+        }
+    }
+}
+
+impl RateRef {
+    fn max(&self) -> Option<u64> {
+        self.samples.iter().copied().max().filter(|&v| v > 0)
+    }
+
+    fn has_expired_positive(&self) -> bool {
+        self.samples
+            .iter()
+            .zip(&self.stored_at)
+            .any(|(&v, &at)| v > 0 && self.intervals.wrapping_sub(at) >= RATE_SAMPLES)
+    }
+
+    fn on_ack(&mut self, now: u32, sent: u32, bytes: u64, app_limited: bool) {
+        if std::mem::take(&mut self.idle) {
+            self.started = Some(sent);
+            self.earliest = None;
+            self.app_limited = false;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        if app_limited {
+            self.last_app_limited = Some(self.last_app_limited.map_or(now, |p| p.max(now)));
+            self.app_limited = true;
+        } else if self.last_app_limited.is_some_and(|at| sent <= at) {
+            self.app_limited = true;
+        }
+        self.sent = self.sent.max(Some(sent));
+        self.earliest = Some(self.earliest.map_or(sent, |e| e.min(sent)));
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: u32,
+        app_limited: bool,
+        round: Duration,
+    ) -> Option<(u64, bool, bool)> {
+        if app_limited {
+            self.last_app_limited = Some(self.last_app_limited.map_or(now, |p| p.max(now)));
+        }
+        if self.idle {
+            return None;
+        }
+        self.app_limited |= app_limited;
+        let Some(started) = self.started else {
+            self.started = Some(now);
+            self.earliest = self.sent;
+            self.bytes = 0;
+            self.app_limited = false;
+            return None;
+        };
+        let ack_elapsed = Duration::new(0, now.saturating_sub(started));
+        if ack_elapsed.is_zero() || ack_elapsed < round {
+            return None;
+        }
+        let send_elapsed = match (self.earliest, self.sent) {
+            (Some(first), Some(last)) => Duration::new(0, last.saturating_sub(first)),
+            _ => Duration::ZERO,
+        };
+        let elapsed = ack_elapsed.max(send_elapsed);
+        let rate = u64::try_from(u128::from(self.bytes) * 1_000_000 / elapsed.as_micros().max(1))
+            .unwrap_or(u64::MAX);
+        let was_app_limited = self.app_limited;
+        let stored = !was_app_limited || rate > self.max().unwrap_or(0);
+        if stored {
+            if rate > 0 {
+                for (slot, &at) in self.samples.iter_mut().zip(&self.stored_at) {
+                    if self.intervals.wrapping_sub(at) >= RATE_SAMPLES {
+                        *slot = 0;
+                    }
+                }
+            }
+            self.samples[self.next] = rate;
+            self.stored_at[self.next] = self.intervals;
+            self.next = (self.next + 1) % RATE_SAMPLES;
+        }
+        self.intervals = self.intervals.wrapping_add(1);
+        self.started = Some(now);
+        self.earliest = self.sent;
+        self.bytes = 0;
+        self.app_limited = false;
+        Some((rate, was_app_limited, stored))
+    }
+
+    fn resume(&mut self) {
+        if self.started.is_some() && self.bytes == 0 {
+            self.idle = true;
+        }
+    }
+}
+
+/// Finite abstract key over [`DeliveryRate`] state that preserves every filter-expiry age boundary
+/// (`0..=RATE_SAMPLES`), pending byte tier, `app_limited`, `last_app_limited`, and `idle` phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RateKey {
+    started: bool,
+    idle: bool,
+    pending_tier: u8,
+    app_limited: bool,
+    has_last_app: bool,
+    high_age: Option<u8>,
+    low_age: Option<u8>,
+}
+
+fn rate_key(r: &RateRef) -> RateKey {
+    let pending_tier = match r.bytes {
+        0 => 0,
+        1..=100 => 1,
+        _ => 2,
+    };
+    let newest_age = |high: bool| -> Option<u8> {
+        r.samples
+            .iter()
+            .zip(&r.stored_at)
+            .filter(|&(&v, _)| {
+                if high {
+                    v >= 150_000
+                } else {
+                    v > 0 && v < 150_000
+                }
+            })
+            .map(|(_, &at)| {
+                let age = r.intervals.wrapping_sub(at).min(RATE_SAMPLES);
+                u8::try_from(age).expect("capped at RATE_SAMPLES")
+            })
+            .min()
+    };
+    RateKey {
+        started: r.started.is_some(),
+        idle: r.idle,
+        pending_tier,
+        app_limited: r.app_limited,
+        has_last_app: r.last_app_limited.is_some(),
+        high_age: newest_age(true),
+        low_age: newest_age(false),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RateOp {
+    /// Acknowledge a packet sent after `last_app_limited` (or at `last_app_limited` when
+    /// `stale_sent` is true) with `bytes` in `{100, 200}`.
+    OnAck {
+        bytes: u64,
+        stale_sent: bool,
+        app_limited: bool,
+    },
+    /// Early app-limited `on_end_acks` before `ROUND` elapses, setting `app_limited` without
+    /// closing the interval so `Resume` can exercise clearing `app_limited` on wake.
+    OnEndAcksEarlyAppLimited,
+    /// Close an interval after `ROUND` ns.
+    OnEndAcks { app_limited: bool },
+    /// Mark in-flight empty (`DeliveryRate::resume`).
+    Resume,
+}
+
+/// Exhaustively BFS-explores [`DeliveryRate<u32>`] across bounded `on_ack`, `on_end_acks`, and
+/// `resume` transitions against an independent reference model, proving:
+/// (a) `max()` equals the exact maximum of unexpired positive stored samples,
+/// (b) app-limited intervals with `rate <= max()` are never stored and never expire existing slots,
+/// (c) positive stored samples expire every slot `>= SAMPLES` intervals old, while zero samples
+///     expire none,
+/// (d) `sent <= last_app_limited` marks the interval app-limited even when `app_limited == false`,
+/// (e) `resume()` on an empty started interval defers `started` to the next `on_ack(sent)`, ignores
+///     `on_end_acks` while idle, and clears `app_limited` on wake (D169).
+#[test]
+fn model_check_delivery_rate_filter_and_app_limited_guard() {
+    const ROUND_NS: u32 = 1_000_000; // 1 ms
+    const STEP_NS: u32 = 100_000; // 0.1 ms
+    const ROUND: Duration = Duration::from_millis(1);
+
+    let init_rate = DeliveryRate::<u32>::default();
+    let init_ref = RateRef::default();
+    let init_now = 10 * ROUND_NS;
+
+    let mut visited: BTreeSet<RateKey> = BTreeSet::new();
+    let mut queue: VecDeque<(DeliveryRate<u32>, RateRef, u32)> = VecDeque::new();
+    visited.insert(rate_key(&init_ref));
+    queue.push_back((init_rate, init_ref, init_now));
+
+    let mut saw_app_limited_skipped_with_expired = false;
+    let mut saw_app_limited_raised = false;
+    let mut saw_expiry_on_positive = false;
+    let mut saw_zero_no_expiry = false;
+    let mut saw_sent_le_last_app_limited = false;
+    let mut saw_resume_idle_end_ignored = false;
+    let mut saw_resume_deferred_and_cleared = false;
+    let mut transitions = 0usize;
+
+    while let Some((rate, reference, now)) = queue.pop_front() {
+        let mut ops = vec![
+            RateOp::OnEndAcks { app_limited: false },
+            RateOp::OnEndAcks { app_limited: true },
+            RateOp::Resume,
+        ];
+        if reference.started.is_some()
+            && !reference.idle
+            && !reference.app_limited
+            && reference.bytes == 0
+        {
+            ops.push(RateOp::OnEndAcksEarlyAppLimited);
+        }
+        if reference.bytes == 0 {
+            for bytes in [100u64, 200] {
+                for app_limited in [false, true] {
+                    ops.push(RateOp::OnAck {
+                        bytes,
+                        stale_sent: false,
+                        app_limited,
+                    });
+                }
+                if reference.last_app_limited.is_some() {
+                    ops.push(RateOp::OnAck {
+                        bytes,
+                        stale_sent: true,
+                        app_limited: false,
+                    });
+                }
+            }
+        }
+
+        for op in ops {
+            let mut next_rate = rate.clone();
+            let mut next_ref = reference.clone();
+            let mut next_now = now;
+
+            let prev_max = reference.max();
+            let prev_samples = reference.samples;
+            let prev_had_expired = reference.has_expired_positive();
+            let prev_idle = reference.idle;
+            let prev_app_limited = reference.app_limited;
+
+            match op {
+                RateOp::OnAck {
+                    bytes,
+                    stale_sent,
+                    app_limited,
+                } => {
+                    next_now = next_now.saturating_add(STEP_NS);
+                    let sent = if stale_sent {
+                        reference
+                            .last_app_limited
+                            .expect("stale_sent requires last_app_limited")
+                    } else {
+                        next_now
+                    };
+                    next_rate.on_ack(next_now, sent, bytes, app_limited);
+                    next_ref.on_ack(next_now, sent, bytes, app_limited);
+
+                    if stale_sent && !app_limited {
+                        assert!(
+                            next_rate.state_for_tests().2,
+                            "sent <= last_app_limited must mark interval app-limited"
+                        );
+                        saw_sent_le_last_app_limited = true;
+                    }
+                    if prev_idle {
+                        assert_eq!(
+                            next_rate.state_for_tests().0,
+                            Some(sent),
+                            "resume must defer started to next on_ack(sent)"
+                        );
+                        assert!(!next_rate.state_for_tests().4, "on_ack must clear idle");
+                        if prev_app_limited && !app_limited && !stale_sent {
+                            assert!(
+                                !next_rate.state_for_tests().2,
+                                "resume wake must clear prior app_limited"
+                            );
+                            saw_resume_deferred_and_cleared = true;
+                        }
+                    }
+                }
+                RateOp::OnEndAcksEarlyAppLimited => {
+                    next_now = next_now.saturating_add(STEP_NS);
+                    let got = next_rate.on_end_acks(next_now, true, ROUND);
+                    let exp = next_ref.on_end_acks(next_now, true, ROUND);
+                    assert!(got.is_none() && exp.is_none());
+                }
+                RateOp::OnEndAcks { app_limited } => {
+                    next_now = reference.started.map_or(now.saturating_add(ROUND_NS), |s| {
+                        s.saturating_add(ROUND_NS).max(now.saturating_add(STEP_NS))
+                    });
+                    let got = next_rate.on_end_acks(next_now, app_limited, ROUND);
+                    let exp = next_ref.on_end_acks(next_now, app_limited, ROUND);
+
+                    if prev_idle {
+                        assert!(got.is_none(), "on_end_acks while idle must close nothing");
+                        assert_eq!(
+                            next_rate.state_for_tests().5,
+                            reference.intervals,
+                            "idle on_end_acks must not advance intervals"
+                        );
+                        saw_resume_idle_end_ignored = true;
+                    }
+
+                    match (got, exp) {
+                        (None, None) => {}
+                        (Some(sample), Some((exp_rate, exp_app, exp_stored))) => {
+                            assert_eq!(sample.rate, exp_rate);
+                            assert_eq!(sample.app_limited, exp_app);
+                            assert_eq!(sample.stored, exp_stored);
+
+                            if sample.app_limited && sample.rate <= prev_max.unwrap_or(0) {
+                                assert!(!sample.stored);
+                                assert_eq!(
+                                    next_rate.samples, prev_samples,
+                                    "skipped app-limited interval must not expire or overwrite"
+                                );
+                                if prev_had_expired {
+                                    saw_app_limited_skipped_with_expired = true;
+                                }
+                            }
+                            if sample.app_limited && sample.rate > prev_max.unwrap_or(0) {
+                                assert!(sample.stored);
+                                assert_eq!(next_rate.max(), Some(sample.rate));
+                                saw_app_limited_raised = true;
+                            }
+                            if sample.stored && sample.rate > 0 && prev_had_expired {
+                                saw_expiry_on_positive = true;
+                            }
+                            if sample.stored && sample.rate == 0 && prev_had_expired {
+                                assert_eq!(
+                                    next_rate.max(),
+                                    next_ref.max(),
+                                    "zero sample must not expire aged slots"
+                                );
+                                saw_zero_no_expiry = true;
+                            }
+                        }
+                        _ => panic!("DeliveryRate and RateRef disagreed on interval close"),
+                    }
+                }
+                RateOp::Resume => {
+                    next_rate.resume();
+                    next_ref.resume();
+                }
+            }
+
+            assert_eq!(next_rate.max(), next_ref.max());
+            assert_eq!(next_rate.samples, next_ref.samples);
+            assert_eq!(
+                next_rate.state_for_tests(),
+                (
+                    next_ref.started,
+                    next_ref.bytes,
+                    next_ref.app_limited,
+                    next_ref.last_app_limited,
+                    next_ref.idle,
+                    next_ref.intervals,
+                )
+            );
+
+            transitions += 1;
+            let key = rate_key(&next_ref);
+            if visited.insert(key) {
+                queue.push_back((next_rate, next_ref, next_now));
+            }
+        }
+    }
+
+    assert!(
+        saw_app_limited_skipped_with_expired
+            && saw_app_limited_raised
+            && saw_expiry_on_positive
+            && saw_zero_no_expiry
+            && saw_sent_le_last_app_limited
+            && saw_resume_idle_end_ignored
+            && saw_resume_deferred_and_cleared,
+        "DeliveryRate BFS missed a required witness: \
+         skipped_exp={saw_app_limited_skipped_with_expired}, \
+         raised={saw_app_limited_raised}, \
+         exp_pos={saw_expiry_on_positive}, \
+         zero_no_exp={saw_zero_no_expiry}, \
+         stale_sent={saw_sent_le_last_app_limited}, \
+         idle_end={saw_resume_idle_end_ignored}, \
+         resume_wake={saw_resume_deferred_and_cleared}"
+    );
+    assert!(
+        visited.len() >= 150 && transitions >= 1_500,
+        "unexpectedly small DeliveryRate state graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }

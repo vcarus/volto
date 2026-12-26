@@ -242,7 +242,10 @@ pub(crate) use message::Ceiling;
 pub(crate) use message::Framing;
 #[doc(hidden)]
 pub use message::fec_messages;
+#[cfg(not(test))]
 use queue::Queue;
+#[cfg(test)]
+pub(crate) use queue::Queue;
 #[doc(hidden)]
 pub use seam::{FecFlow, FecReceiving, FecRoom};
 use sender::RouteRef;

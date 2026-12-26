@@ -1,13 +1,15 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::io::IoSliceMut;
 use std::time::{Duration, Instant};
 
 use super::peer;
 use crate::congestion::Silence;
 use crate::fec::{self, Decoder, Encoder, Fates, SEQ_MASK};
 use crate::quic::fec::{
-    Bucket, DEPTH, Dormancy, Epoch, Flows, Framing, FramingAction, LoopState, PERIOD, RATE,
+    Bucket, DEPTH, Dormancy, Epoch, Flows, Framing, FramingAction, LoopState, PERIOD, Queue, RATE,
     RecvMode, ReportAction, SETTLING_PERIOD, SendMode, note_ceiling_over,
 };
+use crate::quicapi::udp::RecvMeta;
 
 // ---------------------------------------------------------------------------
 // 6. FEC Flows atomic counter conservation & by_peer ownership (D166, D169)
@@ -1690,6 +1692,237 @@ fn model_check_fec_ceiling_bucket_hysteresis() {
     assert!(
         visited.len() >= 90 && transitions >= 3_000,
         "unexpectedly small Bucket state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 15. quic::fec::Queue FIFO, backfill, oversized drop & buffer recycling (D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct QueueKey {
+    /// Encoded FIFO sequence of size classes (`0` = empty, `1` = 2-byte small, `2` = 6-byte large).
+    classes: [u8; 3],
+    recovered_len: u8,
+    spare_len: u8,
+}
+
+fn queue_key(ref_q: &VecDeque<Vec<u8>>, spare_len: usize) -> QueueKey {
+    let mut classes = [0u8; 3];
+    for (slot, pkt) in classes.iter_mut().zip(ref_q.iter()) {
+        *slot = if pkt.len() == 2 { 1 } else { 2 };
+    }
+    QueueKey {
+        classes,
+        recovered_len: u8::try_from(ref_q.len()).expect("bounded by CAP"),
+        spare_len: u8::try_from(spare_len).expect("bounded by CAP"),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum QueueOp {
+    /// Queue a recovered datagram of `size` bytes (`2` or `6`).
+    Recover(usize),
+    /// Deliver into 3 receive slots of `slot_cap` bytes (`4` or `8`), where `count` (`0..=3`)
+    /// slots came from the socket and `occupied_mask` marks which slots `< count` hold non-zero
+    /// payloads.
+    Deliver {
+        count: usize,
+        occupied_mask: u8,
+        slot_cap: usize,
+    },
+}
+
+fn replay_queue_trace(trace: &[QueueOp], cap: usize) -> (QueueKey, [bool; 5]) {
+    const SLOTS: usize = 3;
+    let mut queue = Queue::with_capacity_for_tests(cap);
+    let mut ref_q: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut ref_spare = 0usize;
+    let mut next_tag = 1u8;
+
+    let mut saw_drop_oldest = false;
+    let mut saw_spare_reuse = false;
+    let mut saw_backfill_zero_slot = false;
+    let mut saw_oversized_drop_and_recycle = false;
+    let mut saw_spare_at_cap = false;
+
+    for &op in trace {
+        match op {
+            QueueOp::Recover(size) => {
+                let tag = next_tag;
+                next_tag = next_tag.wrapping_add(1).max(1);
+                let payload = vec![tag; size];
+
+                if ref_q.len() == cap {
+                    ref_q.pop_front();
+                    saw_drop_oldest = true;
+                } else if ref_spare > 0 {
+                    ref_spare -= 1;
+                    saw_spare_reuse = true;
+                }
+                ref_q.push_back(payload.clone());
+                queue.recovered(RecvMeta::default(), &payload);
+            }
+            QueueOp::Deliver {
+                count,
+                occupied_mask,
+                slot_cap,
+            } => {
+                let mut backing = vec![0u8; SLOTS * slot_cap];
+                let mut metas = [RecvMeta::default(); SLOTS];
+                for (slot, meta) in metas.iter_mut().enumerate() {
+                    if slot < count && (occupied_mask & (1u8 << slot)) != 0 {
+                        let base = slot * slot_cap;
+                        backing[base] = 0xee;
+                        backing[base + 1] = u8::try_from(slot).unwrap();
+                        meta.len = 2;
+                        meta.stride = 2;
+                    } else {
+                        meta.len = 0;
+                        meta.stride = 0;
+                    }
+                }
+
+                // Step independent reference model over the exact same slot layout.
+                let mut expected_slots: [Option<Vec<u8>>; SLOTS] = [None, None, None];
+                let mut expected_filled = count;
+                for (slot, expected_slot) in expected_slots.iter_mut().enumerate() {
+                    if slot < count && (occupied_mask & (1u8 << slot)) != 0 {
+                        continue;
+                    }
+                    let delivered = loop {
+                        let Some(pkt) = ref_q.pop_front() else {
+                            break None;
+                        };
+                        if ref_spare < cap {
+                            ref_spare += 1;
+                        }
+                        if ref_spare == cap {
+                            saw_spare_at_cap = true;
+                        }
+                        if pkt.len() <= slot_cap {
+                            break Some(pkt);
+                        }
+                        saw_oversized_drop_and_recycle = true;
+                    };
+                    if let Some(pkt) = delivered {
+                        if slot < count {
+                            saw_backfill_zero_slot = true;
+                        }
+                        *expected_slot = Some(pkt);
+                        expected_filled = expected_filled.max(slot + 1);
+                    } else {
+                        break;
+                    }
+                }
+
+                let mut chunks = backing.chunks_mut(slot_cap);
+                let mut bufs: [IoSliceMut<'_>; SLOTS] =
+                    std::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap()));
+                let filled = queue.deliver(&mut bufs, &mut metas, count);
+
+                assert_eq!(filled, expected_filled);
+                for (slot, expected_slot) in expected_slots.iter().enumerate() {
+                    if slot < count && (occupied_mask & (1u8 << slot)) != 0 {
+                        assert_eq!(metas[slot].len, 2, "occupied slot must not be clobbered");
+                        assert_eq!(bufs[slot][0], 0xee);
+                        assert_eq!(bufs[slot][1], u8::try_from(slot).unwrap());
+                    } else if let Some(pkt) = expected_slot {
+                        assert_eq!(metas[slot].len, pkt.len());
+                        assert_eq!(metas[slot].stride, pkt.len());
+                        assert_eq!(&bufs[slot][..pkt.len()], pkt.as_slice());
+                    } else {
+                        assert_eq!(metas[slot].len, 0);
+                    }
+                }
+            }
+        }
+
+        assert!(queue.recovered_len() <= cap);
+        assert!(queue.spare_len() <= cap);
+        assert!(
+            queue.recovered_len() + queue.spare_len() <= cap,
+            "total live buffers must never exceed cap"
+        );
+        assert_eq!(queue.recovered_len(), ref_q.len());
+        assert_eq!(queue.spare_len(), ref_spare);
+        assert_eq!(queue.is_empty(), ref_q.is_empty());
+    }
+
+    (
+        queue_key(&ref_q, ref_spare),
+        [
+            saw_drop_oldest,
+            saw_spare_reuse,
+            saw_backfill_zero_slot,
+            saw_oversized_drop_and_recycle,
+            saw_spare_at_cap,
+        ],
+    )
+}
+
+/// Exhaustively BFS-explores [`Queue`] (parameterized to `cap = 3`) over `Recover(2 | 6)` and
+/// `Deliver { count, occupied_mask, slot_cap }` transitions, proving `recovered.len() <= cap`,
+/// `spare.len() <= cap`, drop-oldest FIFO ordering, left-to-right backfill into zero-len and free
+/// slots without clobbering occupied slots, and buffer recycling into `spare` even on oversized
+/// drops (D169).
+#[test]
+fn model_check_fec_queue_fifo_backfill_and_recycle_bounds() {
+    const CAP: usize = 3;
+
+    let init = QueueKey {
+        classes: [0; 3],
+        recovered_len: 0,
+        spare_len: 0,
+    };
+    let mut visited: BTreeSet<QueueKey> = BTreeSet::new();
+    let mut queue: VecDeque<Vec<QueueOp>> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back(Vec::new());
+
+    let mut ops = vec![QueueOp::Recover(2), QueueOp::Recover(6)];
+    for count in 0..=3usize {
+        let mask_limit = 1u8 << count;
+        for occupied_mask in 0..mask_limit {
+            for slot_cap in [4usize, 8] {
+                ops.push(QueueOp::Deliver {
+                    count,
+                    occupied_mask,
+                    slot_cap,
+                });
+            }
+        }
+    }
+
+    let mut witnesses = [false; 5];
+    let mut transitions = 0usize;
+
+    while let Some(trace) = queue.pop_front() {
+        for &op in &ops {
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            let (next_key, w) = replay_queue_trace(&next_trace, CAP);
+            for (acc, seen) in witnesses.iter_mut().zip(w) {
+                *acc |= seen;
+            }
+            transitions += 1;
+            if visited.insert(next_key) {
+                queue.push_back(next_trace);
+            }
+        }
+    }
+
+    assert!(
+        witnesses.iter().all(|&w| w),
+        "Queue BFS missed a required witness: {witnesses:?}"
+    );
+    // Because `recovered` always consumes from `spare` before allocating and `deliver` moves from
+    // `recovered` to `spare`, `recovered.len() + spare.len() <= CAP` holds across all reachable
+    // states, yielding `1*4 + 2*3 + 4*2 + 8*1 = 26` distinct `(FIFO sequence, spare_len)` states.
+    assert!(
+        visited.len() == 26 && transitions == 26 * ops.len(),
+        "expected full 26-state Queue graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }

@@ -20,7 +20,7 @@ use super::min_rtt::Stamp;
 /// trip. Every closed interval counts, including one whose sample is not stored, and a sample
 /// leaves at the first stored sample above zero that comes this many intervals or more after it.
 /// While nothing is stored, the estimate does not change.
-pub(super) const SAMPLES: usize = 10;
+pub(crate) const SAMPLES: usize = 10;
 
 /// The delivery rate, measured once per round trip, and the largest of the stored samples, each
 /// kept until a newer one is stored [`SAMPLES`] intervals or more after it.
@@ -200,10 +200,26 @@ impl<T: Stamp + Ord> DeliveryRate<T> {
     /// An interval that has acknowledged something is left as it is. The ACK that emptied the
     /// flight is in it, and quinn reports a sender with nothing to send as app-limited, so the
     /// interval is not stored unless it is above the estimate, and the record leaves it out.
-    pub(super) fn resume(&mut self) {
+    pub(crate) fn resume(&mut self) {
         if self.started.is_some() && self.bytes == 0 {
             self.idle = true;
         }
+    }
+
+    /// Snapshot of internal interval tracking state for exhaustive formal tests (D169).
+    #[cfg(test)]
+    pub(crate) fn state_for_tests(&self) -> (Option<T>, u64, bool, Option<T>, bool, usize)
+    where
+        T: Copy,
+    {
+        (
+            self.started,
+            self.bytes,
+            self.app_limited,
+            self.last_app_limited,
+            self.idle,
+            self.intervals,
+        )
     }
 
     /// The bandwidth estimate in bytes per second; `None` before any sample above zero.
