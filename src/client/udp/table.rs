@@ -261,7 +261,8 @@ impl Table {
         )
     }
 
-    /// Removes an open flow entry whose queue closed without an [`Outcome`] (e.g. panicked task).
+    /// Removes an open flow entry whose queue closed before its [`Outcome`] could be reaped (e.g.
+    /// a lagging or panicked task).
     pub(super) fn remove_closed(&mut self, target: AddressRef<'_>) {
         if self.is_open(target) {
             self.entries.remove(as_key(&target));
