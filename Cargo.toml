@@ -2,7 +2,7 @@
 name = "volto"
 version = "2.9.2"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 description = "MASQUE proxy server (HTTP/3 CONNECT + CONNECT-UDP)"
 repository = "https://github.com/vcarus/volto"
 documentation = "https://vcarus.github.io/volto/"

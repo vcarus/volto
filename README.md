@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/vcarus/volto/actions/workflows/ci.yml/badge.svg)](https://github.com/vcarus/volto/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/badge/release-v2.9.2-blue)](https://github.com/vcarus/volto/releases/latest)
-[![MSRV](https://img.shields.io/badge/rust-1.100%2B-blue)](docs/deployment.md#building)
+[![MSRV](https://img.shields.io/badge/rust-1.101%2B-blue)](docs/deployment.md#building)
 [![Docs](https://img.shields.io/badge/docs-manual-8da0cb)](https://vcarus.github.io/volto/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Ask DeepWiki](https://img.shields.io/badge/DeepWiki-ask-blue)](https://deepwiki.com/vcarus/volto)

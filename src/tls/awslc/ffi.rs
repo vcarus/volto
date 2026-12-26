@@ -4,6 +4,7 @@
 //! frees anything by hand.
 
 use std::ffi::{CStr, c_char, c_int};
+use std::fmt::Write as _;
 use std::ptr::NonNull;
 
 use anyhow::{Result, bail};
@@ -11,7 +12,7 @@ use aws_lc_sys as sys;
 
 /// Drains AWS-LC's thread-local error queue into one line.
 pub(super) fn error_stack() -> String {
-    let mut parts = Vec::new();
+    let mut out = String::new();
     loop {
         // SAFETY: ERR_get_error takes no arguments and only pops the calling thread's error queue.
         let code = unsafe { sys::ERR_get_error() };
@@ -25,12 +26,15 @@ pub(super) fn error_stack() -> String {
             sys::ERR_error_string_n(code, buf.as_mut_ptr(), buf.len());
             CStr::from_ptr(buf.as_ptr())
         };
-        parts.push(text.to_string_lossy().into_owned());
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        let _ = write!(out, "{}", text.display());
     }
-    if parts.is_empty() {
+    if out.is_empty() {
         "no error on the AWS-LC error queue".to_owned()
     } else {
-        parts.join("; ")
+        out
     }
 }
 

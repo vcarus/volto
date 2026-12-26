@@ -528,7 +528,7 @@ action   = iptables[name=volto, port=443, protocol=udp]
 
 ## Building
 
-Rust 1.100 or newer. Build against the committed `Cargo.lock` so dependencies match release builds:
+Rust 1.101 or newer. Build against the committed `Cargo.lock` so dependencies match release builds:
 
 ```sh
 cargo build --release --locked      # target/release/volto
