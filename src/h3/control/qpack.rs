@@ -245,3 +245,85 @@ pub(crate) fn qpack_instruction(kind: QpackStream, first: u8) -> Result<bool, Vi
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use crate::varint::VARINT_MAX;
+
+    use super::{QpackProgress, QpackStream, qpack_instruction};
+
+    /// Proves over all symbolic `(QpackStream, u8)` lead bytes and 10-byte continuation sequences
+    /// that `qpack_instruction` and `QpackProgress::take` never panic or overflow, accept only
+    /// `0x20` (zero capacity) on `Encoder` and `0x40..=0x7f` on `Decoder` (continuing iff `0x7f`),
+    /// enforce `<= VARINT_MAX` (`2^62 - 1`), and deterministically reject a 10th continuation byte
+    /// (`shift > 56`) with the stream's `QPACK_*_STREAM_ERROR` (D75, D169).
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn proof_qpack_stream_progress_bounds_and_totality() {
+        let encoder: bool = kani::any();
+        let kind = if encoder {
+            QpackStream::Encoder
+        } else {
+            QpackStream::Decoder
+        };
+        let first: u8 = kani::any();
+
+        let mut progress = QpackProgress::default();
+        let lead = qpack_instruction(kind, first);
+        let stepped = progress.take(kind, first);
+
+        match lead {
+            Ok(continues) => {
+                assert!(stepped.is_ok());
+                if encoder {
+                    assert_eq!(first, 0x20);
+                    assert!(!continues);
+                    assert_eq!(progress.integer_state(), None);
+                } else {
+                    assert!((0x40..=0x7f).contains(&first));
+                    assert_eq!(continues, first == 0x7f);
+                    if continues {
+                        assert_eq!(progress.integer_state(), Some((63, 0)));
+                    } else {
+                        assert_eq!(progress.integer_state(), None);
+                    }
+                }
+            }
+            Err(violation) => {
+                assert_eq!(violation.code(), kind.code());
+                let err = stepped.expect_err("take must reject invalid lead byte");
+                assert_eq!(err.code(), kind.code());
+                assert_eq!(progress.integer_state(), None);
+            }
+        }
+
+        let decoder_kind = QpackStream::Decoder;
+        let mut dec = QpackProgress::default();
+        assert!(dec.take(decoder_kind, 0x7f).is_ok());
+        assert_eq!(dec.integer_state(), Some((63, 0)));
+
+        let cont: [u8; 10] = kani::any();
+        let mut i = 0usize;
+        while i < cont.len() {
+            let byte = cont[i];
+            match dec.take(decoder_kind, byte) {
+                Ok(()) => {
+                    assert!(i < 9);
+                    if let Some((value, shift)) = dec.integer_state() {
+                        assert!(value <= VARINT_MAX);
+                        assert_eq!(shift, u32::try_from((i + 1) * 7).unwrap());
+                        assert_ne!(byte & 0x80, 0);
+                    } else {
+                        assert_eq!(byte & 0x80, 0);
+                        break;
+                    }
+                }
+                Err(violation) => {
+                    assert_eq!(violation.code(), decoder_kind.code());
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+}

@@ -440,28 +440,6 @@ impl Rules {
             self.decoder.take(QpackStream::Decoder, byte)
         }
     }
-
-    /// Zero-heap QPACK stream selector for Kani harnesses without constructing [`Rules`].
-    #[cfg(kani)]
-    pub(crate) const fn qpack_stream(encoder: bool) -> QpackStream {
-        if encoder {
-            QpackStream::Encoder
-        } else {
-            QpackStream::Decoder
-        }
-    }
-
-    /// Zero-heap [`QpackProgress`] initial state for Kani harnesses.
-    #[cfg(kani)]
-    pub(crate) const fn qpack_progress() -> QpackProgress {
-        QpackProgress::Instruction
-    }
-
-    /// Direct zero-heap entry to `qpack_instruction` for Kani harnesses.
-    #[cfg(kani)]
-    pub(crate) fn qpack_instruction(kind: QpackStream, first: u8) -> Result<bool, Violation> {
-        self::qpack::qpack_instruction(kind, first)
-    }
 }
 
 /// Reads a unidirectional stream's type, the varint it opens with.
