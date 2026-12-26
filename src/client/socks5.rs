@@ -176,8 +176,9 @@ pub enum Command {
 }
 
 /// Borrowed form of [`Command`] for zero-allocation SOCKS5 request parsing.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommandRef<'a> {
+pub enum CommandRef<'a> {
     /// A TCP tunnel to the borrowed address.
     Connect(AddressRef<'a>),
     /// A UDP association.
@@ -249,7 +250,8 @@ pub fn greeting(bytes: &[u8]) -> Result<Option<usize>, GreetingRefusal> {
 ///
 /// `Ok(None)` when more bytes are needed, and `Ok(Some((command, length)))` for a complete request,
 /// with its length. `Err` carries the reply code to refuse the request with.
-pub(crate) fn request_ref(bytes: &[u8]) -> Result<Option<(CommandRef<'_>, usize)>, u8> {
+#[doc(hidden)]
+pub fn request_ref(bytes: &[u8]) -> Result<Option<(CommandRef<'_>, usize)>, u8> {
     let Some(&[version, command, _reserved]) = bytes.first_chunk::<3>() else {
         return Ok(None);
     };

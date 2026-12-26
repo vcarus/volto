@@ -33,9 +33,9 @@ use std::net::SocketAddr;
 
 use libfuzzer_sys::fuzz_target;
 use volto::client::socks5::{
-    Address, Command, Host, HostRef, MAX_DOMAIN, MAX_HANDSHAKE, MAX_REPLY, greeting, method_reply,
-    parse_reply, put_udp_header, reply, reply_buf, request, udp_associate_request,
-    udp_associate_request_buf, udp_header, udp_header_ref,
+    Address, AddressRef, Command, CommandRef, Host, HostRef, MAX_DOMAIN, MAX_HANDSHAKE, MAX_REPLY,
+    greeting, method_reply, parse_reply, put_udp_header, reply, reply_buf, request, request_ref,
+    udp_associate_request, udp_associate_request_buf, udp_header, udp_header_ref,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -45,13 +45,46 @@ fuzz_target!(|data: &[u8]| {
     udp_associate_roundtrip(data);
 });
 
+/// Asserts that `addr_ref` names the exact same host and port as `addr`.
+fn assert_address_parity(addr_ref: AddressRef<'_>, addr: &Address) {
+    assert_eq!(addr_ref.port, addr.port);
+    match (addr_ref.host, &addr.host) {
+        (HostRef::Ip(a), Host::Ip(b)) => assert_eq!(a, *b),
+        (HostRef::Name(a), Host::Name(b)) => assert_eq!(a, &**b),
+        _ => panic!("borrowed and owned SOCKS5 addresses disagreed on host variant"),
+    }
+}
+
+/// Parses a SOCKS5 request with both `request_ref` and `request`, asserting exact differential
+/// equivalence across `Ok(None)`, `Ok(Some(_))`, and `Err(code)`.
+fn request_checked(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
+    let borrowed = request_ref(bytes);
+    let owned = request(bytes);
+    match (&borrowed, &owned) {
+        (Ok(None), Ok(None)) => {}
+        (
+            Ok(Some((CommandRef::Connect(addr_ref), len_ref))),
+            Ok(Some((Command::Connect(addr), len))),
+        ) => {
+            assert_eq!(len_ref, len);
+            assert_address_parity(*addr_ref, addr);
+        }
+        (Ok(Some((CommandRef::UdpAssociate, len_ref))), Ok(Some((Command::UdpAssociate, len)))) => {
+            assert_eq!(len_ref, len);
+        }
+        (Err(code_ref), Err(code)) => assert_eq!(code_ref, code),
+        _ => panic!("request_ref and request disagreed: {borrowed:?} vs {owned:?}"),
+    }
+    owned
+}
+
 /// Reads `data` as a connection: a greeting, then a request on what follows.
 fn handshake(data: &[u8]) {
     let Some(Ok(read)) = first_answer(data, 0, greeting, |&length| length) else {
         return;
     };
     let rest = &data[read..];
-    match first_answer(rest, read, request, |&(_, length)| length) {
+    match first_answer(rest, read, request_checked, |&(_, length)| length) {
         Some(Ok((Command::Connect(address), length))) => {
             // After the version, the command and the reserved byte.
             check(&address, &rest[3..length]);
@@ -87,7 +120,7 @@ fn udp_associate_roundtrip(trailing: &[u8]) {
         assert_eq!(stack.as_slice().len(), expected_len);
         assert_eq!(stack.as_slice(), heap.as_slice());
         assert_eq!(
-            request(stack.as_slice()),
+            request_checked(stack.as_slice()),
             Ok(Some((Command::UdpAssociate, expected_len)))
         );
 
@@ -95,7 +128,7 @@ fn udp_associate_roundtrip(trailing: &[u8]) {
         with_trailing.extend_from_slice(stack.as_slice());
         with_trailing.extend_from_slice(trailing);
         assert_eq!(
-            request(&with_trailing),
+            request_checked(&with_trailing),
             Ok(Some((Command::UdpAssociate, expected_len)))
         );
     }
@@ -180,12 +213,7 @@ fn datagram(data: &[u8]) {
     let owned = udp_header(data);
     match (&borrowed, &owned) {
         (Ok((addr_ref, payload_ref)), Ok((addr, payload))) => {
-            assert_eq!(addr_ref.port, addr.port);
-            match (addr_ref.host, &addr.host) {
-                (HostRef::Ip(a), Host::Ip(b)) => assert_eq!(a, *b),
-                (HostRef::Name(a), Host::Name(b)) => assert_eq!(a, &**b),
-                _ => panic!("udp_header_ref and udp_header disagreed on host variant"),
-            }
+            assert_address_parity(*addr_ref, addr);
             assert_eq!(payload_ref.as_ptr(), payload.as_ptr());
             assert_eq!(payload_ref.len(), payload.len());
         }
