@@ -83,6 +83,7 @@ fn write_diagnostics(
             writeln!(out, "used = true")?;
             writeln!(out, "cli = {}", cli.display())?;
             writeln!(out, "cli_exists = {}", cli.is_file())?;
+            writeln!(out, "cli_executable = {}", cli_executable(cli))?;
         }
         None => writeln!(out, "used = false")?,
     }
@@ -165,6 +166,22 @@ fn format_nofile_soft_line(soft: Option<u64>, max_udp_flows: usize) -> String {
     }
 }
 
+/// Reports whether `path` is a regular file (following symlinks) with an execute bit on Unix,
+/// matching the `surge.cli` preflight check in `client::config`.
+fn cli_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 /// Formats the `ech = ...` line from decoded `ECHConfigList` entries.
 fn write_ech(out: &mut dyn Write, ech: Option<&[EchConfigEntry]>) -> io::Result<()> {
     match ech {
@@ -176,6 +193,48 @@ fn write_ech(out: &mut dyn Write, ech: Option<&[EchConfigEntry]>) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_executable_checks_file_existence_and_unix_execute_bits() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("bauta-diag-cli-exec-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&dir.0).expect("create temp dir");
+        assert!(!cli_executable(&dir.0), "directory is not executable");
+        assert!(
+            !cli_executable(&dir.0.join("missing")),
+            "missing file is not executable"
+        );
+
+        let file = dir.0.join("surge-cli");
+        std::fs::write(&file, b"#!/bin/sh\n").expect("write stub");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+            assert!(!cli_executable(&file), "0644 file is not executable");
+
+            for mode in [0o755, 0o100, 0o010, 0o001] {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))
+                    .expect("chmod executable");
+                assert!(
+                    cli_executable(&file),
+                    "mode {mode:04o} should be executable"
+                );
+            }
+        }
+
+        #[cfg(not(unix))]
+        assert!(cli_executable(&file));
+    }
 
     #[test]
     fn nofile_soft_line_reports_tight_sufficient_and_unlimited() {
