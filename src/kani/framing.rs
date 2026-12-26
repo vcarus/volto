@@ -645,3 +645,94 @@ fn proof_tunnel_request_connection_specific_precedence_and_reg_name_host() {
     // Empty bracketed literal exits before `Ipv6Addr::from_str`.
     assert!(parse_host("[]").is_err());
 }
+
+/// Proves over all symbolic `0..=8`-byte ASCII slices that `tunnel::tcp::split_authority` is
+/// total, rejects `@` userinfo, missing/empty/zero/invalid ports, and unbracketed IPv6 colons,
+/// accepts valid `host:port` and `[v6]:port` with ports in `1..=65535`, and enforces the
+/// `MAX_HOST_LEN` (255-byte) host bound without looping over 256 symbolic bytes (D16, D169).
+#[kani::proof]
+#[kani::unwind(18)]
+fn proof_tunnel_tcp_split_authority_bounds_and_no_userinfo() {
+    use crate::tunnel::tcp::{MAX_AUTHORITY_LEN, split_authority};
+    use crate::tunnel::{MAX_HOST_LEN, parse_host};
+
+    let raw: [u8; 8] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+    let mut i = 0;
+    let mut has_at = false;
+    let mut colons = 0usize;
+    while i < len {
+        kani::assume(raw[i] < 0x80);
+        if raw[i] == b'@' {
+            has_at = true;
+        }
+        if raw[i] == b':' {
+            colons += 1;
+        }
+        i += 1;
+    }
+    let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
+    let parsed = split_authority(text);
+
+    if has_at || colons == 0 || (len > 0 && raw[len - 1] == b':') {
+        assert!(parsed.is_err());
+    }
+    if len > 0 && raw[0] != b'[' && colons >= 2 {
+        assert!(parsed.is_err());
+    }
+
+    if let Ok((host, port)) = parsed {
+        assert!(!has_at);
+        assert!(colons >= 1);
+        assert!(!host.is_empty() && host.len() <= MAX_HOST_LEN);
+        assert!(port >= 1);
+        if raw[0] == b'[' {
+            assert!(host.contains(':'));
+            assert!(!host.contains(['[', ']']));
+        } else {
+            assert_eq!(colons, 1);
+            assert!(!host.contains([':', '[', ']']));
+        }
+    }
+
+    // Concrete valid and invalid boundaries within the 8-byte unwind bound.
+    assert_eq!(split_authority("a:1"), Ok(("a", 1)));
+    assert_eq!(split_authority("a:65535"), Ok(("a", 65535)));
+    assert_eq!(split_authority("[::1]:80"), Ok(("::1", 80)));
+    assert!(split_authority("u@a:80").is_err());
+    assert!(split_authority("::1:80").is_err());
+    assert!(split_authority("a:0").is_err());
+    assert!(split_authority("a:").is_err());
+    assert!(split_authority("a").is_err());
+
+    // Explicit >255-byte host rejection via `parse_host`'s O(1) length guard (zero loop
+    // iterations, avoiding `memchr` unwinding over 256+ bytes under `unwind(18)`).
+    const OVER_255_HOST: &str = concat!(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    const BRACKETED_OVER_255_HOST: &str = concat!(
+        "[",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "]",
+    );
+    assert_eq!(MAX_HOST_LEN, 255);
+    assert_eq!(MAX_AUTHORITY_LEN, MAX_HOST_LEN + 8);
+    assert_eq!(OVER_255_HOST.len(), MAX_HOST_LEN + 1);
+    assert!(parse_host(OVER_255_HOST).is_err());
+    assert!(parse_host(BRACKETED_OVER_255_HOST).is_err());
+}

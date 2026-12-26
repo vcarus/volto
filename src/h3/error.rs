@@ -561,3 +561,94 @@ mod tests {
         assert_eq!(fatal.to_string(), violation.to_string());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{Code, Violation};
+
+    /// Proves over all symbolic 64-bit error codes and every [`Violation`] constructor that
+    /// connection-level violations never downgrade to stream scope, stream-level and
+    /// `field_section_too_large` violations escalate cleanly and idempotently to connection scope
+    /// via `into_fatal` (clearing 431 eligibility while preserving `code()`), and every registered
+    /// RFC 9114 §8.1, RFC 9204 §6, and RFC 9297 §5.2 wire code matches its registry value without
+    /// heap allocation or panic (D78, D169).
+    #[kani::proof]
+    fn proof_h3_violation_class_and_fatal_escalation_invariants() {
+        let raw_code: u64 = kani::any();
+        let code = Code::new(raw_code);
+        assert_eq!(code.value(), raw_code);
+
+        // Stream violation: starts non-fatal and non-431, escalates cleanly and idempotently.
+        let stream = Violation::stream(code, "stream");
+        assert_eq!(stream.code(), code);
+        assert!(!stream.is_connection_error());
+        assert!(!stream.is_field_section_too_large());
+
+        let stream_fatal = stream.into_fatal();
+        assert_eq!(stream_fatal.code(), code);
+        assert!(stream_fatal.is_connection_error());
+        assert!(!stream_fatal.is_field_section_too_large());
+
+        let stream_fatal_twice = stream_fatal.into_fatal();
+        assert_eq!(stream_fatal_twice.code(), code);
+        assert!(stream_fatal_twice.is_connection_error());
+        assert!(!stream_fatal_twice.is_field_section_too_large());
+
+        // Connection violation: starts fatal and never downgrades on escalation.
+        let conn = Violation::connection(code, "conn");
+        assert_eq!(conn.code(), code);
+        assert!(conn.is_connection_error());
+        assert!(!conn.is_field_section_too_large());
+
+        let conn_fatal = conn.into_fatal();
+        assert_eq!(conn_fatal.code(), code);
+        assert!(conn_fatal.is_connection_error());
+        assert!(!conn_fatal.is_field_section_too_large());
+
+        // Field-section-too-large violation: starts as a 431-eligible H3_EXCESSIVE_LOAD stream
+        // error, and escalation to critical-stream connection error clears 431 eligibility.
+        let oversized = Violation::field_section_too_large("headers");
+        assert_eq!(oversized.code(), Code::H3_EXCESSIVE_LOAD);
+        assert!(!oversized.is_connection_error());
+        assert!(oversized.is_field_section_too_large());
+
+        let oversized_fatal = oversized.into_fatal();
+        assert_eq!(oversized_fatal.code(), Code::H3_EXCESSIVE_LOAD);
+        assert!(oversized_fatal.is_connection_error());
+        assert!(!oversized_fatal.is_field_section_too_large());
+
+        let oversized_fatal_twice = oversized_fatal.into_fatal();
+        assert_eq!(oversized_fatal_twice.code(), Code::H3_EXCESSIVE_LOAD);
+        assert!(oversized_fatal_twice.is_connection_error());
+        assert!(!oversized_fatal_twice.is_field_section_too_large());
+
+        // Exact wire values for RFC 9297 §5.2, RFC 9114 §8.1, and RFC 9204 §6 registered codes.
+        macro_rules! check_code {
+            ($registered:expr, $wire:expr) => {
+                assert_eq!($registered.value(), $wire);
+                assert_eq!(Code::new($wire), $registered);
+            };
+        }
+        check_code!(Code::H3_DATAGRAM_ERROR, 0x33);
+        check_code!(Code::H3_NO_ERROR, 0x100);
+        check_code!(Code::H3_GENERAL_PROTOCOL_ERROR, 0x101);
+        check_code!(Code::H3_INTERNAL_ERROR, 0x102);
+        check_code!(Code::H3_STREAM_CREATION_ERROR, 0x103);
+        check_code!(Code::H3_CLOSED_CRITICAL_STREAM, 0x104);
+        check_code!(Code::H3_FRAME_UNEXPECTED, 0x105);
+        check_code!(Code::H3_FRAME_ERROR, 0x106);
+        check_code!(Code::H3_EXCESSIVE_LOAD, 0x107);
+        check_code!(Code::H3_ID_ERROR, 0x108);
+        check_code!(Code::H3_SETTINGS_ERROR, 0x109);
+        check_code!(Code::H3_MISSING_SETTINGS, 0x10a);
+        check_code!(Code::H3_REQUEST_REJECTED, 0x10b);
+        check_code!(Code::H3_REQUEST_CANCELLED, 0x10c);
+        check_code!(Code::H3_REQUEST_INCOMPLETE, 0x10d);
+        check_code!(Code::H3_MESSAGE_ERROR, 0x10e);
+        check_code!(Code::H3_CONNECT_ERROR, 0x10f);
+        check_code!(Code::H3_VERSION_FALLBACK, 0x110);
+        check_code!(Code::QPACK_DECOMPRESSION_FAILED, 0x200);
+        check_code!(Code::QPACK_ENCODER_STREAM_ERROR, 0x201);
+        check_code!(Code::QPACK_DECODER_STREAM_ERROR, 0x202);
+    }
+}
