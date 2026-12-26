@@ -627,3 +627,58 @@ fn socks5_socket_try_send_reentrant_call_does_not_panic_and_keeps_larger_scratch
         "expected larger nested scratch buffer to stay retained, got {cap}"
     );
 }
+
+/// `Proxy::new` pre-sizes its SOCKS5 UDP carrier header to `target.udp_header_len()` and encodes
+/// the exact wire bytes for IPv4, IPv6, and domain targets without reallocation.
+#[tokio::test]
+async fn proxy_new_presizes_and_encodes_udp_header_for_all_address_types() {
+    let (_, client_config) =
+        crate::quic::tests::loopback_configs(crate::quicapi::TransportConfig::default());
+    let endpoint = crate::quic::client_endpoint(
+        None,
+        client_config,
+        crate::quic::Datapath::Socket,
+        None,
+        false,
+        Duration::from_millis(333),
+        80,
+    )
+    .expect("client endpoint");
+    let proxy_addr: SocketAddr = "127.0.0.1:1089".parse().expect("proxy addr");
+
+    let targets = [
+        Address {
+            host: Host::Ip(Ipv4Addr::new(203, 0, 113, 10).into()),
+            port: 443,
+        },
+        Address {
+            host: Host::Ip("2001:db8::42".parse::<Ipv6Addr>().expect("v6").into()),
+            port: 8443,
+        },
+        Address {
+            host: Host::Name("proxy.example.com".into()),
+            port: 443,
+        },
+        Address {
+            host: Host::Name("d".repeat(socks5::MAX_DOMAIN).into()),
+            port: 65535,
+        },
+    ];
+
+    for target in targets {
+        let expected_len = target.udp_header_len();
+        let mut expected = Vec::with_capacity(expected_len);
+        put_udp_header(&mut expected, &target);
+        assert_eq!(expected.len(), expected_len);
+        assert_eq!(expected.capacity(), expected_len);
+
+        let proxy = Proxy::new(endpoint.proxy_rebinder(), proxy_addr, &target);
+        assert_eq!(proxy.inner.header.len(), expected_len);
+        assert_eq!(proxy.inner.header.as_ref(), expected.as_slice());
+
+        let (decoded, payload) =
+            socks5::udp_header(&proxy.inner.header).expect("valid SOCKS5 UDP header");
+        assert_eq!(decoded, target);
+        assert!(payload.is_empty());
+    }
+}

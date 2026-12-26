@@ -125,7 +125,7 @@ struct Active {
 impl Proxy {
     /// A SOCKS5 UDP carrier speaking to `proxy` and addressing every datagram to `target`.
     pub(super) fn new(rebinder: ProxyRebinder, proxy: SocketAddr, target: &Address) -> Self {
-        let mut header = Vec::new();
+        let mut header = Vec::with_capacity(target.udp_header_len());
         put_udp_header(&mut header, target);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
@@ -357,7 +357,7 @@ async fn handshake(proxy: SocketAddr) -> Result<(TcpStream, SocketAddr)> {
                 "server.socks5_proxy = {proxy} closed the connection before answering UDP ASSOCIATE"
             );
         }
-        filled += read;
+        filled = filled.saturating_add(read);
         match parse_reply(&reply_buf[..filled]) {
             Ok(Some((bound, length))) => {
                 ensure!(
