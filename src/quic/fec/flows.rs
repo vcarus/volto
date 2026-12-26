@@ -873,7 +873,7 @@ mod tests {
         assert_eq!(receiver.counts.repairs_received, u64::MAX);
         assert_eq!(receiver.counts.recovered, u64::MAX);
 
-        // Burst 2: deliver repair first then source 3, triggering recovery inside `Receiver::source`.
+        // Burst 2: deliver repair then source 3, triggering recovery inside `Receiver::source`.
         let mut encoder2 = Encoder::default();
         encoder2.open(2);
         encoder2.push(2, b"gamma-2", now);
