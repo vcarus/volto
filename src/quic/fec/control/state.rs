@@ -334,7 +334,7 @@ impl LoopState {
         self.dormancy
     }
 
-    #[cfg(any(test, kani))]
+    #[cfg(test)]
     pub(crate) fn epoch(&self) -> Epoch {
         self.epoch
     }

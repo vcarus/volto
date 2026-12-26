@@ -499,8 +499,9 @@ fn proof_logfmt_sampler_and_systemd_heartbeat() {
         }
         _ => {
             // Bounded microsecond domain keeps `Duration::from_micros`'s `/ 1_000_000` division
-            // compact for Kissat SAT while spanning zero, sub-floor, exact-floor (2_000_000 us ->
-            // 1 s), and multi-second intervals; 64-bit extremes are verified via explicit corners.
+            // compact for Kissat SAT while spanning zero, sub-floor (`<= 2_001` us -> `usec / 2 <=
+            // 1_000` us == `1 ms` `SHORTEST_HEARTBEAT`), and multi-second intervals; 64-bit
+            // extremes are verified via explicit corners.
             let small: u32 = kani::any();
             kani::assume(small <= 4_000_000);
             let corners = [
@@ -519,7 +520,7 @@ fn proof_logfmt_sampler_and_systemd_heartbeat() {
                 Ok(period) => {
                     assert!(usec > 0);
                     assert!(period >= SHORTEST_HEARTBEAT);
-                    if usec <= 2_000_000 {
+                    if usec <= 2_001 {
                         assert_eq!(period, SHORTEST_HEARTBEAT);
                     } else {
                         assert!(period > SHORTEST_HEARTBEAT);
