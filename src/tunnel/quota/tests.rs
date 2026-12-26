@@ -157,3 +157,27 @@ fn an_accepted_request_does_not_spend_the_tunnel_budget() {
     assert_eq!(quota.live(), 0);
     assert!(quota.is_busy(), "the requests themselves are still running");
 }
+
+/// Both guards hold a single `Arc<QuotaInner>`, so each is pointer-sized on every target.
+#[test]
+fn guards_are_pointer_sized() {
+    assert_eq!(std::mem::size_of::<Slot>(), std::mem::size_of::<usize>());
+    assert_eq!(std::mem::size_of::<Pending>(), std::mem::size_of::<usize>());
+}
+
+/// A zero-limit quota refuses every tunnel slot while remaining immediately idle.
+#[tokio::test]
+async fn zero_limit_quota_refuses_all_slots() {
+    let quota = Quota::new(0);
+    assert_eq!(quota.live(), 0);
+    assert!(!quota.is_busy());
+    assert!(
+        quota.acquire().is_none(),
+        "limit 0 must never hand out a slot"
+    );
+    assert_eq!(quota.live(), 0);
+
+    tokio::time::timeout(Duration::from_secs(5), quota.wait_until_idle())
+        .await
+        .expect("a zero-limit quota with no pending requests is already idle");
+}
