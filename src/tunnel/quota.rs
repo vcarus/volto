@@ -14,6 +14,38 @@ const LIVE_MASK: u64 = 0xffff_ffff;
 /// Increment for one `Pending` request in the upper 32 bits of `QuotaInner::counts`.
 const PENDING_ONE: u64 = 1u64 << 32;
 
+/// Advances the lower 32-bit `live` count by one if it is strictly below `limit`.
+fn try_acquire_packed(counts: u64, limit: u32) -> Option<u64> {
+    if (counts & LIVE_MASK) < u64::from(limit) {
+        Some(counts + 1)
+    } else {
+        None
+    }
+}
+
+/// Advances the upper 32-bit `pending` count by one if it has not reached `u32::MAX`.
+fn try_enter_packed(counts: u64) -> Option<u64> {
+    if (counts >> 32) < u64::from(u32::MAX) {
+        Some(counts + PENDING_ONE)
+    } else {
+        None
+    }
+}
+
+/// Decrements the lower 32-bit `live` count from `prev` and reports whether the packed count
+/// reached zero (requiring an `idle` wake). Caller guarantees `(prev & LIVE_MASK) >= 1`.
+fn release_slot_packed(prev: u64) -> (u64, bool) {
+    let next = prev - 1;
+    (next, next == 0)
+}
+
+/// Decrements the upper 32-bit `pending` count from `prev` and reports whether the packed count
+/// reached zero (requiring an `idle` wake). Caller guarantees `(prev >> 32) >= 1`.
+fn release_pending_packed(prev: u64) -> (u64, bool) {
+    let next = prev - PENDING_ONE;
+    (next, next == 0)
+}
+
 /// Shared state for one connection's [`Quota`], [`Slot`], and [`Pending`] guards.
 ///
 /// Keeping both packed counters and the drain signal in one allocation lets every guard hold a
@@ -78,7 +110,8 @@ impl Drop for Slot {
         // server actually uses, waking the drain before the decrement lets it re-read a non-zero
         // count on another core and park again with nothing left to wake it.
         let prev = self.inner.counts.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
+        let (_, notify) = release_slot_packed(prev);
+        if notify {
             self.inner.idle.notify_one();
         }
     }
@@ -99,7 +132,8 @@ impl Drop for Pending {
         // Decrement first, announce second, only on the exact `(1 << 32) -> 0` transition
         // (`live == 0` and last `Pending` released), for the reason `Slot` does it in that order.
         let prev = self.inner.counts.fetch_sub(PENDING_ONE, Ordering::AcqRel);
-        if prev == PENDING_ONE {
+        let (_, notify) = release_pending_packed(prev);
+        if notify {
             self.inner.idle.notify_one();
         }
     }
@@ -122,7 +156,7 @@ impl Quota {
         self.inner
             .counts
             .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                ((c & LIVE_MASK) < u64::from(self.inner.limit)).then_some(c + 1)
+                try_acquire_packed(c, self.inner.limit)
             })
             .ok()?;
         Some(Slot {
@@ -136,9 +170,7 @@ impl Quota {
     pub(crate) fn enter(&self) -> Pending {
         self.inner
             .counts
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                ((c >> 32) < u64::from(u32::MAX)).then(|| c + PENDING_ONE)
-            })
+            .try_update(Ordering::AcqRel, Ordering::Acquire, try_enter_packed)
             .expect("pending request count overflow");
         Pending {
             inner: Arc::clone(&self.inner),
@@ -184,3 +216,67 @@ impl Slot {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{
+        LIVE_MASK, PENDING_ONE, release_pending_packed, release_slot_packed, try_acquire_packed,
+        try_enter_packed,
+    };
+
+    /// Proves over all 2^64 packed `(pending, live)` states and all 2^32 limits (zero heap
+    /// allocation, zero loops) that `Quota`'s packed-`u64` admission and release transitions never
+    /// bleed between the 32-bit halves, enforce `live <= limit` and `pending <= u32::MAX`, and
+    /// wake `idle` on and only on the exact transition to zero (D96, D169).
+    #[kani::proof]
+    fn proof_quota_packed_counts_no_bleed_and_exact_idle_edge() {
+        let counts: u64 = kani::any();
+        let limit: u32 = kani::any();
+        let live = counts & LIVE_MASK;
+        let pending = counts >> 32;
+
+        // 1. Slot acquisition: succeeds iff `live < limit`, never bleeds into `pending`.
+        match try_acquire_packed(counts, limit) {
+            Some(next) => {
+                assert!(live < u64::from(limit));
+                assert_eq!(next >> 32, pending);
+                assert_eq!(next & LIVE_MASK, live + 1);
+                assert!(next & LIVE_MASK <= u64::from(limit));
+            }
+            None => {
+                assert!(live >= u64::from(limit));
+            }
+        }
+
+        // 2. Pending admission: succeeds iff `pending < u32::MAX`, never bleeds into `live`.
+        match try_enter_packed(counts) {
+            Some(next) => {
+                assert!(pending < u64::from(u32::MAX));
+                assert_eq!(next & LIVE_MASK, live);
+                assert_eq!(next >> 32, pending + 1);
+            }
+            None => {
+                assert_eq!(pending, u64::from(u32::MAX));
+            }
+        }
+
+        // 3. Slot release: never bleeds into `pending`, wakes iff `prev == 1` (`next == 0`).
+        if live >= 1 {
+            let (next, notify) = release_slot_packed(counts);
+            assert_eq!(next >> 32, pending);
+            assert_eq!(next & LIVE_MASK, live - 1);
+            assert_eq!(notify, next == 0);
+            assert_eq!(notify, counts == 1);
+        }
+
+        // 4. Pending release: never bleeds into `live`, wakes iff `prev == PENDING_ONE`
+        // (`next == 0`).
+        if pending >= 1 {
+            let (next, notify) = release_pending_packed(counts);
+            assert_eq!(next & LIVE_MASK, live);
+            assert_eq!(next >> 32, pending - 1);
+            assert_eq!(notify, next == 0);
+            assert_eq!(notify, counts == PENDING_ONE);
+        }
+    }
+}

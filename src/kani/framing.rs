@@ -21,8 +21,8 @@ use crate::tunnel::udp::budget::{
 };
 use crate::tunnel::{JUDGED_CONNECTION_SPECIFIC_FIELDS, first_connection_specific, parse_host};
 use crate::varint::{
-    TypeLength, VARINT_MAX, VARINT_MAX_LEN, peek_varint, put_varint, take_from, varint_len,
-    varint_len_of_first,
+    TypeLength, VARINT_MAX, VARINT_MAX_LEN, peek_two, peek_varint, put_varint, take_from,
+    varint_len, varint_len_of_first,
 };
 
 /// Proves over all 2^62 valid QUIC varint values that canonical encoding never panics, writes
@@ -815,4 +815,62 @@ fn proof_names_host_name_syntax_and_root_relative_bounds() {
             k += 1;
         }
     }
+}
+
+/// Proves over all symbolic `0..=16`-byte stack buffers and all valid `(a, b) <= VARINT_MAX`
+/// pairs (zero heap allocation, zero `memcmp`) that `varint_len_of_first` returns the exact
+/// power-of-two length in `{1, 2, 4, 8}`, `peek_two` is total and agrees with sequential
+/// `peek_varint`, and `put_varint` into a `[u8; 16]` stack slice round-trips `(a, b)` through
+/// `peek_two` with exact length `varint_len(a) + varint_len(b)` (D169).
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_varint_peek_two_and_len_of_first_bounds() {
+    let raw: [u8; 2 * VARINT_MAX_LEN] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+    let slice = &raw[..len];
+
+    if len == 0 {
+        assert_eq!(peek_varint(slice), None);
+        assert_eq!(peek_two(slice), None);
+    } else {
+        let first_len = varint_len_of_first(raw[0]);
+        assert!(matches!(first_len, 1 | 2 | 4 | 8));
+        assert_eq!(first_len, 1usize << (raw[0] >> 6));
+    }
+
+    let sequential = match peek_varint(slice) {
+        Some((a, n1)) => match peek_varint(&slice[n1..]) {
+            Some((b, n2)) => Some((a, b, n1 + n2)),
+            None => None,
+        },
+        None => None,
+    };
+    let paired = peek_two(slice);
+    assert_eq!(paired, sequential);
+    if let Some((a, b, total)) = paired {
+        assert!(a <= VARINT_MAX);
+        assert!(b <= VARINT_MAX);
+        assert!((2..=len).contains(&total));
+        assert!(total <= 2 * VARINT_MAX_LEN);
+    }
+
+    // Stack-only round-trip of two arbitrary valid QUIC varints (`<= VARINT_MAX`).
+    let a: u64 = kani::any();
+    let b: u64 = kani::any();
+    kani::assume(a <= VARINT_MAX && b <= VARINT_MAX);
+
+    let a_len = varint_len(a);
+    let b_len = varint_len(b);
+    let total_len = a_len + b_len;
+    assert!((2..=2 * VARINT_MAX_LEN).contains(&total_len));
+
+    let mut encoded = [0u8; 2 * VARINT_MAX_LEN];
+    {
+        let mut cursor = &mut encoded[..total_len];
+        put_varint(&mut cursor, a);
+        put_varint(&mut cursor, b);
+        assert!(cursor.is_empty());
+    }
+    assert_eq!(peek_two(&encoded[..total_len]), Some((a, b, total_len)));
 }
