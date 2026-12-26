@@ -319,7 +319,7 @@ const PRIVATE_V6_GLOBAL: [(u128, u128); PRIVATE_V6_GLOBAL_COUNT] = {
 // Compile-time proof that `is_private`'s IPv6 fast path matches `PRIVATE_PREFIXES` identically
 // across the entire 128-bit IPv6 space:
 // 1. No IPv6 row has prefix length < 3 (which would straddle `2000::/3` and outside space).
-// 2. Every `/10` block outside `2000::/3` and `ff00::/8` is wholly covered by a row with `len <= 10`.
+// 2. Every `/10` block outside `2000::/3` and `ff00::/8` is wholly covered by a row (`len <= 10`).
 // 3. No IPv6 row overlaps `ff00::/8`.
 const _: () = {
     let mut index = 0;
@@ -329,8 +329,9 @@ const _: () = {
                 len >= 3,
                 "an IPv6 prefix shorter than /3 would straddle 2000::/3"
             );
+            let overlap_mask = v6_mask(if len < 8 { len } else { 8 });
             assert!(
-                (base.to_bits() >> 120) != 0xff,
+                ((base.to_bits() ^ (0xffu128 << 120)) & overlap_mask) != 0,
                 "multicast ff00::/8 belongs in is_never_allowed, not PRIVATE_PREFIXES"
             );
         }
