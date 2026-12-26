@@ -448,106 +448,130 @@ fn proof_client_transport_limits_mtu_invariants() {
     assert!(at_hi.max_udp_payload_size <= at_lo.max_udp_payload_size);
 }
 
-/// Proves with zero heap allocation that stack-encoded `socks5::reply_buf(rep, SocketAddr)` (`V4`
-/// 10 B and `V6` 22 B) emits RFC 1928 §6 wire bytes (`VER=0x05, REP, RSV=0x00, ATYP=0x01|0x04`)
-/// whose address and port round-trip losslessly through `parse_reply` (with `Failed(rep)` on
-/// non-zero `rep` and `Ok(None)` on truncated prefixes), and that `udp_associate_request_buf`
-/// round-trips through `socks5::request` without panic or out-of-bounds indexing (D164, D169).
+/// Proves with zero heap allocation, zero slice `memcmp`, and zero `fmt::Debug` virtual dispatch
+/// that stack-encoded `socks5::reply_buf(rep, SocketAddr)` (`V4` 10 B and `V6` 22 B) emits RFC
+/// 1928 §6 wire bytes (`VER=0x05, REP, RSV=0x00, ATYP=0x01|0x04`) whose address and port
+/// round-trip losslessly through `parse_reply` (with `Failed(rep)` on non-zero `rep` and
+/// `Ok(None)` on truncated prefixes), and that `udp_associate_request_buf` round-trips through
+/// `socks5::request` without panic or out-of-bounds indexing (D164, D169).
 #[kani::proof]
-#[kani::unwind(24)]
+#[kani::unwind(6)]
 fn proof_socks5_reply_buf_and_udp_associate_request_roundtrip() {
     let rep: u8 = kani::any();
     let port: u16 = kani::any();
     let is_v6: bool = kani::any();
 
     if !is_v6 {
-        let octets: [u8; 4] = kani::any();
-        let ip = IpAddr::V4(Ipv4Addr::from(octets));
-        let bound = SocketAddr::new(ip, port);
+        let ip_bits: u32 = kani::any();
+        let ip = Ipv4Addr::from_bits(ip_bits);
+        let bound = SocketAddr::new(IpAddr::V4(ip), port);
         let buf = reply_buf(rep, bound);
         let wire = buf.as_slice();
-        assert_eq!(wire.len(), 10);
-        assert_eq!(wire[0], 0x05);
-        assert_eq!(wire[1], rep);
-        assert_eq!(wire[2], 0x00);
-        assert_eq!(wire[3], 0x01);
-        assert_eq!(wire[4..8], octets);
-        assert_eq!(wire[8..10], port.to_be_bytes());
+        assert!(wire.len() == 10);
+        assert!(wire[0] == 0x05 && wire[1] == rep && wire[2] == 0x00 && wire[3] == 0x01);
+        assert!(u32::from_be_bytes([wire[4], wire[5], wire[6], wire[7]]) == ip_bits);
+        assert!(u16::from_be_bytes([wire[8], wire[9]]) == port);
 
         if rep == 0x00 {
-            assert_eq!(
-                parse_reply(wire),
+            match parse_reply(wire) {
                 Ok(Some((
                     Address {
-                        host: Host::Ip(ip),
-                        port,
+                        host: Host::Ip(IpAddr::V4(got_ip)),
+                        port: got_port,
                     },
                     10,
-                )))
-            );
+                ))) => {
+                    assert!(got_ip.to_bits() == ip_bits && got_port == port);
+                }
+                _ => panic!("valid IPv4 reply_buf must parse cleanly"),
+            }
         } else {
-            assert_eq!(parse_reply(wire), Err(ReplyRefusal::Failed(rep)));
+            assert!(matches!(parse_reply(wire), Err(ReplyRefusal::Failed(c)) if c == rep));
         }
 
         let trunc: usize = kani::any();
         kani::assume(trunc < 10);
         if rep == 0x00 || trunc < 2 {
-            assert_eq!(parse_reply(&wire[..trunc]), Ok(None));
+            assert!(matches!(parse_reply(&wire[..trunc]), Ok(None)));
         } else {
-            assert_eq!(parse_reply(&wire[..trunc]), Err(ReplyRefusal::Failed(rep)));
+            assert!(matches!(
+                parse_reply(&wire[..trunc]),
+                Err(ReplyRefusal::Failed(c)) if c == rep
+            ));
         }
+
+        let req = udp_associate_request_buf(false);
+        let req_wire = req.as_slice();
+        assert!(req_wire.len() == 10);
+        assert!(
+            req_wire[0] == 0x05
+                && req_wire[1] == 0x03
+                && req_wire[2] == 0x00
+                && req_wire[3] == 0x01
+        );
+        assert!(matches!(
+            socks5_request(req_wire),
+            Ok(Some((Command::UdpAssociate, 10)))
+        ));
+        let req_trunc: usize = kani::any();
+        kani::assume(req_trunc < 10);
+        assert!(matches!(socks5_request(&req_wire[..req_trunc]), Ok(None)));
     } else {
-        let octets: [u8; 16] = kani::any();
-        let ip = IpAddr::V6(Ipv6Addr::from(octets));
-        let bound = SocketAddr::new(ip, port);
+        let ip_bits: u128 = kani::any();
+        let ip = Ipv6Addr::from_bits(ip_bits);
+        let bound = SocketAddr::new(IpAddr::V6(ip), port);
         let buf = reply_buf(rep, bound);
         let wire = buf.as_slice();
-        assert_eq!(wire.len(), 22);
-        assert_eq!(wire[0], 0x05);
-        assert_eq!(wire[1], rep);
-        assert_eq!(wire[2], 0x00);
-        assert_eq!(wire[3], 0x04);
-        assert_eq!(wire[4..20], octets);
-        assert_eq!(wire[20..22], port.to_be_bytes());
+        assert!(wire.len() == 22);
+        assert!(wire[0] == 0x05 && wire[1] == rep && wire[2] == 0x00 && wire[3] == 0x04);
+        let mut got_octets = [0u8; 16];
+        got_octets.copy_from_slice(&wire[4..20]);
+        assert!(u128::from_be_bytes(got_octets) == ip_bits);
+        assert!(u16::from_be_bytes([wire[20], wire[21]]) == port);
 
         if rep == 0x00 {
-            assert_eq!(
-                parse_reply(wire),
+            match parse_reply(wire) {
                 Ok(Some((
                     Address {
-                        host: Host::Ip(ip),
-                        port,
+                        host: Host::Ip(IpAddr::V6(got_ip)),
+                        port: got_port,
                     },
                     22,
-                )))
-            );
+                ))) => {
+                    assert!(got_ip.to_bits() == ip_bits && got_port == port);
+                }
+                _ => panic!("valid IPv6 reply_buf must parse cleanly"),
+            }
         } else {
-            assert_eq!(parse_reply(wire), Err(ReplyRefusal::Failed(rep)));
+            assert!(matches!(parse_reply(wire), Err(ReplyRefusal::Failed(c)) if c == rep));
         }
 
         let trunc: usize = kani::any();
         kani::assume(trunc < 22);
         if rep == 0x00 || trunc < 2 {
-            assert_eq!(parse_reply(&wire[..trunc]), Ok(None));
+            assert!(matches!(parse_reply(&wire[..trunc]), Ok(None)));
         } else {
-            assert_eq!(parse_reply(&wire[..trunc]), Err(ReplyRefusal::Failed(rep)));
+            assert!(matches!(
+                parse_reply(&wire[..trunc]),
+                Err(ReplyRefusal::Failed(c)) if c == rep
+            ));
         }
+
+        let req = udp_associate_request_buf(true);
+        let req_wire = req.as_slice();
+        assert!(req_wire.len() == 22);
+        assert!(
+            req_wire[0] == 0x05
+                && req_wire[1] == 0x03
+                && req_wire[2] == 0x00
+                && req_wire[3] == 0x04
+        );
+        assert!(matches!(
+            socks5_request(req_wire),
+            Ok(Some((Command::UdpAssociate, 22)))
+        ));
+        let req_trunc: usize = kani::any();
+        kani::assume(req_trunc < 22);
+        assert!(matches!(socks5_request(&req_wire[..req_trunc]), Ok(None)));
     }
-
-    let req = udp_associate_request_buf(is_v6);
-    let req_wire = req.as_slice();
-    let expected_len = if is_v6 { 22 } else { 10 };
-    assert_eq!(req_wire.len(), expected_len);
-    assert_eq!(req_wire[0], 0x05);
-    assert_eq!(req_wire[1], 0x03);
-    assert_eq!(req_wire[2], 0x00);
-    assert_eq!(req_wire[3], if is_v6 { 0x04 } else { 0x01 });
-    assert_eq!(
-        socks5_request(req_wire),
-        Ok(Some((Command::UdpAssociate, expected_len)))
-    );
-
-    let req_trunc: usize = kani::any();
-    kani::assume(req_trunc < expected_len);
-    assert_eq!(socks5_request(&req_wire[..req_trunc]), Ok(None));
 }
