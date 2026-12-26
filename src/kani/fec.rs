@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use crate::fec::{
-    self, MAX_BURST, MOST, PendingWindow, RING_LEN, SEQ_BITS, SEQ_MASK, code_key, ring_covers,
-    ring_seq_of, ring_slot, rule_need,
+    self, MAX_BURST, MAX_WINDOW, MOST, PendingWindow, QUIET, RING_LEN, SEQ_BITS, SEQ_MASK,
+    TinyMt32, close_counts, code_key, gf_add_mul, gf_inverse, gf_mul, gf_mul_into,
+    gf_scale_in_place, ring_covers, ring_seq_of, ring_slot, rule_need,
 };
 use crate::quic::fec::{
     AGES, Dormancy, Epoch, LoopState, NONCE_LEN, RecvMode, SETTLING_PERIOD, SETTLING_SOURCES,
@@ -357,6 +358,96 @@ fn proof_fec_bounded_age_and_segments_fit_bounds() {
                 && (NONCE_LEN..=largest).contains(&first)
                 && (NONCE_LEN..=largest).contains(&last);
             assert_eq!(fits, expected);
+        }
+    }
+}
+
+/// Proves with zero heap allocation and O(1) table lookups that `GF(2^8)` multiplication and
+/// inversion satisfy the field identity, commutativity, distributivity, and multiplicative inverse
+/// axioms over all symbolic bytes, and that `add_mul`, `scale_in_place`, and `mul_into` match
+/// element-wise `gf::mul` across `c == 0`, `c == 1`, and `c >= 2` (D150, D169).
+#[kani::proof]
+fn proof_fec_gf256_field_axioms_and_slice_ops() {
+    let case: u8 = kani::any();
+    match case & 1 {
+        0 => {
+            let a: u8 = kani::any();
+            let b: u8 = kani::any();
+            let c: u8 = kani::any();
+
+            assert_eq!(gf_mul(a, 0), 0);
+            assert_eq!(gf_mul(a, 1), a);
+            assert_eq!(gf_mul(a, b), gf_mul(b, a));
+            assert_eq!(gf_mul(a, b ^ c), gf_mul(a, b) ^ gf_mul(a, c));
+            assert_eq!(gf_inverse(0), 0);
+            if a != 0 {
+                let inv = gf_inverse(a);
+                assert_ne!(inv, 0);
+                assert_eq!(gf_mul(a, inv), 1);
+                assert_eq!(gf_inverse(inv), a);
+            }
+        }
+        _ => {
+            let c: u8 = kani::any();
+            let src: [u8; 3] = kani::any();
+            let init: [u8; 3] = kani::any();
+
+            let mut dst = init;
+            gf_add_mul(&mut dst, c, &src);
+
+            let mut scaled = init;
+            gf_scale_in_place(&mut scaled, c);
+
+            let mut out = init;
+            gf_mul_into(&mut out, c, &src);
+
+            for i in 0..3 {
+                assert_eq!(dst[i], init[i] ^ gf_mul(c, src[i]));
+                assert_eq!(scaled[i], gf_mul(c, init[i]));
+                assert_eq!(out[i], gf_mul(c, src[i]));
+            }
+        }
+    }
+}
+
+/// Proves with zero heap allocation that `TinyMt32::new(seed)` and `generate_uint32` / `rand256`
+/// are total and overflow-free for all 2^32 seeds with `rand256()` equal to the low byte of
+/// `generate_uint32()`, and that `fec::encoder::close_counts` keeps `share`, `count`, and `left`
+/// strictly within `1..=planned <= MAX_BURST` and `left <= QUIET` across all valid
+/// `(burst, planned, size)` tuples (D150, D169).
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_fec_tinymt32_and_encoder_counts_in_bounds() {
+    let case: u8 = kani::any();
+    match case & 1 {
+        0 => {
+            let seed: u32 = kani::any();
+            let mut rng = TinyMt32::new(seed);
+            let mut rng2 = TinyMt32::new(seed);
+            let word = rng.generate_uint32();
+            let byte = rng2.rand256();
+            assert_eq!(byte, word.to_le_bytes()[0]);
+        }
+        _ => {
+            let burst: usize = kani::any();
+            let planned: u8 = kani::any();
+            let size: usize = kani::any();
+            kani::assume((1..=MAX_BURST).contains(&burst));
+            kani::assume((1..=MOST).contains(&planned));
+            kani::assume((burst..=MAX_WINDOW).contains(&size));
+
+            let (share, count, left) = close_counts(burst, planned, size);
+            let planned_usize = usize::from(planned);
+            assert!((1..=planned_usize).contains(&share));
+            assert!((1..=planned_usize).contains(&count));
+            assert!(left <= QUIET);
+            assert!(count + left <= planned_usize && planned_usize <= MAX_BURST);
+            if size == burst {
+                assert_eq!(count, rule_need(burst, planned));
+                assert_eq!(left, 0);
+            } else {
+                assert_eq!(count, share);
+            }
         }
     }
 }

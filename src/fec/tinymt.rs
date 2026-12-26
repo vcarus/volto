@@ -15,13 +15,13 @@ const SH8: u32 = 8;
 const MASK: u32 = 0x7fff_ffff;
 
 /// The 127-bit state of `tinymt32_t`. The parameters it also carries in C are the constants above.
-pub(super) struct TinyMt32 {
+pub(crate) struct TinyMt32 {
     status: [u32; 4],
 }
 
 impl TinyMt32 {
     /// `tinymt32_init`.
-    pub(super) fn new(seed: u32) -> Self {
+    pub(crate) fn new(seed: u32) -> Self {
         let mut status = [seed, MAT1, MAT2, TMAT];
         for i in 1..8 {
             let previous = status[(i - 1) & 3];
@@ -37,13 +37,13 @@ impl TinyMt32 {
     }
 
     /// `tinymt32_generate_uint32`.
-    pub(super) fn generate_uint32(&mut self) -> u32 {
+    pub(crate) fn generate_uint32(&mut self) -> u32 {
         self.next_state();
         self.temper()
     }
 
     /// `tinymt32_rand256`: the low 8 bits of the next output.
-    pub(super) fn rand256(&mut self) -> u8 {
+    pub(crate) fn rand256(&mut self) -> u8 {
         self.generate_uint32().to_le_bytes()[0]
     }
 

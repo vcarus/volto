@@ -33,10 +33,19 @@ pub use decoder::Decoder;
 pub(crate) use decoder::{RING_LEN, ring_covers, ring_seq_of, ring_slot};
 #[cfg(any(test, kani))]
 pub(crate) use encoder::QUIET;
+#[cfg(kani)]
+pub(crate) use encoder::close_counts;
 pub(crate) use encoder::{Encoder, Window};
+#[cfg(kani)]
+pub(crate) use gf::{
+    add_mul as gf_add_mul, inverse as gf_inverse, mul as gf_mul, mul_into as gf_mul_into,
+    scale_in_place as gf_scale_in_place,
+};
 pub(crate) use rule::{Fates, MOST, repairs};
 #[cfg(kani)]
 pub(crate) use rule::{PendingWindow, need as rule_need};
+#[cfg(kani)]
+pub(crate) use tinymt::TinyMt32;
 
 /// The width of a sequence number. The wire trailer packs a type bit, an 11-bit flow number, the
 /// sequence number and, for a repair, the window's size - 1 (6 bits) and the repair's index in

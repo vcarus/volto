@@ -189,18 +189,9 @@ impl Encoder {
         if burst == 0 {
             return (Window::default(), None);
         }
-        let share = (usize::from(planned) * burst).div_ceil(MAX_BURST);
         let size = self.window(burst, now, age);
-        let count = if size == burst {
-            need(burst, planned)
-        } else {
-            share
-        };
+        let (share, count, left) = close_counts(burst, planned, size);
         let first = sub(self.newest, offset(size - 1));
-        let left = need(size.min(MAX_BURST), planned)
-            .saturating_sub(count)
-            .min(QUIET)
-            .min(MAX_BURST - count);
         let quiet = (left > 0).then_some(Window {
             first,
             size,
@@ -273,6 +264,26 @@ impl Encoder {
             .find(|&back| !young(back))
             .unwrap_or(self.run)
     }
+}
+
+/// Computes `(share, count, left)` for a closed burst of `burst` sources planning `planned`
+/// repairs over a window of `size` sources (`1 <= burst <= size <= MAX_WINDOW`,
+/// `1 <= planned <= MAX_BURST`).
+pub(crate) fn close_counts(burst: usize, planned: u8, size: usize) -> (usize, usize, usize) {
+    debug_assert!((1..=MAX_BURST).contains(&burst));
+    debug_assert!((1..=MAX_BURST).contains(&usize::from(planned)));
+    debug_assert!((burst..=MAX_WINDOW).contains(&size));
+    let share = (usize::from(planned) * burst).div_ceil(MAX_BURST);
+    let count = if size == burst {
+        need(burst, planned)
+    } else {
+        share
+    };
+    let left = need(size.min(MAX_BURST), planned)
+        .saturating_sub(count)
+        .min(QUIET)
+        .min(MAX_BURST - count);
+    (share, count, left)
 }
 
 /// The slot of `seq` in the history.

@@ -14,7 +14,7 @@ static PRODUCTS: [[u8; 256]; 256] = products();
 static INVERSES: [u8; 256] = inverses();
 
 /// The product of `a` and `b`.
-#[cfg(test)]
+#[cfg(any(test, kani))]
 pub(super) fn mul(a: u8, b: u8) -> u8 {
     PRODUCTS[usize::from(a)][usize::from(b)]
 }
