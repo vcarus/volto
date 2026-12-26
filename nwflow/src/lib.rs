@@ -12,7 +12,7 @@
 
 pub mod batch;
 
-use std::ffi::{CStr, CString, c_int, c_void};
+use std::ffi::{CStr, c_int, c_void};
 use std::io;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
@@ -148,6 +148,33 @@ pub trait Handler: Send + Sync + 'static {
     fn panicked(&self) {}
 }
 
+/// Stack-allocated NUL-terminated ASCII IP literal passed to `nwshim_open`.
+///
+/// The longest textual IPv6 representation (including IPv4-mapped form) is 45 bytes plus 1 NUL
+/// terminator (46 <= 48), avoiding per-open heap allocations.
+struct IpCString {
+    buf: [u8; 48],
+    len: usize,
+}
+
+impl IpCString {
+    /// Formats `ip` into a NUL-terminated stack buffer and validates it with `CStr`.
+    fn from_ip(ip: IpAddr) -> io::Result<Self> {
+        let mut buf = [0u8; 48];
+        let mut cursor = io::Cursor::new(&mut buf[..47]);
+        io::Write::write_fmt(&mut cursor, format_args!("{ip}"))?;
+        let len = usize::try_from(cursor.position()).map_err(io::Error::other)?;
+        buf[len] = 0;
+        CStr::from_bytes_with_nul(&buf[..=len]).map_err(io::Error::other)?;
+        Ok(Self { buf, len })
+    }
+
+    fn as_c_str(&self) -> &CStr {
+        CStr::from_bytes_with_nul(&self.buf[..=self.len])
+            .expect("IpCString validated NUL termination on construction")
+    }
+}
+
 /// One open flow. Dropping it cancels the flow and does not wait, so it may happen inside a
 /// callback. No callback starts once the flow's queue sees the drop; one already running on that
 /// queue may still call the handler, which lives until the shim releases it.
@@ -182,7 +209,7 @@ impl<H: Handler> Flow<H> {
         receives: u32,
         handler: Arc<H>,
     ) -> io::Result<Self> {
-        let ip = CString::new(remote.ip().to_string()).map_err(io::Error::other)?;
+        let ip = IpCString::from_ip(remote.ip())?;
         let handler = Arc::into_raw(handler);
         let callbacks = ffi::Callbacks {
             ctx: handler.cast_mut().cast(),
@@ -198,7 +225,7 @@ impl<H: Handler> Flow<H> {
         // trampolines take it as `*const H`.
         let raw = unsafe {
             ffi::nwshim_open(
-                ip.as_ptr(),
+                ip.as_c_str().as_ptr(),
                 remote.port(),
                 interface.map_or(0, NonZeroU32::get),
                 receives,
@@ -442,6 +469,26 @@ mod tests {
         assert_eq!(ret, 0);
         // SAFETY: as above.
         unsafe { release::<Received>(ctx) };
+    }
+
+    #[test]
+    fn ip_c_string_formats_ipv4_and_max_length_ipv6_on_stack() {
+        for text in [
+            "127.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::ffff:255.255.255.255",
+            "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255",
+        ] {
+            let ip: IpAddr = text.parse().expect("valid IP literal");
+            let expected = ip.to_string();
+            let cstr = IpCString::from_ip(ip).expect("stack IP C-string");
+            assert_eq!(cstr.as_c_str().to_str().expect("valid UTF-8"), expected);
+            assert!(
+                cstr.as_c_str().to_bytes_with_nul().len() <= 48,
+                "fits in 48-byte stack buffer for {text}"
+            );
+        }
     }
 
     #[test]
