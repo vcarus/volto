@@ -386,7 +386,7 @@ fn reference_parse_settings(pairs: &[(u64, u64)]) -> Result<Settings, Code> {
 fn structured_settings_match_hashset_oracle_across_seen_overflow() {
     use proptest::prelude::*;
 
-    let id_strategy = prop_oneof![
+    let non_reserved_id = prop_oneof![
         3 => prop::sample::select(vec![
             SETTING_H3_DATAGRAM,
             SETTING_ENABLE_CONNECT_PROTOCOL,
@@ -395,29 +395,107 @@ fn structured_settings_match_hashset_oracle_across_seen_overflow() {
             SETTING_QPACK_MAX_TABLE_CAPACITY,
             SETTING_QPACK_BLOCKED_STREAMS,
             SETTING_MAX_FIELD_SECTION_SIZE,
+            0x00,
         ]),
-        1 => prop::sample::select(vec![0x00u64, 0x02, 0x03, 0x04, 0x05]),
-        2 => (0u64..128).prop_map(|n| 0x1f * n + 0x21),
-        4 => 0x1000u64..0x1028,
-        2 => 0u64..=crate::varint::VARINT_MAX,
+        3 => (0u64..256).prop_map(|n| 0x1f * n + 0x21),
+        4 => 0x1000u64..0x2000,
+        2 => 0x2000u64..=crate::varint::VARINT_MAX,
+    ];
+    let any_id = prop_oneof![
+        11 => non_reserved_id.clone(),
+        1 => prop::sample::select(vec![0x02u64, 0x03, 0x04, 0x05]),
     ];
     let value_strategy = prop_oneof![
         3 => prop::sample::select(vec![0u64, 1, 2, crate::varint::VARINT_MAX]),
         1 => 0u64..=crate::varint::VARINT_MAX,
     ];
+
+    let unconstrained = (
+        prop::collection::vec((any_id, value_strategy.clone()), 0..=39),
+        prop::option::of((any::<usize>(), any::<usize>(), value_strategy.clone())),
+    )
+        .prop_map(|(mut pairs, dup)| {
+            if let Some((src_idx, dst_idx, dup_value)) = dup
+                && !pairs.is_empty()
+            {
+                let dup_id = pairs[src_idx % pairs.len()].0;
+                let insert_at = dst_idx % (pairs.len() + 1);
+                pairs.insert(insert_at, (dup_id, dup_value));
+            }
+            pairs
+        });
+
+    // Dedicated overflow-guaranteed branch: 17..=40 distinct non-reserved IDs with valid values up
+    // through promotion to `Seen::Overflow`, followed by either clean completion or a targeted
+    // post-promotion duplicate / reserved-ID / invalid-value fault.
+    let overflow_guaranteed = (
+        prop::collection::btree_set(non_reserved_id, (SEEN_INLINE_CAP + 1)..=40),
+        prop::collection::vec(value_strategy.clone(), 40),
+        any::<u64>(),
+        0u8..5,
+        any::<usize>(),
+        any::<usize>(),
+        value_strategy,
+    )
+        .prop_map(|(id_set, vals, perm, fault, idx_a, idx_b, extra_val)| {
+            let mut ids: Vec<u64> = id_set.into_iter().collect();
+            // Deterministic Fisher-Yates shuffle driven by `perm` so known settings land on both
+            // sides of `SEEN_INLINE_CAP`.
+            let mut state = perm;
+            for i in (1..ids.len()).rev() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let j = usize::try_from(state >> 32).unwrap_or(0) % (i + 1);
+                ids.swap(i, j);
+            }
+            let mut pairs: Vec<(u64, u64)> = ids
+                .into_iter()
+                .zip(vals)
+                .map(|(id, val)| {
+                    let valid_val = if id == SETTING_H3_DATAGRAM {
+                        val & 1
+                    } else {
+                        val
+                    };
+                    (id, valid_val)
+                })
+                .collect();
+            let tail_span = pairs.len() - SEEN_INLINE_CAP;
+            match fault {
+                0 | 1 => {}
+                2 => {
+                    // Duplicate an inline-prefix ID after `Seen::Overflow` promotion.
+                    let dup_id = pairs[idx_a % SEEN_INLINE_CAP].0;
+                    let at = SEEN_INLINE_CAP + 1 + (idx_b % tail_span);
+                    pairs.insert(at, (dup_id, extra_val));
+                }
+                3 => {
+                    // Duplicate an overflow-suffix ID after `Seen::Overflow` promotion.
+                    let src = SEEN_INLINE_CAP + (idx_a % tail_span);
+                    let dup_id = pairs[src].0;
+                    let after = pairs.len() - src;
+                    let at = src + 1 + (idx_b % after);
+                    pairs.insert(at, (dup_id, extra_val));
+                }
+                _ => {
+                    // Inject a reserved HTTP/2 ID or invalid H3_DATAGRAM value post-promotion.
+                    let bad = match idx_a % 5 {
+                        0 => (0x02, extra_val),
+                        1 => (0x03, extra_val),
+                        2 => (0x04, extra_val),
+                        3 => (0x05, extra_val),
+                        _ => (SETTING_H3_DATAGRAM, 2 + (extra_val % 100)),
+                    };
+                    let at = SEEN_INLINE_CAP + 1 + (idx_b % tail_span);
+                    pairs.insert(at, bad);
+                }
+            }
+            pairs
+        });
+
     let role_strategy = prop::sample::select(vec![Role::Server, Role::Client]);
-    let pairs_strategy = prop::collection::vec((id_strategy, value_strategy.clone()), 0..=39);
-    let dup_strategy = prop::option::of((any::<usize>(), any::<usize>(), value_strategy));
+    let scenario = prop_oneof![1 => unconstrained, 1 => overflow_guaranteed];
 
-    proptest!(|(role in role_strategy, mut pairs in pairs_strategy, dup in dup_strategy)| {
-        if let Some((src_idx, dst_idx, dup_value)) = dup
-            && !pairs.is_empty()
-        {
-            let dup_id = pairs[src_idx % pairs.len()].0;
-            let insert_at = dst_idx % (pairs.len() + 1);
-            pairs.insert(insert_at, (dup_id, dup_value));
-        }
-
+    proptest!(|(role in role_strategy, pairs in scenario)| {
         let payload = settings(&pairs);
         let actual = parse_settings(role, &payload);
         let expected = reference_parse_settings(&pairs);
