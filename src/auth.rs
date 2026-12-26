@@ -344,11 +344,15 @@ pub(crate) fn credential_values(fields: &Fields) -> usize {
 /// trims the whitespace around a value, so `Basic ` arrives as `Basic` and is the first of the two.
 pub(crate) fn basic_token(value: &str) -> Result<&str, Denied> {
     let bytes = value.as_bytes();
-    let Some(space) = bytes.iter().position(|&b| b == b' ') else {
+    let mut space = 0;
+    while space < bytes.len() && bytes[space] != b' ' {
+        space += 1;
+    }
+    if space == bytes.len() {
         return Err(Denied::Malformed(
             "credentials are not an auth scheme followed by a token",
         ));
-    };
+    }
 
     if space != 5 || !bytes[..5].eq_ignore_ascii_case(b"basic") {
         return Err(Denied::Malformed("auth scheme is not Basic"));
