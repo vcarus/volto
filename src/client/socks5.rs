@@ -155,6 +155,16 @@ impl fmt::Display for Address {
     }
 }
 
+/// The authority form: `host:port`, with an IPv6 address in brackets.
+impl fmt::Display for AddressRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.host {
+            HostRef::Ip(ip) => SocketAddr::new(ip, self.port).fmt(f),
+            HostRef::Name(name) => write!(f, "{name}:{}", self.port),
+        }
+    }
+}
+
 /// What a request asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -163,6 +173,24 @@ pub enum Command {
     /// A UDP association. The request's address is where the client expects to send from, and
     /// `bauta` does not use it: `udp` takes the first loopback address that sends.
     UdpAssociate,
+}
+
+/// Borrowed form of [`Command`] for zero-allocation SOCKS5 request parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommandRef<'a> {
+    /// A TCP tunnel to the borrowed address.
+    Connect(AddressRef<'a>),
+    /// A UDP association.
+    UdpAssociate,
+}
+
+impl CommandRef<'_> {
+    fn to_owned(self) -> Command {
+        match self {
+            Self::Connect(address) => Command::Connect(address.to_owned()),
+            Self::UdpAssociate => Command::UdpAssociate,
+        }
+    }
 }
 
 /// Why a datagram from the SOCKS5 client is dropped.
@@ -217,11 +245,11 @@ pub fn greeting(bytes: &[u8]) -> Result<Option<usize>, GreetingRefusal> {
     Ok(Some(2 + methods.len()))
 }
 
-/// Reads a request from the start of `bytes`.
+/// Reads a request from the start of `bytes`, borrowing any domain name without allocating.
 ///
 /// `Ok(None)` when more bytes are needed, and `Ok(Some((command, length)))` for a complete request,
 /// with its length. `Err` carries the reply code to refuse the request with.
-pub fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
+pub(super) fn request_ref(bytes: &[u8]) -> Result<Option<(CommandRef<'_>, usize)>, u8> {
     let Some(&[version, command, _reserved]) = bytes.first_chunk::<3>() else {
         return Ok(None);
     };
@@ -231,14 +259,22 @@ pub fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
     if !matches!(command, CONNECT | UDP_ASSOCIATE) {
         return Err(COMMAND_NOT_SUPPORTED);
     }
-    let Some((address, length)) = address(&bytes[3..])? else {
+    let Some((address, length)) = address_ref(&bytes[3..])? else {
         return Ok(None);
     };
     let command = match command {
-        CONNECT => Command::Connect(address),
-        _ => Command::UdpAssociate,
+        CONNECT => CommandRef::Connect(address),
+        _ => CommandRef::UdpAssociate,
     };
     Ok(Some((command, 3 + length)))
+}
+
+/// Reads a request from the start of `bytes`.
+///
+/// `Ok(None)` when more bytes are needed, and `Ok(Some((command, length)))` for a complete request,
+/// with its length. `Err` carries the reply code to refuse the request with.
+pub fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
+    Ok(request_ref(bytes)?.map(|(command, length)| (command.to_owned(), length)))
 }
 
 /// Reads the header of a datagram from the SOCKS5 client, returning a borrowed target and the

@@ -11,7 +11,7 @@ use tracing::debug;
 
 use super::link::Link;
 use super::quiet::Activity;
-use super::socks5::{self, Address, Command, GreetingRefusal};
+use super::socks5::{self, AddressRef, CommandRef, GreetingRefusal};
 use super::{tcp, udp};
 
 /// How long a SOCKS5 client has to send its greeting and its request.
@@ -48,7 +48,7 @@ impl fmt::Write for StackWriter<'_> {
 
 impl StackAuthority {
     /// Formats `address` into the stack buffer, falling back to `to_string()` on overflow.
-    fn from_address(address: &Address) -> Self {
+    fn from_address_ref(address: AddressRef<'_>) -> Self {
         let mut buf = [0u8; STACK_AUTHORITY_CAP];
         let mut writer = StackWriter {
             buf: &mut buf,
@@ -80,6 +80,17 @@ impl StackAuthority {
     }
 }
 
+/// Parsed SOCKS5 command with `CONNECT` targets already formatted onto the stack so no domain
+/// `Box<str>` is allocated while reading the handshake.
+///
+/// Boxing `StackAuthority` would defeat its purpose; `Connect` is the common path and this enum is
+/// dropped before `udp::run` starts.
+#[allow(clippy::large_enum_variant)]
+enum ParsedCommand {
+    Connect(StackAuthority),
+    UdpAssociate,
+}
+
 /// Serves one SOCKS5 connection, start to end, and records each relay in `activity`.
 pub(super) async fn serve(mut local: TcpStream, link: Arc<Link>, activity: Arc<Activity>) {
     let (command, early) =
@@ -97,12 +108,11 @@ pub(super) async fn serve(mut local: TcpStream, link: Arc<Link>, activity: Arc<A
             }
         };
     match command {
-        Command::Connect(target) => {
-            let authority = StackAuthority::from_address(&target);
+        ParsedCommand::Connect(authority) => {
             tcp::run(local, authority.as_str(), early, &link, &activity).await;
         }
         // Bytes after the request mean nothing to an association.
-        Command::UdpAssociate => {
+        ParsedCommand::UdpAssociate => {
             drop(early);
             udp::run(local, link, activity).await;
         }
@@ -115,7 +125,7 @@ pub(super) async fn serve(mut local: TcpStream, link: Arc<Link>, activity: Arc<A
 /// the heap when no trailing bytes coalesced), or `None` for a client that was refused and
 /// answered. At most [`socks5::MAX_HANDSHAKE`] bytes are held at once on this future's stack,
 /// which is dropped before the long-lived relay begins.
-async fn read_request(local: &mut TcpStream) -> io::Result<Option<(Command, Box<[u8]>)>> {
+async fn read_request(local: &mut TcpStream) -> io::Result<Option<(ParsedCommand, Box<[u8]>)>> {
     let mut buf = [0u8; socks5::MAX_HANDSHAKE];
     let mut filled = 0;
     let greeting = loop {
@@ -134,13 +144,15 @@ async fn read_request(local: &mut TcpStream) -> io::Result<Option<(Command, Box<
     filled -= greeting;
 
     loop {
-        match socks5::request(&buf[..filled]) {
+        match socks5::request_ref(&buf[..filled]) {
             Ok(Some((command, length))) => {
-                let early: Box<[u8]> = match command {
-                    Command::Connect(_) => Box::from(&buf[length..filled]),
-                    Command::UdpAssociate => Box::new([]),
-                };
-                return Ok(Some((command, early)));
+                return Ok(Some(match command {
+                    CommandRef::Connect(address) => (
+                        ParsedCommand::Connect(StackAuthority::from_address_ref(address)),
+                        Box::from(&buf[length..filled]),
+                    ),
+                    CommandRef::UdpAssociate => (ParsedCommand::UdpAssociate, Box::new([])),
+                }));
             }
             Ok(None) => read_more(local, &mut buf, &mut filled).await?,
             Err(code) => {
@@ -175,35 +187,36 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::*;
-    use crate::client::socks5::Host;
+    use crate::client::socks5::{Command, HostRef};
 
     #[test]
     fn stack_authority_matches_display_for_ipv4_ipv6_and_max_domain() {
-        let ipv4 = Address {
-            host: Host::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+        let max_name = "a".repeat(255);
+        let ipv4 = AddressRef {
+            host: HostRef::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
             port: 443,
         };
-        let ipv6 = Address {
-            host: Host::Ip(IpAddr::V6(Ipv6Addr::new(
+        let ipv6 = AddressRef {
+            host: HostRef::Ip(IpAddr::V6(Ipv6Addr::new(
                 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
             ))),
             port: u16::MAX,
         };
-        let ipv6_mapped_max = Address {
-            host: Host::Ip(IpAddr::V6(
+        let ipv6_mapped_max = AddressRef {
+            host: HostRef::Ip(IpAddr::V6(
                 "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"
                     .parse()
                     .expect("valid IPv6 literal"),
             )),
             port: u16::MAX,
         };
-        let max_domain = Address {
-            host: Host::Name("a".repeat(255).into_boxed_str()),
+        let max_domain = AddressRef {
+            host: HostRef::Name(max_name.as_str()),
             port: u16::MAX,
         };
 
         for address in [ipv4, ipv6, ipv6_mapped_max, max_domain] {
-            let formatted = StackAuthority::from_address(&address);
+            let formatted = StackAuthority::from_address_ref(address);
             assert!(formatted.overflow.is_none(), "expected stack storage");
             assert_eq!(formatted.as_str(), address.to_string());
         }
@@ -211,12 +224,51 @@ mod tests {
 
     #[test]
     fn stack_authority_falls_back_to_heap_above_capacity() {
-        let oversized = Address {
-            host: Host::Name("a".repeat(260).into_boxed_str()),
+        let oversized_name = "a".repeat(260);
+        let oversized = AddressRef {
+            host: HostRef::Name(oversized_name.as_str()),
             port: u16::MAX,
         };
-        let formatted = StackAuthority::from_address(&oversized);
+        let formatted = StackAuthority::from_address_ref(oversized);
         assert!(formatted.overflow.is_some(), "expected heap fallback");
         assert_eq!(formatted.as_str(), oversized.to_string());
+    }
+
+    #[test]
+    fn request_ref_into_stack_authority_matches_owned_request_for_all_address_types() {
+        let mut ipv4 = vec![5, 1, 0, 1, 192, 0, 2, 42];
+        ipv4.extend_from_slice(&443u16.to_be_bytes());
+
+        let mut ipv6 = vec![5, 1, 0, 4];
+        ipv6.extend_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7).octets());
+        ipv6.extend_from_slice(&8443u16.to_be_bytes());
+
+        let mut domain = vec![5, 1, 0, 3, 11];
+        domain.extend_from_slice(b"example.com");
+        domain.extend_from_slice(&443u16.to_be_bytes());
+
+        let max_label = vec![b'a'; socks5::MAX_DOMAIN];
+        let mut max_domain = vec![5, 1, 0, 3, u8::try_from(max_label.len()).expect("<= 253")];
+        max_domain.extend_from_slice(&max_label);
+        max_domain.extend_from_slice(&u16::MAX.to_be_bytes());
+
+        for wire in [ipv4, ipv6, domain, max_domain] {
+            let (CommandRef::Connect(addr_ref), ref_len) = socks5::request_ref(&wire)
+                .expect("valid request_ref")
+                .expect("complete request_ref")
+            else {
+                panic!("expected CommandRef::Connect");
+            };
+            let (Command::Connect(addr_owned), owned_len) = socks5::request(&wire)
+                .expect("valid request")
+                .expect("complete request")
+            else {
+                panic!("expected Command::Connect");
+            };
+            assert_eq!(ref_len, owned_len);
+            let stack = StackAuthority::from_address_ref(addr_ref);
+            assert!(stack.overflow.is_none(), "expected stack storage");
+            assert_eq!(stack.as_str(), addr_owned.to_string());
+        }
     }
 }
