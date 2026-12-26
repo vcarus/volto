@@ -382,6 +382,49 @@ fn a_binary_that_predates_the_flag_leaves_the_config_unchecked() {
     );
 }
 
+/// A binary the shell cannot execute at all (exit 126 for wrong architecture / kernel ENOEXEC, or
+/// 127 for a missing interpreter) must be refused immediately rather than treated as predating
+/// `--check-config`, matching `deploy.sh`'s `check_config_with`.
+#[test]
+fn a_binary_this_host_cannot_execute_is_refused() {
+    let script = installer_script();
+
+    for (name, bytes) in [
+        (
+            "cannot-execute-format",
+            "\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0\nnot a native binary\n",
+        ),
+        (
+            "cannot-execute-interpreter",
+            "#!/nonexistent/volto-interpreter\n# missing interpreter\n",
+        ),
+    ] {
+        let root = install_root(name);
+        let binary = root.join("volto-broken");
+        write_executable(&binary, bytes);
+
+        let (ok, stdout, stderr) = run_check_config(&root, &script, &binary);
+
+        assert!(
+            !ok,
+            "{name}: an unexecutable binary must be refused, got stdout:\n{stdout}"
+        );
+        assert!(
+            stderr.contains("cannot be executed on this host")
+                && stderr.contains("cannot be executed here"),
+            "{name}: the refusal must say the binary cannot be executed: {stderr}"
+        );
+        assert!(
+            !stdout.contains("predates --check-config"),
+            "{name}: an unexecutable binary must not be taken for an older volto: {stdout}"
+        );
+        assert!(
+            !root.join("etc/volto/config.toml").exists(),
+            "{name}: a refused run must not write a config"
+        );
+    }
+}
+
 /// Whether a user-id is short enough is volto's rule, not the installer's, and the installer spells
 /// the number out anyway so the refusal arrives before a certificate is generated. This is the only
 /// thing tying the two together.

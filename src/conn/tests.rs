@@ -147,6 +147,33 @@ fn the_field_check_comes_before_the_credential_count() {
     );
 }
 
+/// Multiple connection-specific fields keep `CONNECTION_SPECIFIC_FIELDS` precedence regardless of
+/// wire order, and clean requests return the exact credential value count.
+#[test]
+fn check_message_keeps_precedence_and_counts_credentials() {
+    let multi = request_with(&[
+        ("upgrade", "h2c"),
+        ("keep-alive", "timeout=5"),
+        ("authorization", "Basic eA=="),
+    ]);
+    assert_eq!(
+        check_message(&multi),
+        Err(MessageRefusal::ConnectionSpecificField("keep-alive"))
+    );
+
+    let two = request_with(&[
+        ("proxy-authorization", "Basic eA=="),
+        ("authorization", "Basic eQ=="),
+    ]);
+    assert_eq!(check_message(&two), Ok(2));
+
+    let dup = request_with(&[
+        ("proxy-authorization", "Basic eA=="),
+        ("proxy-authorization", "Basic eQ=="),
+    ]);
+    assert_eq!(check_message(&dup), Ok(2));
+}
+
 /// The request dump runs before the credentials check, so a peer that has not authenticated chooses
 /// how long its `:path` and `:method` are. Both are cut to what [`bounded`] keeps, like every other
 /// peer token a log line carries.
@@ -606,6 +633,28 @@ async fn the_request_task_stays_small() {
         size <= HANDLE_REQUEST_FUTURE_BOUND,
         "the future of a request task is {size} bytes, over {HANDLE_REQUEST_FUTURE_BOUND}"
     );
+}
+
+/// Splitting `serve` into `serve_tcp` and `serve_udp` keeps each tunnel future from reserving
+/// space for the other protocol's state machine.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn split_tunnel_futures_stay_compact() {
+    fn size_of_5<A, B, C, D, E, Fut: Future>(_: fn(A, B, C, D, E) -> Fut) -> usize {
+        std::mem::size_of::<Fut>()
+    }
+    fn size_of_6<A, B, C, D, E, G, Fut: Future>(_: fn(A, B, C, D, E, G) -> Fut) -> usize {
+        std::mem::size_of::<Fut>()
+    }
+
+    let tcp = size_of_5(request::serve_tcp);
+    let udp = size_of_6(request::serve_udp);
+    assert!(
+        udp < tcp,
+        "serve_udp ({udp} B) must stay smaller than serve_tcp ({tcp} B)"
+    );
+    assert!(tcp <= 5632, "serve_tcp grew to {tcp} bytes");
+    assert!(udp <= 4352, "serve_udp grew to {udp} bytes");
 }
 
 /// `Route::NotConnect` must bound the peer's `:method` token just like `log_request` does.

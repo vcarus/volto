@@ -943,5 +943,13 @@ fn session_auth_on_a_configured_host_writes_nothing_and_follows_the_config() {
             already_on,
             "{name}: {stdout}"
         );
+        assert_eq!(
+            has_line(
+                &stdout,
+                "session_auth: on, for a bauta client (authenticate once per QUIC connection)",
+            ),
+            already_on,
+            "{name}: summary line must match config state:\n{stdout}"
+        );
     }
 }

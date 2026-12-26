@@ -155,7 +155,9 @@ Validate configuration syntax, TLS material and ECH decoding without opening soc
 /path/to/bauta --check-config --config /path/to/bauta.toml
 ```
 
-Print a redacted support bundle (effective settings, derived MTU bounds and operational budgets, decoded ECH entries, warnings, `RLIMIT_NOFILE` and kernel version) without opening sockets or calling `surge-cli`:
+Preflight validation refuses unspecified `0.0.0.0` or `[::]` `server.address` targets and empty `[auth]` username or password values, and warns when `server.sni` matches the decoded ECH `public_name` or when `[surge].cli` is missing for a host-name `server.address`.
+
+Print a redacted support bundle (effective settings, `rust_log` status, `[derived budgets]` with MTU bounds and operational budgets, decoded ECH entries, warnings, `RLIMIT_NOFILE` and kernel version) without opening sockets or calling `surge-cli`:
 
 ```sh
 /path/to/bauta --diagnostics --config /path/to/bauta.toml
@@ -176,7 +178,7 @@ Because macOS suspends `tokio` timers during system sleep while the server's idl
 ## Stopping
 
 - **`SIGTERM` and `SIGINT`**: close the SOCKS5 listener, the QUIC connection, and all active tunnels immediately.
-- **`SIGHUP`**: hot-reload `log.level` from the configuration file without dropping connections. Changes outside `[log]` log a warning and require a restart or `SIGUSR1`.
+- **`SIGHUP`**: hot-reload `log.level` from the configuration file without dropping connections. Changes outside `[log]` log a warning listing the changed startup-only keys (`changed=`) and require a restart or `SIGUSR1`; configuration warnings hidden under `log.level = "error"` are mirrored to stderr on reload.
 - **`SIGUSR1`**: drain gracefully at a quiet moment (`quiet_secs=30`, `limit_secs=3600`). `bauta` keeps serving normally until either zero SOCKS5 connections remain or 30 s pass with zero bytes or datagrams relayed across all tunnels, stopping unconditionally after one hour at the latest.
 
 Use `SIGUSR1` for zero-disruption binary upgrades. Write the new binary next to the existing path on the same filesystem and atomically rename it with `mv` (never `cp` over a running Mach-O binary in place on Apple silicon, or macOS code-signing enforcement will `SIGKILL` the next launch), then signal running instances:

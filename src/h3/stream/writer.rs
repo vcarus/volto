@@ -272,7 +272,7 @@ impl Writer {
                 Ok(Some(code)) => StreamError::RemoteTerminate {
                     code: Code::new(code.into_inner()),
                 },
-                Ok(None) => StreamError::Local(Violation::stream(
+                Ok(None) => StreamError::from(Violation::stream(
                     Code::H3_NO_ERROR,
                     "the response stream is over",
                 )),
@@ -280,7 +280,7 @@ impl Writer {
                     StreamError::Connection(handle.interpret(error))
                 }
                 // 0-RTT, which this server never accepts; see `error::internal`.
-                Err(other) => StreamError::Local(Violation::stream(
+                Err(other) => StreamError::from(Violation::stream(
                     Code::H3_INTERNAL_ERROR,
                     other.to_string(),
                 )),

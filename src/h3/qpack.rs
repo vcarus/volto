@@ -155,16 +155,17 @@ const STATIC_TABLE: [(&[u8], &[u8]); 99] = [
     (b"x-frame-options", b"sameorigin"),
 ];
 
-/// Decodes an encoded field section.
+/// Decodes an encoded field section, invoking `on_field` for each decoded field line.
 ///
 /// `max_section_size` is the value advertised in `SETTINGS_MAX_FIELD_SECTION_SIZE`; a peer that
 /// ignores it is cut off at that point rather than allowed to make this server accumulate fields
 /// for it.
-pub fn decode(block: &[u8], max_section_size: u64) -> Result<Vec<Field>, Violation> {
+pub(in crate::h3) fn decode_each(
+    block: &[u8],
+    max_section_size: u64,
+    mut on_field: impl FnMut(Field) -> Result<(), Violation>,
+) -> Result<(), Violation> {
     let mut reader = Reader::new(block);
-    // Standard CONNECT and CONNECT-UDP field sections carry 3 to 7 lines, so pre-sizing avoids
-    // repeated Vec reallocations while leaving empty blocks allocation-free.
-    let mut fields = Vec::with_capacity(if block.is_empty() { 0 } else { 8 });
     let mut size = 0u64;
 
     // 4.5.1. Encoded Field Section Prefix.
@@ -249,9 +250,25 @@ pub fn decode(block: &[u8], max_section_size: u64) -> Result<Vec<Field>, Violati
                 "field section exceeds the advertised {max_section_size} bytes"
             )));
         }
-        fields.push(field);
+        on_field(field)?;
     }
 
+    Ok(())
+}
+
+/// Decodes an encoded field section into a `Vec<Field>`.
+///
+/// `max_section_size` is the value advertised in `SETTINGS_MAX_FIELD_SECTION_SIZE`; a peer that
+/// ignores it is cut off at that point rather than allowed to make this server accumulate fields
+/// for it.
+pub fn decode(block: &[u8], max_section_size: u64) -> Result<Vec<Field>, Violation> {
+    // Standard CONNECT and CONNECT-UDP field sections carry 3 to 7 lines, so pre-sizing avoids
+    // repeated Vec reallocations while leaving empty blocks allocation-free.
+    let mut fields = Vec::with_capacity(if block.is_empty() { 0 } else { 8 });
+    decode_each(block, max_section_size, |field| {
+        fields.push(field);
+        Ok(())
+    })?;
     Ok(fields)
 }
 

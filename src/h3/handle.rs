@@ -304,7 +304,7 @@ impl Handle {
         self.quic
             .close(varint(stored.code()), stored.to_string().as_bytes());
 
-        ConnectionError::Local(stored)
+        ConnectionError::Local(Box::new(stored))
     }
 
     /// Translates a [`StreamError`] whose connection error is `LocallyClosed` through
@@ -312,9 +312,11 @@ impl Handle {
     /// generic transport close.
     pub(super) fn interpret_stream(&self, error: StreamError) -> StreamError {
         match error {
-            StreamError::Connection(ConnectionError::Transport(
-                quicapi::ConnectionError::LocallyClosed,
-            )) => StreamError::Connection(self.interpret(quicapi::ConnectionError::LocallyClosed)),
+            StreamError::Connection(ConnectionError::Transport(ref inner))
+                if matches!(&**inner, quicapi::ConnectionError::LocallyClosed) =>
+            {
+                StreamError::Connection(self.interpret(quicapi::ConnectionError::LocallyClosed))
+            }
             other => other,
         }
     }
@@ -342,7 +344,7 @@ impl Handle {
         };
         self.quic.close(varint(stored.code()), text.as_bytes());
 
-        (ConnectionError::Local(stored), first)
+        (ConnectionError::Local(Box::new(stored)), first)
     }
 
     /// Interprets a QUIC connection failure, restoring our own reason if the connection ended
@@ -350,7 +352,7 @@ impl Handle {
     pub(super) fn interpret(&self, error: quicapi::ConnectionError) -> ConnectionError {
         match (&error, self.shared.local_error.get()) {
             (quicapi::ConnectionError::LocallyClosed, Some(violation)) => {
-                ConnectionError::Local(violation.clone())
+                ConnectionError::Local(Box::new(violation.clone()))
             }
             _ => error.into(),
         }

@@ -98,8 +98,13 @@ impl<const SLOTS: usize> Held<SLOTS> {
         slot: usize,
     ) -> Poll<io::Result<()>> {
         self.entry = (slot * inner.max_receive_segments()).max(1);
-        self.buffers.resize(self.entry * SLOTS, 0);
-        let mut chunks = self.buffers.chunks_mut(self.entry);
+        let needed = self.entry * SLOTS;
+        // Grow monotonically so temporary smaller caller slots do not shrink and re-zero the
+        // backing buffer on the next larger receive.
+        if self.buffers.len() < needed {
+            self.buffers.resize(needed, 0);
+        }
+        let mut chunks = self.buffers[..needed].chunks_exact_mut(self.entry);
         let mut bufs: [IoSliceMut<'_>; SLOTS] =
             std::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap_or_default()));
         // No more than the buffers passed down, since `hand_up` indexes them by this count.

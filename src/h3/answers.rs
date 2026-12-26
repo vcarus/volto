@@ -71,16 +71,39 @@ pub(super) struct Answering {
     handle: Handle,
 }
 
+/// The send window for `base` when `count` answers are in flight (D136).
+///
+/// Saturates at `u64::MAX` so release builds with `overflow-checks = true` never panic if `base`
+/// is within [`ANSWER_ROOM`] of the maximum.
+const fn window_for(base: u64, count: usize) -> u64 {
+    if count > 0 {
+        base.saturating_add(ANSWER_ROOM)
+    } else {
+        base
+    }
+}
+
+/// Counts one more answer in flight and returns the raised send window on the `0 -> 1` edge.
+fn step_start(base: u64, count: &mut usize) -> Option<u64> {
+    *count = count.checked_add(1).expect("answer count overflow");
+    (*count == 1).then(|| window_for(base, *count))
+}
+
+/// Counts one fewer answer in flight and returns `base` on the `1 -> 0` edge.
+fn step_drop(base: u64, count: &mut usize) -> Option<u64> {
+    *count = count
+        .checked_sub(1)
+        .expect("answer count underflow on drop");
+    (*count == 0).then_some(base)
+}
+
 impl Answering {
     /// Counts one more answer on the connection of `handle`, and raises the send window if it is
     /// the only one.
     pub(super) fn start(handle: &Handle) -> Self {
         handle.shared.answers.count.send_modify(|count| {
-            *count += 1;
-            if *count == 1 {
-                handle
-                    .quic
-                    .set_send_window(handle.send_window + ANSWER_ROOM);
+            if let Some(window) = step_start(handle.send_window, count) {
+                handle.quic.set_send_window(window);
             }
         });
         Self {
@@ -97,8 +120,9 @@ impl Answering {
 /// `false`, so the receivers of the count are not notified.
 pub(super) fn wake_driver(handle: &Handle) {
     handle.shared.answers.count.send_if_modified(|count| {
-        let room = if *count > 0 { ANSWER_ROOM } else { 0 };
-        handle.quic.set_send_window(handle.send_window + room);
+        handle
+            .quic
+            .set_send_window(window_for(handle.send_window, *count));
         false
     });
 }
@@ -111,11 +135,102 @@ impl Drop for Answering {
     fn drop(&mut self) {
         let handle = &self.handle;
         handle.shared.answers.count.send_modify(|count| {
-            *count -= 1;
-            if *count == 0 {
-                handle.quic.set_send_window(handle.send_window);
+            if let Some(window) = step_drop(handle.send_window, count) {
+                handle.quic.set_send_window(window);
             }
         });
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{ANSWER_ROOM, step_drop, step_start, window_for};
+
+    /// Proves over all `base: u64` (including `base > u64::MAX - ANSWER_ROOM`) and all bounded
+    /// overlap sequences that `ANSWER_ROOM` arithmetic never overflows, raises the send window to
+    /// `base.saturating_add(ANSWER_ROOM)` only on the `0 -> 1` edge, restores `base` only on the
+    /// `1 -> 0` edge, and keeps `window_for` identical to the active window at every depth (D136,
+    /// D169). Kept inside `src/h3/` so HTTP/3 internals stay behind `src/h3api.rs` (D78).
+    #[kani::proof]
+    fn proof_answer_room_window_transitions_and_conservation() {
+        let base: u64 = kani::any();
+        let raised = base.saturating_add(ANSWER_ROOM);
+
+        let mut count = 0usize;
+        let mut active_window = base;
+        assert_eq!(window_for(base, count), active_window);
+
+        let apply_start = |count: &mut usize, active: &mut u64| {
+            let before = *count;
+            let emitted = step_start(base, count);
+            assert_eq!(*count, before + 1);
+            if before == 0 {
+                assert_eq!(emitted, Some(raised));
+                *active = raised;
+            } else {
+                assert_eq!(emitted, None);
+                assert_eq!(*active, raised);
+            }
+            assert_eq!(window_for(base, *count), *active);
+        };
+
+        let apply_drop = |count: &mut usize, active: &mut u64| {
+            let before = *count;
+            let emitted = step_drop(base, count);
+            assert_eq!(*count, before - 1);
+            if *count == 0 {
+                assert_eq!(emitted, Some(base));
+                *active = base;
+            } else {
+                assert_eq!(emitted, None);
+                assert_eq!(*active, raised);
+            }
+            assert_eq!(window_for(base, *count), *active);
+        };
+
+        // Four symbolic start/drop steps explore every overlap pattern up to depth 4, including
+        // repeated 0 -> 1 -> 0 cycles and 1 -> 2 -> 3 -> 2 -> 1 -> 0 nesting, with zero loops.
+        let step1_start: bool = kani::any();
+        let step2_start: bool = kani::any();
+        let step3_start: bool = kani::any();
+        let step4_start: bool = kani::any();
+
+        if step1_start {
+            apply_start(&mut count, &mut active_window);
+        }
+        if step2_start {
+            apply_start(&mut count, &mut active_window);
+        } else if count > 0 {
+            apply_drop(&mut count, &mut active_window);
+        }
+        if step3_start {
+            apply_start(&mut count, &mut active_window);
+        } else if count > 0 {
+            apply_drop(&mut count, &mut active_window);
+        }
+        if step4_start {
+            apply_start(&mut count, &mut active_window);
+        } else if count > 0 {
+            apply_drop(&mut count, &mut active_window);
+        }
+
+        // Drain all remaining active answers back to zero and confirm exact conservation of `base`.
+        if count > 0 {
+            apply_drop(&mut count, &mut active_window);
+        }
+        if count > 0 {
+            apply_drop(&mut count, &mut active_window);
+        }
+        if count > 0 {
+            apply_drop(&mut count, &mut active_window);
+        }
+        if count > 0 {
+            apply_drop(&mut count, &mut active_window);
+        }
+
+        assert_eq!(count, 0);
+        assert_eq!(active_window, base);
+        assert_eq!(window_for(base, count), base);
     }
 }
 
@@ -187,5 +302,38 @@ mod tests {
             .expect("the waiter must not panic")
             .expect("the count's sender is alive");
         assert_eq!(seen, 0);
+    }
+
+    /// `window_for`, `step_start`, and `step_drop` saturate near `u64::MAX` and emit window
+    /// updates only on the `0 -> 1` and `1 -> 0` edges.
+    #[test]
+    fn window_transitions_saturate_and_conserve_base() {
+        for base in [
+            0_u64,
+            1024 * 1024,
+            u64::MAX - ANSWER_ROOM,
+            u64::MAX - ANSWER_ROOM + 1,
+            u64::MAX,
+        ] {
+            let raised = base.saturating_add(ANSWER_ROOM);
+            let mut count = 0usize;
+
+            assert_eq!(window_for(base, count), base);
+            assert_eq!(step_start(base, &mut count), Some(raised));
+            assert_eq!(count, 1);
+            assert_eq!(window_for(base, count), raised);
+
+            assert_eq!(step_start(base, &mut count), None);
+            assert_eq!(count, 2);
+            assert_eq!(window_for(base, count), raised);
+
+            assert_eq!(step_drop(base, &mut count), None);
+            assert_eq!(count, 1);
+            assert_eq!(window_for(base, count), raised);
+
+            assert_eq!(step_drop(base, &mut count), Some(base));
+            assert_eq!(count, 0);
+            assert_eq!(window_for(base, count), base);
+        }
     }
 }

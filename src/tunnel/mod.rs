@@ -40,7 +40,10 @@ pub(crate) use context::{AuthCap, Context, FailedSetups, Generation, Shares};
 pub(crate) use quota::Quota;
 pub(crate) use quota::{Pending, Slot};
 pub use request::connection_specific_field;
-pub(crate) use request::{MAX_HOST_LEN, Route, parse_host, parse_port, route};
+pub(crate) use request::{
+    MAX_HOST_LEN, Route, connection_specific_index, first_connection_specific, parse_host,
+    parse_port, route,
+};
 #[cfg(test)]
 pub(crate) use resolve::resolve_within;
 pub(crate) use slow::SlowAddresses;

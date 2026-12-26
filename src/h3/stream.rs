@@ -33,8 +33,7 @@ use super::error::{Code, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
 use super::handle::Handle;
 use super::message::{Fields, Request, Status};
-use super::qpack;
-use super::request::build_request;
+use super::request::build_request_from_block;
 use super::router::DatagramReceiver;
 use super::{MAX_FIELD_SECTION_SIZE, varint};
 use crate::quicapi;
@@ -136,43 +135,50 @@ impl Resolver {
         async move {
             let resolved = match tokio::time::timeout(handle.idle, read_request(&mut frames)).await
             {
-                Ok(read) => {
+                Ok(Ok(request)) => {
                     let writer = Writer::new(&handle, send);
-                    let mut stream = Stream {
+                    let stream = Stream {
                         handle,
                         writer,
                         frames,
                     };
+                    Ok((request, stream))
+                }
 
-                    match read {
-                        Ok(request) => Ok((request, stream)),
-                        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
-                        //# A server that receives a larger header section than it is
-                        //# willing to handle can send an HTTP 431 (Request Header
-                        //# Fields Too Large) status code ([RFC6585]).
-                        //
-                        // "A header section too large" above says which violations get the 431 and
-                        // why the stop comes before the write.
-                        Err(frame::Error::Protocol(violation))
-                            if violation.is_field_section_too_large() =>
-                        {
-                            Err(Box::pin(answer_too_large(stream, violation)).await)
-                        }
+                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
+                //# A server that receives a larger header section than it is
+                //# willing to handle can send an HTTP 431 (Request Header
+                //# Fields Too Large) status code ([RFC6585]).
+                //
+                // "A header section too large" above says which violations get the 431 and why the
+                // stop comes before the write.
+                Ok(Err(frame::Error::Protocol(violation)))
+                    if violation.is_field_section_too_large() =>
+                {
+                    let writer = Writer::new(&handle, send);
+                    let stream = Stream {
+                        handle,
+                        writer,
+                        frames,
+                    };
+                    Err(Box::pin(answer_too_large(stream, violation)).await)
+                }
 
-                        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
-                        //# Malformed requests or responses that are detected MUST be
-                        //# treated as a stream error of type H3_MESSAGE_ERROR.
-                        //
-                        // The response side is reset as well as the request side stopped: this
-                        // request will never be answered, and a peer left waiting for a response
-                        // that is not coming learns nothing.
-                        Err(error) => Err(answer(
-                            &stream.handle,
-                            &mut stream.frames,
-                            Some(&mut stream.writer.send),
-                            error,
-                        )),
-                    }
+                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
+                //# Malformed requests or responses that are detected MUST be
+                //# treated as a stream error of type H3_MESSAGE_ERROR.
+                //
+                // The response side is reset as well as the request side stopped: this request will
+                // never be answered, and a peer left waiting for a response that is not coming
+                // learns nothing. Skipping `Writer::new` avoids cloning `Handle` and subscribing
+                // to the `answers` watch only to drop both immediately.
+                Ok(Err(error)) => {
+                    let resolved = Err(answer(&handle, &mut frames, Some(&mut send), error));
+                    // Dropped before `then` runs so the post-resolve future does not retain them.
+                    drop(frames);
+                    drop(send);
+                    drop(handle);
+                    resolved
                 }
 
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-8.1
@@ -194,7 +200,7 @@ impl Resolver {
                     drop(frames);
                     drop(send);
                     drop(handle);
-                    Err(StreamError::Local(violation))
+                    Err(StreamError::from(violation))
                 }
             };
             then(resolved).await
@@ -220,7 +226,7 @@ async fn answer_too_large(mut stream: Stream, violation: Violation) -> StreamErr
         let _ = stream.finish();
     }
 
-    StreamError::Local(violation)
+    StreamError::from(violation)
 }
 
 /// Answers a frame-layer failure and reports it as a stream error.
@@ -262,7 +268,7 @@ pub(super) fn answer(
                 let _ = send.reset(varint(violation.code()));
             }
             frames.stop(violation.code());
-            StreamError::Local(violation)
+            StreamError::from(violation)
         }
     }
 }
@@ -311,10 +317,7 @@ async fn read_request(frames: &mut FrameReader) -> Result<Request, frame::Error>
         }
     };
 
-    Ok(build_request(qpack::decode(
-        &block,
-        MAX_FIELD_SECTION_SIZE,
-    )?)?)
+    Ok(build_request_from_block(&block, MAX_FIELD_SECTION_SIZE)?)
 }
 
 /// A bidirectional request stream.

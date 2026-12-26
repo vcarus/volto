@@ -1,6 +1,8 @@
 //! How a request is routed, and the host and port rules both routes share.
 
-use crate::h3api::{CONNECTION_SPECIFIC_FIELDS, Method, Request};
+#[cfg(any(test, doc))]
+use crate::h3api::CONNECTION_SPECIFIC_FIELDS;
+use crate::h3api::{Method, Request};
 
 /// The `:protocol` token that asks for a UDP tunnel (RFC 9298 §3).
 const CONNECT_UDP: &str = "connect-udp";
@@ -55,11 +57,37 @@ pub(crate) fn route(req: &Request) -> Route<'_> {
 /// function.
 #[doc(hidden)]
 pub fn connection_specific_field(req: &Request) -> Option<&'static str> {
-    CONNECTION_SPECIFIC_FIELDS
+    let mut mask = 0u8;
+    for (name, _) in req.fields.iter() {
+        if let Some(index) = connection_specific_index(name) {
+            mask |= 1u8 << index;
+        }
+    }
+    first_connection_specific(mask)
+}
+
+/// The four names of [`CONNECTION_SPECIFIC_FIELDS`] this module judges, in the exact order they
+/// appear there so multi-field precedence matches [`CONNECTION_SPECIFIC_FIELDS`].
+const JUDGED_CONNECTION_SPECIFIC_FIELDS: [&str; 4] = [
+    "proxy-connection",
+    "keep-alive",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Returns the index in [`JUDGED_CONNECTION_SPECIFIC_FIELDS`] for `name`, if it is one of the
+/// connection-specific fields judged here.
+pub(crate) fn connection_specific_index(name: &str) -> Option<usize> {
+    JUDGED_CONNECTION_SPECIFIC_FIELDS
         .iter()
-        .copied()
-        .filter(|name| !JUDGED_BY_THE_DECODER.contains(name))
-        .find(|name| req.fields.contains(name))
+        .position(|field| name.eq_ignore_ascii_case(field))
+}
+
+/// Returns the highest-precedence field set in `mask`, matching
+/// [`JUDGED_CONNECTION_SPECIFIC_FIELDS`].
+pub(crate) fn first_connection_specific(mask: u8) -> Option<&'static str> {
+    let index = usize::try_from(mask.trailing_zeros()).ok()?;
+    JUDGED_CONNECTION_SPECIFIC_FIELDS.get(index).copied()
 }
 
 /// The two names of [`CONNECTION_SPECIFIC_FIELDS`] this module does not judge.
@@ -70,6 +98,7 @@ pub fn connection_specific_field(req: &Request) -> Option<&'static str> {
 /// checked and where the answer is the reset a malformed field section gets. So `te` is not judged
 /// here, and its place in this list is the exemption rather than an oversight. The four names left
 /// are judged here.
+#[cfg(any(test, doc))]
 const JUDGED_BY_THE_DECODER: [&str; 2] = ["connection", "te"];
 
 /// Reads a port the way RFC 3986 §3.2.3 spells one, as the number it names.
@@ -265,6 +294,37 @@ mod tests {
                 .append(name, FieldValue::from_static("anything"));
             assert_eq!(connection_specific_field(&request), Some(name), "{name}");
         }
+    }
+
+    #[test]
+    fn judged_connection_specific_fields_match_codec_list_in_order() {
+        let expected: Vec<&str> = CONNECTION_SPECIFIC_FIELDS
+            .iter()
+            .copied()
+            .filter(|name| !JUDGED_BY_THE_DECODER.contains(name))
+            .collect();
+        assert_eq!(expected.as_slice(), &JUDGED_CONNECTION_SPECIFIC_FIELDS);
+    }
+
+    #[test]
+    fn connection_specific_field_keeps_list_precedence_over_wire_order() {
+        let mut request = Request::new(Method::Connect);
+        request.authority = Some("example.com:443".into());
+        request
+            .fields
+            .append("upgrade", FieldValue::from_static("h2c"));
+        request
+            .fields
+            .append("keep-alive", FieldValue::from_static("timeout=5"));
+        assert_eq!(connection_specific_field(&request), Some("keep-alive"));
+
+        request
+            .fields
+            .append("proxy-connection", FieldValue::from_static("keep-alive"));
+        assert_eq!(
+            connection_specific_field(&request),
+            Some("proxy-connection")
+        );
     }
 
     /// A host of [`MAX_HOST_LEN`] bytes is accepted on both routes and one byte more is refused on

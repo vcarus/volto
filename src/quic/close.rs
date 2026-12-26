@@ -68,8 +68,12 @@ pub(super) fn graded(error: h3api::ConnectionError) -> Result<CloseReason, h3api
         // with CONNECTION_CLOSE to signal that the connection is being closed abruptly in the
         // absence of any error." curl on ngtcp2 ends every connection this way. Any other transport
         // code is the peer's QUIC stack reporting a problem and stays a warning.
-        ConnectionError::Transport(quicapi::ConnectionError::ConnectionClosed(ref close))
-            if close.error_code == quicapi::TransportErrorCode::NO_ERROR =>
+        ConnectionError::Transport(ref err)
+            if matches!(
+                &**err,
+                quicapi::ConnectionError::ConnectionClosed(close)
+                    if close.error_code == quicapi::TransportErrorCode::NO_ERROR
+            ) =>
         {
             Ok(CloseReason::PeerClosed)
         }
@@ -102,10 +106,14 @@ pub(crate) fn client_ending(error: quicapi::ConnectionError) -> (&'static str, O
     };
     let reason = match graded(error.into()) {
         Ok(reason) => reason.as_str(),
-        Err(ApplicationClose { .. } | Transport(ConnectionClosed(_))) => "peer_error",
-        Err(Transport(LocallyClosed)) => "local_close",
-        Err(Transport(Reset)) => "reset",
-        // A violation of QUIC that this end found, a version mismatch or no connection ID left.
+        Err(ApplicationClose { .. }) => "peer_error",
+        Err(Transport(err)) => match &*err {
+            ConnectionClosed(_) => "peer_error",
+            LocallyClosed => "local_close",
+            Reset => "reset",
+            // A violation of QUIC that this end found, a version mismatch or no connection ID left.
+            _ => "transport_error",
+        },
         Err(_) => "transport_error",
     };
     (reason, code)
@@ -127,8 +135,10 @@ pub(super) fn cut_by_the_grace(
     closed: Result<CloseReason, h3api::ConnectionError>,
 ) -> Result<CloseReason, h3api::ConnectionError> {
     match closed {
-        Ok(CloseReason::Drained)
-        | Err(h3api::ConnectionError::Transport(quicapi::ConnectionError::LocallyClosed)) => {
+        Ok(CloseReason::Drained) => Ok(CloseReason::GraceExpired),
+        Err(h3api::ConnectionError::Transport(ref err))
+            if matches!(&**err, quicapi::ConnectionError::LocallyClosed) =>
+        {
             Ok(CloseReason::GraceExpired)
         }
         other => other,
@@ -365,7 +375,7 @@ mod tests {
         // stands in for, not with the violations (D76).
         let quiet = Violation::connection(Code::H3_NO_ERROR, "no request within the timeout");
         assert_eq!(
-            graded(ConnectionError::Local(quiet)).ok(),
+            graded(ConnectionError::Local(Box::new(quiet))).ok(),
             Some(CloseReason::Idle)
         );
     }
@@ -384,11 +394,11 @@ mod tests {
             Code::H3_FRAME_UNEXPECTED,
             "a frame that may not appear here",
         );
-        assert!(graded(ConnectionError::Local(violation)).is_err());
+        assert!(graded(ConnectionError::Local(Box::new(violation))).is_err());
         assert!(
-            graded(ConnectionError::Transport(
+            graded(ConnectionError::Transport(Box::new(
                 quicapi::ConnectionError::LocallyClosed
-            ))
+            )))
             .is_err()
         );
         // A transport close with any code but NO_ERROR is the peer's QUIC stack reporting a
@@ -436,7 +446,7 @@ mod tests {
     #[test]
     fn the_endings_the_grace_cut_draws_are_graded_as_the_cut() {
         use h3api::{Code, ConnectionError, Violation};
-        let local = ConnectionError::Transport(quicapi::ConnectionError::LocallyClosed);
+        let local = ConnectionError::Transport(Box::new(quicapi::ConnectionError::LocallyClosed));
         assert_eq!(
             cut_by_the_grace(graded(local)).ok(),
             Some(CloseReason::GraceExpired)
@@ -452,7 +462,7 @@ mod tests {
             Code::H3_FRAME_UNEXPECTED,
             "a frame that may not appear here",
         );
-        assert!(cut_by_the_grace(graded(ConnectionError::Local(violation))).is_err());
+        assert!(cut_by_the_grace(graded(ConnectionError::Local(Box::new(violation)))).is_err());
         assert!(
             cut_by_the_grace(graded(ConnectionError::ApplicationClose {
                 code: Code::new(42)

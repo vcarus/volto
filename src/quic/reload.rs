@@ -207,7 +207,7 @@ impl ReloadHandle {
         // second time (see `Config::warnings`), and the drain and every accept wait for the guard.
         // Reuses `ech` so the ECH key files are not re-opened from disk. The strings are logged
         // after the swap.
-        let warnings = config.warnings_with_ech(ech.as_deref());
+        let mut warnings = config.warnings_with_ech(ech.as_deref());
 
         // Held from the latch read through the last write, because reading the latch and then
         // re-opening the listener is the race D22 forbids. Every parse is before it and every
@@ -225,7 +225,16 @@ impl ReloadHandle {
         // first; "The order of the swaps" above says why each goes where it does. The bound of the
         // FEC layer goes before them all: lowered early, it only frames less.
         if let Some(flows) = &self.fec {
-            flows.lower_largest(config.limits.mtu_upper_bound().into());
+            let configured = usize::from(config.limits.mtu_upper_bound());
+            let active = flows.largest();
+            if configured > active {
+                warnings.push(format!(
+                    "limits.mtu_upper_bound was raised to {configured} above the active FEC \
+                     layer ceiling {active}; a reload cannot raise the FEC ceiling while \
+                     server.fec is enabled. Restart to apply the higher ceiling."
+                ));
+            }
+            flows.lower_largest(configured);
         }
         self.expected.set(policy);
         *slot = live;

@@ -97,14 +97,27 @@ pub(crate) fn syslog_prefix(level: &Level) -> &'static str {
 #[doc(hidden)]
 pub fn with_priority(text: &str, level: &Level, journal: bool) -> String {
     if !journal {
-        return format!("{text}\n");
+        let mut out = String::with_capacity(text.len() + 1);
+        out.push_str(text);
+        out.push('\n');
+        return out;
     }
-    text.lines().fold(String::new(), |mut prefixed, line| {
-        use std::fmt::Write as _;
-        // Writing into a `String` cannot fail.
-        let _ = writeln!(prefixed, "{}{line}", syslog_prefix(level));
-        prefixed
-    })
+    let lines = text
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        .saturating_add(1);
+    let prefix = syslog_prefix(level);
+    let mut prefixed = String::with_capacity(
+        text.len()
+            .saturating_add(lines.saturating_mul(prefix.len() + 1)),
+    );
+    for line in text.lines() {
+        prefixed.push_str(prefix);
+        prefixed.push_str(line);
+        prefixed.push('\n');
+    }
+    prefixed
 }
 
 /// Writes `text` to stderr as [`with_priority`] gives it, with the priority prefix when
@@ -399,6 +412,8 @@ impl Notifier {
     #[cfg(unix)]
     async fn send_ready(&self, patience: Duration) -> std::io::Result<()> {
         let deadline = tokio::time::Instant::now() + patience;
+        let sleep = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(sleep);
         loop {
             match self.send(READY) {
                 Err(error) if queue_full(&error) => {
@@ -406,7 +421,8 @@ impl Notifier {
                     if now >= deadline {
                         return Err(error);
                     }
-                    tokio::time::sleep(READY_RETRY.min(deadline - now)).await;
+                    sleep.as_mut().reset(now + READY_RETRY.min(deadline - now));
+                    sleep.as_mut().await;
                 }
                 sent => return sent,
             }

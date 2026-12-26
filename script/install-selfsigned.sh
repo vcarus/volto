@@ -783,16 +783,30 @@ check_config_as_the_unit() {
 # every quoted segment, which can be a password.
 #
 # The flag is looked for in the binary's --help first, for the reason
-# deploy.sh's check_config_with gives. The binary is asked with the RUST_LOG
-# the installed unit sets when there is one (read_unit_rust_log), as
-# deploy.sh asks it, and without RUST_LOG otherwise.
+# deploy.sh's check_config_with gives. A binary the shell cannot execute at all
+# (exit 126 for wrong architecture or kernel ENOEXEC, or 127 for a missing
+# interpreter) is refused immediately instead of being treated as predating
+# --check-config, matching deploy.sh's check_config_with. The binary is asked
+# with the RUST_LOG the installed unit sets when there is one
+# (read_unit_rust_log), as deploy.sh asks it, and without RUST_LOG otherwise.
 ASK_VERDICT=""
 ASK_OUTPUT=""
 ask_binary() {
-    local help
+    local help status=0
 
     ASK_OUTPUT=""
-    help="$("$BINARY" --help 2>&1)" || help=""
+    help="$("$BINARY" --help 2>&1)" || status=$?
+    case "$status" in
+        0) ;;
+        126 | 127)
+            {
+                echo "==> $BINARY cannot be executed on this host"
+                [ -z "$help" ] || echo "$help"
+            } >&2
+            die "refusing to install $BINARY: its binary cannot be executed here"
+            ;;
+        *) help="" ;;
+    esac
     case "$help" in
         *--check-config*) ;;
         *) ASK_VERDICT=unasked; return 0 ;;
@@ -2130,6 +2144,8 @@ conf_obfuscation_key="$CONF_VALUE"
 # docs/configuration.md, Forward error correction, word for word.
 conf_bool fec
 conf_fec="$CONF_VALUE"
+conf_bool session_auth
+conf_session_auth="$CONF_VALUE"
 
 echo
 echo "==> done"
@@ -2145,6 +2161,9 @@ esac
 if [ "$conf_fec" = true ]; then
     echo "fec:         on, for a bauta that holds the obfuscation key and sets fec = true (docs/configuration.md, Forward error correction)"
     echo "             The server sends repairs only for the bursts that open within its ceiling: a bucket per connection, no deeper than 16 MB and refilled at no more than 4 MB/s, that every datagram of the protected flow drains, and that a burst's repairs drain by the bytes they take beyond the burst's own datagrams."
+fi
+if [ "$conf_session_auth" = true ]; then
+    echo "session_auth: on, for a bauta client (authenticate once per QUIC connection)"
 fi
 echo
 echo "Surge policy line (replace the address if this host is behind a relay):"

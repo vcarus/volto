@@ -405,7 +405,9 @@ impl Server {
                         continue;
                     };
 
-                    connections.spawn(self.serve(incoming, live));
+                    if let Some(connection) = self.serve(incoming, live) {
+                        connections.spawn(connection);
+                    }
                 }
 
                 // Cancel-safe, so losing this race costs nothing; the eager drain above is what
@@ -503,6 +505,10 @@ impl Server {
             self.endpoint.wait_idle().await;
         })
         .await;
+
+        // Flush any pre-handshake or handshake refusal deltas recorded since the last periodic
+        // summary tick, including failures recorded by tasks that just finished draining.
+        self.refusals.summarise_interval();
     }
 }
 

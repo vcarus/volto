@@ -225,10 +225,11 @@ impl<'a> Session<'a> {
         };
 
         // RFC 9298 §3.1: closing the UDP socket and closing the request stream go together. The
-        // socket closes when `self` drops; the stream needs saying explicitly.
+        // socket closes when `self` drops; the stream needs saying explicitly. Box the one-shot
+        // close-wait future so steady-state sessions do not carry its timer and stream-stop state.
         self.reader.stop_receiving(h3api::Code::H3_NO_ERROR);
         let ended = match self.writer.finish() {
-            Ok(()) => self.until_delivered(ended).await,
+            Ok(()) => Box::pin(self.until_delivered(ended)).await,
             Err(error) => {
                 debug!(stream_id, %error, "failed to finish the connect-udp stream");
                 ended
@@ -313,7 +314,8 @@ impl<'a> Session<'a> {
             }
             Event::Stream(chunk) => self.handle_stream_chunk(chunk, touched).await,
             Event::Stopped(h3api::StreamError::RemoteTerminate { code, .. }) => {
-                self.client_stopped(code, touched).await
+                // Cold one-shot abort path; box so steady-state sessions stay compact.
+                Box::pin(self.client_stopped(code, touched)).await
             }
             // The connection ended under the stream. The stream read reports the same ending;
             // whichever arm the wait takes, the record is the same.
@@ -500,9 +502,19 @@ impl<'a> Session<'a> {
 
         // No datagram path, so capsules are the channel. This is not the RFC 9298 §6.1 oversize
         // case, where a datagram path exists. The capsule header is written into the room in front
-        // of the packet.
+        // of the packet. Box the timed capsule write so datagram-mode sessions do not reserve
+        // stack space for `tokio::time::timeout` and `client_stopped`.
         let frame = packets.take_capsule();
+        Box::pin(self.send_capsule_to_client(frame, len, touched)).await
+    }
 
+    /// Sends one DATAGRAM capsule on the request stream, bounded by `stall_budget`.
+    async fn send_capsule_to_client(
+        &mut self,
+        frame: bytes::BytesMut,
+        len: usize,
+        touched: &mut bool,
+    ) -> Step {
         // The one write in this session that can block for as long as the peer likes:
         // `send_data_in_place` applies the peer's flow control, so a client that stops reading the
         // stream parks it indefinitely. A write that has not completed within a whole idle timeout

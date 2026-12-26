@@ -135,6 +135,54 @@ fn escaped_bytes_bounds_and_escapes() {
     assert!(long.contains("4096"), "{long}");
 }
 
+/// `escaped_bytes` matches `format!("{:?}", bounded_bytes(token))` byte for byte across empty,
+/// ASCII, control-character, single-quote, invalid UTF-8, multi-byte boundary, and `MAX_TOKEN`
+/// edge cases, and `peer_error` formats empty close reasons as `""`.
+#[test]
+fn escaped_bytes_matches_bounded_bytes_debug_exactly() {
+    let at_cap = vec![b'a'; super::MAX_TOKEN];
+    let over_cap = vec![b'a'; super::MAX_TOKEN + 1];
+    let all_invalid_at_cap = vec![0xffu8; super::MAX_TOKEN];
+    let all_invalid_over_cap = vec![0xffu8; super::MAX_TOKEN + 5];
+    let split_multibyte = "\u{20ac}".repeat(15).into_bytes();
+    let cases: [&[u8]; 12] = [
+        b"",
+        b"unexpected frame",
+        b"it's \"quoted\" \\ \t\r\n\0",
+        b"\x1b[31mred\x1b[0m",
+        &[0xff, 0xfe],
+        b"ok\xffmid\xfeend",
+        "\u{0301}leading-combining".as_bytes(),
+        &[0xff, 0xcc, 0x81],
+        &at_cap,
+        &over_cap,
+        &all_invalid_at_cap,
+        &all_invalid_over_cap,
+    ];
+    for input in cases
+        .into_iter()
+        .chain(std::iter::once(split_multibyte.as_slice()))
+    {
+        assert_eq!(
+            escaped_bytes(input),
+            format!("{:?}", bounded_bytes(input)),
+            "mismatch for {input:?}"
+        );
+    }
+
+    assert_eq!(escaped_bytes(b""), "\"\"");
+    let empty_transport = peer_error(transport_closed(
+        quicapi::TransportErrorCode::NO_ERROR,
+        b"".as_slice(),
+    ));
+    let empty_app = peer_error(application_closed(0, b"".as_slice()));
+    assert!(
+        empty_transport.to_string().contains("\"\""),
+        "{empty_transport}"
+    );
+    assert!(empty_app.to_string().contains("\"\""), "{empty_app}");
+}
+
 /// Both kinds of QUIC close carry a peer-written reason phrase, and the handshake door in
 /// [`crate::quic`] meets both: a transport close is what a peer's TLS stack sends when it refuses
 /// the certificate, and an application close is what a peer sends the moment it has 1-RTT keys.

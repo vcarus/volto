@@ -520,6 +520,7 @@ fn the_introduced_in_table_accounts_for_every_key() {
 fn crate_constants() -> BTreeMap<&'static str, (u64, Dimension)> {
     BTreeMap::from([
         ("SEND_WINDOW", (volto::quic::SEND_WINDOW, Dimension::Bytes)),
+        ("ANSWER_ROOM", (volto::h3api::ANSWER_ROOM, Dimension::Bytes)),
         ("FD_HEADROOM", (volto::quic::FD_HEADROOM, Dimension::Count)),
         (
             "MAX_PEER_UNI_STREAMS",
@@ -2169,4 +2170,178 @@ fn every_default_the_example_promises_is_the_value_it_assigns() {
              `SET_AWAY_FROM_THE_DEFAULT` with the reason"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 6: CLI flags and subcommands match the operator documentation
+// ---------------------------------------------------------------------------
+
+/// Runs `bin` with `args` plus `--help` and returns stdout.
+fn help_output(bin: &str, args: &[&str]) -> String {
+    let output = std::process::Command::new(bin)
+        .args(args)
+        .arg("--help")
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run `{bin} {args:?} --help`: {error}"));
+    assert!(
+        output.status.success(),
+        "`{bin} {args:?} --help` exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("clap --help output must be UTF-8")
+}
+
+/// Extracts user-facing subcommands and `--long` flags from clap's `--help` output.
+///
+/// Clap's auto-generated `help`, `--help` and `--version` are excluded so the gate guards only
+/// operator-defined CLI surface.
+fn parse_help_surface(help: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Other,
+        Commands,
+        Options,
+    }
+
+    let mut section = Section::Other;
+    let mut commands = BTreeSet::new();
+    let mut flags = BTreeSet::new();
+
+    for line in help.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            section = match trimmed {
+                "Commands:" => Section::Commands,
+                "Options:" => Section::Options,
+                _ => Section::Other,
+            };
+            continue;
+        }
+        match section {
+            Section::Commands => {
+                // Clap indents command names by two spaces; wrapped descriptions start deeper.
+                if let Some(rest) = line.strip_prefix("  ")
+                    && !rest.starts_with(' ')
+                    && let Some(cmd) = rest.split_whitespace().next()
+                    && cmd != "help"
+                {
+                    commands.insert(cmd.to_owned());
+                }
+            }
+            Section::Options => {
+                // Clap prints `  -x, --flag`, `  --flag`, or `      --flag` on the option header
+                // line (indent <= 6); wrapped descriptions start deeper.
+                let trimmed_start = line.trim_start();
+                let leading_spaces = line.len() - trimmed_start.len();
+                let candidate = (leading_spaces <= 6)
+                    .then(|| trimmed_start.split_once("--"))
+                    .flatten()
+                    .and_then(|(prefix, rest)| {
+                        let valid_prefix = prefix.is_empty()
+                            || (prefix.starts_with('-') && prefix.ends_with(", "));
+                        valid_prefix.then_some(rest)
+                    });
+                if let Some(rest) = candidate {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+                        .collect();
+                    if !name.is_empty() && name != "help" && name != "version" {
+                        flags.insert(format!("--{name}"));
+                    }
+                }
+            }
+            Section::Other => {}
+        }
+    }
+
+    (commands, flags)
+}
+
+/// Returns true when `token` appears in `text` as a standalone CLI token (not as a prefix of a
+/// longer flag or hyphenated identifier).
+fn contains_cli_token(text: &str, token: &str) -> bool {
+    let mut rest = text;
+    while let Some(pos) = rest.find(token) {
+        let before = rest[..pos].chars().next_back();
+        let after = rest[pos + token.len()..].chars().next();
+        let start_ok = before.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        let end_ok = after.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        if start_ok && end_ok {
+            return true;
+        }
+        rest = &rest[pos + token.len()..];
+    }
+    false
+}
+
+/// Every user-facing subcommand and long `--flag` of `volto` and `bauta` is documented in the
+/// tracked operator docs (`README.md` and `docs/{configuration,deployment,bauta}.md`).
+#[test]
+fn cli_flags_and_subcommands_are_documented() {
+    let root = repo_root();
+    let volto_docs: String = [
+        root.join("README.md"),
+        doc_path("configuration.md"),
+        doc_path("deployment.md"),
+        doc_path("bauta.md"),
+    ]
+    .into_iter()
+    .map(|path| read_text(&path))
+    .collect::<Vec<_>>()
+    .join("\n");
+    let bauta_doc = read_text(&doc_path("bauta.md"));
+
+    let volto_bin = env!("CARGO_BIN_EXE_volto");
+    let (subcommands, mut volto_flags) = parse_help_surface(&help_output(volto_bin, &[]));
+    assert!(
+        subcommands.len() >= 3,
+        "only {} volto subcommands parsed from --help; parser is broken: {subcommands:?}",
+        subcommands.len()
+    );
+    assert!(
+        volto_flags.len() >= 3,
+        "only {} top-level volto flags parsed from --help; parser is broken: {volto_flags:?}",
+        volto_flags.len()
+    );
+
+    let mut missing = Vec::new();
+    for sub in &subcommands {
+        if !contains_cli_token(&volto_docs, sub) {
+            missing.push(format!("volto subcommand `{sub}`"));
+        }
+        let (_, sub_flags) = parse_help_surface(&help_output(volto_bin, &[sub]));
+        assert!(
+            !sub_flags.is_empty(),
+            "no flags parsed from `volto {sub} --help`; parser is broken"
+        );
+        volto_flags.extend(sub_flags);
+    }
+    for flag in &volto_flags {
+        if !contains_cli_token(&volto_docs, flag) {
+            missing.push(format!("volto flag `{flag}`"));
+        }
+    }
+
+    let bauta_bin = env!("CARGO_BIN_EXE_bauta");
+    let (_, bauta_flags) = parse_help_surface(&help_output(bauta_bin, &[]));
+    assert!(
+        bauta_flags.len() >= 3,
+        "only {} bauta flags parsed from --help; parser is broken: {bauta_flags:?}",
+        bauta_flags.len()
+    );
+    for flag in &bauta_flags {
+        if !contains_cli_token(&bauta_doc, flag) {
+            missing.push(format!("bauta flag `{flag}` (in docs/bauta.md)"));
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "CLI flags or subcommands missing from tracked operator docs: {missing:?}"
+    );
 }

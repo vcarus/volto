@@ -57,17 +57,17 @@ mod tests {
     use crate::h3api::{Code, Violation};
 
     fn local_close() -> ConnectionError {
-        ConnectionError::Local(Violation::connection(
+        ConnectionError::Local(Box::new(Violation::connection(
             Code::H3_SETTINGS_ERROR,
             "a setting sent twice",
-        ))
+        )))
     }
 
     fn local_reset() -> StreamError {
-        StreamError::Local(Violation::stream(
+        StreamError::Local(Box::new(Violation::stream(
             Code::H3_FRAME_UNEXPECTED,
             "a frame out of place",
-        ))
+        )))
     }
 
     /// A close and a reset this endpoint made name the client.

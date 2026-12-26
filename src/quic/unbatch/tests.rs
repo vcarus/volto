@@ -452,3 +452,58 @@ fn multi_entry_batch_delivers_all_four_in_order_and_forwards_metadata() {
     assert_eq!(got, expected);
     assert!(!held.holds());
 }
+
+/// A smaller caller `slot` after a larger one keeps the backing buffer length and capacity
+/// monotonically grown while handing up the exact bytes of the smaller receive.
+#[test]
+fn held_receive_grows_monotonically_across_smaller_slots() {
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    let first = BatchFour {
+        payloads: vec![b"first-large-slot-payload".to_vec()],
+        served: std::sync::atomic::AtomicBool::new(false),
+        fragment: false,
+    };
+    let mut held = Held::<4>::default();
+    assert!(matches!(
+        held.receive(&mut cx, &first, 128),
+        Poll::Ready(Ok(()))
+    ));
+    let peak_len = held.buffers.len();
+    let peak_cap = held.buffers.capacity();
+    let mut storage = [0u8; 128];
+    let mut bufs = [IoSliceMut::new(&mut storage)];
+    let mut metas = [RecvMeta::default()];
+    assert_eq!(held.hand_up(&mut bufs, &mut metas), 1);
+    assert_eq!(&storage[..metas[0].len], b"first-large-slot-payload");
+
+    let second = BatchFour {
+        payloads: vec![b"short-one".to_vec(), b"second-short".to_vec()],
+        served: std::sync::atomic::AtomicBool::new(false),
+        fragment: false,
+    };
+    assert!(matches!(
+        held.receive(&mut cx, &second, 32),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(
+        held.buffers.len(),
+        peak_len,
+        "smaller slot must not shrink buffer length"
+    );
+    assert_eq!(
+        held.buffers.capacity(),
+        peak_cap,
+        "smaller slot must not reallocate or shrink buffer capacity"
+    );
+    let mut got = Vec::new();
+    while held.holds() {
+        let mut small = [0u8; 32];
+        let mut bufs = [IoSliceMut::new(&mut small)];
+        let mut metas = [RecvMeta::default()];
+        assert_eq!(held.hand_up(&mut bufs, &mut metas), 1);
+        got.push(small[..metas[0].len].to_vec());
+    }
+    assert_eq!(got, vec![b"short-one".to_vec(), b"second-short".to_vec()]);
+}

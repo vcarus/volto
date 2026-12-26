@@ -48,7 +48,7 @@ use self::qpack::{QpackProgress, QpackStream, serve_qpack};
 //# peer created a stream that it will not accept.
 ///
 /// It is also the code §6.2 recommends for aborting an unknown stream type, three arms below.
-pub(super) async fn serve_stream(handle: Handle, mut recv: quicapi::RecvStream) {
+pub(super) async fn serve_stream(handle: &Handle, mut recv: quicapi::RecvStream) {
     let typed = tokio::time::timeout(handle.idle, read_stream_type(&mut recv)).await;
 
     let stream_type = match typed {
@@ -82,7 +82,9 @@ pub(super) async fn serve_stream(handle: Handle, mut recv: quicapi::RecvStream) 
                 handle.fail(duplicate("a second control stream"));
                 return;
             }
-            serve_control(&handle, recv).await;
+            // Box the single per-connection control stream handler so the two long-lived QPACK
+            // `serve_stream` tasks do not carry `FrameReader` and `Control` inline.
+            Box::pin(serve_control(handle, recv)).await;
         }
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.2
@@ -111,8 +113,8 @@ pub(super) async fn serve_stream(handle: Handle, mut recv: quicapi::RecvStream) 
             ));
         }
 
-        STREAM_QPACK_ENCODER => serve_qpack(&handle, recv, QpackStream::Encoder).await,
-        STREAM_QPACK_DECODER => serve_qpack(&handle, recv, QpackStream::Decoder).await,
+        STREAM_QPACK_ENCODER => serve_qpack(handle, recv, QpackStream::Encoder).await,
+        STREAM_QPACK_DECODER => serve_qpack(handle, recv, QpackStream::Decoder).await,
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2
         //# Recipients of unknown stream types MUST either abort reading of the
@@ -506,7 +508,7 @@ fn missing_settings() -> Violation {
 /// `stopped` is [`stop_requested`] over this endpoint's three critical streams. A STOP_SENDING
 /// found once the connection is already closing is not a violation, for the reason
 /// `critical_stream_closed` gives.
-pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = String>) {
+pub(super) async fn serve_peer(handle: &Handle, stopped: impl Future<Output = String>) {
     let mut streams = JoinSet::new();
     let mut stopped = std::pin::pin!(stopped);
 
@@ -537,7 +539,7 @@ pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = Str
                 streams.spawn(guarded(
                     handle.clone(),
                     "serve_stream",
-                    serve_stream(handle.clone(), recv),
+                    async move |handle| serve_stream(handle, recv).await,
                 ));
             }
         }
@@ -568,7 +570,7 @@ pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = Str
 /// this task again later. What is not guaranteed is how fast this task gets through a flood: it is
 /// rescheduled like any other task, and datagrams the transport cannot hold meanwhile are dropped
 /// by quinn.
-pub(super) async fn route_datagrams(handle: Handle) {
+pub(super) async fn route_datagrams(handle: &Handle) {
     loop {
         // `cooperative` charges tokio's budget for each datagram read; the doc above says why.
         let datagram = match tokio::task::coop::cooperative(handle.quic.read_datagram()).await {

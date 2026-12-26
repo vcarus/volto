@@ -438,15 +438,15 @@ fn only_the_refusal_after_goaway_is_taken_for_it() {
         StreamError::RemoteTerminate {
             code: Code::H3_REQUEST_REJECTED,
         },
-        StreamError::Local(Violation::stream(
+        StreamError::from(Violation::stream(
             Code::H3_REQUEST_REJECTED,
             "the server has sent GOAWAY",
         )),
-        StreamError::Local(Violation::stream(
+        StreamError::from(Violation::stream(
             Code::H3_REQUEST_CANCELLED,
             "no request stream could be opened within one idle timeout",
         )),
-        StreamError::Local(Violation::stream(
+        StreamError::from(Violation::stream(
             Code::H3_MESSAGE_ERROR,
             "an :authority that is not an authority",
         )),
