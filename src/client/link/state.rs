@@ -192,7 +192,7 @@ impl Retry {
         let (min_wait, max_wait) = retry_jitter_bounds(delay);
         let wait = crate::jitter::between(min_wait, max_wait);
         Self {
-            at: Instant::now() + wait,
+            at: saturating_deadline(Instant::now(), wait),
             delay,
             path_events,
             began,
@@ -283,4 +283,34 @@ pub(super) struct Failed {
     /// before the QUIC handshake completed, since quinn gives no counts for a handshake in
     /// progress.
     pub(super) received: Option<(u64, u64)>,
+}
+
+/// Returns `now + duration` clamped to a representable future `Instant` via halving fallback so
+/// retry deadlines neither panic on overflow nor collapse to an already-elapsed `now`.
+fn saturating_deadline(now: Instant, duration: Duration) -> Instant {
+    let mut step = duration;
+    while !step.is_zero() {
+        if let Some(deadline) = now.checked_add(step) {
+            return deadline;
+        }
+        step /= 2;
+    }
+    now
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturating_deadline_clamps_overflow_to_far_future_without_panicking() {
+        let now = Instant::now();
+        assert_eq!(saturating_deadline(now, Duration::ZERO), now);
+        assert_eq!(
+            saturating_deadline(now, FIRST_RETRY_DELAY),
+            now.checked_add(FIRST_RETRY_DELAY)
+                .expect("FIRST_RETRY_DELAY fits in Instant")
+        );
+        assert!(saturating_deadline(now, Duration::MAX) > now);
+    }
 }

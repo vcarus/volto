@@ -495,7 +495,7 @@ impl Flow {
         let block = capsule::udp_payload_block(payload);
         sleep
             .as_mut()
-            .reset(tokio::time::Instant::now() + FLOW_TIMEOUT);
+            .reset(deadline_after(tokio::time::Instant::now(), FLOW_TIMEOUT));
         let before = {
             let write = self.writer.send_data_in_place(block);
             tokio::pin!(write);
@@ -606,6 +606,22 @@ impl Flow {
     }
 }
 
+/// Returns `now + duration` clamped to a representable future `Instant` via halving fallback so
+/// timer resets neither panic on overflow nor collapse to an already-elapsed `now`.
+fn deadline_after(
+    now: tokio::time::Instant,
+    duration: std::time::Duration,
+) -> tokio::time::Instant {
+    let mut step = duration;
+    while !step.is_zero() {
+        if let Some(deadline) = now.checked_add(step) {
+            return deadline;
+        }
+        step /= 2;
+    }
+    now
+}
+
 /// Awaits `future` bounded by a reusable pinned `sleep` reset to [`FLOW_TIMEOUT`] from now.
 async fn with_flow_timeout<F: Future>(
     mut sleep: Pin<&mut tokio::time::Sleep>,
@@ -613,7 +629,7 @@ async fn with_flow_timeout<F: Future>(
 ) -> Result<F::Output, ()> {
     sleep
         .as_mut()
-        .reset(tokio::time::Instant::now() + FLOW_TIMEOUT);
+        .reset(deadline_after(tokio::time::Instant::now(), FLOW_TIMEOUT));
     tokio::select! {
         biased;
         output = future => Ok(output),
@@ -824,5 +840,19 @@ mod tests {
         let stalled = with_flow_timeout(sleep.as_mut(), std::future::pending::<()>()).await;
         assert_eq!(stalled, Err(()));
         assert_eq!(started.elapsed(), FLOW_TIMEOUT);
+    }
+
+    #[test]
+    fn deadline_after_clamps_overflow_to_far_future_without_panicking() {
+        use std::time::Duration;
+
+        let now = tokio::time::Instant::now();
+        assert_eq!(deadline_after(now, Duration::ZERO), now);
+        assert_eq!(
+            deadline_after(now, FLOW_TIMEOUT),
+            now.checked_add(FLOW_TIMEOUT)
+                .expect("FLOW_TIMEOUT fits in Instant")
+        );
+        assert!(deadline_after(now, Duration::MAX) > now);
     }
 }
