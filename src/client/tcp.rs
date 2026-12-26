@@ -243,41 +243,101 @@ impl<'a> Tunnel<'a> {
     }
 }
 
-/// Recording and single-retry state for bytes sent before the server answers a CONNECT request.
-pub(crate) struct Replay {
-    cap: usize,
-    state: ReplayState,
+/// Storage backing [`Replay`]: `Vec<u8>` in production, or [`FixedReplayBuf`] on the stack under
+/// Kani so bounded model checking avoids heap reallocation and `BytesMut` pointer-tagging.
+pub(crate) trait ReplayStorage {
+    fn new_empty() -> Self;
+    fn as_slice(&self) -> &[u8];
+    fn push_slice(&mut self, bytes: &[u8]);
 }
 
-enum ReplayState {
+impl ReplayStorage for Vec<u8> {
+    fn new_empty() -> Self {
+        Self::new()
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.as_slice()
+    }
+
+    fn push_slice(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+/// Fixed-capacity stack buffer implementing [`ReplayStorage`] for zero-heap Kani verification.
+#[cfg(any(test, kani))]
+pub(crate) struct FixedReplayBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+#[cfg(any(test, kani))]
+impl<const N: usize> std::ops::Deref for FixedReplayBuf<N> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+#[cfg(any(test, kani))]
+impl<const N: usize> ReplayStorage for FixedReplayBuf<N> {
+    fn new_empty() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    fn push_slice(&mut self, bytes: &[u8]) {
+        let next = self.len + bytes.len();
+        self.buf[self.len..next].copy_from_slice(bytes);
+        self.len = next;
+    }
+}
+
+/// Recording and single-retry state for bytes sent before the server answers a CONNECT request.
+pub(crate) struct Replay<B = Vec<u8>> {
+    cap: usize,
+    state: ReplayState<B>,
+}
+
+enum ReplayState<B> {
     /// First attempt: holds `early` plus each block read before the server answers, up to `cap`.
-    Recording(BytesMut),
+    Recording(B),
     /// Recording ended (server answered or passed `cap`); no retry is possible.
     Stopped,
     /// Single retry after H3_REQUEST_REJECTED, carrying every byte recorded on the first attempt.
-    Retrying(BytesMut),
+    Retrying(B),
 }
 
-impl Replay {
+impl Replay<Vec<u8>> {
     /// Starts recording with `early` up to [`MAX_UNANSWERED`].
     fn new(early: &[u8]) -> Self {
         Self::with_cap(early, MAX_UNANSWERED)
     }
 
-    /// Starts recording with `early` up to `cap`, transitioning directly to `Stopped` if `early`
-    /// already exceeds `cap`.
+    /// Starts recording with `early` up to `cap` in a `Vec<u8>`, transitioning directly to
+    /// `Stopped` if `early` already exceeds `cap`.
     pub(crate) fn with_cap(early: &[u8], cap: usize) -> Self {
+        Self::with_storage_cap(early, cap)
+    }
+}
+
+impl<B: ReplayStorage> Replay<B> {
+    /// Starts recording with `early` up to `cap` in storage `B`, transitioning directly to
+    /// `Stopped` if `early` already exceeds `cap`.
+    pub(crate) fn with_storage_cap(early: &[u8], cap: usize) -> Self {
         let state = if early.len() > cap {
             ReplayState::Stopped
         } else {
-            // Under Kani, pre-allocate `cap` bytes so small bounded proofs avoid vector-doubling
-            // reallocation loops in CBMC.
-            let mut copy = if cfg!(kani) {
-                BytesMut::with_capacity(cap)
-            } else {
-                BytesMut::new()
-            };
-            copy.extend_from_slice(early);
+            let mut copy = B::new_empty();
+            copy.push_slice(early);
             ReplayState::Recording(copy)
         };
         Self { cap, state }
@@ -287,7 +347,7 @@ impl Replay {
     /// on attempt 2.
     fn initial(&self) -> &[u8] {
         match &self.state {
-            ReplayState::Recording(bytes) | ReplayState::Retrying(bytes) => bytes,
+            ReplayState::Recording(bytes) | ReplayState::Retrying(bytes) => bytes.as_slice(),
             ReplayState::Stopped => &[],
         }
     }
@@ -308,10 +368,10 @@ impl Replay {
         let ReplayState::Recording(copy) = &mut self.state else {
             return;
         };
-        if copy.len().saturating_add(bytes.len()) > self.cap {
+        if copy.as_slice().len().saturating_add(bytes.len()) > self.cap {
             self.state = ReplayState::Stopped;
         } else {
-            copy.extend_from_slice(bytes);
+            copy.push_slice(bytes);
         }
     }
 
@@ -349,7 +409,7 @@ impl Replay {
     /// Consumes the recorded bytes for a single retry, returning `None` once already retried,
     /// answered, or capped out.
     #[cfg(any(test, kani))]
-    pub(crate) fn take_for_retry(&mut self) -> Option<BytesMut> {
+    pub(crate) fn take_for_retry(&mut self) -> Option<B> {
         if !self.retry() {
             return None;
         }
@@ -781,5 +841,9 @@ mod tests {
         answered.keep_unanswered(b"56");
         assert_eq!(answered.held_len(), 0);
         assert!(answered.take_for_retry().is_none());
+
+        let mut fixed: Replay<FixedReplayBuf<8>> = Replay::with_storage_cap(b"xy", 8);
+        fixed.keep_unanswered(b"zw");
+        assert_eq!(&fixed.take_for_retry().expect("fixed retry")[..], b"xyzw");
     }
 }

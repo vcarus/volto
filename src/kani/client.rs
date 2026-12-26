@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use crate::client::socks5::{Address, Host, MAX_DOMAIN, MAX_UDP_HEADER, put_udp_header};
 use crate::client::{
-    FIRST_RETRY_DELAY, LAST_RETRY_DELAY, Replay, STALL_AFTER, STALL_PROBE_AFTER, StallInner,
-    StallStepOutcome, mtu_overhead, mtu_overhead_for_header_len, next_retry_delay,
+    FIRST_RETRY_DELAY, FixedReplayBuf, LAST_RETRY_DELAY, Replay, STALL_AFTER, STALL_PROBE_AFTER,
+    StallInner, StallStepOutcome, mtu_overhead, mtu_overhead_for_header_len, next_retry_delay,
     retry_jitter_bounds,
 };
 use crate::config::{MAX_MTU_UPPER_BOUND, MIN_INITIAL_MTU};
@@ -167,7 +167,7 @@ fn proof_tcp_replay_cap_and_single_retry() {
     let chunk2_len: usize = kani::any();
     kani::assume(early_len <= 12 && chunk1_len <= 12 && chunk2_len <= 12);
 
-    let mut replay = Replay::with_cap(&buf[..early_len], CAP);
+    let mut replay: Replay<FixedReplayBuf<CAP>> = Replay::with_storage_cap(&buf[..early_len], CAP);
     assert!(replay.held_len() <= CAP);
 
     if early_len > CAP {

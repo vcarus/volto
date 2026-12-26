@@ -55,7 +55,7 @@ pub(crate) use stall::{
     Inner as StallInner, STALL_AFTER, STALL_PROBE_AFTER, StepOutcome as StallStepOutcome,
 };
 #[cfg(kani)]
-pub(crate) use tcp::Replay;
+pub(crate) use tcp::{FixedReplayBuf, Replay};
 
 /// `bauta`'s own version, which follows Semantic Versioning.
 ///
