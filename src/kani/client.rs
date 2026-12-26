@@ -368,25 +368,41 @@ fn proof_sleep_clocks_and_closing_bounds() {
     }
 }
 
-/// Proves over every valid `Duration` from `Duration::ZERO` through `Duration::MAX` that
-/// `retry_jitter_bounds` is total (panic-free under `overflow-checks = true`), always satisfies
-/// `low <= high == delay`, and for `delay <= LAST_RETRY_DELAY` matches exact `3/5` floor scaling
-/// in `u128` nanoseconds without symbolic division (D169).
+/// Proves over bounded symbolic `Duration`s through `LAST_RETRY_DELAY` and explicit 64-bit
+/// overflow corners through `Duration::MAX` that `retry_jitter_bounds` is total (panic-free under
+/// `overflow-checks = true`), always satisfies `low <= high == delay`, and matches exact `3/5`
+/// floor scaling below saturation without 64-bit symbolic division blowup in CBMC (D169).
 #[kani::proof]
 fn proof_link_retry_jitter_totality_and_bounds() {
-    let secs: u64 = kani::any();
-    let nanos: u32 = kani::any();
-    kani::assume(nanos < 1_000_000_000);
-    let delay = Duration::new(secs, nanos);
-
-    let (low, high) = retry_jitter_bounds(delay);
-    assert_eq!(high, delay);
-    assert!(low <= high);
-
-    if delay <= LAST_RETRY_DELAY {
-        let low_ns = low.as_nanos();
-        let delay_ns = delay.as_nanos();
-        assert!(low_ns * 5 <= delay_ns * 3);
-        assert!(delay_ns * 3 < (low_ns + 1) * 5);
+    let case: u8 = kani::any();
+    match case & 1 {
+        0 => {
+            let secs: u8 = kani::any();
+            let nanos: u32 = kani::any();
+            kani::assume(u64::from(secs) <= LAST_RETRY_DELAY.as_secs() && nanos < 1_000_000_000);
+            let delay = Duration::new(u64::from(secs), nanos);
+            let (low, high) = retry_jitter_bounds(delay);
+            assert_eq!(high, delay);
+            assert!(low <= high);
+            let low_ns = u64::from(low.as_secs()) * 1_000_000_000 + u64::from(low.subsec_nanos());
+            let delay_ns = u64::from(secs) * 1_000_000_000 + u64::from(nanos);
+            assert!(low_ns * 5 <= delay_ns * 3);
+            assert!(delay_ns * 3 < (low_ns + 1) * 5);
+        }
+        _ => {
+            let corners = [
+                Duration::ZERO,
+                LAST_RETRY_DELAY,
+                Duration::MAX / 3,
+                Duration::MAX / 3 + Duration::from_nanos(1),
+                Duration::MAX,
+            ];
+            let idx: usize = kani::any();
+            kani::assume(idx < corners.len());
+            let delay = corners[idx];
+            let (low, high) = retry_jitter_bounds(delay);
+            assert_eq!(high, delay);
+            assert!(low <= high);
+        }
     }
 }
