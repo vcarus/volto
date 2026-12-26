@@ -157,7 +157,7 @@ Validate configuration syntax, TLS material and ECH decoding without opening soc
 
 Preflight validation and `SIGHUP` reloads refuse unspecified `0.0.0.0` or `[::]` `server.address` targets and empty `[auth]` username or password values, and warn when `server.sni` matches the decoded ECH `public_name`, when `[surge]` is present alongside an IP `server.address` or `server.socks5_proxy` (where `[surge]` is ignored), or when `surge.cli` is missing or lacks execute permission for a host-name `server.address`.
 
-Print a redacted support bundle (effective settings, `rust_log` status, `[derived budgets]` with MTU bounds and operational budgets, decoded ECH entries, warnings, soft `RLIMIT_NOFILE` compared against `budgets.max_udp_flows + 64`, and kernel version) without opening sockets or calling `surge-cli`:
+Print a redacted support bundle (effective settings, `rust_log` status, `[derived budgets]` with MTU bounds and operational budgets, decoded ECH entries, warnings, soft `RLIMIT_NOFILE` compared against `max_udp_flows + 64`, and kernel version) without opening sockets or calling `surge-cli`:
 
 ```sh
 /path/to/bauta --diagnostics --config /path/to/bauta.toml

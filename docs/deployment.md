@@ -432,7 +432,7 @@ Send `SIGUSR1` (`systemctl kill -s USR1 volto`) to inspect live endpoint state w
 journalctl -u volto --since -1m | grep log_id=p6n3v8t4
 ```
 
-For a redacted configuration, static X.509/key-pair and ECH preflight summary, derived-budget breakdown, and host limit snapshot, run `volto --diagnostics --config /etc/volto/config.toml` ([Collecting a support bundle](configuration.md#collecting-a-support-bundle)). On Linux, `[file descriptors]` compares a running service's soft `Max open files` limit against `budgets.fd_budget`, and `[udp socket buffers]` compares `net.core.{rmem,wmem}_max` against `limits.socket_{recv,send}_buffer`.
+For a redacted configuration, static X.509/key-pair and ECH preflight summary, derived-budget breakdown, and host limit snapshot, run `volto --diagnostics --config /etc/volto/config.toml` ([Collecting a support bundle](configuration.md#collecting-a-support-bundle)). On Linux, `[file descriptors]` compares a running service's soft `Max open files` limit against `fd_budget`, and `[udp socket buffers]` compares `net.core.{rmem,wmem}_max` against `limits.socket_{recv,send}_buffer`.
 
 ### The watchdog
 
