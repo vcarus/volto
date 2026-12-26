@@ -192,7 +192,7 @@ impl Plan {
     /// The next offset has passed. Whether to send a flight: only when the attempt has received
     /// nothing, as `silent` says.
     pub(crate) fn offset_passed(&mut self, silent: bool) -> bool {
-        self.passed += 1;
+        self.passed = self.passed.saturating_add(1);
         silent && self.sent < MAX_FLIGHTS
     }
 
@@ -217,10 +217,10 @@ impl Plan {
     /// A flight was sent at `now`, on a path event when `on_event`. It goes on the path as it is
     /// now, so a path event that waits is served by it.
     pub(crate) fn sent(&mut self, now: Instant, on_event: bool) {
-        self.sent += 1;
+        self.sent = self.sent.saturating_add(1);
         self.last = now;
         if on_event {
-            self.on_events += 1;
+            self.on_events = self.on_events.saturating_add(1);
         }
         self.waiting = false;
     }
@@ -280,16 +280,19 @@ pub(super) async fn quic_handshake<'p>(
     let heard = endpoint.handshake_datagrams();
     events.mark_unchanged();
     send_flight(endpoint, sni, &mut flights, remote)?;
-    let mut plan = Plan::new(Instant::now());
+    let started = Instant::now();
+    let mut plan = Plan::new(started);
     progress().flights = 1;
     // One pinned timer reused across loop iterations so no `Sleep` future is allocated per turn.
-    let wake_sleep = tokio::time::sleep(ATTEMPT_CLOCK_CHECK);
+    let wake_sleep = tokio::time::sleep_until(saturating_deadline(started, ATTEMPT_CLOCK_CHECK));
     tokio::pin!(wake_sleep);
+    // Reuse a timestamp sampled without an intervening `.await` on the next loop entry.
+    let mut next_now = Some(started);
     let ended = loop {
         if slept() {
             break Err(failed_by_sleep());
         }
-        let now = Instant::now();
+        let now = next_now.take().unwrap_or_else(Instant::now);
         let (wake_at, wake_kind) = next_wake(
             saturating_deadline(now, ATTEMPT_CLOCK_CHECK),
             plan.event_flight_at(),
@@ -346,7 +349,9 @@ pub(super) async fn quic_handshake<'p>(
             },
         };
         send_flight(endpoint, sni, &mut flights, remote)?;
-        plan.sent(Instant::now(), on_event);
+        let sent_at = Instant::now();
+        plan.sent(sent_at, on_event);
+        next_now = Some(sent_at);
         // The flight goes on the path as it is now, so an event before it needs no other.
         events.mark_unchanged();
         progress().flights = plan.sent;
@@ -499,5 +504,39 @@ mod tests {
             next_wake(t2, Some(t1), Some(t1)),
             (t1, WakeKind::EventFlight)
         );
+    }
+
+    /// `Plan` counters saturate at `usize::MAX` instead of wrapping back below `MAX_FLIGHTS` or
+    /// `EVENT_FLIGHTS`, while preserving `started` and `last` flight timestamps.
+    #[test]
+    fn plan_counters_saturate_and_preserve_flight_timing() {
+        let start = Instant::now();
+        let mut plan = Plan::with_offsets(start, SILENT_FLIGHTS_AT);
+
+        plan.passed = usize::MAX;
+        assert!(plan.offset_passed(true));
+        assert_eq!(plan.passed, usize::MAX);
+        assert_eq!(plan.next_offset(), None);
+
+        plan.sent = usize::MAX;
+        plan.on_events = usize::MAX;
+        plan.waiting = true;
+        assert!(!plan.takes_events());
+        assert!(!plan.offset_passed(true));
+        assert_eq!(plan.next_offset(), None);
+
+        let later = start + Duration::from_secs(2);
+        plan.sent(later, true);
+        assert_eq!(plan.sent, usize::MAX);
+        assert_eq!(plan.on_events, usize::MAX);
+        assert_eq!(plan.started, start);
+        assert_eq!(plan.last, later);
+        assert!(!plan.waiting);
+        assert_eq!(plan.event_flight_at(), None);
+        assert!(!plan.takes_events());
+        assert_eq!(plan.next_offset(), None);
+
+        plan.event();
+        assert_eq!(plan.event_flight_at(), Some(later + EVENT_FLIGHT_SPACING));
     }
 }
