@@ -166,7 +166,10 @@ pub(super) fn run_command(command: &Command) -> Result<()> {
             days,
             algorithm,
         } => {
-            ensure!(cert != key, "--cert and --key name the same file");
+            ensure!(
+                !same_key_path(cert, key),
+                "--cert and --key name the same file"
+            );
             let identity = volto::tls::MlDsaIdentity::generate_with(*algorithm, name, *days)?;
             volto::tls::write_new_ml_dsa_files(cert, key, &identity)?;
             to_stderr(|err| {
@@ -185,8 +188,22 @@ pub(super) fn run_command(command: &Command) -> Result<()> {
     Ok(())
 }
 
-/// Returns true when `a` and `b` refer to the same key file path or inode, so `ech-keygen`
-/// refuses `--out == --replaces` before reading key material or generating X25519 keys (D115).
+/// Canonicalizes `path`, falling back to canonicalizing its parent directory when the leaf file
+/// does not exist yet so aliased or symlinked-parent output paths resolve to the same target.
+fn resolve_key_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let file_name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Some(std::fs::canonicalize(parent).ok()?.join(file_name))
+}
+
+/// Returns true when `a` and `b` refer to the same key file path or inode, so `ech-keygen` and
+/// `ml-dsa-keygen` refuse colliding paths before reading or generating key material (D115).
 fn same_key_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -198,9 +215,8 @@ fn same_key_path(a: &Path, b: &Path) -> bool {
     {
         return true;
     }
-    if std::fs::canonicalize(a)
-        .ok()
-        .zip(std::fs::canonicalize(b).ok())
+    if resolve_key_path(a)
+        .zip(resolve_key_path(b))
         .is_some_and(|(canon_a, canon_b)| canon_a == canon_b)
     {
         return true;
@@ -340,5 +356,57 @@ mod tests {
             fs::read(&first).expect("read first key"),
             fs::read(&second).expect("read second key")
         );
+    }
+
+    #[test]
+    fn ml_dsa_keygen_rejects_aliased_and_symlinked_parent_paths_before_writing() {
+        // Bare dot-relative paths resolve empty parent "" to "." even when the leaf is absent.
+        assert!(same_key_path(Path::new("./ml.pem"), Path::new("ml.pem")));
+
+        let dir = TempDir::new("ml-dsa-aliases");
+        let plain = dir.path().join("ml.pem");
+        let dot_relative = dir.path().join(".").join("ml.pem");
+        assert!(same_key_path(&dot_relative, &plain));
+
+        let err = run_command(&Command::MlDsaKeygen {
+            name: "volto.internal".into(),
+            cert: dot_relative,
+            key: plain.clone(),
+            days: 30,
+            algorithm: volto::tls::MlDsaAlgorithm::MlDsa44,
+        })
+        .expect_err("./ml.pem vs ml.pem must fail before creating --cert");
+        assert_eq!(err.to_string(), "--cert and --key name the same file");
+        assert!(
+            !plain.exists(),
+            "colliding ml-dsa-keygen must write nothing"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.path().join("real");
+            fs::create_dir(&real_dir).expect("create real parent dir");
+            let link_dir = dir.path().join("link");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create parent symlink");
+
+            let via_link = link_dir.join("ml.pem");
+            let via_real = real_dir.join("ml.pem");
+            assert!(same_key_path(&via_link, &via_real));
+            assert!(!same_key_path(&link_dir.join("cert.pem"), &via_real));
+
+            let err = run_command(&Command::MlDsaKeygen {
+                name: "volto.internal".into(),
+                cert: via_link,
+                key: via_real.clone(),
+                days: 30,
+                algorithm: volto::tls::MlDsaAlgorithm::MlDsa44,
+            })
+            .expect_err("symlinked-parent collision must fail before creating --cert");
+            assert_eq!(err.to_string(), "--cert and --key name the same file");
+            assert!(
+                !via_real.exists(),
+                "symlinked-parent collision must write nothing"
+            );
+        }
     }
 }
