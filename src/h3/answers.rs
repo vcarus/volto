@@ -336,4 +336,86 @@ mod tests {
             assert_eq!(window_for(base, count), base);
         }
     }
+
+    /// Exhaustive BFS over D136 `Answers` send-window elevation (`step_start`, `step_drop`,
+    /// `window_for`, and `wake_driver` idempotence) across overlap depths `0..=4` and boundary
+    /// `base` windows, proving exact `active_window == window_for(base, count)` conservation,
+    /// `0 -> 1` raise and `1 -> 0` restore edges, `u64::MAX` saturation, and wake idempotence.
+    #[test]
+    fn model_check_answers_send_window_elevation_and_wake_idempotence() {
+        use std::collections::{HashSet, VecDeque};
+
+        const MAX_DEPTH: usize = 4;
+        const BASES: [u64; 5] = [
+            0,
+            10_000_000,
+            u64::MAX - ANSWER_ROOM,
+            u64::MAX - 100,
+            u64::MAX,
+        ];
+
+        for base in BASES {
+            let raised = base.saturating_add(ANSWER_ROOM);
+            if base >= u64::MAX - ANSWER_ROOM {
+                assert_eq!(raised, u64::MAX);
+            }
+
+            let initial = (0usize, base);
+            assert_eq!(window_for(base, initial.0), initial.1);
+
+            let mut visited = HashSet::from([initial]);
+            let mut queue = VecDeque::from([initial]);
+            let mut saw_raise_edge = false;
+            let mut saw_restore_edge = false;
+
+            while let Some((count, active_window)) = queue.pop_front() {
+                assert_eq!(active_window, window_for(base, count));
+
+                // Action 1: `Answering::start` (`step_start`) up to overlap depth `MAX_DEPTH`.
+                if count < MAX_DEPTH {
+                    let mut next_count = count;
+                    let emitted = step_start(base, &mut next_count);
+                    assert_eq!(next_count, count + 1);
+                    if count == 0 {
+                        assert_eq!(emitted, Some(raised));
+                        saw_raise_edge = true;
+                    } else {
+                        assert_eq!(emitted, None);
+                    }
+                    let next_window = emitted.unwrap_or(active_window);
+                    assert_eq!(next_window, raised);
+                    assert_eq!(next_window, window_for(base, next_count));
+                    if visited.insert((next_count, next_window)) {
+                        queue.push_back((next_count, next_window));
+                    }
+                }
+
+                // Action 2: `Answering::drop` (`step_drop`) whenever an answer is in flight.
+                if count > 0 {
+                    let mut next_count = count;
+                    let emitted = step_drop(base, &mut next_count);
+                    assert_eq!(next_count, count - 1);
+                    if next_count == 0 {
+                        assert_eq!(emitted, Some(base));
+                        saw_restore_edge = true;
+                    } else {
+                        assert_eq!(emitted, None);
+                    }
+                    let next_window = emitted.unwrap_or(active_window);
+                    assert_eq!(next_window, window_for(base, next_count));
+                    if visited.insert((next_count, next_window)) {
+                        queue.push_back((next_count, next_window));
+                    }
+                }
+
+                // Action 3: `wake_driver` sets `window_for(base, count)` without mutating state.
+                let wake_window = window_for(base, count);
+                assert_eq!(wake_window, active_window);
+                assert!(visited.contains(&(count, wake_window)));
+            }
+
+            assert_eq!(visited.len(), MAX_DEPTH + 1);
+            assert!(saw_raise_edge && saw_restore_edge);
+        }
+    }
 }

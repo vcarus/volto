@@ -2,6 +2,8 @@
 //! during its handshake with the state they share.
 
 mod callbacks;
+#[cfg(test)]
+mod tests;
 
 use std::any::Any;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -76,6 +78,38 @@ impl OuterCapture {
         match self {
             Self::Collecting(buf) => buf.len(),
             Self::Off | Self::Recorded(_) => 0,
+        }
+    }
+
+    /// Feeds one CRYPTO chunk at `level` into the outer ClientHello capture state machine.
+    ///
+    /// When the first Initial chunk already holds a complete ClientHello, parses directly from
+    /// `buf` and transitions straight to `Recorded` without allocating or copying into the scratch
+    /// `Vec<u8>`.
+    fn note(&mut self, level: Level, buf: &[u8]) {
+        if level != Level::Initial {
+            return;
+        }
+        let Self::Collecting(initial) = self else {
+            return;
+        };
+        if initial.len().saturating_add(buf.len()) > hello::MAX_INITIAL_FLIGHT {
+            // Longer than any ClientHello libssl reads; it refuses the flight itself. Stop keeping
+            // bytes and log nothing about it.
+            *self = Self::Recorded(OuterHello::default());
+            return;
+        }
+        if initial.is_empty() {
+            if let Some(body) = hello::client_hello_body(buf) {
+                *self = Self::Recorded(OuterHello::from_body(body));
+                return;
+            }
+            initial.extend_from_slice(buf);
+            return;
+        }
+        initial.extend_from_slice(buf);
+        if let Some(body) = hello::client_hello_body(initial) {
+            *self = Self::Recorded(OuterHello::from_body(body));
         }
     }
 }
@@ -293,35 +327,8 @@ impl Session {
     }
 
     /// Keeps Initial-level bytes until the outer ClientHello can be read.
-    ///
-    /// When the first Initial CRYPTO chunk already holds a complete ClientHello, parses directly
-    /// from `buf` and transitions straight to `OuterCapture::Recorded` without allocating or
-    /// copying into the scratch `Vec<u8>`.
     fn note_outer_hello(&mut self, buf: &[u8]) {
-        if self.level != Level::Initial {
-            return;
-        }
-        let OuterCapture::Collecting(initial) = &mut self.outer else {
-            return;
-        };
-        if initial.len().saturating_add(buf.len()) > hello::MAX_INITIAL_FLIGHT {
-            // Longer than any ClientHello libssl reads; it refuses the flight itself. Stop keeping
-            // bytes and log nothing about it.
-            self.outer = OuterCapture::Recorded(OuterHello::default());
-            return;
-        }
-        if initial.is_empty() {
-            if let Some(body) = hello::client_hello_body(buf) {
-                self.outer = OuterCapture::Recorded(OuterHello::from_body(body));
-                return;
-            }
-            initial.extend_from_slice(buf);
-            return;
-        }
-        initial.extend_from_slice(buf);
-        if let Some(body) = hello::client_hello_body(initial) {
-            self.outer = OuterCapture::Recorded(OuterHello::from_body(body));
-        }
+        self.outer.note(self.level, buf);
     }
 
     fn log_handshake(&self) {
@@ -714,246 +721,5 @@ impl crypto::Session for FailedSession {
         _: &[u8],
     ) -> Result<(), ExportKeyingMaterialError> {
         Err(ExportKeyingMaterialError)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::ProbeSession;
-    use super::super::server::{Builder, Chain};
-    use super::*;
-    use crate::quicapi::crypto::Session as _;
-    use crate::tls::Pair;
-
-    const PARAMS: [u8; 3] = [0x01, 0x01, 0x00];
-
-    fn test_server_config() -> Arc<ServerConfig> {
-        let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-            .expect("generate a self-signed cert");
-        let cert = issued.cert.der().to_vec();
-        let key = issued.signing_key.serialize_der();
-        Arc::new(
-            Builder::new(vec![Chain::from_der(Pair::Classical, &[&cert], &key)], None)
-                .build()
-                .expect("build server config"),
-        )
-    }
-
-    fn minimal_client_hello(sni: &str) -> Vec<u8> {
-        let name = sni.as_bytes();
-        let list_len = u16::try_from(1 + 2 + name.len()).expect("short");
-        let ext_len = list_len + 2;
-
-        let mut body = Vec::new();
-        body.extend_from_slice(&[0x03, 0x03]);
-        body.extend_from_slice(&[0u8; 32]);
-        body.push(0);
-        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
-        body.extend_from_slice(&[0x01, 0x00]);
-        let exts_len = 4 + ext_len;
-        body.extend_from_slice(&exts_len.to_be_bytes());
-        body.extend_from_slice(&[0x00, 0x00]);
-        body.extend_from_slice(&ext_len.to_be_bytes());
-        body.extend_from_slice(&list_len.to_be_bytes());
-        body.push(0x00);
-        body.extend_from_slice(&u16::try_from(name.len()).expect("short").to_be_bytes());
-        body.extend_from_slice(name);
-
-        let [_, b1, b2, b3] = u32::try_from(body.len()).expect("short").to_be_bytes();
-        let mut msg = vec![hello::CLIENT_HELLO, b1, b2, b3];
-        msg.extend_from_slice(&body);
-        msg
-    }
-
-    /// A complete single-packet ClientHello is parsed directly from `buf` without allocating or
-    /// copying into the scratch buffer, while a fragmented ClientHello still falls back to
-    /// buffering until complete.
-    #[test]
-    fn note_outer_hello_parses_single_packet_in_place_and_falls_back_on_fragments() {
-        let config = test_server_config();
-        let msg = minimal_client_hello("example.com");
-
-        // Single-packet path: transitions straight to `Recorded` with zero buffered bytes.
-        let mut single = Session::new(Arc::clone(&config), Version::V1, &PARAMS).expect("session");
-        single.outer = OuterCapture::Collecting(Vec::new());
-        single.note_outer_hello(&msg);
-        assert_eq!(single.outer.held_bytes(), 0);
-        match &single.outer {
-            OuterCapture::Recorded(outer) => {
-                assert_eq!(outer.server_name.as_deref(), Some("example.com"));
-                assert!(outer.ech.is_none());
-            }
-            _ => panic!("single-packet ClientHello must transition directly to Recorded"),
-        }
-
-        // Fragmented path: buffers the first half and drops the scratch buffer on the second half.
-        let mut frag = Session::new(config, Version::V1, &PARAMS).expect("session");
-        frag.outer = OuterCapture::Collecting(Vec::new());
-        let (head, tail) = msg.split_at(msg.len() / 2);
-        frag.note_outer_hello(head);
-        assert!(matches!(frag.outer, OuterCapture::Collecting(_)));
-        assert_eq!(frag.outer.held_bytes(), head.len());
-
-        frag.note_outer_hello(tail);
-        assert_eq!(frag.outer.held_bytes(), 0);
-        match &frag.outer {
-            OuterCapture::Recorded(outer) => {
-                assert_eq!(outer.server_name.as_deref(), Some("example.com"));
-            }
-            _ => panic!("completed fragmented ClientHello must transition to Recorded"),
-        }
-    }
-
-    /// Under DEBUG logging, `read_handshake` logs the captured outer ClientHello at completion and
-    /// immediately resets `self.outer` to `OuterCapture::Off` so completed connections pin zero
-    /// outer-capture state.
-    #[test]
-    fn handshake_completion_releases_outer_capture_under_debug_logging() {
-        use rustls::client::danger::{
-            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-        };
-        use rustls::crypto::CryptoProvider;
-        use rustls::crypto::aws_lc_rs::{self as provider, kx_group};
-        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-        use rustls::quic::KeyChange;
-        use rustls::{DigitallySignedStruct, SignatureScheme};
-
-        #[derive(Debug)]
-        struct AcceptAny;
-        impl ServerCertVerifier for AcceptAny {
-            fn verify_server_cert(
-                &self,
-                _: &CertificateDer<'_>,
-                _: &[CertificateDer<'_>],
-                _: &ServerName<'_>,
-                _: &[u8],
-                _: UnixTime,
-            ) -> Result<ServerCertVerified, rustls::Error> {
-                Ok(ServerCertVerified::assertion())
-            }
-            fn verify_tls12_signature(
-                &self,
-                _: &[u8],
-                _: &CertificateDer<'_>,
-                _: &DigitallySignedStruct,
-            ) -> Result<HandshakeSignatureValid, rustls::Error> {
-                Err(rustls::Error::General("no TLS 1.2".into()))
-            }
-            fn verify_tls13_signature(
-                &self,
-                message: &[u8],
-                cert: &CertificateDer<'_>,
-                dss: &DigitallySignedStruct,
-            ) -> Result<HandshakeSignatureValid, rustls::Error> {
-                rustls::crypto::verify_tls13_signature(
-                    message,
-                    cert,
-                    dss,
-                    &provider::default_provider().signature_verification_algorithms,
-                )
-            }
-            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-                provider::default_provider()
-                    .signature_verification_algorithms
-                    .supported_schemes()
-            }
-        }
-
-        let server_cfg = test_server_config();
-        let client_provider = Arc::new(CryptoProvider {
-            kx_groups: vec![kx_group::X25519MLKEM768],
-            ..provider::default_provider()
-        });
-        let mut client_cfg = rustls::ClientConfig::builder_with_provider(client_provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("TLS 1.3")
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAny))
-            .with_no_client_auth();
-        client_cfg.alpn_protocols = vec![b"h3".to_vec()];
-
-        let buffer = crate::logfmt::CaptureBuffer::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(buffer.clone())
-            .finish();
-
-        crate::logfmt::with_subscriber(subscriber, || {
-            let mut server = ProbeSession(
-                Session::new(server_cfg, Version::V1, &PARAMS).expect("server session"),
-            );
-            assert!(
-                matches!(server.0.outer, OuterCapture::Collecting(_)),
-                "DEBUG server session must start in Collecting"
-            );
-            let mut client = rustls::quic::ClientConnection::new(
-                Arc::new(client_cfg),
-                rustls::quic::Version::V1,
-                ServerName::try_from("localhost").expect("SNI"),
-                PARAMS.to_vec(),
-            )
-            .expect("client session");
-            let mut client_space = rustls::quic::Space::Initial;
-            let mut to_server = std::collections::VecDeque::new();
-            let mut to_client = std::collections::VecDeque::new();
-
-            let drain_client =
-                |client: &mut rustls::quic::ClientConnection,
-                 space: &mut rustls::quic::Space,
-                 queue: &mut std::collections::VecDeque<Vec<u8>>| {
-                    loop {
-                        let mut buf = Vec::new();
-                        let change = client.write_hs(&mut buf);
-                        let empty = buf.is_empty();
-                        if !empty {
-                            queue.push_back(buf);
-                        }
-                        match change {
-                            Some(KeyChange::Handshake { .. }) => {
-                                *space = rustls::quic::Space::Handshake
-                            }
-                            Some(KeyChange::OneRtt { .. }) => {
-                                *space = rustls::quic::Space::ApplicationData;
-                            }
-                            None if empty => break,
-                            None => {}
-                        }
-                    }
-                };
-
-            drain_client(&mut client, &mut client_space, &mut to_server);
-            for _ in 0..32 {
-                if let Some(buf) = to_server.pop_front() {
-                    server.0.read_handshake(&buf).expect("server reads");
-                    for (level, out) in server.write() {
-                        to_client.push_back((level, out));
-                    }
-                } else if let Some((level, buf)) = to_client.pop_front() {
-                    let space = match level {
-                        0 => rustls::quic::Space::Initial,
-                        2 => rustls::quic::Space::Handshake,
-                        _ => rustls::quic::Space::ApplicationData,
-                    };
-                    client.read_hs_in_space(&buf, space).expect("client reads");
-                    drain_client(&mut client, &mut client_space, &mut to_server);
-                } else {
-                    break;
-                }
-            }
-
-            assert!(!server.0.is_handshaking(), "handshake must complete");
-            assert!(
-                matches!(server.0.outer, OuterCapture::Off),
-                "outer capture must reset to Off immediately after log_handshake"
-            );
-            assert_eq!(server.0.outer.held_bytes(), 0);
-        });
-
-        let logs = buffer.contents();
-        assert!(
-            logs.contains("TLS handshake complete") && logs.contains("outer_sni=localhost"),
-            "debug line must log captured outer_sni before releasing it: {logs}"
-        );
     }
 }
