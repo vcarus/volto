@@ -45,7 +45,8 @@ pub use transport::{
     SEND_WINDOW, STREAM_RECEIVE_WINDOW,
 };
 pub(crate) use transport::{
-    CLIENT_IDLE_TIMEOUT, CLIENT_KEEP_ALIVE_MAX, CLIENT_KEEP_ALIVE_MIN, MAX_RANDOMIZED_INITIAL_MTU,
+    CLIENT_CONNECTION_RECEIVE_WINDOW, CLIENT_IDLE_TIMEOUT, CLIENT_KEEP_ALIVE_MAX,
+    CLIENT_KEEP_ALIVE_MIN, CLIENT_STREAM_RECEIVE_WINDOW, MAX_RANDOMIZED_INITIAL_MTU,
     admit_configured_streams, client_limits,
 };
 pub(crate) use unauthenticated::{AuthGate, MarkOutcome};

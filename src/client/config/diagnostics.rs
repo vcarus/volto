@@ -136,16 +136,11 @@ pub struct Diagnostics {
     pub warnings: Vec<String>,
 }
 
-/// Matches `CLIENT_STREAM_RECEIVE_WINDOW` in `src/quic/transport.rs` (16 MiB).
-const CLIENT_STREAM_RECEIVE_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Matches `CLIENT_CONNECTION_RECEIVE_WINDOW` in `src/quic/transport.rs` (64 MiB).
-const CLIENT_CONNECTION_RECEIVE_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
-
 /// Read-only operational budgets derived from a `bauta` configuration without opening any socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientDerivedBudgets {
-    /// Maximum concurrent UDP flows across all SOCKS5 associations (`crate::client::MAX_UDP_FLOWS`).
+    /// Maximum concurrent UDP flows across all SOCKS5 associations
+    /// (`crate::client::MAX_UDP_FLOWS`).
     pub max_udp_flows: usize,
     /// Per-stream QUIC receive window, in bytes.
     pub stream_receive_window_bytes: u64,
@@ -178,8 +173,9 @@ impl Diagnostics {
         });
         ClientDerivedBudgets {
             max_udp_flows: crate::client::MAX_UDP_FLOWS,
-            stream_receive_window_bytes: CLIENT_STREAM_RECEIVE_WINDOW_BYTES,
-            connection_receive_window_bytes: CLIENT_CONNECTION_RECEIVE_WINDOW_BYTES,
+            stream_receive_window_bytes: crate::quic::CLIENT_STREAM_RECEIVE_WINDOW.into_inner(),
+            connection_receive_window_bytes: crate::quic::CLIENT_CONNECTION_RECEIVE_WINDOW
+                .into_inner(),
             send_window_bytes: crate::quic::SEND_WINDOW,
             idle_timeout_secs: crate::quic::CLIENT_IDLE_TIMEOUT.as_secs(),
             stall_probe_ms: u64::try_from(crate::client::stall::STALL_PROBE_AFTER.as_millis())

@@ -208,7 +208,7 @@ fn proof_unbatch_hand_up_in_bounds() {
         total_datagrams += unbatch_slot_datagrams(len1, stride1, entry);
     }
     // Bound total emitted datagrams to 4 so a 4-call drain loop with `room >= 1` always reaches
-    // `holds() == false` within `#[kani::unwind(6)]`.
+    // `holds() == false` within `#[kani::unwind(8)]`.
     kani::assume(total_datagrams <= 4);
 
     let mut in_metas = [RecvMeta::default(); 2];
@@ -217,8 +217,9 @@ fn proof_unbatch_hand_up_in_bounds() {
     in_metas[1].len = len1;
     in_metas[1].stride = stride1;
 
-    let mut held =
-        Held::<2>::from_received_for_kani(raw[..entry * 2].to_vec(), entry, in_metas, filled);
+    // Concrete 16-byte buffer capacity avoids symbolic-capacity allocation branches in CBMC;
+    // `Held::hand_up` reads only `0..2 * entry` (`<= 16`).
+    let mut held = Held::<2>::from_received_for_kani(raw.to_vec(), entry, in_metas, filled);
 
     let room: usize = kani::any();
     kani::assume((1..=2).contains(&room));

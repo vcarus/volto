@@ -227,11 +227,12 @@ certificate changes the fingerprint, so every client has to be updated.
 --fec and --session-auth write nothing on such a host either: the run prints
 the steps that add each to an existing config. --fec and --session-auth print
 them only when the config does not set each already, and --fec needs
---obfuscation-key only when the config holds no obfuscation key. Once the config names an ECH key, every run
-prints the policy line with its ech-config and the sing-box outbound with its
-ech object. Once it holds an obfuscation key, every run prints the bauta
-configuration file, with the ML-DSA pin when the config names an ML-DSA
-certificate, and with fec = true when the config sets it.
+--obfuscation-key only when the config holds no obfuscation key. Once the
+config names an ECH key, every run prints the policy line with its ech-config
+and the sing-box outbound with its ech object. Once it holds an obfuscation
+key, every run prints the bauta configuration file, with the ML-DSA pin when
+the config names an ML-DSA certificate, and with fec = true when the config
+sets it.
 USAGE
 }
 

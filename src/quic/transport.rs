@@ -205,13 +205,13 @@ pub(crate) fn client_limits(fec: bool, proxy_overhead: u16) -> crate::config::Li
 /// trip. The window therefore has to cover the bytes in flight on the fastest line. At 200 Mbit/s
 /// and a round trip of 110 ms, one round trip holds 2.75 MB. The server's controller may hold twice
 /// that in flight, 5.5 MB. 16 MiB is about three times that.
-const CLIENT_STREAM_RECEIVE_WINDOW: VarInt = VarInt::from_u32(16 * 1024 * 1024);
+pub(crate) const CLIENT_STREAM_RECEIVE_WINDOW: VarInt = VarInt::from_u32(16 * 1024 * 1024);
 
 /// The connection receive window of a client, in bytes.
 ///
 /// Four tunnels at their full [`CLIENT_STREAM_RECEIVE_WINDOW`]. The client is the only user of its
 /// connection, so this bounds what one server can make the client hold, and nothing else.
-const CLIENT_CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(64 * 1024 * 1024);
+pub(crate) const CLIENT_CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(64 * 1024 * 1024);
 
 /// Safe pre-DPLPMTUD handshake datagram ceiling for masked client connections. Clamped by
 /// `client_limits(fec, proxy_overhead).mtu_upper_bound()` when FEC or a SOCKS5 proxy narrows the
