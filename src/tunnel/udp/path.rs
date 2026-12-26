@@ -275,8 +275,9 @@ mod tests {
         assert!(!packets.prepared(), "the packet was cut off the block");
     }
 
-    /// A packet longer than the window, which the datagram path always drops, lets go of its copy
-    /// at the drop, so the session goes back to its wait holding its block and nothing else.
+    /// A packet longer than the window is dropped by the datagram path without allocating a spill
+    /// copy on `PacketBlock::new`, while `PacketBlock::with_capsule_room` still retains and
+    /// delivers spilled packets (and releases the copy if dropped on the datagram path).
     ///
     /// 8000 bytes stays under the 9216-byte datagram limit macOS applies by default, so the test
     /// runs on both hosts.
@@ -291,25 +292,49 @@ mod tests {
         let mut packets = PacketBlock::new(1);
         let (ours, target) = socket_pair().await;
 
-        deliver(&mut packets, &ours, &target, &[6; 8000]).await;
+        let long = [6u8; 8000];
+        deliver(&mut packets, &ours, &target, &long).await;
         assert!(
-            packets.holds_copy(),
-            "a packet longer than the window is copied out of the overflow"
+            !packets.holds_copy(),
+            "a datagram-only block must not allocate a spill copy for oversized packets"
         );
+        assert_eq!(packets.encoded_len(), 2 + long.len());
 
         assert!(
             !path.send(&ctx, &mut packets),
             "a packet over the limit is dropped"
         );
         assert_eq!(path.oversize_drops.seen(), 1);
-        assert!(
-            !packets.holds_copy(),
-            "the dropped packet's copy is still held"
-        );
+        assert!(!packets.holds_copy());
         assert!(
             packets.prepared(),
             "the block keeps its prefix for the next receive"
         );
+
+        // Capsule-capable blocks still retain spilled packets and deliver them intact, and release
+        // the spill copy when dropped on the datagram path.
+        let mut capsule_packets = PacketBlock::with_capsule_room(1);
+        deliver(&mut capsule_packets, &ours, &target, &long).await;
+        assert!(
+            capsule_packets.holds_copy(),
+            "a capsule-capable block must retain packets longer than the window"
+        );
+        let frame = capsule_packets.take_capsule();
+        assert_eq!(
+            &frame[crate::h3api::DATA_HEADER_ROOM..],
+            &crate::capsule::encode_datagram(crate::datagram::CONTEXT_ID_UDP_PAYLOAD, &long)[..]
+        );
+        assert!(!capsule_packets.holds_copy());
+
+        deliver(&mut capsule_packets, &ours, &target, &long).await;
+        assert!(capsule_packets.holds_copy());
+        assert!(!path.send(&ctx, &mut capsule_packets));
+        assert_eq!(path.oversize_drops.seen(), 2);
+        assert!(
+            !capsule_packets.holds_copy(),
+            "the dropped packet's copy is still held"
+        );
+        assert!(capsule_packets.prepared());
     }
 
     /// Evictions are graded exactly as a reading before every send grades them, which is what the

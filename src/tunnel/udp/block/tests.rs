@@ -133,15 +133,16 @@ async fn a_window_is_not_filled_per_packet() {
     );
 }
 
-/// A packet longer than the window arrives whole, through the overflow, and the packet after it is
-/// back in the block.
+/// A packet longer than the window arrives whole on a capsule-capable block, through the overflow,
+/// and the packet after it is back in the block. On a datagram-only block (`PacketBlock::new`),
+/// the length is recorded without allocating or copying out of the overflow.
 ///
 /// 8000 bytes stays under the 9216-byte datagram limit macOS applies by default, so the test runs
 /// on both hosts.
 #[tokio::test]
 async fn a_packet_longer_than_the_window_arrives_whole() {
     let (ours, target) = socket_pair().await;
-    let mut packets = PacketBlock::new(5);
+    let mut packets = PacketBlock::with_capsule_room(5);
 
     for len in [RECV_WINDOW, RECV_WINDOW + 1, 8000] {
         let long = payload(len, len);
@@ -154,6 +155,16 @@ async fn a_packet_longer_than_the_window_arrives_whole() {
     deliver(&mut packets, &ours, &target, &short).await;
     assert!(packets.spilled.is_none(), "a short packet is not copied");
     assert_eq!(packets.take(), datagram::encode_udp_payload(5, &short));
+
+    // A datagram-only block skips the overflow copy while keeping the exact length for reporting.
+    let mut dgram_only = PacketBlock::new(5);
+    let long = payload(8000, 8000);
+    deliver(&mut dgram_only, &ours, &target, &long).await;
+    assert!(!dgram_only.holds_copy());
+    assert_eq!(dgram_only.encoded_len(), 2 + 8000);
+    dgram_only.discard();
+    deliver(&mut dgram_only, &ours, &target, &short).await;
+    assert_eq!(dgram_only.take(), datagram::encode_udp_payload(5, &short));
 }
 
 /// A packet sent as a capsule is cut off the block with both headers written in front of it, and is
@@ -227,28 +238,15 @@ async fn a_capsule_from_a_block_without_room_is_copied() {
         std::ptr::eq(packets.payload().as_ptr(), at),
         "the packet after the copied one landed somewhere other than where it was"
     );
-
-    // A packet longer than the window is copied into the frame too, and its first copy is let go.
-    let long = payload(5, 8000);
-    deliver(&mut packets, &ours, &target, &long).await;
-    let frame = packets.take_capsule();
-    assert_eq!(
-        &frame[h3api::DATA_HEADER_ROOM..],
-        &capsule::encode_datagram(datagram::CONTEXT_ID_UDP_PAYLOAD, &long)[..]
-    );
-    assert!(
-        !packets.holds_copy(),
-        "the long packet's copy is still held"
-    );
 }
 
 /// A packet dropped without being sent leaves no packet in hand: the copy of one longer than the
-/// window is freed, and its length goes with it, so the length is within the window whenever no
-/// copy is held.
+/// window on a capsule-capable block is freed, and its length goes with it, so the length is
+/// within the window whenever no copy is held.
 #[tokio::test]
 async fn a_discarded_packet_leaves_nothing_in_hand() {
     let (ours, target) = socket_pair().await;
-    let mut packets = PacketBlock::new(0x40);
+    let mut packets = PacketBlock::with_capsule_room(0x40);
     let prefix_len = datagram::udp_payload_prefix_len(0x40);
 
     deliver(&mut packets, &ours, &target, &payload(6, 8000)).await;

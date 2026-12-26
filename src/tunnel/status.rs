@@ -120,7 +120,7 @@ impl ProxyError {
     ///
     /// RFC 9209 §2 shape: an identifier for this proxy, then parameters. Kept as static strings so
     /// building a refusal cannot itself fail.
-    fn field_value(self) -> &'static str {
+    const fn field_value(self) -> &'static str {
         match self {
             Self::DnsError => "volto; error=dns_error",
             Self::DnsTimeout => "volto; error=dns_timeout",
@@ -134,11 +134,21 @@ impl ProxyError {
         }
     }
 
-    /// This error as the field lines of a response.
+    /// This error as the field lines of a response, backed by a static slice with zero heap
+    /// allocation.
     pub(crate) fn fields(self) -> Fields {
-        let mut fields = Fields::new();
-        fields.append(PROXY_STATUS, FieldValue::from_static(self.field_value()));
-        fields
+        let slice: &'static [(&'static str, FieldValue)] = match self {
+            Self::DnsError => &DNS_ERROR_FIELDS,
+            Self::DnsTimeout => &DNS_TIMEOUT_FIELDS,
+            Self::DestinationIpProhibited => &DESTINATION_IP_PROHIBITED_FIELDS,
+            Self::DestinationUnavailable => &DESTINATION_UNAVAILABLE_FIELDS,
+            Self::ConnectionRefused => &CONNECTION_REFUSED_FIELDS,
+            Self::ConnectionTimeout => &CONNECTION_TIMEOUT_FIELDS,
+            Self::ProxyInternalError => &PROXY_INTERNAL_ERROR_FIELDS,
+            Self::ConnectionLimitReached => &CONNECTION_LIMIT_REACHED_FIELDS,
+            Self::HttpRequestDenied => &HTTP_REQUEST_DENIED_FIELDS,
+        };
+        Fields::from_static(slice)
     }
 
     /// Whether this error may name the address it happened on.
@@ -178,12 +188,15 @@ impl ProxyError {
 
         // `<identifier>; error=<type>; next-hop="<address>"`. RFC 9209 §2.1.2 accepts a String or a
         // Token; an IPv6 address needs its brackets, which no Token may contain, so the String form
-        // is used for both families.
-        let value = format!(
-            "{}; next-hop={}",
-            self.field_value(),
-            sf_string(&address.to_string())
-        );
+        // is used for both families. 47 bytes covers the longest formatted IPv6 SocketAddr
+        // (`[ffff:...:ffff]:65535`).
+        let base = self.field_value();
+        let mut value = String::with_capacity(base.len() + "; next-hop=\"\"".len() + 47);
+        value.push_str(base);
+        value.push_str("; next-hop=\"");
+        let _ =
+            std::fmt::Write::write_fmt(&mut SfStringWriter(&mut value), format_args!("{address}"));
+        value.push('"');
 
         let mut fields = Fields::new();
         fields.append(
@@ -191,8 +204,8 @@ impl ProxyError {
             // A rendered socket address is printable ASCII, so this cannot fail. The fallback to
             // the parameterless value keeps it from being a panic if it ever did: refusing must
             // never itself fail.
-            FieldValue::parse(value.as_bytes())
-                .unwrap_or_else(|| FieldValue::from_static(self.field_value())),
+            FieldValue::from_vec(value.into_bytes())
+                .unwrap_or_else(|| FieldValue::from_static(base)),
         );
         fields
     }
@@ -279,21 +292,71 @@ fn is_local_exhaustion(error: &std::io::Error) -> bool {
 /// The field an RFC 9209 refusal explains itself in.
 const PROXY_STATUS: &str = "proxy-status";
 
-/// Renders `value` as a structured field String (RFC 8941 §3.3.3).
+/// Pre-built static `Proxy-Status` field lists for each [`ProxyError`] variant (zero heap
+/// allocation).
+static DNS_ERROR_FIELDS: [(&str, FieldValue); 1] = [(
+    PROXY_STATUS,
+    FieldValue::from_static(ProxyError::DnsError.field_value()),
+)];
+static DNS_TIMEOUT_FIELDS: [(&str, FieldValue); 1] = [(
+    PROXY_STATUS,
+    FieldValue::from_static(ProxyError::DnsTimeout.field_value()),
+)];
+static DESTINATION_IP_PROHIBITED_FIELDS: [(&str, FieldValue); 1] = [(
+    PROXY_STATUS,
+    FieldValue::from_static(ProxyError::DestinationIpProhibited.field_value()),
+)];
+static DESTINATION_UNAVAILABLE_FIELDS: [(&str, FieldValue); 1] = [(
+    PROXY_STATUS,
+    FieldValue::from_static(ProxyError::DestinationUnavailable.field_value()),
+)];
+static CONNECTION_REFUSED_FIELDS: [(&str, FieldValue); 1] = [(
+    PROXY_STATUS,
+    FieldValue::from_static(ProxyError::ConnectionRefused.field_value()),
+)];
+static CONNECTION_TIMEOUT_FIELDS: [(&str, FieldValue); 1] = [(
+    PROXY_STATUS,
+    FieldValue::from_static(ProxyError::ConnectionTimeout.field_value()),
+)];
+static PROXY_INTERNAL_ERROR_FIELDS: [(&str, FieldValue); 1] = [(
+    PROXY_STATUS,
+    FieldValue::from_static(ProxyError::ProxyInternalError.field_value()),
+)];
+static CONNECTION_LIMIT_REACHED_FIELDS: [(&str, FieldValue); 1] = [(
+    PROXY_STATUS,
+    FieldValue::from_static(ProxyError::ConnectionLimitReached.field_value()),
+)];
+static HTTP_REQUEST_DENIED_FIELDS: [(&str, FieldValue); 1] = [(
+    PROXY_STATUS,
+    FieldValue::from_static(ProxyError::HttpRequestDenied.field_value()),
+)];
+
+/// Writes structured-field String contents (RFC 8941 §3.3.3) straight into an existing buffer,
+/// escaping `"` and `\` without an intermediate `String`.
 ///
-/// A String is DQUOTE-delimited, and inside it only DQUOTE and backslash are escaped. A rendered
-/// socket address contains neither, so this never escapes anything today. It exists so that the one
-/// field value this server builds at runtime is correct by construction rather than by argument
-/// about its inputs.
+/// A rendered socket address contains neither character, so this escapes nothing on that path
+/// today. It exists so that the one field value this server builds at runtime is correct by
+/// construction rather than by argument about its inputs.
+struct SfStringWriter<'a>(&'a mut String);
+
+impl std::fmt::Write for SfStringWriter<'_> {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        for character in value.chars() {
+            if character == '"' || character == '\\' {
+                self.0.push('\\');
+            }
+            self.0.push(character);
+        }
+        Ok(())
+    }
+}
+
+/// Renders `value` as a DQUOTE-delimited structured field String (RFC 8941 §3.3.3).
+#[cfg(test)]
 fn sf_string(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('"');
-    for character in value.chars() {
-        if character == '"' || character == '\\' {
-            quoted.push('\\');
-        }
-        quoted.push(character);
-    }
+    let _ = std::fmt::Write::write_str(&mut SfStringWriter(&mut quoted), value);
     quoted.push('"');
     quoted
 }

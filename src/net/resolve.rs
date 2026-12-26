@@ -160,18 +160,17 @@ impl System {
     /// time (D90).
     fn spawn(
         &self,
-        host: &str,
+        host: Arc<str>,
         port: u16,
         family: Option<Family>,
         slot: LookupSlot,
     ) -> JoinHandle<io::Result<Vec<SocketAddr>>> {
-        let owned = host.to_owned();
         match self {
             Self::Getaddrinfo => tokio::task::spawn_blocking(move || {
                 let addresses = match family {
-                    None => std::net::ToSocketAddrs::to_socket_addrs(&(owned.as_str(), port))
+                    None => std::net::ToSocketAddrs::to_socket_addrs(&(&*host, port))
                         .map(|answers| kept(answers.map(Ok), port, None)),
-                    Some(family) => one_family(&owned, port, family),
+                    Some(family) => one_family(&host, port, family),
                 };
                 // Explicit, and last: the slot is what the thread is holding, so it is given back
                 // where the thread finishes rather than where the caller does.
@@ -180,7 +179,7 @@ impl System {
             }),
             #[cfg(test)]
             Self::StandIn(stand_in) => {
-                let answer = stand_in(&owned, family);
+                let answer = stand_in(&host, family);
                 tokio::spawn(async move {
                     let answer = answer.await;
                     drop(slot);
@@ -463,7 +462,7 @@ impl ConnectionResolver {
         }
 
         let slot = self.acquire().await;
-        answered(host, self.system.spawn(host, port, None, slot)).await
+        answered(host, self.system.spawn(Arc::from(host), port, None, slot)).await
     }
 
     /// `lookup` of `family` alone, with the lookup of the other family started beside it when this
@@ -485,7 +484,14 @@ impl ConnectionResolver {
         other: &mut OtherFamily,
     ) -> io::Result<Vec<SocketAddr>> {
         let slot = self.acquire().await;
-        let lookup = self.system.spawn(host, port, Some(family), slot);
+        // Reuse `other`'s `Arc<str>` host when both lookups target the same name so dual-family
+        // resolution allocates the host string once instead of three times.
+        let owned = if &*other.host == host {
+            Arc::clone(&other.host)
+        } else {
+            Arc::from(host)
+        };
+        let lookup = self.system.spawn(owned, port, Some(family), slot);
         other.start_if_spare(self);
         answered(host, lookup).await
     }
@@ -602,7 +608,7 @@ enum LookupSlot {
 /// until the resolver returns, as every lookup does, even when this value is dropped first.
 #[derive(Debug)]
 pub struct OtherFamily {
-    host: String,
+    host: Arc<str>,
     port: u16,
     family: Family,
     state: OtherState,
@@ -620,7 +626,7 @@ impl OtherFamily {
     /// The lookup of `host` in `family`, not yet started.
     pub fn new(host: &str, port: u16, family: Family) -> Self {
         Self {
-            host: host.to_owned(),
+            host: Arc::from(host),
             port,
             family,
             state: OtherState::NotStarted,
@@ -649,7 +655,7 @@ impl OtherFamily {
     ) -> JoinHandle<io::Result<Vec<SocketAddr>>> {
         resolver
             .system
-            .spawn(&self.host, self.port, Some(self.family), slot)
+            .spawn(Arc::clone(&self.host), self.port, Some(self.family), slot)
     }
 
     /// The answer of this lookup, starting it now if it has not started.

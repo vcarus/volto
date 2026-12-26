@@ -16,10 +16,16 @@ use crate::h3api;
 ///
 /// Every packet the QUIC datagram path can carry fits in it: a QUIC datagram travels inside one
 /// QUIC packet, and this server never lets a path's MTU exceed `config::MAX_MTU_UPPER_BOUND`, 1472
-/// bytes. A longer packet continues into the receiving thread's overflow buffer and is copied out
-/// of it, which costs one copy on a packet the datagram path drops anyway. On the capsule path that
-/// copy is the only one the packet costs.
+/// bytes. A longer packet continues into the receiving thread's overflow buffer. On a datagram-only
+/// session (`PacketBlock::new`) those overflow bytes are discarded without copying because the
+/// datagram path drops the packet anyway; on a capsule-capable session (`with_capsule_room`) the
+/// packet is copied out once so the capsule path can deliver it.
 const RECV_WINDOW: usize = 2 * 1024;
+
+// Every packet the QUIC datagram path can carry fits in `RECV_WINDOW`, so a datagram-only block
+// never needs to retain bytes that overflowed into `OVERFLOW`.
+#[allow(clippy::as_conversions)]
+const _: () = assert!(crate::config::MAX_MTU_UPPER_BOUND as usize <= RECV_WINDOW);
 
 /// The block a session receives its target's packets into.
 ///
@@ -96,13 +102,18 @@ pub(super) struct PacketBlock {
     /// Bytes in front of each packet: `prefix_len` on a session that only sends QUIC datagrams,
     /// [`CAPSULE_ROOM`] on one that may send capsules.
     room: usize,
+    /// Whether packets longer than [`RECV_WINDOW`] are copied out of `OVERFLOW` into `spilled`.
+    /// `false` on datagram-only sessions (which always drop packets exceeding `RECV_WINDOW`),
+    /// `true` on capsule-capable sessions.
+    keep_overflow: bool,
     /// What is left of the current block, all of it initialised. A piece is cut off its front by
     /// [`Self::take`] or [`Self::take_capsule`].
     block: BytesMut,
     /// Whether `block` starts with the room and the prefix, so that a packet may land behind them
     /// in the next [`RECV_WINDOW`] bytes.
     prepared: bool,
-    /// The packet in hand with its room and prefix, copied out, when it was longer than the window.
+    /// The packet in hand with its room and prefix, copied out, when it was longer than the window
+    /// and `keep_overflow` is true.
     spilled: Option<BytesMut>,
     /// The payload length of the packet in hand.
     len: usize,
@@ -113,20 +124,21 @@ impl PacketBlock {
     /// datagrams. Allocates nothing.
     pub(super) fn new(quarter_stream_id: u64) -> Self {
         let prefix_len = datagram::udp_payload_prefix_len(quarter_stream_id);
-        Self::with_room(quarter_stream_id, prefix_len)
+        Self::with_room(quarter_stream_id, prefix_len, false)
     }
 
     /// [`Self::new`] for a session that may send capsules.
     pub(super) fn with_capsule_room(quarter_stream_id: u64) -> Self {
-        Self::with_room(quarter_stream_id, CAPSULE_ROOM)
+        Self::with_room(quarter_stream_id, CAPSULE_ROOM, true)
     }
 
-    fn with_room(quarter_stream_id: u64, room: usize) -> Self {
+    fn with_room(quarter_stream_id: u64, room: usize, keep_overflow: bool) -> Self {
         let prefix_len = datagram::udp_payload_prefix_len(quarter_stream_id);
         Self {
             quarter_stream_id,
             prefix_len,
             room,
+            keep_overflow,
             block: BytesMut::new(),
             prepared: false,
             spilled: None,
@@ -146,6 +158,7 @@ impl PacketBlock {
         }
 
         let room = self.room;
+        let keep_overflow = self.keep_overflow;
         let window = &mut self.block[..room + RECV_WINDOW];
         let (len, spilled) = OVERFLOW.with_borrow_mut(|overflow| {
             let len = {
@@ -156,9 +169,10 @@ impl PacketBlock {
                 ];
                 (&*socket).read_vectored(&mut parts)?
             };
-            // Copied out before the call returns, so the overflow is free for the next session on
-            // this thread.
-            let spilled = (len > RECV_WINDOW).then(|| {
+            // Copied out before the call returns only when the session can deliver a packet longer
+            // than `RECV_WINDOW` (capsules). A datagram-only session drops such packets anyway, so
+            // keeping only `len` reports exact `encoded_len` with zero heap allocation or copy.
+            let spilled = (keep_overflow && len > RECV_WINDOW).then(|| {
                 let mut whole = BytesMut::with_capacity(room + len);
                 whole.extend_from_slice(window);
                 whole.extend_from_slice(&overflow[..len - RECV_WINDOW]);
@@ -202,7 +216,13 @@ impl PacketBlock {
     /// The packet in hand, without its prefix.
     fn payload(&self) -> &[u8] {
         self.spilled.as_ref().map_or_else(
-            || &self.block[self.room..self.room + self.len],
+            || {
+                debug_assert!(
+                    self.len <= RECV_WINDOW,
+                    "overflow payload was not retained on a datagram-only block"
+                );
+                &self.block[self.room..self.room + self.len]
+            },
             |whole| &whole[self.room..],
         )
     }
@@ -217,6 +237,10 @@ impl PacketBlock {
             return whole;
         }
 
+        debug_assert!(
+            self.len <= RECV_WINDOW,
+            "cannot cut an unretained overflow packet"
+        );
         self.prepared = false;
         self.block.split_to(self.room + self.len)
     }
@@ -332,7 +356,9 @@ pub(super) async fn deliver(
         .await
         .expect("receive");
     assert_eq!(len, payload.len(), "the packet arrived whole");
-    assert_eq!(packets.payload(), payload);
+    if packets.keep_overflow || payload.len() <= RECV_WINDOW {
+        assert_eq!(packets.payload(), payload);
+    }
 }
 
 #[cfg(test)]
