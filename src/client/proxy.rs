@@ -42,7 +42,7 @@ use tracing::debug;
 use self::socket::Socks5Socket;
 use super::socks5::{
     Address, CLIENT_GREETING, Host, MAX_REPLY, MethodRefusal, ReplyRefusal, method_reply,
-    parse_reply, put_udp_header, udp_associate_request,
+    parse_reply, put_udp_header, udp_associate_request_buf,
 };
 use crate::quic::ProxyRebinder;
 
@@ -335,10 +335,13 @@ async fn handshake(proxy: SocketAddr) -> Result<(TcpStream, SocketAddr)> {
         ),
     }
 
-    let request = udp_associate_request(proxy.is_ipv6());
-    stream.write_all(&request).await.with_context(|| {
-        format!("failed to send UDP ASSOCIATE to server.socks5_proxy = {proxy}")
-    })?;
+    let request = udp_associate_request_buf(proxy.is_ipv6());
+    stream
+        .write_all(request.as_slice())
+        .await
+        .with_context(|| {
+            format!("failed to send UDP ASSOCIATE to server.socks5_proxy = {proxy}")
+        })?;
 
     let mut reply_buf = [0u8; MAX_REPLY];
     let mut filled = 0;

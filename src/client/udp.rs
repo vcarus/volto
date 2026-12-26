@@ -106,13 +106,15 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>, activity: Arc<Act
         Err(error) => {
             debug!(%error, "no UDP socket could be bound for an association");
             let _ = local
-                .write_all(&socks5::reply(socks5::GENERAL_FAILURE, socks5::NO_ADDRESS))
+                .write_all(
+                    socks5::reply_buf(socks5::GENERAL_FAILURE, socks5::NO_ADDRESS).as_slice(),
+                )
                 .await;
             return;
         }
     };
     if let Err(error) = local
-        .write_all(&socks5::reply(socks5::SUCCEEDED, address))
+        .write_all(socks5::reply_buf(socks5::SUCCEEDED, address).as_slice())
         .await
     {
         debug!(%error, "the SOCKS5 answer could not be written");
@@ -357,17 +359,17 @@ impl Association {
             self.connect(from);
         }
         if self.client.address() != Some(from) {
-            self.record.dropped.foreign += 1;
+            self.record.dropped.foreign = self.record.dropped.foreign.saturating_add(1);
             return;
         }
         let (target, payload) = match socks5::udp_header_ref(datagram) {
             Ok(parsed) => parsed,
             Err(Unusable::Fragment) => {
-                self.record.dropped.fragment += 1;
+                self.record.dropped.fragment = self.record.dropped.fragment.saturating_add(1);
                 return;
             }
             Err(Unusable::Malformed) => {
-                self.record.dropped.malformed += 1;
+                self.record.dropped.malformed = self.record.dropped.malformed.saturating_add(1);
                 return;
             }
         };
@@ -393,16 +395,16 @@ impl Association {
         match delivery {
             Delivery::Queued => {}
             Delivery::Full => {
-                self.record.dropped.full += 1;
+                self.record.dropped.full = self.record.dropped.full.saturating_add(1);
                 return;
             }
             Delivery::Refused => {
-                self.record.dropped.refused += 1;
+                self.record.dropped.refused = self.record.dropped.refused.saturating_add(1);
                 return;
             }
             Delivery::NoFlow => {
                 if !self.open(Arc::new(target.to_owned()), payload, now) {
-                    self.record.dropped.no_slot += 1;
+                    self.record.dropped.no_slot = self.record.dropped.no_slot.saturating_add(1);
                     return;
                 }
             }
@@ -442,12 +444,12 @@ impl Association {
             Some(permit) => permit,
             None => match self.table.end_oldest_flow(now) {
                 Some(permit) => {
-                    self.record.evicted.own += 1;
+                    self.record.evicted.own = self.record.evicted.own.saturating_add(1);
                     permit
                 }
                 None => match permits.take_oldest(&self.owner, now) {
                     Some(permit) => {
-                        self.record.evicted.other += 1;
+                        self.record.evicted.other = self.record.evicted.other.saturating_add(1);
                         permit
                     }
                     None => return false,
@@ -465,7 +467,7 @@ impl Association {
             self.replies.clone(),
         );
         self.flows.spawn(run_flow_guarded(target, id, flow));
-        self.record.flows += 1;
+        self.record.flows = self.record.flows.saturating_add(1);
         true
     }
 
@@ -534,7 +536,7 @@ impl Association {
             })
             .map_or(0, |taken| taken.min(batch.len()));
         if written > 0 {
-            self.record.writes += 1;
+            self.record.writes = self.record.writes.saturating_add(1);
         }
         for reply in &batch[..written] {
             self.record.received.add(reply.payload.len());
@@ -559,9 +561,11 @@ impl Association {
         match sent {
             Ok(_) => {
                 self.record.received.add(reply.payload.len());
-                self.record.writes += 1;
+                self.record.writes = self.record.writes.saturating_add(1);
             }
-            Err(_) => self.record.dropped.unsent += 1,
+            Err(_) => {
+                self.record.dropped.unsent = self.record.dropped.unsent.saturating_add(1);
+            }
         }
     }
 }

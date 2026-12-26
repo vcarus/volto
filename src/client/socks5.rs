@@ -281,17 +281,68 @@ pub fn put_udp_header(out: &mut Vec<u8>, address: &Address) {
     put_address(out, address);
 }
 
+/// Fixed-capacity stack buffer for a SOCKS5 reply or IP-addressed `UDP ASSOCIATE` request: 10
+/// bytes for IPv4 (`VER, REP/CMD, RSV, ATYP, ADDR[4], PORT[2]`) or 22 bytes for IPv6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyBuf {
+    bytes: [u8; 22],
+    len: u8,
+}
+
+impl ReplyBuf {
+    /// Encoded wire bytes of the reply or request.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+impl AsRef<[u8]> for ReplyBuf {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::Deref for ReplyBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+/// Encodes a 10-byte IPv4 or 22-byte IPv6 SOCKS5 reply or request into a stack buffer.
+fn encode_ip_frame(second: u8, bound: SocketAddr) -> ReplyBuf {
+    let mut bytes = [0u8; 22];
+    bytes[0] = VERSION;
+    bytes[1] = second;
+    bytes[2] = 0;
+    let port_offset = match bound.ip() {
+        IpAddr::V4(ip) => {
+            bytes[3] = IPV4;
+            bytes[4..8].copy_from_slice(&ip.octets());
+            8
+        }
+        IpAddr::V6(ip) => {
+            bytes[3] = IPV6;
+            bytes[4..20].copy_from_slice(&ip.octets());
+            20
+        }
+    };
+    bytes[port_offset..port_offset + 2].copy_from_slice(&bound.port().to_be_bytes());
+    ReplyBuf {
+        bytes,
+        len: u8::try_from(port_offset + 2).expect("IPv4 is 10 bytes and IPv6 is 22 bytes"),
+    }
+}
+
+/// Stack-encoded reply with `code`, naming `bound` as the bound address without allocating.
+pub fn reply_buf(code: u8, bound: SocketAddr) -> ReplyBuf {
+    encode_ip_frame(code, bound)
+}
+
 /// The reply with `code`, naming `bound` as the bound address.
 pub fn reply(code: u8, bound: SocketAddr) -> Vec<u8> {
-    let mut reply = vec![VERSION, code, 0];
-    put_address(
-        &mut reply,
-        &Address {
-            host: Host::Ip(bound.ip()),
-            port: bound.port(),
-        },
-    );
-    reply
+    reply_buf(code, bound).as_slice().to_vec()
 }
 
 /// Reads an upstream SOCKS5 proxy's 2-byte method selection from the start of `bytes`.
@@ -314,24 +365,21 @@ pub fn method_reply(bytes: &[u8]) -> Result<Option<usize>, MethodRefusal> {
     Ok(Some(2))
 }
 
-/// The `UDP ASSOCIATE` request `bauta` sends to an upstream SOCKS5 proxy, naming an unspecified
-/// client address of the proxy's address family (RFC 1928 section 6).
-pub fn udp_associate_request(ipv6: bool) -> Vec<u8> {
+/// Stack-encoded `UDP ASSOCIATE` request `bauta` sends to an upstream SOCKS5 proxy, naming an
+/// unspecified client address of the proxy's address family (RFC 1928 section 6).
+pub fn udp_associate_request_buf(ipv6: bool) -> ReplyBuf {
     let unspecified = if ipv6 {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     } else {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     };
-    let mut out = Vec::with_capacity(if ipv6 { 22 } else { 10 });
-    out.extend_from_slice(&[VERSION, UDP_ASSOCIATE, 0]);
-    put_address(
-        &mut out,
-        &Address {
-            host: Host::Ip(unspecified),
-            port: 0,
-        },
-    );
-    out
+    encode_ip_frame(UDP_ASSOCIATE, SocketAddr::new(unspecified, 0))
+}
+
+/// The `UDP ASSOCIATE` request `bauta` sends to an upstream SOCKS5 proxy, naming an unspecified
+/// client address of the proxy's address family (RFC 1928 section 6).
+pub fn udp_associate_request(ipv6: bool) -> Vec<u8> {
+    udp_associate_request_buf(ipv6).as_slice().to_vec()
 }
 
 /// Reads an upstream SOCKS5 proxy's reply from the start of `bytes`.

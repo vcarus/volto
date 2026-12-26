@@ -325,3 +325,33 @@ fn client_method_and_associate_replies_are_read_and_refused_at_their_edges() {
         Err(ReplyRefusal::MalformedAddress)
     );
 }
+
+#[test]
+fn stack_reply_and_udp_associate_buffers_match_vec_encoding() {
+    let v4: SocketAddr = "127.0.0.1:4660".parse().expect("v4");
+    let v6: SocketAddr = "[2001:db8::1]:4660".parse().expect("v6");
+
+    let v4_reply = reply_buf(SUCCEEDED, v4);
+    assert_eq!(v4_reply.len(), 10);
+    assert_eq!(v4_reply.as_slice(), reply(SUCCEEDED, v4).as_slice());
+    assert_eq!(v4_reply.as_slice(), &[5, 0, 0, 1, 127, 0, 0, 1, 0x12, 0x34]);
+
+    let fail_reply = reply_buf(GENERAL_FAILURE, NO_ADDRESS);
+    assert_eq!(fail_reply.len(), 10);
+    assert_eq!(
+        fail_reply.as_slice(),
+        reply(GENERAL_FAILURE, NO_ADDRESS).as_slice()
+    );
+
+    let v6_reply = reply_buf(SUCCEEDED, v6);
+    assert_eq!(v6_reply.len(), 22);
+    assert_eq!(v6_reply.as_slice(), reply(SUCCEEDED, v6).as_slice());
+
+    let v4_req = udp_associate_request_buf(false);
+    assert_eq!(v4_req.len(), 10);
+    assert_eq!(v4_req.as_slice(), udp_associate_request(false).as_slice());
+
+    let v6_req = udp_associate_request_buf(true);
+    assert_eq!(v6_req.len(), 22);
+    assert_eq!(v6_req.as_slice(), udp_associate_request(true).as_slice());
+}

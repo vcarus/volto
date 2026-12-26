@@ -335,3 +335,64 @@ async fn a_lagging_closed_flow_does_not_stall_take_or_sibling_flows() {
     association.flows.abort_all();
     while association.flows.join_next().await.is_some() {}
 }
+
+/// Telemetry counters on `Association::record` saturate at `u64::MAX` instead of panicking under
+/// `overflow-checks = true`.
+#[tokio::test]
+async fn association_record_counters_saturate_at_u64_max() {
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind a client");
+    let client_addr = client.local_addr().expect("an address");
+    let (mut association, _returned) = association(client_addr).await;
+
+    association.record.flows = u64::MAX;
+    association.record.evicted.own = u64::MAX;
+    association.record.evicted.other = u64::MAX;
+    association.record.writes = u64::MAX;
+    association.record.sent.datagrams = u64::MAX;
+    association.record.sent.bytes = u64::MAX;
+    association.record.received.datagrams = u64::MAX;
+    association.record.received.bytes = u64::MAX;
+    association.record.dropped.foreign = u64::MAX;
+    association.record.dropped.fragment = u64::MAX;
+    association.record.dropped.malformed = u64::MAX;
+    association.record.dropped.full = u64::MAX;
+    association.record.dropped.refused = u64::MAX;
+    association.record.dropped.no_slot = u64::MAX;
+    association.record.dropped.unsent = u64::MAX;
+
+    let foreign: SocketAddr = "127.0.0.2:9".parse().expect("foreign");
+    association.take(b"x", foreign).await;
+    association
+        .take(&[0, 0, 1, 1, 127, 0, 0, 1, 0, 53], client_addr)
+        .await;
+    association.take(&[0, 0], client_addr).await;
+
+    let target = Arc::new(Address {
+        host: Host::Ip(Ipv4Addr::LOCALHOST.into()),
+        port: 53,
+    });
+    let mut valid = Vec::new();
+    socks5::put_udp_header(&mut valid, &target);
+    valid.extend_from_slice(b"hello");
+    association.take(&valid, client_addr).await;
+
+    let reply = Reply {
+        target,
+        payload: Bytes::from_static(b"world"),
+    };
+    association.give_one(&reply).await;
+
+    assert_eq!(association.record.flows, u64::MAX);
+    assert_eq!(association.record.writes, u64::MAX);
+    assert_eq!(association.record.sent.datagrams, u64::MAX);
+    assert_eq!(association.record.sent.bytes, u64::MAX);
+    assert_eq!(association.record.received.datagrams, u64::MAX);
+    assert_eq!(association.record.received.bytes, u64::MAX);
+    assert_eq!(association.record.dropped.foreign, u64::MAX);
+    assert_eq!(association.record.dropped.fragment, u64::MAX);
+    assert_eq!(association.record.dropped.malformed, u64::MAX);
+
+    association.table = Table::default();
+    association.flows.abort_all();
+    while association.flows.join_next().await.is_some() {}
+}
