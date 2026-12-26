@@ -455,11 +455,11 @@ impl Flow {
                         }
                         Answer::Rejected => break Before::Rejected,
                     },
-                    () = &mut sleep => break Before::Failed { timed_out: true },
                     written = &mut write => break match written {
                         Ok(()) => Before::Written,
                         Err(_) => Before::Failed { timed_out: false },
                     },
+                    () = &mut sleep => break Before::Failed { timed_out: true },
                 }
             }
         };
@@ -558,8 +558,8 @@ async fn with_flow_timeout<F: Future>(
         .reset(tokio::time::Instant::now() + FLOW_TIMEOUT);
     tokio::select! {
         biased;
-        () = &mut sleep => Err(()),
         output = future => Ok(output),
+        () = &mut sleep => Err(()),
     }
 }
 
