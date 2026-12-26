@@ -184,6 +184,13 @@ impl Sampler {
         Self(AtomicU64::new(0))
     }
 
+    /// A sampler initialized at `count`, for symbolic verification of wraparound and power-of-two
+    /// boundaries (D169).
+    #[cfg(kani)]
+    pub(crate) const fn with_count(count: u64) -> Self {
+        Self(AtomicU64::new(count))
+    }
+
     /// Records an occurrence: `Some(total)` when this one is to be reported.
     ///
     /// `Relaxed` because the only thing ordered against is the counter itself: two threads racing

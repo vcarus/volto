@@ -222,13 +222,19 @@ use crate::quicapi::udp::{BATCH_SIZE, RecvMeta, Transmit};
 pub(crate) use ceiling::{DEPTH, MOST_DEPTH, MOST_RATE, RATE};
 #[cfg(any(test, kani))]
 #[allow(unused_imports)]
-pub(crate) use control::dormant_path_stats_step;
+pub(crate) use control::{
+    Dormancy, Epoch, FramingAction, LoopState, PERIOD, RecvMode, ReportAction, SETTLING_PERIOD,
+    SETTLING_SOURCES, SendMode, dormant_path_stats_step, settling,
+};
 pub(crate) use control::{PROTOCOL, protect, serve};
 #[cfg(doc)]
 use flows::Flow;
 pub(crate) use flows::{Counts, Flows, Tally};
 use flows::{Receiver, Shared};
 pub(crate) use message::Ceiling;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use message::Framing;
 #[doc(hidden)]
 pub use message::fec_messages;
 use queue::Queue;

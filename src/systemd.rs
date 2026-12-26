@@ -56,7 +56,7 @@ const READY_RETRY: Duration = Duration::from_millis(20);
 /// `tokio::time::interval` panics on a zero period, and half of a `WATCHDOG_USEC` of 1 is zero
 /// microseconds. A watchdog that short cannot be met by any period, so the floor only has to keep
 /// the interval legal.
-const SHORTEST_HEARTBEAT: Duration = Duration::from_millis(1);
+pub(crate) const SHORTEST_HEARTBEAT: Duration = Duration::from_millis(1);
 
 /// The variable systemd sets when a service's standard streams go to the journal.
 ///
@@ -225,6 +225,15 @@ pub struct Environment {
     pub watchdog_pid: Option<OsString>,
 }
 
+/// Computes the watchdog keep-alive period from a parsed `WATCHDOG_USEC` value: half of `usec`
+/// clamped below at [`SHORTEST_HEARTBEAT`], or an error when `usec == 0`.
+pub(crate) fn heartbeat_duration(usec: u64) -> Result<Duration, &'static str> {
+    if usec == 0 {
+        return Err("WATCHDOG_USEC is zero");
+    }
+    Ok(Duration::from_micros(usec / 2).max(SHORTEST_HEARTBEAT))
+}
+
 /// How often the keep-alive is sent, from `WATCHDOG_USEC` and `WATCHDOG_PID`, or why the two cannot
 /// be used.
 ///
@@ -255,12 +264,7 @@ fn heartbeat(
         .to_str()
         .and_then(|text| text.parse().ok())
         .ok_or("WATCHDOG_USEC is not a number of microseconds")?;
-    if usec == 0 {
-        return Err("WATCHDOG_USEC is zero");
-    }
-    Ok(Some(
-        Duration::from_micros(usec / 2).max(SHORTEST_HEARTBEAT),
-    ))
+    heartbeat_duration(usec).map(Some)
 }
 
 /// Where `NOTIFY_SOCKET` points.

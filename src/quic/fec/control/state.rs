@@ -10,7 +10,7 @@ use super::{PERIOD, SETTLING_PERIOD, SETTLING_SOURCES};
 
 /// Outgoing wire framing state of one flow when dormant mode is negotiated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum SendMode {
+pub(crate) enum SendMode {
     /// Outgoing datagrams carry 14-byte trailers.
     Active,
     /// Outgoing datagrams are unframed (`R = 0`); QUIC path stats detect new packet loss.
@@ -22,7 +22,7 @@ pub(super) enum SendMode {
 
 /// Incoming wire framing state of one flow when dormant mode is negotiated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum RecvMode {
+pub(crate) enum RecvMode {
     /// Incoming datagrams are inspected for 14-byte trailers and fed to the rule.
     Framed,
     /// Peer sent [`Framing::Paused`]; counts down remaining 1 s [`PERIOD`] ticks before disabling
@@ -34,7 +34,7 @@ pub(super) enum RecvMode {
 
 /// Dormant-mode negotiation and per-direction framing state of one flow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Dormancy {
+pub(crate) enum Dormancy {
     /// Server waiting for the client's t = 0 setup REPORT before negotiating dormancy.
     AwaitingSetup,
     /// Peer did not advertise dormant support; both directions stay permanently framed.
@@ -45,7 +45,7 @@ pub(super) enum Dormancy {
 
 /// Rule-settling state for the current epoch (from flow start or the last [`Framing::Wake`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Epoch {
+pub(crate) enum Epoch {
     /// Rule has not yet answered in this epoch; tracks the last tick's time and newest source so
     /// fast streams poll every [`SETTLING_PERIOD`].
     Settling {
@@ -58,7 +58,7 @@ pub(super) enum Epoch {
 
 /// Side-effect action returned by [`LoopState::on_report`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReportAction {
+pub(crate) enum ReportAction {
     None,
     /// Disable outgoing framing and emit `Framing::Paused`.
     PauseSending,
@@ -68,7 +68,7 @@ pub(super) enum ReportAction {
 
 /// Side-effect action returned by [`LoopState::on_framing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FramingAction {
+pub(crate) enum FramingAction {
     None,
     /// Resume incoming framing (resetting fates and decoder), reset settling tick, and emit
     /// `Framing::Ready`.
@@ -110,8 +110,8 @@ pub(crate) fn dormant_path_stats_step(
 }
 
 /// Per-loop control state held across ticks and received messages.
-pub(super) struct LoopState {
-    pub(super) asked: Option<u8>,
+pub(crate) struct LoopState {
+    pub(crate) asked: Option<u8>,
     /// `Some` once the client holds the flow: on the client right after the first REPORT goes out,
     /// and on the server from the client's first REPORT on.
     pub(super) peer: Option<SocketAddr>,
@@ -121,12 +121,12 @@ pub(super) struct LoopState {
 
 impl LoopState {
     /// Initial state for the server side, awaiting the client's t = 0 setup REPORT.
-    pub(super) fn server() -> Self {
+    pub(crate) fn server() -> Self {
         Self::with_dormancy(Dormancy::AwaitingSetup)
     }
 
     /// Initial state for the client side, after reading whether the server advertised dormancy.
-    pub(super) fn client(server_dormant: bool) -> Self {
+    pub(crate) fn client(server_dormant: bool) -> Self {
         let dormancy = if server_dormant {
             Dormancy::Enabled {
                 send: SendMode::Active,
@@ -148,7 +148,7 @@ impl LoopState {
     }
 
     /// Whether the outgoing direction is dormant and monitoring QUIC path stats for loss.
-    pub(super) fn is_sending_dormant(&self) -> bool {
+    pub(crate) fn is_sending_dormant(&self) -> bool {
         matches!(
             self.dormancy,
             Dormancy::Enabled {
@@ -159,7 +159,7 @@ impl LoopState {
     }
 
     /// Whether incoming datagrams are still framed and should be polled via `Flow::reading`.
-    pub(super) fn is_receiving_framed(&self) -> bool {
+    pub(crate) fn is_receiving_framed(&self) -> bool {
         !matches!(
             self.dormancy,
             Dormancy::Enabled {
@@ -171,7 +171,7 @@ impl LoopState {
 
     /// Advances the pause-drain countdown on a [`PERIOD`] tick, returning `true` when incoming
     /// trailer inspection should be disabled.
-    pub(super) fn on_period_pause_drain(&mut self) -> bool {
+    pub(crate) fn on_period_pause_drain(&mut self) -> bool {
         let Dormancy::Enabled { recv, .. } = &mut self.dormancy else {
             return false;
         };
@@ -187,7 +187,7 @@ impl LoopState {
 
     /// Evaluates QUIC path packet counters while dormant, transitioning to [`SendMode::Waking`]
     /// and returning `true` when `Framing::Wake` must be sent.
-    pub(super) fn on_dormant_path_stats(&mut self, sent_packets: u64, lost_packets: u64) -> bool {
+    pub(crate) fn on_dormant_path_stats(&mut self, sent_packets: u64, lost_packets: u64) -> bool {
         let Dormancy::Enabled {
             send:
                 send @ SendMode::Dormant {
@@ -216,7 +216,7 @@ impl LoopState {
     /// Updates [`Epoch`] from one rule reading and returns the next tick period. Once the epoch is
     /// [`Epoch::Settled`], returns [`PERIOD`] directly without updating `last` or running
     /// [`settling`].
-    pub(super) fn tick_period(
+    pub(crate) fn tick_period(
         &mut self,
         reading_repairs: Option<u8>,
         newest: Option<u32>,
@@ -241,7 +241,7 @@ impl LoopState {
     }
 
     /// Returns the repair count to emit in a `Message::Report` for `reading_repairs`, if any.
-    pub(super) fn report_to_send(&self, reading_repairs: Option<u8>) -> Option<u8> {
+    pub(crate) fn report_to_send(&self, reading_repairs: Option<u8>) -> Option<u8> {
         let dormant_enabled = matches!(self.dormancy, Dormancy::Enabled { .. });
         let settled_zero_reported = matches!(
             self.epoch,
@@ -256,14 +256,14 @@ impl LoopState {
     }
 
     /// Records that a settled `Message::Report` carrying `repairs` was sent in this epoch.
-    pub(super) fn note_settled_report(&mut self, repairs: u8) {
+    pub(crate) fn note_settled_report(&mut self, repairs: u8) {
         if let Epoch::Settled { zero_reported } = &mut self.epoch {
             *zero_reported = repairs == 0;
         }
     }
 
     /// Applies an incoming `Message::Report` to dormant-mode state and returns the action to run.
-    pub(super) fn on_report(
+    pub(crate) fn on_report(
         &mut self,
         repairs: u8,
         dormant: bool,
@@ -302,7 +302,7 @@ impl LoopState {
     }
 
     /// Applies an incoming `Message::Framing` capsule and returns the action to run.
-    pub(super) fn on_framing(&mut self, framing: Framing) -> FramingAction {
+    pub(crate) fn on_framing(&mut self, framing: Framing) -> FramingAction {
         let Dormancy::Enabled { send, recv } = &mut self.dormancy else {
             return FramingAction::None;
         };
@@ -329,18 +329,18 @@ impl LoopState {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn dormancy(&self) -> Dormancy {
+    #[cfg(any(test, kani))]
+    pub(crate) fn dormancy(&self) -> Dormancy {
         self.dormancy
     }
 
-    #[cfg(test)]
-    pub(super) fn epoch(&self) -> Epoch {
+    #[cfg(any(test, kani))]
+    pub(crate) fn epoch(&self) -> Epoch {
         self.epoch
     }
 
-    #[cfg(test)]
-    pub(super) fn from_parts(dormancy: Dormancy, epoch: Epoch, asked: Option<u8>) -> Self {
+    #[cfg(any(test, kani))]
+    pub(crate) fn from_parts(dormancy: Dormancy, epoch: Epoch, asked: Option<u8>) -> Self {
         Self {
             asked,
             peer: None,
@@ -353,11 +353,33 @@ impl LoopState {
 /// Whether the peer's newest source went from `before` to `after` in `elapsed` at a rate of
 /// [`SETTLING_SOURCES`] a [`SETTLING_PERIOD`] or more. A flow's first source is 0, so `None`
 /// stands for the number before it; the count is taken modulo the sequence space.
-pub(super) fn settling(before: Option<u32>, after: Option<u32>, elapsed: Duration) -> bool {
+#[cfg_attr(any(test, kani), allow(unreachable_pub))]
+pub(crate) fn settling(before: Option<u32>, after: Option<u32>, elapsed: Duration) -> bool {
     let advanced = match (before, after) {
-        (_, None) => 0,
-        (None, Some(after)) => after + 1,
-        (Some(before), Some(after)) => crate::fec::distance(before, after),
+        (_, None) => 0u64,
+        (None, Some(after)) => u64::from(after) + 1,
+        (Some(before), Some(after)) => u64::from(crate::fec::distance(before, after)),
     };
-    SETTLING_PERIOD * advanced >= elapsed * SETTLING_SOURCES
+    SETTLING_PERIOD
+        .as_nanos()
+        .saturating_mul(u128::from(advanced))
+        >= elapsed
+            .as_nanos()
+            .saturating_mul(u128::from(SETTLING_SOURCES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settling_does_not_overflow_at_u32_max_or_duration_max() {
+        assert!(settling(None, Some(u32::MAX), Duration::from_secs(1)));
+        assert!(!settling(None, Some(u32::MAX), Duration::MAX));
+        assert!(!settling(Some(0), Some(100), Duration::MAX));
+        assert!(settling(None, Some(7), SETTLING_PERIOD));
+        assert!(!settling(None, Some(6), SETTLING_PERIOD));
+        assert!(settling(None, None, Duration::ZERO));
+        assert!(!settling(None, None, Duration::from_nanos(1)));
+    }
 }

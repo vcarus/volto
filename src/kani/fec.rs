@@ -1,8 +1,13 @@
+use std::time::Duration;
+
 use crate::fec::{
     self, MAX_BURST, MOST, PendingWindow, RING_LEN, SEQ_BITS, SEQ_MASK, code_key, ring_covers,
     ring_seq_of, ring_slot, rule_need,
 };
-use crate::quic::fec::{TRAILER_FLOWS, TrailerFields, TrailerKind, dormant_path_stats_step};
+use crate::quic::fec::{
+    Dormancy, Epoch, LoopState, RecvMode, SETTLING_PERIOD, SETTLING_SOURCES, SendMode,
+    TRAILER_FLOWS, TrailerFields, TrailerKind, dormant_path_stats_step, settling,
+};
 
 /// Proves over all symbolic 25-bit FEC sequence numbers and 32-bit deltas that `fec::{add, sub,
 /// distance, is_after}` form an overflow-free modular ring with irreflexive, strictly asymmetric
@@ -231,5 +236,69 @@ fn proof_fec_rule_need_and_code_key_bounds() {
             let [lo, hi, ..] = diff.to_le_bytes();
             assert_eq!(key, u16::from_le_bytes([lo, hi]));
         }
+    }
+}
+
+/// Proves over all `(Option<u32>, Option<u32>, Duration)` inputs (including `u32::MAX` and
+/// `Duration::MAX`) that `quic::fec::control::state::settling` is panic-free and overflow-free and
+/// matches exact `u128` nanosecond rate comparison, and proves that `on_period_pause_drain` counts
+/// `RecvMode::Draining(left)` down monotonically for all `left >= 1` and transitions to
+/// `RecvMode::Unframed` iff `left == 1` (D150, D166, D169).
+#[kani::proof]
+fn proof_fec_control_settling_rate_and_pause_drain() {
+    let has_before: bool = kani::any();
+    let before_val: u32 = kani::any();
+    let before = has_before.then_some(before_val);
+
+    let has_after: bool = kani::any();
+    let after_val: u32 = kani::any();
+    let after = has_after.then_some(after_val);
+
+    let secs: u64 = kani::any();
+    let nanos: u32 = kani::any();
+    kani::assume(nanos < 1_000_000_000);
+    let elapsed = Duration::new(secs, nanos);
+
+    let fast = settling(before, after, elapsed);
+    let advanced: u64 = match (before, after) {
+        (_, None) => 0,
+        (None, Some(a)) => u64::from(a) + 1,
+        (Some(b), Some(a)) => u64::from(fec::distance(b, a)),
+    };
+    let lhs = SETTLING_PERIOD.as_nanos() * u128::from(advanced);
+    let rhs = elapsed.as_nanos() * u128::from(SETTLING_SOURCES);
+    assert_eq!(fast, lhs >= rhs);
+
+    let left: u8 = kani::any();
+    kani::assume(left >= 1);
+    let mut state = LoopState::from_parts(
+        Dormancy::Enabled {
+            send: SendMode::Active,
+            recv: RecvMode::Draining(left),
+        },
+        Epoch::Settling { last: None },
+        None,
+    );
+    let disabled = state.on_period_pause_drain();
+    if left == 1 {
+        assert!(disabled);
+        assert_eq!(
+            state.dormancy(),
+            Dormancy::Enabled {
+                send: SendMode::Active,
+                recv: RecvMode::Unframed,
+            }
+        );
+        assert!(!state.is_receiving_framed());
+    } else {
+        assert!(!disabled);
+        assert_eq!(
+            state.dormancy(),
+            Dormancy::Enabled {
+                send: SendMode::Active,
+                recv: RecvMode::Draining(left - 1),
+            }
+        );
+        assert!(state.is_receiving_framed());
     }
 }

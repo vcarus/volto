@@ -1,9 +1,10 @@
 use std::io::IoSliceMut;
 
 use crate::config::keep_alive_valid;
-use crate::gate::hold::alike::expand;
+use crate::gate::hold::alike::{Numbers, expand};
 use crate::gate::initial::{InitialHeader, fragment_range, words, zero_run};
 use crate::hello::MAX_INITIAL_FLIGHT;
+use crate::logfmt::Sampler;
 use crate::quic::obfuscation::mask::{
     Header as MaskHeader, IV_LEN as MASK_IV_LEN, header as mask_header, is_long as mask_is_long,
     past_head as mask_past_head, split as mask_split,
@@ -12,8 +13,10 @@ use crate::quic::unauthenticated::{
     BudgetTrip, Received, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
     UNAUTHENTICATED_RECEIVE_TOTAL, budget_trip,
 };
-use crate::quic::{FD_HEADROOM, Held, fd_budget};
+use crate::quic::{FD_HEADROOM, Held, fd_budget, is_crypto_error, socket_buffer_was_capped_with};
 use crate::quicapi::udp::RecvMeta;
+use crate::quicapi::{TransportErrorCode, VarInt};
+use crate::systemd::{SHORTEST_HEARTBEAT, heartbeat_duration};
 
 /// Proves over the entire 32-bit Initial packet-number domain and all 4 wire widths (`1..=4` bytes)
 /// that RFC 9000 Appendix A.3 `expand` never overflows, always preserves the low `8 * length` bits,
@@ -384,6 +387,120 @@ fn proof_obfuscation_mask_header_and_split_in_bounds() {
                 assert_eq!(cid[cid_idx], raw[6 + cid_idx]);
             } else {
                 assert!(cid.is_none());
+            }
+        }
+    }
+}
+
+/// Proves over symbolic 3-packet Initial traces with 32-bit packet numbers and wire widths
+/// `1..=4` bytes that `gate::hold::alike::Numbers::read` never panics or shifts out of range,
+/// always accepts the first packet, always refuses RFC 9000 §12.3 reuse of the first packet's
+/// number, and matches the 129-packet `Dedup` window specification (D169).
+#[kani::proof]
+fn proof_gate_numbers_dedup_window_and_first_non_reuse() {
+    let l0: usize = kani::any();
+    let l1: usize = kani::any();
+    let l2: usize = kani::any();
+    kani::assume((1..=4).contains(&l0) && (1..=4).contains(&l1) && (1..=4).contains(&l2));
+
+    let mask0 = (1u64 << (8 * l0)) - 1;
+    let mask1 = (1u64 << (8 * l1)) - 1;
+    let mask2 = (1u64 << (8 * l2)) - 1;
+
+    let p0: u64 = kani::any();
+    let p1: u64 = kani::any();
+    let p2: u64 = kani::any();
+    kani::assume(p0 <= mask0 && p1 <= mask1 && p2 <= mask2);
+
+    // Direct first-packet non-reuse check on a fresh tracker.
+    let mut reuse = Numbers::default();
+    assert!(reuse.read(p0, l0));
+    if p0 <= mask1 {
+        assert!(!reuse.read(p0, l1));
+    }
+
+    // 3-packet symbolic trace checked against a pure stack-only specification.
+    let mut numbers = Numbers::default();
+    assert!(numbers.read(p0, l0));
+
+    let mut largest = p0;
+    let exp1 = expand(p1, l1, largest + 1) == p1 && p1 != p0;
+    assert_eq!(numbers.read(p1, l1), exp1);
+
+    let seen1 = if exp1 {
+        largest = largest.max(p1);
+        Some(p1)
+    } else {
+        None
+    };
+
+    let exp2 = if expand(p2, l2, largest + 1) != p2 || p2 == p0 {
+        false
+    } else if let Some(s1) = seen1 {
+        if p2 > s1 {
+            true
+        } else if p2 == s1 {
+            false
+        } else {
+            s1 - p2 <= 128
+        }
+    } else {
+        true
+    };
+    assert_eq!(numbers.read(p2, l2), exp2);
+}
+
+/// Proves over all valid 62-bit QUIC `TransportErrorCode` values and all 256 TLS alert codes that
+/// `quic::status::is_crypto_error` matches RFC 9000 §20.1 `0x0100..=0x01ff` exactly, and over all
+/// `(doubled_read_back, requested, granted)` tuples that `socket_buffer_was_capped_with` never
+/// overflows and matches exact Linux/macOS buffer cap semantics (D168, D169).
+#[kani::proof]
+fn proof_status_is_crypto_error_and_sockbuf_cap() {
+    let raw: u64 = kani::any();
+    if let Ok(varint) = VarInt::from_u64(raw) {
+        let code = TransportErrorCode::from(varint);
+        assert_eq!(is_crypto_error(code), (0x0100..=0x01ff).contains(&raw));
+    }
+    let alert: u8 = kani::any();
+    assert!(is_crypto_error(TransportErrorCode::crypto(alert)));
+
+    let doubled: bool = kani::any();
+    let requested: usize = kani::any();
+    let granted: usize = kani::any();
+    let capped = socket_buffer_was_capped_with(doubled, requested, granted);
+    let expected = if doubled {
+        u128::from(u64::try_from(granted).unwrap())
+            < u128::from(u64::try_from(requested).unwrap()) * 2
+    } else {
+        granted < requested
+    };
+    assert_eq!(capped, expected);
+}
+
+/// Proves over all 64-bit starting counts (including `u64::MAX` wraparound) that
+/// `logfmt::Sampler::record` is panic-free and reports iff the incremented count is a power of
+/// two, and over all 64-bit microsecond values that `systemd::heartbeat_duration` rejects zero and
+/// returns `max(usec / 2 us, SHORTEST_HEARTBEAT)` without overflow (D124, D169).
+#[kani::proof]
+fn proof_logfmt_sampler_and_systemd_heartbeat() {
+    let count: u64 = kani::any();
+    let sampler = Sampler::with_count(count);
+    let total = count.wrapping_add(1);
+    let expected = (total != 0 && (total & (total - 1)) == 0).then_some(total);
+    assert_eq!(sampler.record(), expected);
+
+    let usec: u64 = kani::any();
+    match heartbeat_duration(usec) {
+        Err(_) => assert_eq!(usec, 0),
+        Ok(period) => {
+            assert!(usec > 0);
+            assert!(period >= SHORTEST_HEARTBEAT);
+            let half = std::time::Duration::from_micros(usec / 2);
+            if half < SHORTEST_HEARTBEAT {
+                assert_eq!(period, SHORTEST_HEARTBEAT);
+            } else {
+                assert_eq!(period, half);
+                assert!(period.as_micros() * 2 <= u128::from(usec));
             }
         }
     }

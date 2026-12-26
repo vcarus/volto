@@ -39,8 +39,10 @@ pub use reload::ReloadHandle;
 pub use server::Server;
 pub use socket::FD_HEADROOM;
 #[cfg(kani)]
-pub(crate) use socket::fd_budget;
+pub(crate) use socket::{fd_budget, socket_buffer_was_capped_with};
 pub(crate) use status::Refusals;
+#[cfg(kani)]
+pub(crate) use status::is_crypto_error;
 pub use status::{REFUSAL_SUMMARY_PERIOD, StatusHandle};
 pub use transport::{
     BLACK_HOLE_COOLDOWN, CONNECTION_RECEIVE_WINDOW, INITIAL_BIDI_STREAMS,

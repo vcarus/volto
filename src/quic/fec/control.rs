@@ -45,33 +45,33 @@ use tracing::{debug, info};
 
 use super::ceiling::{MOST_DEPTH, MOST_RATE};
 use super::flows::{Flow, Flows};
+pub(crate) use super::message::PROTOCOL;
 use super::message::{Ceiling, Framing, Message, TYPES};
 use super::trailer::FLOWS;
 use crate::capsule::CapsuleDecoder;
 use crate::h3api::{ClientConnection, Code, Fields, Reader, StreamError, Writer};
 use crate::quicapi;
-use state::{FramingAction, LoopState, ReportAction};
-
-pub(crate) use super::message::PROTOCOL;
 #[cfg(any(test, kani))]
-pub(crate) use state::dormant_path_stats_step;
+#[allow(unused_imports)]
+pub(crate) use state::{Dormancy, Epoch, RecvMode, SendMode, dormant_path_stats_step, settling};
+pub(crate) use state::{FramingAction, LoopState, ReportAction};
 
 /// How often a loop reads the round trip time, the remote address and its rule's answer, unless
 /// [`SETTLING_PERIOD`] applies.
-const PERIOD: Duration = Duration::from_secs(1);
+pub(crate) const PERIOD: Duration = Duration::from_secs(1);
 
 /// How often a loop reads them while its rule has not yet answered and the peer's sources arrive
 /// at [`SETTLING_SOURCES`] a period or faster. It bounds the time from the rule's first answer to
 /// the REPORT that carries it: at 700 datagrams a second, at most 70 datagrams on a flow that was
 /// already receiving, and at most one [`PERIOD`] more when the traffic began after a silence. A
 /// flow whose peer sends fewer is read once a [`PERIOD`], however long its rule takes.
-const SETTLING_PERIOD: Duration = Duration::from_millis(100);
+pub(crate) const SETTLING_PERIOD: Duration = Duration::from_millis(100);
 
 /// The fewest of the peer's sources per [`SETTLING_PERIOD`] that keep a loop at that period. The
 /// rule answers from 512 settled fates (`MIN_FATES` of `crate::fec`'s rule), which at this rate
 /// take 6.4 seconds and settle within about 7. So the rule of a flow below it needs more than six
 /// seconds, and a tick a [`PERIOD`] delays its first answer by under a sixth of that.
-const SETTLING_SOURCES: u32 = 8;
+pub(crate) const SETTLING_SOURCES: u32 = 8;
 
 /// How long an end waits for a write of a message, and the client for the server's FLOW. A message
 /// is a few bytes, so a peer that takes none in this time is not reading the stream.

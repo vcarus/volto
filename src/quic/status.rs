@@ -39,7 +39,7 @@ const HANDSHAKE_OTHER: usize = 10;
 const HANDSHAKE_TIMEOUT: usize = 11;
 
 /// Whether `code` lies in the RFC 9000 section 20.1 `CRYPTO_ERROR` range (`0x0100..=0x01ff`).
-fn is_crypto_error(code: quicapi::TransportErrorCode) -> bool {
+pub(super) fn is_crypto_error(code: quicapi::TransportErrorCode) -> bool {
     u64::from(code) & !0xff == 0x0100
 }
 
