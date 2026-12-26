@@ -150,7 +150,7 @@ impl fmt::Display for Method {
 #[derive(Clone)]
 enum ValueBytes {
     Static(&'static [u8]),
-    Owned(Vec<u8>),
+    Owned(Box<[u8]>),
 }
 
 /// The value of one field line.
@@ -198,16 +198,16 @@ impl FieldValue {
     /// space would turn a request that every other HTTP/3 implementation accepts into a stream
     /// error.
     pub fn parse(value: &[u8]) -> Option<Self> {
-        is_field_value(value).then(|| Self(ValueBytes::Owned(value.to_vec())))
+        is_field_value(value).then(|| Self(ValueBytes::Owned(Box::from(value))))
     }
 
     /// [`Self::parse`] for a value that is already an owned buffer.
     ///
-    /// The same octets are accepted and refused. The buffer becomes the value without shrinking; a
-    /// rejected buffer is zeroized before returning `None`.
+    /// The same octets are accepted and refused. Exact-capacity buffers become `Box<[u8]>` in
+    /// place; a rejected buffer is zeroized before returning `None`.
     pub(crate) fn from_vec(mut value: Vec<u8>) -> Option<Self> {
         if is_field_value(&value) {
-            Some(Self(ValueBytes::Owned(value)))
+            Some(Self(ValueBytes::Owned(value.into_boxed_slice())))
         } else {
             zeroize::Zeroize::zeroize(&mut value);
             None
@@ -242,7 +242,10 @@ impl zeroize::Zeroize for FieldValue {
     fn zeroize(&mut self) {
         match &mut self.0 {
             ValueBytes::Static(bytes) => *bytes = b"",
-            ValueBytes::Owned(bytes) => bytes.zeroize(),
+            ValueBytes::Owned(bytes) => {
+                bytes.zeroize();
+                *bytes = Box::default();
+            }
         }
     }
 }
@@ -357,7 +360,9 @@ impl Fields {
         let owned = match &mut self.0 {
             FieldsRepr::Owned(vec) => vec,
             FieldsRepr::Static(slice) => {
-                let mut vec = Vec::with_capacity(slice.len() + 1);
+                // Typical CONNECT requests carry 1-4 regular headers, so start at capacity 4 to
+                // avoid 1 -> 2 -> 4 reallocations when promoting from the empty static slice.
+                let mut vec = Vec::with_capacity((slice.len() + 1).max(4));
                 for (static_name, static_value) in *slice {
                     vec.push((Box::from(*static_name), static_value.clone()));
                 }
@@ -798,7 +803,10 @@ mod tests {
     #[test]
     fn static_fields_stay_compact_and_promote_on_append() {
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(std::mem::size_of::<Fields>(), 24);
+        {
+            assert_eq!(std::mem::size_of::<FieldValue>(), 24);
+            assert_eq!(std::mem::size_of::<Fields>(), 24);
+        }
 
         static STATIC: [(&str, FieldValue); 1] =
             [("capsule-protocol", FieldValue::from_static("?1"))];

@@ -33,8 +33,7 @@ use super::error::{Code, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
 use super::handle::Handle;
 use super::message::{Fields, Request, Status};
-use super::qpack;
-use super::request::build_request;
+use super::request::build_request_from_block;
 use super::router::DatagramReceiver;
 use super::{MAX_FIELD_SECTION_SIZE, varint};
 use crate::quicapi;
@@ -311,10 +310,7 @@ async fn read_request(frames: &mut FrameReader) -> Result<Request, frame::Error>
         }
     };
 
-    Ok(build_request(qpack::decode(
-        &block,
-        MAX_FIELD_SECTION_SIZE,
-    )?)?)
+    Ok(build_request_from_block(&block, MAX_FIELD_SECTION_SIZE)?)
 }
 
 /// A bidirectional request stream.

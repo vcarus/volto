@@ -17,9 +17,10 @@ use super::error::{Code, ConnectionError, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
 use super::handle::{Established, Handle, PeerSettings, Role};
 use super::message::{Fields, Status};
+#[cfg(test)]
 use super::qpack;
 use super::request::uri_authority;
-use super::response::build_response;
+use super::response::build_response_from_block;
 use super::router::DatagramReceiver;
 use super::settings::Extensions;
 use super::stream::{Reader, ResetOnDrop, Writer, headers_frame};
@@ -597,8 +598,7 @@ async fn read_response(frames: &mut FrameReader) -> Result<(Status, Fields), fra
     loop {
         match frames.next().await? {
             Some(Item::Frame(Frame::Headers(block))) => {
-                let section = qpack::decode(&block, MAX_FIELD_SECTION_SIZE)?;
-                let (status, fields) = build_response(section)?;
+                let (status, fields) = build_response_from_block(&block, MAX_FIELD_SECTION_SIZE)?;
                 if !status.is_informational() {
                     return Ok((status, fields));
                 }

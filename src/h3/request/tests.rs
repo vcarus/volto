@@ -480,3 +480,33 @@ fn a_percent_sign_must_begin_a_percent_encoded_octet() {
     }
     refused(replacing(":authority", "proxy%:443"));
 }
+
+/// Streaming QPACK decoding preserves exact RFC 9204 / RFC 9114 error precedence: a later
+/// connection-level `QPACK_DECOMPRESSION_FAILED` or `FieldSectionTooLarge` still wins over an
+/// earlier stream-level `H3_MESSAGE_ERROR`.
+#[test]
+fn streaming_decode_preserves_qpack_and_size_error_precedence() {
+    use bytes::BytesMut;
+
+    // Undefined pseudo-header `:bogus` followed by a dynamic-table indexed reference (0x80).
+    let mut block = BytesMut::new();
+    qpack::encode(&mut block, [(b":bogus".as_slice(), b"1".as_slice())]);
+    block.extend_from_slice(&[0x80]);
+
+    let err = build_request_from_block(&block, 65_536).expect_err("dynamic ref must fail");
+    assert_eq!(err.code(), Code::QPACK_DECOMPRESSION_FAILED);
+    assert!(err.is_connection_error());
+
+    // Undefined pseudo-header `:bogus` followed by a field pushing uncompressed size past budget.
+    let mut over = BytesMut::new();
+    qpack::encode(
+        &mut over,
+        [
+            (b":bogus".as_slice(), b"1".as_slice()),
+            (b"x-pad".as_slice(), b"0123456789".as_slice()),
+        ],
+    );
+    let err = build_request_from_block(&over, 50).expect_err("oversized section must fail");
+    assert_eq!(err.code(), Code::H3_EXCESSIVE_LOAD);
+    assert!(err.is_field_section_too_large());
+}

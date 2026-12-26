@@ -8,45 +8,42 @@ use std::borrow::Cow;
 
 use super::error::{Code, Violation};
 use super::message::{self, FieldValue, Fields, Method, Request};
-use super::qpack::Field;
+use super::qpack::{self, Field};
 
-/// Turns a decoded field section into a request, or says why it cannot.
-///
-/// Every rejection here is RFC 9114 §4.1.2's "malformed", and the checks are in the order the RFC
-/// states them: field syntax (§4.2, §10.3), pseudo-header placement and identity (§4.3), then the
-/// per-method shape (§4.3.1, §4.4, RFC 8441 §4).
-///
-/// Public for `tests/it_fuzz/`, `tests/it_diff_oracle.rs` and the `request` fuzz target, which
-/// state properties over pseudo-header combinations without a QUIC connection.
-pub fn build_request(section: Vec<Field>) -> Result<Request, Violation> {
-    let mut method = None;
-    let mut scheme = None;
-    let mut authority = None;
-    let mut target = None;
-    let mut protocol = None;
-    let mut fields = Fields::new();
-    let mut regular_field_seen = false;
+/// Incremental request builder fed one decoded QPACK field at a time without an intermediate
+/// `Vec<Field>`.
+#[derive(Default)]
+struct RequestBuilder {
+    method: Option<Cow<'static, [u8]>>,
+    scheme: Option<Cow<'static, [u8]>>,
+    authority: Option<Cow<'static, [u8]>>,
+    target: Option<Cow<'static, [u8]>>,
+    protocol: Option<Cow<'static, [u8]>>,
+    fields: Fields,
+    regular_field_seen: bool,
+}
 
-    for Field { name, value } in section {
+impl RequestBuilder {
+    /// Validates and records one decoded field line.
+    fn push(&mut self, Field { name, value }: Field) -> Result<(), Violation> {
         if !name.starts_with(b":") {
-            regular_field_seen = true;
-            add_field(&mut fields, name, value)?;
-            continue;
+            self.regular_field_seen = true;
+            return add_field(&mut self.fields, name, value);
         }
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
         //# All pseudo-header fields MUST appear in the header section before
         //# regular header fields.
-        if regular_field_seen {
+        if self.regular_field_seen {
             return Err(malformed("a pseudo-header field after a regular field"));
         }
 
         let slot = match &name[..] {
-            b":method" => &mut method,
-            b":scheme" => &mut scheme,
-            b":authority" => &mut authority,
-            b":path" => &mut target,
-            b":protocol" => &mut protocol,
+            b":method" => &mut self.method,
+            b":scheme" => &mut self.scheme,
+            b":authority" => &mut self.authority,
+            b":path" => &mut self.target,
+            b":protocol" => &mut self.protocol,
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
             //# Endpoints MUST NOT generate pseudo-header fields other than
@@ -63,59 +60,116 @@ pub fn build_request(section: Vec<Field>) -> Result<Request, Violation> {
         if slot.replace(value).is_some() {
             return Err(malformed("a repeated pseudo-header field"));
         }
+        Ok(())
     }
 
-    let method = method.ok_or_else(|| malformed("a request without :method"))?;
-    let method = Method::parse(&method).ok_or_else(|| malformed("an invalid :method"))?;
+    /// Finalizes the accumulated pseudo-headers and regular fields into a [`Request`].
+    fn finish(self) -> Result<Request, Violation> {
+        let method = self
+            .method
+            .ok_or_else(|| malformed("a request without :method"))?;
+        let method = Method::parse(&method).ok_or_else(|| malformed("an invalid :method"))?;
 
-    // RFC 8441 §4 defines :protocol for the extended CONNECT method and for nothing else, so on any
-    // other request it is a pseudo-header used outside the context it was defined in.
-    //
-    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
-    //# Pseudo-header fields are only valid in the context in which they are
-    //# defined. [...] Endpoints MUST treat a request or response that contains
-    //# undefined or invalid pseudo-header fields as malformed.
-    if protocol.is_some() && method != Method::Connect {
-        return Err(malformed(":protocol on a request that is not CONNECT"));
-    }
-
-    let (scheme, authority, path, query) = if method == Method::Connect && protocol.is_none() {
-        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.4
-        //# The :scheme and :path pseudo-header fields are omitted [...] The
-        //# :authority pseudo-header field contains the host and port to
-        //# connect to [...] A CONNECT request that does not conform to these
-        //# restrictions is malformed.
-        if scheme.is_some() || target.is_some() {
-            return Err(malformed("a CONNECT request carrying :scheme or :path"));
+        // RFC 8441 §4 defines :protocol for the extended CONNECT method and for nothing else, so on
+        // any other request it is a pseudo-header used outside the context it was defined in.
+        //
+        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+        //# Pseudo-header fields are only valid in the context in which they are
+        //# defined. [...] Endpoints MUST treat a request or response that contains
+        //# undefined or invalid pseudo-header fields as malformed.
+        if self.protocol.is_some() && method != Method::Connect {
+            return Err(malformed(":protocol on a request that is not CONNECT"));
         }
-        let authority =
-            authority.ok_or_else(|| malformed("a CONNECT request without :authority"))?;
-        uri_authority(&authority)?;
-        let authority = owned_ascii(authority, || {
-            malformed("an :authority that is not an authority")
-        })?;
 
-        (None, Some(authority), None, None)
-    } else {
-        target_form(scheme, authority, target, protocol.as_deref(), &fields)?
-    };
+        let (scheme, authority, path, query) =
+            if method == Method::Connect && self.protocol.is_none() {
+                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.4
+                //# The :scheme and :path pseudo-header fields are omitted [...] The
+                //# :authority pseudo-header field contains the host and port to
+                //# connect to [...] A CONNECT request that does not conform to these
+                //# restrictions is malformed.
+                if self.scheme.is_some() || self.target.is_some() {
+                    return Err(malformed("a CONNECT request carrying :scheme or :path"));
+                }
+                let authority = self
+                    .authority
+                    .ok_or_else(|| malformed("a CONNECT request without :authority"))?;
+                uri_authority(&authority)?;
+                let authority = owned_ascii(authority, || {
+                    malformed("an :authority that is not an authority")
+                })?;
 
-    let protocol = protocol
-        .map(|protocol| {
-            connect_protocol(&protocol)?;
-            owned_ascii(protocol, || malformed("a :protocol that is not a token"))
+                (None, Some(authority), None, None)
+            } else {
+                target_form(
+                    self.scheme,
+                    self.authority,
+                    self.target,
+                    self.protocol.as_deref(),
+                    &self.fields,
+                )?
+            };
+
+        let protocol = self
+            .protocol
+            .map(|protocol| {
+                connect_protocol(&protocol)?;
+                owned_ascii(protocol, || malformed("a :protocol that is not a token"))
+            })
+            .transpose()?;
+
+        Ok(Request {
+            method,
+            scheme,
+            authority,
+            path,
+            query,
+            protocol,
+            fields: self.fields,
         })
-        .transpose()?;
+    }
+}
 
-    Ok(Request {
-        method,
-        scheme,
-        authority,
-        path,
-        query,
-        protocol,
-        fields,
-    })
+/// Decodes a QPACK field block and validates it as a [`Request`] in one streaming pass without
+/// allocating an intermediate `Vec<Field>`.
+///
+/// Preserves exact RFC 9204 / RFC 9114 error precedence: even if an earlier field line triggers a
+/// stream-level `H3_MESSAGE_ERROR`, QPACK decoding continues across the remaining bytes so any
+/// connection-level `QPACK_DECOMPRESSION_FAILED` or `FieldSectionTooLarge` still wins.
+pub(in crate::h3) fn build_request_from_block(
+    block: &[u8],
+    max_section_size: u64,
+) -> Result<Request, Violation> {
+    let mut builder = RequestBuilder::default();
+    let mut msg_err: Option<Violation> = None;
+    qpack::decode_each(block, max_section_size, |field| {
+        if msg_err.is_none()
+            && let Err(err) = builder.push(field)
+        {
+            msg_err = Some(err);
+        }
+        Ok(())
+    })?;
+    if let Some(err) = msg_err {
+        return Err(err);
+    }
+    builder.finish()
+}
+
+/// Turns a decoded field section into a request, or says why it cannot.
+///
+/// Every rejection here is RFC 9114 §4.1.2's "malformed", and the checks are in the order the RFC
+/// states them: field syntax (§4.2, §10.3), pseudo-header placement and identity (§4.3), then the
+/// per-method shape (§4.3.1, §4.4, RFC 8441 §4).
+///
+/// Public for `tests/it_fuzz/`, `tests/it_diff_oracle.rs` and the `request` fuzz target, which
+/// state properties over pseudo-header combinations without a QUIC connection.
+pub fn build_request(section: Vec<Field>) -> Result<Request, Violation> {
+    let mut builder = RequestBuilder::default();
+    for field in section {
+        builder.push(field)?;
+    }
+    builder.finish()
 }
 
 /// The scheme, authority, path and query of a request.
