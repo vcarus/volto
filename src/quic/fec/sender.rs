@@ -252,7 +252,7 @@ impl Sender {
                 opened = true;
             }
             if let Some(pending) = &mut self.pending {
-                pending.paid += datagram.len();
+                pending.paid = pending.paid.saturating_add(datagram.len());
                 self.encoder.push(self.next, datagram, now);
                 self.counts.sources_protected += 1;
                 if self.encoder.is_full() {
@@ -343,7 +343,7 @@ impl Sender {
         if each == 0 {
             return;
         }
-        let batch = each * route.socket.max_transmit_segments().max(1);
+        let batch = each.saturating_mul(route.socket.max_transmit_segments().max(1));
         let mut before = 0;
         for contents in self.scratch.chunks(batch) {
             let count = contents.len() / each;

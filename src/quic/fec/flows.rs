@@ -26,8 +26,14 @@ pub(super) const BURST_TIME: Duration = Duration::from_millis(5);
 pub(super) const FIRST_AGE: Duration = Duration::from_millis(25);
 
 /// The bounds of the age, whatever the round trip time reads.
-const AGES: std::ops::RangeInclusive<Duration> =
+pub(crate) const AGES: std::ops::RangeInclusive<Duration> =
     Duration::from_millis(10)..=Duration::from_millis(300);
+
+/// Bounds the encoding-window age to three quarters of `rtt`, clamped to [`AGES`] without
+/// overflowing `Duration::MAX`.
+pub(crate) fn bounded_age(rtt: Duration) -> Duration {
+    (rtt.saturating_mul(3) / 4).clamp(*AGES.start(), *AGES.end())
+}
 
 /// The flows of one endpoint, shared by every layer that wraps one of its sockets. Cloning it
 /// shares the table.
@@ -381,7 +387,7 @@ impl Flow {
     /// half and one of three quarters left the same residual loss within a short deadline, three
     /// quarters left less within a long one, and the whole round trip was worse in some cases.
     pub(crate) fn set_age(&self, rtt: Duration) {
-        self.shared.sender().age = (rtt * 3 / 4).clamp(*AGES.start(), *AGES.end());
+        self.shared.sender().age = bounded_age(rtt);
     }
 
     /// This end's rule read from the fates of the peer's sources, under the receiver's lock alone.

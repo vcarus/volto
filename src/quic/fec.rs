@@ -229,6 +229,9 @@ pub(crate) use control::{
 pub(crate) use control::{PROTOCOL, protect, serve};
 #[cfg(doc)]
 use flows::Flow;
+#[cfg(any(test, kani))]
+#[allow(unused_imports)]
+pub(crate) use flows::{AGES, bounded_age};
 pub(crate) use flows::{Counts, Flows, Tally};
 use flows::{Receiver, Shared};
 pub(crate) use message::Ceiling;
@@ -244,10 +247,10 @@ use sender::RouteRef;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use sender::note_ceiling_over;
-pub(crate) use trailer::TRAILER_LEN;
+pub(crate) use trailer::{NONCE_LEN, TRAILER_LEN};
 #[cfg(kani)]
 pub(crate) use trailer::{FLOWS as TRAILER_FLOWS, Fields as TrailerFields, Kind as TrailerKind};
-use trailer::{Fields, Kind, NONCE_LEN, ParsedTrailer, read_parsed};
+use trailer::{Fields, Kind, ParsedTrailer, read_parsed};
 #[cfg(test)]
 use trailer::{read, verify};
 
@@ -261,6 +264,18 @@ pub(super) fn flow_of(keys: &crate::quic::obfuscation::Keys, datagram: &[u8]) ->
     read_parsed(keys, datagram)
         .filter(|parsed| parsed.fields.kind == Kind::Source)
         .map(|parsed| parsed.fields.flow)
+}
+
+/// Returns whether a transmit of `len` bytes split into `segment`-byte chunks has at least one
+/// chunk and every chunk falls in `NONCE_LEN..=largest`.
+pub(crate) fn segments_fit(len: usize, segment: usize, largest: usize) -> bool {
+    if len == 0 || segment == 0 {
+        return false;
+    }
+    let first = segment.min(len);
+    let rem = len % segment;
+    let last = if rem == 0 { first } else { rem };
+    (NONCE_LEN..=largest).contains(&first) && (NONCE_LEN..=largest).contains(&last)
 }
 
 /// The layer's clock: tokio's, which is std's `Instant` except under a paused test runtime.
@@ -333,18 +348,13 @@ impl Protected {
             .segment_size
             .unwrap_or(transmit.contents.len())
             .max(1);
-        let frames = || {
-            let largest = self.flows.largest_source();
-            !transmit.contents.is_empty()
-                && transmit
-                    .contents
-                    .chunks(segment)
-                    .all(|datagram| (NONCE_LEN..=largest).contains(&datagram.len()))
-        };
-        let flow = self
-            .flows
-            .by_peer(transmit.destination)
-            .filter(|_| frames())?;
+        let largest = self.flows.largest_source();
+        // Check segment bounds before touching the flow table so oversized DPLPMTUD probes and
+        // short datagrams skip the `Flows` mutex and `Arc` clone completely.
+        if !segments_fit(transmit.contents.len(), segment, largest) {
+            return None;
+        }
+        let flow = self.flows.by_peer(transmit.destination)?;
         let mut sender = flow.sender();
         if !sender.framing {
             return None;

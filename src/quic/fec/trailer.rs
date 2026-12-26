@@ -11,7 +11,7 @@ pub(crate) const TRAILER_LEN: usize = MASKED + CHECK;
 
 /// The bytes before a trailer that are its nonce. A datagram shorter than this and a trailer has
 /// none, so the sender frames only datagrams at least this long.
-pub(super) const NONCE_LEN: usize = 16;
+pub(crate) const NONCE_LEN: usize = 16;
 
 /// The bytes of a trailer that are masked: a repair's length field, then the fields.
 const MASKED: usize = 8;

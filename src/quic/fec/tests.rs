@@ -3101,3 +3101,52 @@ async fn receive_batch_handles_interleaved_flows_and_unframed_datagrams() {
         );
     }
 }
+
+#[test]
+fn segments_fit_matches_chunk_scan_and_mtu_boundaries() {
+    let buf = vec![0u8; 200];
+    for len in 0..=200 {
+        let contents = &buf[..len];
+        for largest in 0..=64 {
+            assert!(!segments_fit(len, 0, largest));
+            for segment in 1..=64 {
+                let expected = !contents.is_empty()
+                    && contents
+                        .chunks(segment)
+                        .all(|datagram| (NONCE_LEN..=largest).contains(&datagram.len()));
+                assert_eq!(
+                    segments_fit(len, segment, largest),
+                    expected,
+                    "len={len} segment={segment} largest={largest}"
+                );
+            }
+        }
+    }
+
+    // Real MTU and DPLPMTUD probe boundaries: single datagrams and GSO batches.
+    for largest in [1200, 1422, 1436, 1472, MAX_DATAGRAM] {
+        assert!(!segments_fit(0, largest, largest));
+        assert!(!segments_fit(NONCE_LEN - 1, largest, largest));
+        assert!(segments_fit(NONCE_LEN, largest, largest));
+        assert!(segments_fit(largest, largest, largest));
+        assert!(!segments_fit(largest + 1, largest + 1, largest));
+        assert!(segments_fit(largest * 3, largest, largest));
+        assert!(segments_fit(largest * 2 + NONCE_LEN, largest, largest));
+        assert!(!segments_fit(largest * 2 + NONCE_LEN - 1, largest, largest));
+        assert!(!segments_fit(largest * 2, largest + 1, largest));
+    }
+}
+
+#[test]
+fn bounded_age_clamps_and_never_overflows_duration_max() {
+    assert_eq!(bounded_age(Duration::ZERO), *AGES.start());
+    assert_eq!(bounded_age(Duration::from_millis(13)), *AGES.start());
+    assert_eq!(
+        bounded_age(Duration::from_millis(100)),
+        Duration::from_millis(75)
+    );
+    assert_eq!(bounded_age(Duration::from_millis(400)), *AGES.end());
+    assert_eq!(bounded_age(Duration::MAX / 3), *AGES.end());
+    assert_eq!(bounded_age(Duration::MAX / 2), *AGES.end());
+    assert_eq!(bounded_age(Duration::MAX), *AGES.end());
+}
