@@ -3,7 +3,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use crate::auth::{Denied, basic_token};
 use crate::conn::request::{SessionBranch, session_branch};
 use crate::h3api::{SettingsInlineSeen, Status};
-use crate::policy::{Policy, is_dns_blackhole, routed_form, v4_mask, v6_mask};
+use crate::policy::{
+    Policy, is_dns_blackhole, is_private_for_kani, is_private_reference_for_kani, non_routed_ipv4,
+    routed_form, v4_mask, v6_mask,
+};
 use crate::tunnel::ProxyError;
 use crate::tunnel::admit::own_address_probes_array;
 
@@ -554,4 +557,23 @@ fn proof_policy_is_dns_blackhole_and_session_branch_invariants() {
             assert!(!peer_settings_read);
         }
     }
+}
+
+/// Proves over all 2^32 symbolic IPv4 addresses and all 2^128 symbolic IPv6 addresses that
+/// `policy::is_private`'s compile-time pre-masked `PRIVATE_V4` / `PRIVATE_V6_GLOBAL` + `2000::/3`
+/// fast path matches a direct scalar scan over `PRIVATE_PREFIXES` bit-for-bit, and that
+/// `non_routed_ipv4` excludes `::` and `::1` (D14, D169).
+#[kani::proof]
+#[kani::unwind(64)]
+fn proof_policy_is_private_fast_path_matches_rfc6890_table() {
+    if kani::any::<bool>() {
+        let ip = IpAddr::V4(Ipv4Addr::from_bits(kani::any::<u32>()));
+        assert_eq!(is_private_for_kani(ip), is_private_reference_for_kani(ip));
+    } else {
+        let ip = IpAddr::V6(Ipv6Addr::from_bits(kani::any::<u128>()));
+        assert_eq!(is_private_for_kani(ip), is_private_reference_for_kani(ip));
+    }
+
+    assert!(non_routed_ipv4(Ipv6Addr::UNSPECIFIED).is_none());
+    assert!(non_routed_ipv4(Ipv6Addr::LOCALHOST).is_none());
 }

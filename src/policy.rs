@@ -253,6 +253,40 @@ fn is_private(ip: IpAddr) -> bool {
     }
 }
 
+/// Exposes [`is_private`] for Kani proofs verifying bit-for-bit equivalence with
+/// [`PRIVATE_PREFIXES`] (D169).
+#[cfg(kani)]
+pub(crate) fn is_private_for_kani(ip: IpAddr) -> bool {
+    is_private(ip)
+}
+
+/// Reference linear scan over [`PRIVATE_PREFIXES`] using a plain scalar index loop with zero
+/// iterator adapters so CBMC constant-folds every prefix mask (D169).
+#[cfg(kani)]
+pub(crate) fn is_private_reference_for_kani(ip: IpAddr) -> bool {
+    // Keep the Kani proof's `#[kani::unwind(64)]` bound strictly above `PRIVATE_PREFIXES.len() + 1`.
+    const _: () = assert!(PRIVATE_PREFIXES.len() + 2 <= 64);
+
+    let mut i = 0;
+    while i < PRIVATE_PREFIXES.len() {
+        match (PRIVATE_PREFIXES[i].net, ip) {
+            (Net::V4(base, len), IpAddr::V4(v4)) => {
+                if (v4.to_bits() ^ base.to_bits()) & v4_mask(len) == 0 {
+                    return true;
+                }
+            }
+            (Net::V6(base, len), IpAddr::V6(v6)) => {
+                if (v6.to_bits() ^ base.to_bits()) & v6_mask(len) == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Number of IPv4 rows in [`PRIVATE_PREFIXES`].
 const PRIVATE_V4_COUNT: usize = {
     let mut count = 0;

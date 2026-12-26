@@ -1,12 +1,15 @@
 use std::io::IoSliceMut;
+use std::time::Duration;
 
 use crate::config::{MAX_MTU_UPPER_BOUND, MIN_INITIAL_MTU, keep_alive_valid};
+use crate::datagram::Count;
 use crate::gate::hold::alike::{Numbers, expand};
 use crate::gate::initial::{InitialHeader, fragment_range, words, zero_run};
 use crate::h3api::DropCounts;
 use crate::hello::MAX_INITIAL_FLIGHT;
 use crate::logfmt::Sampler;
 use crate::net::{SHARED_LOOKUPS, blocking_pool_size, reserved_lookups};
+use crate::quic::clocks::{passed_between, slept_between};
 use crate::quic::obfuscation::mask::{
     Header as MaskHeader, IV_LEN as MASK_IV_LEN, header as mask_header, is_long as mask_is_long,
     past_head as mask_past_head, split as mask_split,
@@ -717,4 +720,74 @@ fn proof_roster_packed_counts_and_withheld_saturating_sum() {
     kani::assume(a[0] <= b[0] && a[1] <= b[1] && a[2] <= b[2] && a[3] <= b[3] && a[4] <= b[4]);
     let total_b = sum_withheld(&b);
     assert!(total_a <= total_b);
+}
+
+/// Constructs an arbitrary `Duration` from symbolic `(secs, nanos)` without 64-bit division so
+/// CBMC verifies the full `Duration` range up to `Duration::MAX` without divider overhead.
+fn symbolic_duration() -> Duration {
+    let secs: u64 = kani::any();
+    let nanos: u32 = kani::any();
+    kani::assume(nanos < 1_000_000_000);
+    Duration::new(secs, nanos)
+}
+
+/// Proves with zero heap allocation and zero symbolic division that:
+/// - `datagram::Count::add` over arbitrary `(datagrams: u64, bytes: u64, len: usize)` is total,
+///   panic-free, monotonic, exact below `u64::MAX`, and saturating at `u64::MAX`;
+/// - `quic::clocks::{passed_between, slept_between}` over arbitrary `(awake_delta, before_total,
+///   after_total)` satisfies `passed >= awake_delta`, exact conservation
+///   `passed == awake_delta.saturating_add(slept)`, zero sleep with `passed == awake_delta`
+///   whenever either total reading is `None`, and zero sleep whenever `after <= before` (D169).
+#[kani::proof]
+#[kani::unwind(2)]
+fn proof_datagram_count_saturation_and_clocks_passed_slept_invariants() {
+    // 1. `datagram::Count::add` monotonicity, exactness below `u64::MAX`, and saturation.
+    let datagrams: u64 = kani::any();
+    let bytes: u64 = kani::any();
+    let len: usize = kani::any();
+
+    let mut count = Count { datagrams, bytes };
+    count.add(len);
+
+    assert!(count.datagrams >= datagrams);
+    assert!(count.bytes >= bytes);
+    if datagrams < u64::MAX {
+        assert_eq!(count.datagrams, datagrams + 1);
+    } else {
+        assert_eq!(count.datagrams, u64::MAX);
+    }
+
+    let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+    let exact_bytes = u128::from(bytes) + u128::from(len_u64);
+    if exact_bytes <= u128::from(u64::MAX) {
+        assert_eq!(u128::from(count.bytes), exact_bytes);
+    } else {
+        assert_eq!(count.bytes, u64::MAX);
+    }
+
+    // 2. `quic::clocks::{passed_between, slept_between}` conservation and monotonicity.
+    let awake_delta = symbolic_duration();
+    let before_total = kani::any::<bool>().then(symbolic_duration);
+    let after_total = kani::any::<bool>().then(symbolic_duration);
+
+    let passed = passed_between(awake_delta, before_total, after_total);
+    let slept = slept_between(awake_delta, before_total, after_total);
+
+    assert!(passed >= awake_delta);
+    assert_eq!(passed, awake_delta.saturating_add(slept));
+
+    match (before_total, after_total) {
+        (Some(before), Some(after)) => {
+            if after <= before {
+                assert_eq!(slept, Duration::ZERO);
+                assert_eq!(passed, awake_delta);
+            } else {
+                assert_eq!(passed, after.saturating_sub(before).max(awake_delta));
+            }
+        }
+        _ => {
+            assert_eq!(slept, Duration::ZERO);
+            assert_eq!(passed, awake_delta);
+        }
+    }
 }
