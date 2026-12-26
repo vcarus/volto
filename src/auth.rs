@@ -105,38 +105,81 @@ impl Denied {
 ///
 /// One entry per credential field value that was tried and refused, the unit
 /// `[security] max_auth_failures` counts. A request carrying no credential value draws the single
-/// `Denied::Missing` entry, so there is always at least one, and never more than
-/// [`MAX_CREDENTIAL_VALUES`].
+/// `Denied::Missing` entry, so an error [`Denials`] always has at least one entry, and production
+/// requests never exceed [`MAX_CREDENTIAL_VALUES`].
 ///
-/// Built only by [`Authenticator::authenticate`] and `From<Denied>`, which never make it empty.
+/// Stores up to [`MAX_CREDENTIAL_VALUES`] entries inline on the stack so 407 refusals and
+/// dual-header retries allocate nothing on the heap; extra entries from tests or fuzzers spill
+/// into a `Vec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Denials(Vec<Denied>);
+pub struct Denials {
+    inline: [Option<Denied>; MAX_CREDENTIAL_VALUES],
+    inline_len: u8,
+    spill: Vec<Denied>,
+}
 
 impl Denials {
+    /// An empty refusal list with zero heap allocation.
+    fn empty() -> Self {
+        Self {
+            inline: [const { None }; MAX_CREDENTIAL_VALUES],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    /// Appends `denied`, keeping up to [`MAX_CREDENTIAL_VALUES`] entries inline on the stack.
+    fn push(&mut self, denied: Denied) {
+        let index = usize::from(self.inline_len);
+        if index < MAX_CREDENTIAL_VALUES {
+            self.inline[index] = Some(denied);
+            self.inline_len += 1;
+        } else {
+            self.spill.push(denied);
+        }
+    }
+
+    /// Whether no credential values were refused.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inline_len == 0
+    }
+
+    /// Iterates over every refused credential value in the order it was tried.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Denied> {
+        self.inline[..usize::from(self.inline_len)]
+            .iter()
+            .flatten()
+            .chain(self.spill.iter())
+    }
+
     /// The refusal that is reported.
     ///
     /// The first one, which comes from the highest-priority header, so it is the one most likely to
     /// be the client's real attempt.
     pub(crate) fn reported(&self) -> &Denied {
-        &self.0[0]
+        self.inline[0]
+            .as_ref()
+            .expect("error Denials always contains at least one entry")
     }
 
     /// The user-id each refused value claimed, in the order they were tried.
     ///
     /// One item per failure to charge, which is what [`Self::charged`] counts.
     pub fn claims(&self) -> impl Iterator<Item = Option<&str>> {
-        self.0.iter().map(Denied::username)
+        self.iter().map(Denied::username)
     }
 
     /// How many authentication failures this request is charged.
     pub fn charged(&self) -> usize {
-        self.0.len()
+        usize::from(self.inline_len) + self.spill.len()
     }
 }
 
 impl From<Denied> for Denials {
     fn from(denied: Denied) -> Self {
-        Self(vec![denied])
+        let mut denials = Self::empty();
+        denials.push(denied);
+        denials
     }
 }
 
@@ -192,12 +235,12 @@ impl Authenticator {
     pub(crate) fn authenticate_detailed(
         &self,
         fields: &Fields,
-    ) -> Result<(Option<&str>, Vec<Denied>), Denials> {
+    ) -> Result<(Option<&str>, Denials), Denials> {
         if self.is_disabled() {
-            return Ok((None, Vec::new()));
+            return Ok((None, Denials::empty()));
         }
 
-        let mut denials = Vec::new();
+        let mut denials = Denials::empty();
 
         for value in credentials(fields) {
             match self.check(value) {
@@ -209,7 +252,7 @@ impl Authenticator {
         if denials.is_empty() {
             return Err(Denied::Missing.into());
         }
-        Err(Denials(denials))
+        Err(denials)
     }
 
     /// Validates one credentials field value.

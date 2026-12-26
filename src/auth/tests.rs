@@ -327,3 +327,85 @@ fn authenticate_handles_credentials_across_stack_decode_boundary() {
         .expect_err("malformed long base64 must fail");
     assert_matches!(denials.reported(), Denied::Malformed(_));
 }
+
+#[test]
+fn denials_stay_inline_up_to_max_credential_values_and_spill_beyond() {
+    let auth = authenticator(&[("user1", "s3cret")]);
+
+    // Zero denials: open proxy or first header matches immediately.
+    let (user, earlier) = auth
+        .authenticate_detailed(&fields(&[(PROXY_AUTHORIZATION, basic("user1", "s3cret"))]))
+        .expect("must authenticate");
+    assert_eq!(user, Some("user1"));
+    assert!(earlier.is_empty());
+    assert_eq!(earlier.charged(), 0);
+    assert_eq!(earlier.spill.capacity(), 0);
+
+    // One denial: missing credentials and dual-header retry both stay inline without heap spill.
+    let missing = auth
+        .authenticate(&Fields::new())
+        .expect_err("must be rejected");
+    assert_eq!(missing.charged(), 1);
+    assert_eq!(missing.spill.capacity(), 0);
+    assert_eq!(missing.reported(), &Denied::Missing);
+
+    let (user, earlier) = auth
+        .authenticate_detailed(&fields(&[
+            (PROXY_AUTHORIZATION, basic("user2", "wrong")),
+            (AUTHORIZATION, basic("user1", "s3cret")),
+        ]))
+        .expect("second header must authenticate");
+    assert_eq!(user, Some("user1"));
+    assert_eq!(earlier.charged(), 1);
+    assert_eq!(earlier.spill.capacity(), 0);
+    assert_eq!(earlier.claims().collect::<Vec<_>>(), vec![Some("user2")]);
+
+    // Two denials: production ceiling stays inline with zero spill allocation.
+    let two = auth
+        .authenticate(&fields(&[
+            (PROXY_AUTHORIZATION, basic("user1", "wrong")),
+            (AUTHORIZATION, basic("user2", "wrong")),
+        ]))
+        .expect_err("must be rejected");
+    assert_eq!(two.charged(), MAX_CREDENTIAL_VALUES);
+    assert_eq!(two.spill.capacity(), 0);
+    assert_eq!(
+        two.claims().collect::<Vec<_>>(),
+        vec![Some("user1"), Some("user2")]
+    );
+    assert_eq!(two.reported().username(), Some("user1"));
+
+    // More than MAX_CREDENTIAL_VALUES denials (tests/fuzzers) spill seamlessly in order.
+    let four = auth
+        .authenticate(&fields(&[
+            (PROXY_AUTHORIZATION, basic("a", "wrong")),
+            (PROXY_AUTHORIZATION, basic("b", "wrong")),
+            (PROXY_AUTHORIZATION, basic("c", "wrong")),
+            (AUTHORIZATION, basic("d", "wrong")),
+        ]))
+        .expect_err("must be rejected");
+    assert_eq!(four.charged(), 4);
+    assert_eq!(four.spill.len(), 2);
+    assert_eq!(
+        four.claims().collect::<Vec<_>>(),
+        vec![Some("a"), Some("b"), Some("c"), Some("d")]
+    );
+    assert_eq!(four.reported().username(), Some("a"));
+
+    // Spill also preserves earlier denials when a later header finally matches.
+    let (user, earlier) = auth
+        .authenticate_detailed(&fields(&[
+            (PROXY_AUTHORIZATION, basic("a", "wrong")),
+            (PROXY_AUTHORIZATION, basic("b", "wrong")),
+            (PROXY_AUTHORIZATION, basic("c", "wrong")),
+            (AUTHORIZATION, basic("user1", "s3cret")),
+        ]))
+        .expect("fourth header must authenticate");
+    assert_eq!(user, Some("user1"));
+    assert_eq!(earlier.charged(), 3);
+    assert_eq!(earlier.spill.len(), 1);
+    assert_eq!(
+        earlier.claims().collect::<Vec<_>>(),
+        vec![Some("a"), Some("b"), Some("c")]
+    );
+}
