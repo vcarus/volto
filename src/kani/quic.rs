@@ -323,7 +323,7 @@ fn proof_fd_budget_no_overflow() {
 /// `obfuscation::mask::{split, is_long, past_head, header}` are panic-free and match their exact
 /// wire specifications (D142, D169).
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(18)]
 fn proof_obfuscation_mask_header_and_split_in_bounds() {
     let raw: [u8; 32] = kani::any();
     let len: usize = kani::any();
