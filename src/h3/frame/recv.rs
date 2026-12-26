@@ -439,4 +439,169 @@ mod tests {
         assert_eq!(first.0.load(Ordering::SeqCst), 0);
         assert_eq!(second.0.load(Ordering::SeqCst), 1);
     }
+
+    /// Exhaustively BFS-explores [`Woken`] (D143) across two distinct tasks (task migration),
+    /// `QuinnBecomesReady`, `Poll(task)` (`Pending` vs `Ready`), `CancelPoll`, and `Stop`, proving
+    /// zero lost wakeups, zero redundant `Read::poll` calls while `fired == false`, task-migration
+    /// updates to `Signal::task` before returning `Pending`, and `Poll::Ready` re-arming `fired`
+    /// (D169).
+    #[test]
+    fn model_check_woken_zero_lost_wakeup_and_poll_skip() {
+        use std::collections::{HashSet, VecDeque};
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        struct State {
+            fired: bool,
+            signal_task: Option<u8>,
+            last_task: Option<u8>,
+            quinn_ready: bool,
+            quinn_has_waker: bool,
+            pending_wake: [bool; 2],
+        }
+
+        let identify = |w: &Waker, wakers: &[Waker; 2]| -> u8 {
+            if w.will_wake(&wakers[0]) {
+                0
+            } else {
+                assert!(w.will_wake(&wakers[1]), "unexpected task waker");
+                1
+            }
+        };
+
+        let setup = |s: State| -> ([Arc<Counter>; 2], [Waker; 2], Woken, Read) {
+            let counters = [Arc::new(Counter::default()), Arc::new(Counter::default())];
+            let wakers = counters.each_ref().map(|c| Waker::from(c.clone()));
+            let waker_for = |id: u8| wakers[usize::from(id)].clone();
+            let signal = Arc::new(Signal {
+                fired: AtomicBool::new(s.fired),
+                task: Mutex::new(s.signal_task.map(waker_for)),
+            });
+            let woken = Woken {
+                waker: Waker::from(signal.clone()),
+                signal,
+                last: s.last_task.map(waker_for),
+            };
+            let read = Read {
+                polls: 0,
+                ready: s.quinn_ready,
+                waker: s.quinn_has_waker.then(|| woken.waker.clone()),
+            };
+            (counters, wakers, woken, read)
+        };
+
+        let snapshot =
+            |woken: &Woken, read: &Read, pending_wake: [bool; 2], wakers: &[Waker; 2]| {
+                let task = woken
+                    .signal
+                    .task
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                State {
+                    fired: woken.signal.fired.load(Ordering::SeqCst),
+                    signal_task: task.as_ref().map(|w| identify(w, wakers)),
+                    last_task: woken.last.as_ref().map(|w| identify(w, wakers)),
+                    quinn_ready: read.ready,
+                    quinn_has_waker: read.waker.is_some(),
+                    pending_wake,
+                }
+            };
+
+        let initial = State {
+            fired: true,
+            signal_task: None,
+            last_task: None,
+            quinn_ready: false,
+            quinn_has_waker: false,
+            pending_wake: [false, false],
+        };
+        let mut visited = HashSet::from([initial]);
+        let mut queue = VecDeque::from([initial]);
+
+        let push = |next: State, visited: &mut HashSet<State>, queue: &mut VecDeque<State>| {
+            // (a) Zero lost wakeups: whenever quinn is ready without holding a waker, either
+            // `fired` is armed or the last-polled task already has a pending wakeup.
+            if next.quinn_ready && !next.quinn_has_waker {
+                assert!(
+                    next.fired
+                        || next
+                            .last_task
+                            .is_some_and(|t| next.pending_wake[usize::from(t)]),
+                    "lost wakeup in state {next:?}"
+                );
+            }
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        };
+
+        while let Some(state) = queue.pop_front() {
+            // 1. `QuinnBecomesReady`: stream becomes readable and quinn fires any stored waker.
+            let (counters, wakers, woken, mut read) = setup(state);
+            read.ready = true;
+            if let Some(waker) = read.waker.take() {
+                waker.wake();
+            }
+            let mut pending_wake = state.pending_wake;
+            for t in 0..2 {
+                pending_wake[t] |= counters[t].0.load(Ordering::SeqCst) > 0;
+            }
+            if state.quinn_has_waker
+                && let Some(t) = state.last_task
+            {
+                assert_eq!(counters[usize::from(t)].0.load(Ordering::SeqCst), 1);
+                assert_eq!(counters[usize::from(1 - t)].0.load(Ordering::SeqCst), 0);
+            }
+            push(
+                snapshot(&woken, &read, pending_wake, &wakers),
+                &mut visited,
+                &mut queue,
+            );
+
+            // 2. `Poll(task_id)` for both tasks (covers task migration and `Pending` vs `Ready`).
+            for task_id in [0u8, 1u8] {
+                let (_, wakers, mut woken, read) = setup(state);
+                let mut read = std::pin::pin!(read);
+                let mut cx = Context::from_waker(&wakers[usize::from(task_id)]);
+                let outcome = woken.poll(&mut cx, read.as_mut());
+
+                // (b) Zero redundant `Read::poll` calls while `fired == false`.
+                assert_eq!(read.polls, usize::from(state.fired));
+
+                // (c) Task migration updates `Signal::task` and `Woken::last` before returning.
+                let mut pending_wake = state.pending_wake;
+                pending_wake[usize::from(task_id)] = false;
+                let mut next = snapshot(&woken, &read, pending_wake, &wakers);
+                assert_eq!(next.signal_task, Some(task_id));
+                assert_eq!(next.last_task, Some(task_id));
+
+                if outcome.is_ready() {
+                    // (d) `Poll::Ready` re-arms `fired` so the next poll queries quinn.
+                    assert!(next.fired);
+                    for more_ready in [false, true] {
+                        next.quinn_ready = more_ready;
+                        push(next, &mut visited, &mut queue);
+                    }
+                } else {
+                    push(next, &mut visited, &mut queue);
+                }
+            }
+
+            // 3. `CancelPoll`: dropping a read future leaves quinn's stored waker intact (D143).
+            let (_, wakers, woken, read) = setup(state);
+            let cancelled = snapshot(&woken, &read, state.pending_wake, &wakers);
+            assert_eq!(cancelled, state);
+            push(cancelled, &mut visited, &mut queue);
+
+            // 4. `Stop`: `Recv::stop` drops quinn's waker without waking and marks `Woken`.
+            let (_, wakers, woken, mut read) = setup(state);
+            read.waker = None;
+            read.ready = true;
+            woken.mark();
+            let stopped = snapshot(&woken, &read, state.pending_wake, &wakers);
+            assert!(stopped.fired);
+            push(stopped, &mut visited, &mut queue);
+        }
+
+        assert!(visited.len() >= 16);
+    }
 }

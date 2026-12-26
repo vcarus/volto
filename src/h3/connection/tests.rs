@@ -163,8 +163,7 @@ async fn a_quiet_close_does_not_hide_an_earlier_violation() {
     let uni = || async { server.open_uni().await.expect("open a stream") };
     let connection = Connection {
         core: Established::for_tests(handle, [uni().await, uni().await, uni().await]),
-        last_accepted: None,
-        going_away: None,
+        admission: RequestAdmission::default(),
     };
 
     let _ = connection.core.handle.fail(Violation::connection(
@@ -186,8 +185,7 @@ async fn a_goaway_after_a_violation_reports_the_violation() {
     let uni = || async { server.open_uni().await.expect("open a stream") };
     let mut connection = Connection {
         core: Established::for_tests(handle, [uni().await, uni().await, uni().await]),
-        last_accepted: None,
-        going_away: None,
+        admission: RequestAdmission::default(),
     };
 
     let _ = connection.core.handle.fail(Violation::connection(
@@ -198,4 +196,91 @@ async fn a_goaway_after_a_violation_reports_the_violation() {
         panic!("the GOAWAY write must fail with this endpoint's violation");
     };
     assert_eq!(reported.code(), Code::H3_FRAME_UNEXPECTED, "{reported}");
+}
+
+/// Exhaustively BFS-explores reachable `(last_accepted, going_away)` states of
+/// [`RequestAdmission`] across out-of-order client bidirectional stream IDs and repeated `GOAWAY`
+/// triggers, proving RFC 9114 §5.2 non-increasing GOAWAY IDs, strict rejection of all
+/// `id >= going_away` without mutating `last_accepted`, admission of all `id < going_away`, and
+/// `goaway_id <= VARINT_MAX` (D169).
+#[test]
+fn model_check_goaway_request_admission_and_monotonicity() {
+    use std::collections::{HashSet, VecDeque};
+
+    use crate::varint::VARINT_MAX;
+
+    let stream_ids = [0, 4, 8, 12, VARINT_MAX - 4, VARINT_MAX];
+    let initial = RequestAdmission::default();
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(initial);
+    queue.push_back(initial);
+
+    while let Some(state) = queue.pop_front() {
+        // State invariant: any active GOAWAY identifier fits in a QUIC varint and stays strictly
+        // above every previously accepted stream below `VARINT_MAX`.
+        if let Some(goaway) = state.going_away {
+            assert!(goaway <= VARINT_MAX);
+            if let Some(last) = state.last_accepted
+                && last < VARINT_MAX
+            {
+                assert!(goaway > last);
+            }
+        }
+
+        // Transition 1: receive a client request stream (including out-of-order arrivals).
+        for &id in &stream_ids {
+            let mut next = state;
+            let admitted = next.accept(id);
+            match state.going_away {
+                Some(goaway) if id >= goaway => {
+                    assert!(!admitted, "stream {id} must be rejected at GOAWAY {goaway}");
+                    assert_eq!(
+                        next, state,
+                        "rejected stream {id} must not mutate admission state"
+                    );
+                }
+                _ => {
+                    assert!(admitted, "stream {id} must be admitted before GOAWAY");
+                    let expected_last = Some(state.last_accepted.map_or(id, |prev| prev.max(id)));
+                    assert_eq!(next.last_accepted, expected_last);
+                    assert_eq!(next.going_away, state.going_away);
+                }
+            }
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+
+        // Transition 2: trigger GOAWAY (including repeated triggers).
+        let mut next = state;
+        let goaway_id = next.shutdown();
+        assert!(goaway_id <= VARINT_MAX);
+        assert_eq!(next.going_away, Some(goaway_id));
+        assert_eq!(next.last_accepted, state.last_accepted);
+        if let Some(prev_goaway) = state.going_away {
+            assert!(
+                goaway_id <= prev_goaway,
+                "RFC 9114 §5.2: GOAWAY id {goaway_id} exceeded previous {prev_goaway}"
+            );
+        }
+        if let Some(last) = state.last_accepted
+            && last < VARINT_MAX
+        {
+            assert!(
+                goaway_id > last,
+                "GOAWAY id {goaway_id} must stay above accepted stream {last}"
+            );
+        }
+        if visited.insert(next) {
+            queue.push_back(next);
+        }
+    }
+
+    assert!(
+        visited.len() >= 10,
+        "BFS must explore non-trivial GOAWAY states, saw {}",
+        visited.len()
+    );
 }

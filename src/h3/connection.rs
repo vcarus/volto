@@ -126,16 +126,50 @@ impl Closer {
     }
 }
 
+/// Pure GOAWAY request-stream admission state machine (RFC 9114 §5.2).
+///
+/// Tracks the highest accepted client request stream id and the GOAWAY boundary sent on the
+/// control stream. Extracted so [`Connection`] and the exhaustive BFS model check execute the
+/// exact same transition logic (D169).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct RequestAdmission {
+    /// The highest request stream id handed to the caller.
+    last_accepted: Option<u64>,
+    /// The identifier sent in GOAWAY, once [`Connection::shutdown`] has sent one.
+    going_away: Option<u64>,
+}
+
+impl RequestAdmission {
+    /// Admits request stream `id` when it precedes any sent GOAWAY identifier, recording the
+    /// highest accepted id; returns `false` without mutating state when `id` must be rejected.
+    fn accept(&mut self, id: u64) -> bool {
+        if self
+            .going_away
+            .is_some_and(|first_rejected| id >= first_rejected)
+        {
+            return false;
+        }
+        self.last_accepted = Some(self.last_accepted.map_or(id, |prev| prev.max(id)));
+        true
+    }
+
+    /// Computes and records the next non-increasing GOAWAY identifier (RFC 9114 §5.2).
+    fn shutdown(&mut self) -> u64 {
+        let next = next_request_id(self.last_accepted);
+        let identifier = self.going_away.map_or(next, |sent| sent.min(next));
+        self.going_away = Some(identifier);
+        identifier
+    }
+}
+
 /// An accepted HTTP/3 connection.
 pub struct Connection {
     /// What both halves hold. Its control stream is kept for the GOAWAY that ends the connection,
     /// and a request stops waiting for the peer's SETTINGS [`PEER_SETTINGS_WAIT`] after
     /// [`Self::handshake`] began.
     core: Established,
-    /// The highest request stream id handed to the caller.
-    last_accepted: Option<u64>,
-    /// The identifier sent in GOAWAY, once [`Self::shutdown`] has sent one.
-    going_away: Option<u64>,
+    /// Highest accepted request stream id and active GOAWAY boundary.
+    admission: RequestAdmission,
 }
 
 impl Connection {
@@ -214,8 +248,7 @@ impl Connection {
 
         Ok(Self {
             core,
-            last_accepted: None,
-            going_away: None,
+            admission: RequestAdmission::default(),
         })
     }
 
@@ -267,10 +300,7 @@ impl Connection {
             //# application processing, the request is considered "rejected".
             //# The server SHOULD abort its response stream with the error code
             //# H3_REQUEST_REJECTED.
-            if self
-                .going_away
-                .is_some_and(|first_rejected| id >= first_rejected)
-            {
+            if !self.admission.accept(id) {
                 let (mut send, mut recv) = (send, recv);
                 let _ = send.reset(varint(Code::H3_REQUEST_REJECTED));
                 let _ = recv.stop(varint(Code::H3_REQUEST_REJECTED));
@@ -281,7 +311,6 @@ impl Connection {
                 continue;
             }
 
-            self.last_accepted = Some(id);
             return Ok(Resolver::new(self.core.handle.clone(), send, recv));
         }
     }
@@ -301,16 +330,13 @@ impl Connection {
     /// connection stays usable afterwards, and the caller decides when the existing tunnels are
     /// done.
     pub async fn shutdown(&mut self) -> Result<(), ConnectionError> {
-        let next = next_request_id(self.last_accepted);
-
         //= https://www.rfc-editor.org/rfc/rfc9114#section-5.2
         //# An endpoint MAY send multiple GOAWAY frames indicating different
         //# identifiers, but the identifier in each frame MUST NOT be greater
         //# than the identifier in any previous frame, since clients might
         //# already have retried unprocessed requests on another HTTP
         //# connection.
-        let identifier = self.going_away.map_or(next, |sent| sent.min(next));
-        self.going_away = Some(identifier);
+        let identifier = self.admission.shutdown();
 
         let (goaway, len) = encode_goaway(identifier);
 
