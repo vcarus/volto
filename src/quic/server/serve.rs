@@ -298,15 +298,37 @@ impl Server {
         &self,
         incoming: quicapi::Incoming,
         admitted: Admitted,
-    ) -> impl std::future::Future<Output = ()> + use<> {
+    ) -> Option<impl std::future::Future<Output = ()> + use<>> {
         let remote = incoming.remote_address();
 
         // Snapshotted per connection in [`Self::admit`] from one read of `Live` (D22), and
         // accepted here, before the task exists; "The configuration snapshot" above says why.
-        let generation = admitted.live.generation.clone();
         let quic_config = self.quic_config_for(&incoming, &admitted);
         let (accepted, driver) = drivers::accepting(|| incoming.accept_with(quic_config));
 
+        // Match synchronously before allocating per-connection state or a roster slot, so a first
+        // packet that fails accept does not spawn a task or occupy a closing slot. The connection
+        // is taken out of `Connecting` here so received bytes are counted during the handshake too;
+        // the server sends nothing on it before the handshake completes.
+        let (quic, handshaken) = match accepted.map(quicapi::Connecting::into_0rtt) {
+            Ok(Ok(half_open)) => half_open,
+            // Unreachable as quinn stands: it refuses only a client's connection.
+            Ok(Err(_connecting)) => {
+                if let Some(driver) = driver {
+                    driver.abort_handle().abort();
+                }
+                return None;
+            }
+            Err(error) => {
+                if let Some(driver) = driver {
+                    driver.abort_handle().abort();
+                }
+                handshake_failed(remote, error, &self.refusals);
+                return None;
+            }
+        };
+
+        let generation = admitted.live.generation.clone();
         let shutdown = self.shutdown.clone();
         let grace_expired = self.grace_expired.clone();
         let fec = self.fec.clone();
@@ -330,20 +352,11 @@ impl Server {
             authenticated: gate.clone(),
         };
 
-        async move {
+        Some(async move {
             // The task's first local, so dropped after the task's other locals. Held for the whole
             // connection: dropping it takes the slot off the roster or makes it a closing one,
             // however this task ends.
             let _registration = registration;
-
-            // The connection from the accept on, so that its received bytes are counted during the
-            // handshake too. The server sends nothing on it before the handshake completes.
-            let (quic, handshaken) = match accepted.map(quicapi::Connecting::into_0rtt) {
-                Ok(Ok(half_open)) => half_open,
-                // Unreachable as quinn stands: it refuses only a client's connection.
-                Ok(Err(_connecting)) => return,
-                Err(error) => return handshake_failed(remote, error, &refusals),
-            };
 
             // Created here rather than inside the connection so they survive it: `conn::handle`
             // hands them to the requests and to the HTTP/3 datagram router, and they are read
@@ -417,7 +430,7 @@ impl Server {
                     gate.is_open(),
                 ),
             }
-        }
+        })
     }
 }
 

@@ -237,8 +237,11 @@ pub(crate) async fn handle(
     let goaway_within = idle;
     let silence = idle * SILENCE_FACTOR;
     // Armed here and never again: the clock the peer is racing runs from the moment it could first
-    // have sent a request.
+    // have sent a request. Pinned once per connection so unauthenticated stream accepts reuse a
+    // single timer registration instead of allocating a fresh `Timeout` on every loop pass.
     let deadline = tokio::time::Instant::now() + silence;
+    let silence_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(silence_sleep);
 
     loop {
         // Reaped at the top of every pass, the way `quic::Server::run` reaps connections, so the
@@ -294,7 +297,12 @@ pub(crate) async fn handle(
                 break Err(error);
             }
 
-            accepted = next_request(&mut connection, &context, deadline) => match accepted {
+            accepted = next_request(
+                &mut connection,
+                &context,
+                deadline,
+                silence_sleep.as_mut(),
+            ) => match accepted {
                 NextRequest::Stream(resolver) => {
                     // Taken before the spawn and held for the task's life, so the drain counts a
                     // request whose headers are still arriving (see
@@ -454,18 +462,19 @@ impl From<Result<h3api::Resolver, h3api::ConnectionError>> for NextRequest {
 
 /// Waits for the next request stream, until `deadline` while nothing has authenticated.
 ///
-/// Cancel-safe, because [`h3api::Connection::accept`] is: the deadline is a point in time rather
-/// than a duration to count down, so a caller may poll this inside a `select!` and lose nothing at
-/// all by doing so.
+/// Cancel-safe, because [`h3api::Connection::accept`] is: `silence_sleep` is pinned once at the
+/// connection's `deadline`, so a caller may poll this inside a `select!` and lose nothing at all by
+/// doing so.
 ///
 /// The flag is read on every pass, because a request task may authenticate while this waits, and
 /// that re-read is the only place the verdict is reached. The clock is read before each wait as
-/// well as awaited: `timeout_at` returns a ready inner future without consulting the clock, so a
-/// peer that always has another stream queued would never meet the deadline (D92).
+/// well as awaited: polling a ready `accept()` before the deadline check would let a peer with
+/// back-to-back queued streams keep opening streams past `deadline` (D92).
 async fn next_request(
     connection: &mut h3api::Connection,
     context: &Context,
     deadline: tokio::time::Instant,
+    mut silence_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> NextRequest {
     loop {
         if context.is_authenticated() {
@@ -476,10 +485,11 @@ async fn next_request(
             return NextRequest::Silent;
         }
 
-        match tokio::time::timeout_at(deadline, connection.accept()).await {
-            Ok(accepted) => return accepted.into(),
+        tokio::select! {
+            biased;
             // Back round the loop: the next pass re-reads the flag, then the clock.
-            Err(_elapsed) => {}
+            () = &mut silence_sleep => {}
+            accepted = connection.accept() => return accepted.into(),
         }
     }
 }

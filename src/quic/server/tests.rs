@@ -2095,3 +2095,43 @@ async fn startup_and_reload_lines_report_session_auth_and_expected_sni() {
         "reload line must report expected_sni and session_auth: {reloaded}"
     );
 }
+
+/// `Server::drain` flushes trailing refusal deltas accrued since the last periodic summary tick,
+/// and stays silent when no refusals occurred.
+#[tokio::test]
+async fn drain_flushes_trailing_refusal_summary() {
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    // Keep tracing's callsite cache in multi-dispatcher mode (see `logfmt::with_subscriber`).
+    let _ = crate::logfmt::captured("info", || {});
+
+    let bound = bound_server("shutdown_grace = 0\n");
+    bound.server.refusals.record_full_refused();
+    bound.server.refusals.record_handshake_timeout();
+
+    let buffer = crate::logfmt::CaptureBuffer::default();
+    let targets = crate::config::parse_targets("info").expect("valid test filter");
+    let subscriber = tracing_subscriber::registry().with(targets).with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(buffer.clone()),
+    );
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    let server = Arc::new(bound.server);
+    server.trigger.fire();
+    let stopped = async { server.run().await }.with_subscriber(dispatch).await;
+    assert_eq!(stopped, Stopped::Shutdown);
+    let logs = buffer.contents();
+    let summary = logs
+        .lines()
+        .find(|line| line.contains("log_id=\"m4r8k2p9\""))
+        .unwrap_or_else(|| panic!("expected trailing refusal summary in:\n{logs}"));
+    assert!(
+        summary.contains("total=2")
+            && summary.contains("full_refused=1")
+            && summary.contains("handshake_timeout=1"),
+        "unexpected refusal summary fields: {summary}"
+    );
+}
