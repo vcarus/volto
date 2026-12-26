@@ -12,7 +12,6 @@ use crate::quic::obfuscation::mask::{
     past_head as mask_past_head, split as mask_split,
 };
 use crate::quic::roster::{pack_counts, unpack_counts};
-use crate::subscriber::sum_withheld;
 use crate::quic::unauthenticated::{
     BudgetTrip, Received, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
     UNAUTHENTICATED_RECEIVE_TOTAL, budget_trip,
@@ -23,6 +22,7 @@ use crate::quic::{
 };
 use crate::quicapi::TransportErrorCode;
 use crate::quicapi::udp::RecvMeta;
+use crate::subscriber::sum_withheld;
 use crate::systemd::{SHORTEST_HEARTBEAT, heartbeat_duration};
 
 /// Proves over the entire 32-bit Initial packet-number domain and all 4 wire widths (`1..=4` bytes)
