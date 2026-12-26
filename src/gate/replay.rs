@@ -75,6 +75,10 @@ pub(crate) struct Replay {
     current: TagMap,
     /// The same, for the [`GENERATION`] entries recorded before that.
     previous: TagMap,
+    /// Optional generation size override for finite-state model checking; compiled out in non-test
+    /// builds so production uses [`GENERATION`] directly.
+    #[cfg(test)]
+    generation: Option<usize>,
 }
 
 impl Replay {
@@ -83,7 +87,39 @@ impl Replay {
             keys: RandomState::new(),
             current: TagMap::default(),
             previous: TagMap::default(),
+            #[cfg(test)]
+            generation: None,
         }
+    }
+
+    /// A replay table with a smaller generation size for exhaustive model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn with_generation_for_tests(generation: usize) -> Self {
+        assert!(
+            generation >= 1,
+            "a replay generation holds at least one entry"
+        );
+        Self {
+            keys: RandomState::new(),
+            current: TagMap::default(),
+            previous: TagMap::default(),
+            generation: Some(generation),
+        }
+    }
+
+    /// The effective per-generation capacity for this table.
+    fn generation(&self) -> usize {
+        #[cfg(test)]
+        if let Some(generation) = self.generation {
+            return generation;
+        }
+        GENERATION
+    }
+
+    /// Entry counts in `(current, previous)` generations, for model checking.
+    #[cfg(test)]
+    pub(crate) fn generation_lens_for_tests(&self) -> (usize, usize) {
+        (self.current.len(), self.previous.len())
     }
 
     /// Whether a flight whose ECH opened with `enc`, from `from`, is admitted, recording it if it
@@ -96,13 +132,13 @@ impl Replay {
     ///
     /// It protects against a copy that arrives after the original, not one that overtakes it; the
     /// gate's module documentation says so under *Limits*.
-    pub(super) fn admit(&mut self, enc: &[u8], from: SocketAddr) -> bool {
+    pub(crate) fn admit(&mut self, enc: &[u8], from: SocketAddr) -> bool {
         let tag = self.keys.hash_one(enc);
         let place = self.keys.hash_one(from);
         if let Some(seen) = self.current.get(&tag).or_else(|| self.previous.get(&tag)) {
             return *seen == place;
         }
-        if self.current.len() >= GENERATION {
+        if self.current.len() >= self.generation() {
             self.previous.clear();
             std::mem::swap(&mut self.current, &mut self.previous);
         }
@@ -113,7 +149,7 @@ impl Replay {
     /// How many entries the record holds, in both maps. A tag is in one map at most, so this is
     /// the number of flights it recognises: at most [`REPLAY_ENTRIES`], and [`GENERATION`] and one
     /// after each change of places.
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.current.len() + self.previous.len()
     }
 }

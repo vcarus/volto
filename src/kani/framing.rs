@@ -1,13 +1,18 @@
 use bytes::Bytes;
 
+use crate::capsule::{
+    CAPSULE_TYPE_DATAGRAM, MAX_DATAGRAM_CAPSULE_VALUE, UDP_DATAGRAM_HEADER_MAX,
+    datagram_header_len, put_datagram_header,
+};
 use crate::client::socks5::{
     self, GreetingRefusal, HostRef, MethodRefusal, Unusable, greeting, method_reply, parse_reply,
     request, udp_header_ref,
 };
 use crate::datagram::{
-    self, CONTEXT_ID_UDP_PAYLOAD, DecodeError, MAX_QUARTER_STREAM_ID, UDP_PAYLOAD_PREFIX_MAX,
-    put_udp_payload_prefix, quarter_stream_id, udp_payload_prefix_len,
+    self, CONTEXT_ID_UDP_PAYLOAD, DecodeError, MAX_QUARTER_STREAM_ID, MAX_UDP_PAYLOAD,
+    UDP_PAYLOAD_PREFIX_MAX, put_udp_payload_prefix, quarter_stream_id, udp_payload_prefix_len,
 };
+use crate::hello;
 use crate::varint::{
     TypeLength, VARINT_MAX, VARINT_MAX_LEN, peek_varint, put_varint, take_from, varint_len,
     varint_len_of_first,
@@ -238,4 +243,77 @@ fn proof_socks5_framing_bounds() {
             assert_eq!(raw[1], 0);
         }
     }
+}
+
+/// Proves over all symbolic 0..=64-byte inputs (large enough to reach complete outer ECH
+/// ClientHellos, whose minimum wire length is 59 bytes) that `hello::first_flight`,
+/// `hello::client_hello_body`, `hello::server_name`, and `hello::ech` are total, panic-free, and
+/// slice-safe, and that any returned `Ech::Outer` has non-overlapping, in-bounds `enc` and
+/// non-empty `payload` ranges so `EchKey::opens` can never panic when slicing or zeroing AAD
+/// (D115, D169).
+///
+/// Loop unwind bound: `extension_block` consumes >= 40 bytes, leaving <= 24 bytes for extensions;
+/// `find_extension` and `walk_extensions` consume >= 4 bytes per iteration (<= 6 iterations), and
+/// `server_name`'s entry loop scans <= 18 bytes at >= 3 bytes per iteration (<= 6 iterations).
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_hello_parsers_total_and_in_bounds() {
+    let raw: [u8; 64] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+    let slice = &raw[..len];
+
+    if let hello::FirstFlight::Named(name) = hello::first_flight(slice) {
+        assert!(name.len() <= len);
+    }
+
+    if let Some(body) = hello::client_hello_body(slice) {
+        assert!(body.len() <= len);
+        if let Some(sni) = hello::server_name(body) {
+            assert!(sni.len() <= body.len());
+        }
+        if let Some(hello::Ech::Outer(outer)) = hello::ech(body) {
+            assert!(outer.enc.start <= outer.enc.end);
+            assert!(outer.enc.end <= outer.payload.start);
+            assert!(outer.payload.start < outer.payload.end);
+            assert!(outer.payload.end <= body.len());
+            assert!(body.get(outer.enc).is_some());
+            assert!(body.get(outer.payload).is_some());
+        }
+    }
+}
+
+/// Proves over all valid UDP payload lengths `0..=MAX_UDP_PAYLOAD` (65,527 bytes) that
+/// `capsule::datagram_header_len(0, payload_len)` fits in `UDP_DATAGRAM_HEADER_MAX` (6 bytes),
+/// `capsule::put_datagram_header` encodes cleanly into a 6-byte stack array with zero heap
+/// allocation, and `TypeLength::take` plus `peek_varint` recover the exact
+/// `(CAPSULE_TYPE_DATAGRAM, 1 + payload_len)` header within `MAX_DATAGRAM_CAPSULE_VALUE` and
+/// Context ID `0` (D169).
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_capsule_header_and_decoder_bounds() {
+    let payload_len: usize = kani::any();
+    kani::assume(payload_len <= MAX_UDP_PAYLOAD);
+
+    let header_len = datagram_header_len(CONTEXT_ID_UDP_PAYLOAD, payload_len);
+    assert!((3..=UDP_DATAGRAM_HEADER_MAX).contains(&header_len));
+
+    let mut hdr = [0u8; UDP_DATAGRAM_HEADER_MAX];
+    put_datagram_header(&mut hdr[..header_len], CONTEXT_ID_UDP_PAYLOAD, payload_len);
+
+    let mut chunk = Bytes::from_owner(hdr).slice(..header_len);
+    let mut tl = TypeLength::default();
+    let (capsule_type, value_len) = tl
+        .take(&mut chunk)
+        .expect("complete DATAGRAM capsule header must decode");
+    assert_eq!(capsule_type, CAPSULE_TYPE_DATAGRAM);
+    assert_eq!(value_len, u64::try_from(payload_len).unwrap() + 1);
+    assert!(value_len <= MAX_DATAGRAM_CAPSULE_VALUE);
+    assert_eq!(tl.held(), 0);
+
+    let (context_id, cid_used) =
+        peek_varint(&chunk).expect("Context ID varint must follow capsule header");
+    assert_eq!(context_id, CONTEXT_ID_UDP_PAYLOAD);
+    assert_eq!(cid_used, 1);
+    assert_eq!(chunk.len(), 1);
 }

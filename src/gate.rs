@@ -207,7 +207,7 @@ pub(crate) mod hold;
 pub(crate) mod initial;
 mod judge;
 mod policy;
-mod replay;
+pub(crate) mod replay;
 mod seam;
 
 #[doc(hidden)]

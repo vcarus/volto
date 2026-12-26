@@ -476,7 +476,7 @@ mod tests {
             let mut expected = Vec::new();
             for i in 0..count {
                 let offset = u8::try_from(i * 4).expect("small");
-                let byte = u8::try_from(b'a' + u8::try_from(i).expect("small")).expect("ascii");
+                let byte = b'a' + u8::try_from(i).expect("small");
                 let frame = crypto_frame(offset, &[byte, byte]);
                 if i < 3 {
                     first.extend_from_slice(&frame);

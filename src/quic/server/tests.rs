@@ -2068,9 +2068,7 @@ async fn startup_and_reload_lines_report_session_auth_and_expected_sni() {
     }
 
     let bound = bound_server("");
-    bound.rewrite(
-        "session_auth = true\n[security]\nexpected_sni = [\"localhost\"]\n",
-    );
+    bound.rewrite("session_auth = true\n[security]\nexpected_sni = [\"localhost\"]\n");
     let logged = crate::logfmt::captured("info", || {
         bound
             .server
