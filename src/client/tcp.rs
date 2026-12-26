@@ -67,15 +67,12 @@ pub(super) async fn run(
     activity: &Activity,
 ) {
     let Some(mut connection) = link.connection().await else {
-        let _ = local
-            .write_all(&socks5::reply(socks5::GENERAL_FAILURE, socks5::NO_ADDRESS))
-            .await;
+        let reply = socks5::reply_buf(socks5::GENERAL_FAILURE, socks5::NO_ADDRESS);
+        let _ = local.write_all(reply.as_slice()).await;
         return;
     };
-    if let Err(error) = local
-        .write_all(&socks5::reply(socks5::SUCCEEDED, socks5::NO_ADDRESS))
-        .await
-    {
+    let reply = socks5::reply_buf(socks5::SUCCEEDED, socks5::NO_ADDRESS);
+    if let Err(error) = local.write_all(reply.as_slice()).await {
         debug!(%error, "the SOCKS5 answer could not be written");
         return;
     }
