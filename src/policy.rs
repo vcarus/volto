@@ -264,7 +264,7 @@ pub(crate) fn is_private_for_kani(ip: IpAddr) -> bool {
 /// iterator adapters so CBMC constant-folds every prefix mask (D169).
 #[cfg(kani)]
 pub(crate) fn is_private_reference_for_kani(ip: IpAddr) -> bool {
-    // Keep the Kani proof's `#[kani::unwind(64)]` bound strictly above `PRIVATE_PREFIXES.len() + 1`.
+    // Keep the Kani proof's `#[kani::unwind(64)]` bound above `PRIVATE_PREFIXES.len() + 1`.
     const _: () = assert!(PRIVATE_PREFIXES.len() + 2 <= 64);
 
     let mut i = 0;
