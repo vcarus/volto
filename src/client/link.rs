@@ -150,11 +150,19 @@ enum Existing {
     },
 }
 
+/// Sums outbound `STREAM` and `DATAGRAM` frames from a `ConnectionStats` snapshot.
+fn tx_work_from_stats(stats: &quicapi::ConnectionStats) -> u64 {
+    stats
+        .frame_tx
+        .stream
+        .saturating_add(stats.frame_tx.datagram)
+}
+
 /// Counts outbound `STREAM` and `DATAGRAM` frames on `quic`, or returns `None` while an open D158
 /// silence ticket is present so `quic.stats()` never consumes the ticket before quinn's driver.
 pub(super) fn tx_work(quic: &quicapi::Connection) -> Option<u64> {
-    let f = crate::congestion::stats_if_no_open_ticket(quic)?.frame_tx;
-    Some(f.stream.saturating_add(f.datagram))
+    let stats = crate::congestion::stats_if_no_open_ticket(quic)?;
+    Some(tx_work_from_stats(&stats))
 }
 
 impl Link {
@@ -339,13 +347,18 @@ impl Link {
 
         match result {
             Ok(connection) => {
+                // Sample stats and awake clock once so SleepRule, StallRule, and log_end share
+                // one opening snapshot without redundant QUIC mutex locks or clock syscalls.
+                let stats = connection.quic().stats();
+                let opened = Instant::now();
                 let rule = Arc::new(SleepRule::new(
                     self.endpoint.received().clone(),
                     connection.quic().clone(),
+                    &stats,
                 ));
-                let stall = Arc::new(StallRule::new(connection.quic().clone()));
+                let stall = Arc::new(StallRule::new(connection.quic().clone(), &stats, opened));
                 let connection = Arc::new(connection);
-                self.log_end(&connection, rule.clone(), stall.clone());
+                self.log_end(&connection, rule.clone(), stall.clone(), &stats, opened);
                 self.release_after_goaway(&connection);
                 self.protect(&connection);
                 *state = State::Connected(Current {
@@ -470,13 +483,15 @@ impl Link {
         connection: &Arc<ClientConnection>,
         rule: Arc<SleepRule>,
         stall: Arc<StallRule>,
+        stats: &quicapi::ConnectionStats,
+        opened: Instant,
     ) {
         let quic = connection.quic().clone();
         let weak = Arc::downgrade(connection);
         let closer = connection.closer();
         let goaway = connection.goaway();
         let server = self.server_label.clone();
-        let opened = Instant::now();
+        let mut last_tx_work = tx_work_from_stats(stats);
         tokio::spawn(async move {
             let closed = quic.closed();
             tokio::pin!(closed);
@@ -484,7 +499,6 @@ impl Link {
                 closer.wake_driver();
             });
             tokio::pin!(controller);
-            let mut last_tx_work = tx_work(&quic).unwrap_or(0);
             let keep_alive_delay = crate::jitter::between(
                 crate::quic::CLIENT_KEEP_ALIVE_MIN,
                 crate::quic::CLIENT_KEEP_ALIVE_MAX,

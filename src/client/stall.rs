@@ -153,14 +153,18 @@ pub(super) struct StallRule {
 }
 
 impl StallRule {
-    /// Seeds the rule from `quic`'s counters right after its handshake completes.
-    pub(super) fn new(quic: quicapi::Connection) -> Self {
-        let stats = quic.stats();
+    /// Seeds the rule from `quic`'s opening `stats` snapshot taken at `opened` right after its
+    /// handshake completes.
+    pub(super) fn new(
+        quic: quicapi::Connection,
+        stats: &quicapi::ConnectionStats,
+        opened: Instant,
+    ) -> Self {
         Self {
             quic,
-            origin: Instant::now(),
+            origin: opened,
             stalled: AtomicBool::new(false),
-            inner: Mutex::new(Inner::new(stats.udp_rx.datagrams, eliciting(&stats))),
+            inner: Mutex::new(Inner::new(stats.udp_rx.datagrams, eliciting(stats))),
         }
     }
 
@@ -371,7 +375,7 @@ mod tests {
         let watch = crate::congestion::watch_of(&quic).expect("bbr watch");
         // Open a ticket directly via `Watch::open_ticket_for_test` so the test does not depend on
         // loopback socket buffer sizes.
-        let rule = StallRule::new(quic.clone());
+        let rule = StallRule::new(quic.clone(), &quic.stats(), Instant::now());
         let weak: Weak<ClientConnection> = Weak::new();
         assert!(!watch.has_open_ticket());
 

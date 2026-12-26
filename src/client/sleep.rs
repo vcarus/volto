@@ -173,13 +173,17 @@ impl Silence {
 }
 
 impl SleepRule {
-    /// The rule for `quic`, which has completed its handshake now, on an endpoint whose outermost
-    /// layer records `received`.
-    pub(super) fn new(received: crate::quic::Received, quic: quicapi::Connection) -> Self {
+    /// The rule for `quic`, which has completed its handshake now with opening counters `stats`,
+    /// on an endpoint whose outermost layer records `received`.
+    pub(super) fn new(
+        received: crate::quic::Received,
+        quic: quicapi::Connection,
+        stats: &quicapi::ConnectionStats,
+    ) -> Self {
         let opened = received.now();
         received.anchor(opened);
         let heard = Heard {
-            count: quic.stats().udp_rx.datagrams,
+            count: stats.udp_rx.datagrams,
             at: opened,
         };
         Self {

@@ -224,7 +224,7 @@ async fn open_silence_ticket_is_not_consumed_by_sleep_check() {
         0,
     )
     .expect("client endpoint");
-    let rule = SleepRule::new(endpoint.received().clone(), quic.clone());
+    let rule = SleepRule::new(endpoint.received().clone(), quic.clone(), &quic.stats());
 
     // Cut the path and fill the client's congestion window so `Silence::full` becomes true.
     cut.store(true, Ordering::Relaxed);
