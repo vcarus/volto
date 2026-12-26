@@ -158,7 +158,7 @@ struct IpCString {
 }
 
 impl IpCString {
-    /// Formats `ip` into a NUL-terminated stack buffer and validates it with `CStr`.
+    /// Formats `ip` into a NUL-terminated stack buffer and validates NUL termination once.
     fn from_ip(ip: IpAddr) -> io::Result<Self> {
         let mut buf = [0u8; 48];
         let mut cursor = io::Cursor::new(&mut buf[..47]);
@@ -170,8 +170,9 @@ impl IpCString {
     }
 
     fn as_c_str(&self) -> &CStr {
-        CStr::from_bytes_with_nul(&self.buf[..=self.len])
-            .expect("IpCString validated NUL termination on construction")
+        // SAFETY: `from_ip` validated with `CStr::from_bytes_with_nul` that `buf[..len]` has no
+        // interior NUL and `buf[len] == 0`, and neither field is mutated after construction.
+        unsafe { CStr::from_bytes_with_nul_unchecked(&self.buf[..=self.len]) }
     }
 }
 
@@ -209,6 +210,12 @@ impl<H: Handler> Flow<H> {
         receives: u32,
         handler: Arc<H>,
     ) -> io::Result<Self> {
+        if receives == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receives must be non-zero",
+            ));
+        }
         let ip = IpCString::from_ip(remote.ip())?;
         let handler = Arc::into_raw(handler);
         let callbacks = ffi::Callbacks {
@@ -484,10 +491,24 @@ mod tests {
             let expected = ip.to_string();
             let cstr = IpCString::from_ip(ip).expect("stack IP C-string");
             assert_eq!(cstr.as_c_str().to_str().expect("valid UTF-8"), expected);
+            assert_eq!(cstr.as_c_str().to_bytes().len(), cstr.len);
             assert!(
                 cstr.as_c_str().to_bytes_with_nul().len() <= 48,
                 "fits in 48-byte stack buffer for {text}"
             );
+        }
+    }
+
+    #[test]
+    fn opening_with_zero_receives_rejects_before_ffi() {
+        let remote = SocketAddr::from(([127, 0, 0, 1], 443));
+        for interface in [None, NonZeroU32::new(u32::MAX)] {
+            let handler = Arc::new(Received::default());
+            let Err(error) = Flow::open(remote, interface, 0, handler) else {
+                panic!("expected InvalidInput for receives == 0");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert_eq!(error.raw_os_error(), None, "{error}");
         }
     }
 
