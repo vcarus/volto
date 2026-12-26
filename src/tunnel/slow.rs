@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -44,6 +45,9 @@ pub const SLOW_ADDRESS_CAPACITY: usize = 256;
 #[derive(Debug, Default)]
 pub(crate) struct SlowAddresses {
     missed: Mutex<HashMap<SocketAddr, Instant>>,
+    /// Lock-free mirror of `missed.len()`, updated under the mutex with `Release` and read with
+    /// `Acquire` so empty-table lookups and forgets skip both the lock and `Instant::now()`.
+    count: AtomicUsize,
     /// Optional capacity override for finite-state model checks; compiled out in non-test builds
     /// so production uses [`SLOW_ADDRESS_CAPACITY`] directly.
     #[cfg(test)]
@@ -63,6 +67,7 @@ impl SlowAddresses {
         assert!(capacity >= 1, "capacity is at least one");
         Self {
             missed: Mutex::new(HashMap::new()),
+            count: AtomicUsize::new(0),
             capacity: Some(capacity),
         }
     }
@@ -79,30 +84,50 @@ impl SlowAddresses {
     /// How long ago `address` last did not answer, or `None` when it is not remembered or that was
     /// [`SLOW_ADDRESS_LIFETIME`] or longer ago.
     pub(crate) fn since(&self, address: SocketAddr) -> Option<Duration> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.since_at(address, Instant::now())
     }
 
     /// [`Self::since`] at an explicit clock reading, shared with model checks.
     pub(crate) fn since_at(&self, address: SocketAddr, now: Instant) -> Option<Duration> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let mut missed = self.lock();
         let at = *missed.get(&address)?;
         let ago = now.saturating_duration_since(at);
         if ago >= SLOW_ADDRESS_LIFETIME {
             missed.remove(&address);
+            self.count.store(missed.len(), Ordering::Release);
             return None;
         }
         Some(ago)
     }
 
     /// Records that `address` did not answer now.
+    #[cfg(test)]
     pub(crate) fn record(&self, address: SocketAddr) {
         self.record_at(address, Instant::now());
     }
 
     /// [`Self::record`] at an explicit clock reading, shared with model checks.
+    #[cfg(test)]
     pub(crate) fn record_at(&self, address: SocketAddr, now: Instant) {
         let mut missed = self.lock();
-        let capacity = self.capacity();
+        Self::record_locked(&mut missed, self.capacity(), address, now);
+        self.count.store(missed.len(), Ordering::Release);
+    }
+
+    /// Inserts or refreshes `address` under an already-held lock, evicting expired entries first
+    /// and then the oldest entry if the table is still at `capacity` (D134).
+    fn record_locked(
+        missed: &mut HashMap<SocketAddr, Instant>,
+        capacity: usize,
+        address: SocketAddr,
+        now: Instant,
+    ) {
         if !missed.contains_key(&address) && missed.len() >= capacity {
             missed.retain(|_, at| now.saturating_duration_since(*at) < SLOW_ADDRESS_LIFETIME);
             if missed.len() >= capacity {
@@ -120,7 +145,13 @@ impl SlowAddresses {
 
     /// Forgets `address`, which has answered.
     pub(crate) fn forget(&self, address: SocketAddr) {
-        self.lock().remove(&address);
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut missed = self.lock();
+        if missed.remove(&address).is_some() {
+            self.count.store(missed.len(), Ordering::Release);
+        }
     }
 
     /// [`first_reachable_then`] with this table: the walk orders the addresses by what the table
@@ -157,21 +188,34 @@ impl SlowAddresses {
         walk
     }
 
-    /// Records what `walk` learned: each address that did not answer is remembered, and the address
-    /// that answered is forgotten.
+    /// Records what `walk` learned under a single lock acquisition: each address that did not
+    /// answer is remembered, and the address that answered is forgotten. When nothing was silent
+    /// and the table is empty, neither the lock nor `Instant::now()` is touched.
     fn learn<T>(&self, walk: &Walk<T>) {
-        for address in &walk.silent {
-            self.record(*address);
+        if walk.silent.is_empty() {
+            if let Some(address) = walk.reached {
+                self.forget(address);
+            }
+            return;
+        }
+        let now = Instant::now();
+        let capacity = self.capacity();
+        let mut missed = self.lock();
+        for &address in &walk.silent {
+            Self::record_locked(&mut missed, capacity, address, now);
         }
         if let Some(address) = walk.reached {
-            self.forget(address);
+            missed.remove(&address);
         }
+        self.count.store(missed.len(), Ordering::Release);
     }
 
     /// How many addresses the table holds, expired ones included.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.lock().len()
+        let len = self.lock().len();
+        debug_assert_eq!(self.count.load(Ordering::Acquire), len);
+        len
     }
 
     /// Poisoning would mean a panic inside one map operation, which leaves the map whole. The

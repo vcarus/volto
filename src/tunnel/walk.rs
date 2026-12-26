@@ -225,7 +225,8 @@ where
     // of attempts.
     let mut next = 0;
     // In the order they started.
-    let mut in_flight: Vec<Attempt<F>> = Vec::with_capacity(MAX_ATTEMPTS_IN_FLIGHT);
+    let mut in_flight: Vec<Attempt<F>> =
+        Vec::with_capacity(addresses.len().min(MAX_ATTEMPTS_IN_FLIGHT));
     // One slot per attempt in flight beyond the first, at every await below.
     let mut spares: Vec<G> = Vec::new();
     // When the next address is due to start beside the attempts in flight.
@@ -390,27 +391,39 @@ fn hold_back<R>(
 ) where
     R: Fn(std::net::SocketAddr) -> Option<Duration>,
 {
-    // A single address cannot move, and nothing remembered is the common case and every
-    // CONNECT-UDP walk: skip both the mutex and the temporary vector.
-    if tail.len() <= 1 || !tail.iter().any(|address| remembered(*address).is_some()) {
+    // A single address cannot move: skip both `remembered` lookups and any allocation.
+    if tail.len() <= 1 {
         return;
     }
-    let ago: Vec<Option<Duration>> = tail.iter().map(|address| remembered(*address)).collect();
-    // A remembered address moves only if an address that is not remembered follows it, so the last
-    // such address bounds what moves.
-    let Some(last_other) = ago.iter().rposition(Option::is_none) else {
+    // Single pass: compact non-remembered addresses in place at `tail[..write]` and collect
+    // remembered addresses into `behind` (which stays unallocated when nothing is remembered).
+    let mut write = 0;
+    let mut last_other = None;
+    let mut behind: Vec<(std::net::SocketAddr, Duration, usize)> = Vec::new();
+    for index in 0..tail.len() {
+        let address = tail[index];
+        if let Some(ago) = remembered(address) {
+            behind.push((address, ago, index));
+        } else {
+            last_other = Some(index);
+            if write != index {
+                tail[write] = address;
+            }
+            write += 1;
+        }
+    }
+    // Nothing remembered (common case and every CONNECT-UDP walk) or every address remembered
+    // (`write == 0`, so `tail` was never overwritten): nothing moves.
+    let Some(last_other) = last_other else {
         return;
     };
-    let mut ahead = Vec::with_capacity(tail.len());
-    let mut behind = Vec::new();
-    for (index, (address, ago)) in tail.iter().zip(&ago).enumerate() {
-        let Some(ago) = ago else {
-            ahead.push(*address);
-            continue;
-        };
-        behind.push(*address);
-        if index < last_other && !moved.contains(address) {
-            moved.push(*address);
+    if behind.is_empty() {
+        return;
+    }
+    for (offset, (address, ago, index)) in behind.into_iter().enumerate() {
+        tail[write + offset] = address;
+        if index < last_other && !moved.contains(&address) {
+            moved.push(address);
             debug!(
                 %address,
                 ago_ms = ago.as_millis(),
@@ -418,8 +431,6 @@ fn hold_back<R>(
             );
         }
     }
-    ahead.append(&mut behind);
-    tail.copy_from_slice(&ahead);
 }
 
 /// The source of spare slots for a walk that never starts an attempt beside another: it never

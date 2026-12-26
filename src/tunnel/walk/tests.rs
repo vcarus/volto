@@ -1320,3 +1320,72 @@ fn each_moved_address_is_reported_once_per_walk() {
     assert_eq!(all, vec![at("192.0.2.3"), at("192.0.2.1")]);
     assert!(none.is_empty());
 }
+
+/// `hold_back` evaluates `remembered` in a single pass: zero calls for `len <= 1` and at most one
+/// call per address otherwise, regardless of whether none, some, or all addresses are remembered.
+#[test]
+fn hold_back_queries_remembered_at_most_once_per_address() {
+    use std::cell::Cell;
+
+    let count = Cell::new(0usize);
+    let mut moved = Vec::new();
+
+    // Single address: zero queries.
+    let mut single = vec![at("192.0.2.1")];
+    hold_back(
+        &mut single,
+        &|_| {
+            count.set(count.get() + 1);
+            Some(ms(1))
+        },
+        &mut moved,
+    );
+    assert_eq!(count.get(), 0);
+
+    // None remembered: one query per address.
+    let mut none_list = vec![at("192.0.2.1"), at("192.0.2.2"), at("192.0.2.3")];
+    hold_back(
+        &mut none_list,
+        &|_| {
+            count.set(count.get() + 1);
+            None
+        },
+        &mut moved,
+    );
+    assert_eq!(count.get(), 3);
+    assert_eq!(
+        none_list,
+        vec![at("192.0.2.1"), at("192.0.2.2"), at("192.0.2.3")]
+    );
+
+    // Some remembered: still one query per address, with remembered addresses moved behind.
+    count.set(0);
+    let mut mixed = vec![at("192.0.2.1"), at("192.0.2.2"), at("192.0.2.3")];
+    hold_back(
+        &mut mixed,
+        &|addr| {
+            count.set(count.get() + 1);
+            (addr == at("192.0.2.1")).then_some(ms(10))
+        },
+        &mut moved,
+    );
+    assert_eq!(count.get(), 3);
+    assert_eq!(
+        mixed,
+        vec![at("192.0.2.2"), at("192.0.2.3"), at("192.0.2.1")]
+    );
+
+    // All remembered: one query per address, order preserved.
+    count.set(0);
+    let mut all = vec![at("192.0.2.1"), at("192.0.2.2"), at("192.0.2.3")];
+    hold_back(
+        &mut all,
+        &|_| {
+            count.set(count.get() + 1);
+            Some(ms(10))
+        },
+        &mut moved,
+    );
+    assert_eq!(count.get(), 3);
+    assert_eq!(all, vec![at("192.0.2.1"), at("192.0.2.2"), at("192.0.2.3")]);
+}
