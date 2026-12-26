@@ -266,15 +266,35 @@ pub(crate) fn forms(buf: &[u8], meta: &RecvMeta) -> (u64, u64) {
     } else {
         meta.stride
     };
-    let (mut long, mut short) = (0, 0);
+    let (mut long, mut short) = (0u64, 0u64);
     for datagram in entry.chunks(stride) {
         match datagram.first() {
-            Some(byte) if byte & crate::gate::LONG_HEADER_FORM != 0 => long += 1,
-            Some(_) => short += 1,
+            Some(byte) if byte & crate::gate::LONG_HEADER_FORM != 0 => {
+                long = long.saturating_add(1);
+            }
+            Some(_) => short = short.saturating_add(1),
             None => {}
         }
     }
     (long, short)
+}
+
+/// Adds `delta` to `counter`, saturating at `u64::MAX` so long-lived daemons never wrap telemetry
+/// or panic counters back to zero. Short-circuits without a CAS write once already saturated, and
+/// returns the updated value.
+fn saturating_add_atomic(counter: &AtomicU64, delta: u64) -> u64 {
+    match counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        (delta > 0 && current < u64::MAX).then(|| current.saturating_add(delta))
+    }) {
+        Ok(previous) => previous.saturating_add(delta),
+        Err(current) => current,
+    }
+}
+
+/// Accumulates `(long, short)` datagram form counts across a receive batch without overflowing
+/// under `overflow-checks = true`.
+fn fold_forms((long, short): (u64, u64), (l, s): (u64, u64)) -> (u64, u64) {
+    (long.saturating_add(l), short.saturating_add(s))
 }
 
 /// The error every receive returns once a panic has failed the client endpoint.
@@ -286,12 +306,7 @@ impl Recorded {
     /// Sends through `self.inner`, catching panics and sampling error reports through `sampler`.
     fn try_send_with(&self, transmit: &Transmit, sampler: &Sampler) -> io::Result<()> {
         catch_unwind(AssertUnwindSafe(|| self.inner.try_send(transmit))).unwrap_or_else(|_| {
-            let caught = self
-                .received
-                .0
-                .send_panics
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1);
+            let caught = saturating_add_atomic(&self.received.0.send_panics, 1);
             if caught > SEND_PANIC_LIMIT {
                 self.received.fail_endpoint(Side::Send);
             }
@@ -332,9 +347,9 @@ impl Recorded {
             .zip(metas.iter())
             .take(entries)
             .map(|(buf, meta)| forms(buf, meta))
-            .fold((0, 0), |(long, short), (l, s)| (long + l, short + s));
+            .fold((0u64, 0u64), fold_forms);
         if long > 0 {
-            self.received.0.long.fetch_add(long, Ordering::Relaxed);
+            saturating_add_atomic(&self.received.0.long, long);
         }
         if short > 0 {
             let now = self.received.now();

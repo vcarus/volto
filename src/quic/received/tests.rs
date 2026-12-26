@@ -300,3 +300,75 @@ async fn real_endpoint_over_panicking_recorded_socket_exits_and_drops_cleanly() 
         .expect("endpoint drains without hanging");
     drop(endpoint);
 }
+
+/// Batch `(long, short)` folds and `Recorded`'s `long` and `send_panics` atomics preserve exact
+/// counts below `u64::MAX` and saturate at `u64::MAX` without panicking or wrapping to zero.
+#[test]
+fn batch_folds_and_atomic_counters_saturate_at_u64_max() {
+    assert_eq!(fold_forms((2, 3), (4, 5)), (6, 8));
+    assert_eq!(
+        fold_forms((u64::MAX - 1, u64::MAX - 2), (5, 5)),
+        (u64::MAX, u64::MAX)
+    );
+
+    let counter = AtomicU64::new(0);
+    assert_eq!(saturating_add_atomic(&counter, 3), 3);
+    assert_eq!(saturating_add_atomic(&counter, 0), 3);
+    counter.store(u64::MAX - 1, Ordering::Relaxed);
+    assert_eq!(saturating_add_atomic(&counter, 5), u64::MAX);
+    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(saturating_add_atomic(&counter, 1), u64::MAX);
+    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+
+    #[derive(Debug)]
+    struct LongHeaderSocket;
+
+    impl AsyncUdpSocket for LongHeaderSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(ReadyPoller)
+        }
+
+        fn try_send(&self, _: &Transmit) -> io::Result<()> {
+            panic!("send panic at u64::MAX");
+        }
+
+        fn poll_recv(
+            &self,
+            _: &mut Context,
+            bufs: &mut [IoSliceMut<'_>],
+            metas: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            bufs[0][..6].copy_from_slice(&[0xc0, 1, 0xc0, 2, 0xc0, 3]);
+            metas[0] = meta(6, 2);
+            Poll::Ready(Ok(1))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 4433)))
+        }
+    }
+
+    let received = Received::new(SystemClocks::shared());
+    let socket = Recorded {
+        inner: Arc::new(LongHeaderSocket),
+        received: received.clone(),
+    };
+
+    received.0.long.store(u64::MAX - 1, Ordering::Relaxed);
+    assert!(matches!(poll_once(&socket), Poll::Ready(Ok(1))));
+    assert_eq!(received.long_headers(), u64::MAX);
+    assert!(matches!(poll_once(&socket), Poll::Ready(Ok(1))));
+    assert_eq!(received.long_headers(), u64::MAX);
+
+    received.0.send_panics.store(u64::MAX, Ordering::Relaxed);
+    let sampler = Sampler::new();
+    let _ = crate::logfmt::captured("volto=error", || {
+        assert!(
+            socket
+                .try_send_with(&transmit(&[0x40; 40]), &sampler)
+                .is_ok()
+        );
+    });
+    assert_eq!(received.0.send_panics.load(Ordering::Relaxed), u64::MAX);
+    assert!(*received.0.stopped.borrow());
+}
