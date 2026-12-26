@@ -5,10 +5,14 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::peer;
-use crate::auth::Authenticator;
-use crate::config::{
-    FilterRefusal, filter_refusal, normalise_filter, parse_targets, static_directives, target_level,
+use crate::auth::{
+    Authenticator, CREDENTIAL_FIELDS, Denied, MAX_CREDENTIAL_VALUES, credential_values,
 };
+use crate::config::{
+    Auth, FilterRefusal, User, filter_refusal, normalise_filter, parse_targets, static_directives,
+    target_level,
+};
+use crate::h3api::{FieldValue, Fields};
 use crate::net::AddressProber;
 use crate::subscriber::Budget;
 use crate::tunnel::udp::budget::{
@@ -2128,4 +2132,280 @@ fn model_check_address_prober_slot_reuse_and_error_classification() {
         transitions >= 400,
         "unexpectedly small AddressProber transition count: {transitions}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Authenticator dual-header precedence and inline Denials bounds (D3, D76, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CredKind {
+    ValidAlice,
+    WrongPassAlice,
+    NonBasicScheme,
+    NonUtf8,
+    InvalidBase64,
+    OversizedToken,
+}
+
+impl CredKind {
+    const ALL: [Self; 6] = [
+        Self::ValidAlice,
+        Self::WrongPassAlice,
+        Self::NonBasicScheme,
+        Self::NonUtf8,
+        Self::InvalidBase64,
+        Self::OversizedToken,
+    ];
+
+    fn field_value(self) -> FieldValue {
+        match self {
+            Self::ValidAlice => {
+                let tok = crate::base64::encode(b"alice:secret");
+                FieldValue::parse(format!("Basic {tok}").as_bytes()).expect("valid header")
+            }
+            Self::WrongPassAlice => {
+                let tok = crate::base64::encode(b"alice:wrong");
+                FieldValue::parse(format!("Basic {tok}").as_bytes()).expect("valid header")
+            }
+            Self::NonBasicScheme => FieldValue::parse(b"Bearer token").expect("valid header"),
+            Self::NonUtf8 => FieldValue::parse(&[b'B', b'a', b's', b'i', b'c', b' ', 0xff])
+                .expect("obs-text bytes are valid HTTP field values"),
+            Self::InvalidBase64 => FieldValue::parse(b"Basic !!!").expect("valid header"),
+            Self::OversizedToken => {
+                let mut raw = vec![b'a'; 64];
+                raw.extend_from_slice(b":wrong");
+                let tok = crate::base64::encode(&raw);
+                FieldValue::parse(format!("Basic {tok}").as_bytes()).expect("valid header")
+            }
+        }
+    }
+
+    fn expected_outcome(self) -> Result<&'static str, Denied> {
+        match self {
+            Self::ValidAlice => Ok("alice"),
+            Self::WrongPassAlice => Err(Denied::Rejected {
+                username: "alice".to_owned(),
+            }),
+            Self::NonBasicScheme => Err(Denied::Malformed("auth scheme is not Basic")),
+            Self::NonUtf8 => Err(Denied::Malformed("credentials are not valid UTF-8")),
+            Self::InvalidBase64 => Err(Denied::Malformed("credentials are not valid base64")),
+            Self::OversizedToken => Err(Denied::Rejected {
+                username: crate::logfmt::bounded_bytes(&[b'a'; 64]).into_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DualHeaderState {
+    enabled: bool,
+    proxy: [Option<CredKind>; 2],
+    proxy_len: u8,
+    auth: [Option<CredKind>; 2],
+    auth_len: u8,
+}
+
+impl DualHeaderState {
+    fn evaluation_order(&self) -> Vec<CredKind> {
+        let mut order = Vec::with_capacity(usize::from(self.proxy_len + self.auth_len));
+        for slot in &self.proxy[..usize::from(self.proxy_len)] {
+            order.push(slot.expect("populated proxy slot"));
+        }
+        for slot in &self.auth[..usize::from(self.auth_len)] {
+            order.push(slot.expect("populated auth slot"));
+        }
+        order
+    }
+
+    fn build_fields(&self, auth_first: bool) -> Fields {
+        let mut fields = Fields::new();
+        let append_proxy = |f: &mut Fields| {
+            for slot in &self.proxy[..usize::from(self.proxy_len)] {
+                f.append(
+                    CREDENTIAL_FIELDS[0],
+                    slot.expect("populated proxy slot").field_value(),
+                );
+            }
+        };
+        let append_auth = |f: &mut Fields| {
+            for slot in &self.auth[..usize::from(self.auth_len)] {
+                f.append(
+                    CREDENTIAL_FIELDS[1],
+                    slot.expect("populated auth slot").field_value(),
+                );
+            }
+        };
+        if auth_first {
+            append_auth(&mut fields);
+            append_proxy(&mut fields);
+        } else {
+            append_proxy(&mut fields);
+            append_auth(&mut fields);
+        }
+        fields
+    }
+}
+
+fn verify_dual_header_state(
+    enabled_auth: &Authenticator,
+    disabled_auth: &Authenticator,
+    state: DualHeaderState,
+) {
+    let authenticator = if state.enabled {
+        enabled_auth
+    } else {
+        disabled_auth
+    };
+    let expected_order = state.evaluation_order();
+    let total_headers = expected_order.len();
+
+    // Verify both wire header orders (`Proxy-Authorization` before `Authorization` and reversed) so
+    // RFC 9110 / D3 precedence is invariant to arrival order in `Fields`.
+    for auth_first in [false, true] {
+        let fields = state.build_fields(auth_first);
+        let count = credential_values(&fields);
+        assert_eq!(count, total_headers);
+        let too_many_headers = count > MAX_CREDENTIAL_VALUES;
+        assert_eq!(too_many_headers, total_headers > MAX_CREDENTIAL_VALUES);
+
+        let detailed = authenticator.authenticate_detailed(&fields);
+        let simple = authenticator.authenticate(&fields);
+
+        if !state.enabled {
+            let (user, earlier) = detailed.expect("disabled auth always succeeds");
+            assert_eq!(user, None);
+            assert!(earlier.is_empty());
+            assert_eq!(earlier.charged(), 0);
+            assert_eq!(simple, Ok(None));
+            continue;
+        }
+
+        // Pure reference model: evaluate `Proxy-Authorization` values before `Authorization`
+        // values, stopping at the first match and recording all earlier denials in order.
+        let mut expected_denials = Vec::new();
+        let mut expected_user = None;
+        for kind in &expected_order {
+            match kind.expected_outcome() {
+                Ok(user) => {
+                    expected_user = Some(user);
+                    break;
+                }
+                Err(denied) => expected_denials.push(denied),
+            }
+        }
+
+        match expected_user {
+            Some(user) => {
+                let (got_user, earlier) = detailed.expect("matching header must authenticate");
+                assert_eq!(got_user, Some(user));
+                assert_eq!(simple, Ok(Some(user)));
+                assert_eq!(earlier.charged(), expected_denials.len());
+                assert_eq!(earlier.is_empty(), expected_denials.is_empty());
+                assert_eq!(
+                    earlier.iter().cloned().collect::<Vec<_>>(),
+                    expected_denials
+                );
+                if !too_many_headers {
+                    assert!(earlier.charged() <= MAX_CREDENTIAL_VALUES);
+                }
+            }
+            None => {
+                let denials = detailed.expect_err("all headers failed or absent");
+                assert_eq!(simple.expect_err("simple auth matches detailed"), denials);
+                if expected_denials.is_empty() {
+                    // Absent headers draw one `Denied::Missing` entry with an anonymous claim.
+                    assert_eq!(denials.charged(), 1);
+                    assert_eq!(denials.reported(), &Denied::Missing);
+                    assert_eq!(denials.claims().collect::<Vec<_>>(), vec![None]);
+                } else {
+                    assert_eq!(denials.charged(), expected_denials.len());
+                    assert_eq!(denials.reported(), &expected_denials[0]);
+                    assert_eq!(
+                        denials.iter().cloned().collect::<Vec<_>>(),
+                        expected_denials
+                    );
+                    let expected_claims: Vec<Option<&str>> =
+                        expected_denials.iter().map(Denied::username).collect();
+                    assert_eq!(denials.claims().collect::<Vec<_>>(), expected_claims);
+                    if !too_many_headers {
+                        // Requests within `MAX_CREDENTIAL_VALUES` stay within `Denials` inline
+                        // capacity without spilling.
+                        assert!(denials.charged() <= MAX_CREDENTIAL_VALUES);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exhaustively BFS-explores [`Authenticator::authenticate`] and `authenticate_detailed` across
+/// configured and disabled auth with `0..=2` `Proxy-Authorization` and `0..=2` `Authorization`
+/// headers (valid user, wrong password, non-Basic scheme, non-UTF-8, invalid base64, oversized
+/// token) in both wire arrival orders (D3, D76, D169), proving:
+/// - `Proxy-Authorization` is always evaluated before `Authorization` regardless of header order;
+/// - a valid secondary header succeeds even after an invalid primary header while recording earlier
+///   denials in exact evaluation order;
+/// - disabled auth always returns `Ok(None)` with zero denials, and absent headers under enabled
+///   auth return `Denied::Missing` with `charged() == 1`;
+/// - `credential_values` flags requests exceeding `MAX_CREDENTIAL_VALUES` while `Denials` conserves
+///   exact denial order and counts across both inline (`1..=MAX_CREDENTIAL_VALUES`) and overflow
+///   (`> MAX_CREDENTIAL_VALUES`) failure counts.
+#[test]
+fn model_check_authenticator_dual_header_precedence_and_denial_charges() {
+    let enabled_auth = Authenticator::new(&Auth {
+        users: vec![User {
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+        }],
+    });
+    let disabled_auth = Authenticator::new(&Auth { users: Vec::new() });
+
+    let mut visited: BTreeSet<DualHeaderState> = BTreeSet::new();
+    let mut queue: VecDeque<DualHeaderState> = VecDeque::new();
+    for enabled in [false, true] {
+        let init = DualHeaderState {
+            enabled,
+            proxy: [None, None],
+            proxy_len: 0,
+            auth: [None, None],
+            auth_len: 0,
+        };
+        if visited.insert(init) {
+            queue.push_back(init);
+        }
+    }
+
+    let mut transitions = 0usize;
+    while let Some(state) = queue.pop_front() {
+        verify_dual_header_state(&enabled_auth, &disabled_auth, state);
+
+        if state.proxy_len < 2 {
+            for kind in CredKind::ALL {
+                let mut next = state;
+                next.proxy[usize::from(next.proxy_len)] = Some(kind);
+                next.proxy_len += 1;
+                transitions += 1;
+                if visited.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        if state.auth_len < 2 {
+            for kind in CredKind::ALL {
+                let mut next = state;
+                next.auth[usize::from(next.auth_len)] = Some(kind);
+                next.auth_len += 1;
+                transitions += 1;
+                if visited.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+
+    // `1 + 6 + 36 = 43` combinations per header x 2 headers x 2 auth modes = 3,698 states;
+    // `2 * (7 * 43 * 6 + 43 * 7 * 6) = 7,224` transitions.
+    assert_eq!(visited.len(), 3_698);
+    assert_eq!(transitions, 7_224);
 }

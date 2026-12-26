@@ -511,3 +511,186 @@ fn structured_settings_match_hashset_oracle_across_seen_overflow() {
         }
     });
 }
+
+/// Pure `BTreeSet<u64>` reference model for `parse_settings` used by the exhaustive BFS check
+/// (D78, D169).
+fn btreeset_reference_parse(pairs: &[(u64, u64)]) -> Result<Settings, Code> {
+    let mut settings = Settings::default();
+    let mut seen = std::collections::BTreeSet::new();
+    for &(id, value) in pairs {
+        if RESERVED_HTTP2_SETTINGS.contains(&id) {
+            return Err(Code::H3_SETTINGS_ERROR);
+        }
+        if !seen.insert(id) {
+            return Err(Code::H3_SETTINGS_ERROR);
+        }
+        match id {
+            SETTING_H3_DATAGRAM => match value {
+                0 => settings.datagrams = false,
+                1 => settings.datagrams = true,
+                _ => return Err(Code::H3_SETTINGS_ERROR),
+            },
+            SETTING_ENABLE_CONNECT_PROTOCOL => settings.connect_protocol = value,
+            SETTING_VOLTO_FEC => settings.fec = value == 1,
+            SETTING_VOLTO_SESSION => settings.session = value == 1,
+            _ => {}
+        }
+    }
+    Ok(settings)
+}
+
+/// Exhaustively BFS-explores `Seen` across `0..=18` distinct identifiers (crossing the 16-slot
+/// `Inline` -> `Overflow` spill boundary, with duplicate rejections tested at every slot index
+/// before and after spill) and `parse_settings` frame-payload sequences covering HTTP/2 reserved
+/// IDs (`0x02..=0x05`), `SETTINGS_H3_DATAGRAM` (`0`, `1`, `2`), private `volto` extensions (`fec`,
+/// `session`), `SETTINGS_ENABLE_CONNECT_PROTOCOL`, grease/unknown IDs, and duplicate IDs
+/// (`H3_SETTINGS_ERROR`), proving exact equivalence with a pure `BTreeSet<u64>` reference model
+/// (D78, D169).
+#[test]
+fn model_check_settings_seen_inline_spill_and_parse_rules() {
+    use std::collections::{BTreeSet, VecDeque};
+
+    // 1. Exhaustive `Seen` inline -> overflow spill boundary check across `0..=18` distinct IDs,
+    // verifying duplicate rejection at every slot index before and after spill without mutating
+    // the storage variant or triggering premature spill.
+    const BASE: u64 = 0x2000;
+    let mut seen = Seen::new();
+    let mut ref_set = BTreeSet::new();
+    let mut seen_transitions = 0usize;
+    for count in 0..=18u64 {
+        let count_usize = usize::try_from(count).expect("small");
+        if count_usize <= SEEN_INLINE_CAP {
+            assert!(matches!(seen, Seen::Inline { len, .. } if len == count_usize));
+        } else {
+            assert!(matches!(seen, Seen::Overflow(ref set) if set.len() == count_usize));
+        }
+        for existing in 0..count {
+            let dup = BASE + existing;
+            assert!(!seen.insert(dup));
+            assert!(!ref_set.insert(dup));
+            seen_transitions += 1;
+            if count_usize <= SEEN_INLINE_CAP {
+                assert!(matches!(seen, Seen::Inline { len, .. } if len == count_usize));
+            } else {
+                assert!(matches!(seen, Seen::Overflow(ref set) if set.len() == count_usize));
+            }
+        }
+        if count < 18 {
+            let next_id = BASE + count;
+            assert!(seen.insert(next_id));
+            assert!(ref_set.insert(next_id));
+            seen_transitions += 1;
+        }
+    }
+    assert_eq!(ref_set.len(), 18);
+    assert!(seen_transitions >= 180);
+
+    // 2. Exhaustive BFS over `parse_settings` frame-payload sequences across both inline (`0`
+    // prefix IDs) and spill-crossing (`15` unknown prefix IDs, crossing `SEEN_INLINE_CAP = 16`
+    // into `Overflow`) regimes.
+    const GREASE_ID: u64 = 0x1f * 5 + 0x21;
+    const ALPHABET: [(u64, u64); 14] = [
+        (SETTING_H3_DATAGRAM, 0),
+        (SETTING_H3_DATAGRAM, 1),
+        (SETTING_H3_DATAGRAM, 2),
+        (SETTING_VOLTO_FEC, 0),
+        (SETTING_VOLTO_FEC, 1),
+        (SETTING_VOLTO_SESSION, 0),
+        (SETTING_VOLTO_SESSION, 1),
+        (SETTING_ENABLE_CONNECT_PROTOCOL, 2),
+        (GREASE_ID, 0),
+        (0x00, 7),
+        (0x02, 0),
+        (0x03, 0),
+        (0x04, 0),
+        (0x05, 0),
+    ];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct ParseState {
+        overflow_prefix: bool,
+        /// Bitmask of seen known/grease/zero IDs (`0..6`).
+        seen_mask: u8,
+        datagrams: bool,
+        fec: bool,
+        session: bool,
+        connect_protocol_two: bool,
+    }
+
+    let id_bit = |id: u64| -> Option<u8> {
+        match id {
+            SETTING_H3_DATAGRAM => Some(1 << 0),
+            SETTING_VOLTO_FEC => Some(1 << 1),
+            SETTING_VOLTO_SESSION => Some(1 << 2),
+            SETTING_ENABLE_CONNECT_PROTOCOL => Some(1 << 3),
+            GREASE_ID => Some(1 << 4),
+            0x00 => Some(1 << 5),
+            _ => None,
+        }
+    };
+
+    let prefix_pairs: Vec<(u64, u64)> = (0..15u64).map(|i| (0x3000 + i, i)).collect();
+
+    let mut visited: BTreeSet<ParseState> = BTreeSet::new();
+    let mut queue: VecDeque<(ParseState, Vec<(u64, u64)>)> = VecDeque::new();
+    for overflow_prefix in [false, true] {
+        let init = ParseState {
+            overflow_prefix,
+            seen_mask: 0,
+            datagrams: false,
+            fec: false,
+            session: false,
+            connect_protocol_two: false,
+        };
+        let trace = if overflow_prefix {
+            prefix_pairs.clone()
+        } else {
+            Vec::new()
+        };
+        visited.insert(init);
+        queue.push_back((init, trace));
+    }
+
+    let mut parse_transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        for &(id, value) in &ALPHABET {
+            let mut next_trace = trace.clone();
+            next_trace.push((id, value));
+            let payload = settings(&next_trace);
+            let expected = btreeset_reference_parse(&next_trace);
+
+            for role in [Role::Server, Role::Client] {
+                let actual = parse_settings(role, &payload);
+                match (&actual, &expected) {
+                    (Ok(got), Ok(want)) => assert_eq!(got, want, "role={role:?}"),
+                    (Err(violation), Err(want_code)) => {
+                        assert_eq!(violation.code(), *want_code, "role={role:?}");
+                        assert!(violation.is_connection_error(), "role={role:?}");
+                    }
+                    _ => panic!("role={role:?} mismatch: actual={actual:?}, expected={expected:?}"),
+                }
+            }
+            parse_transitions += 1;
+
+            if let Ok(parsed) = expected {
+                let bit = id_bit(id).expect("non-reserved valid ID has a bit");
+                assert_eq!(state.seen_mask & bit, 0);
+                let next_state = ParseState {
+                    overflow_prefix: state.overflow_prefix,
+                    seen_mask: state.seen_mask | bit,
+                    datagrams: parsed.datagrams,
+                    fec: parsed.fec,
+                    session: parsed.session,
+                    connect_protocol_two: parsed.connect_protocol == 2,
+                };
+                if visited.insert(next_state) {
+                    queue.push_back((next_state, next_trace));
+                }
+            }
+        }
+    }
+
+    // 2 prefixes x (3 datagram x 3 fec x 3 session x 2 connect_protocol x 2 grease x 2 zero) = 432.
+    assert_eq!(visited.len(), 432);
+    assert_eq!(parse_transitions, 432 * ALPHABET.len());
+}
