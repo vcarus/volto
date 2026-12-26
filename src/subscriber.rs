@@ -33,7 +33,11 @@ pub(crate) use budget::exempt_if_authenticated;
 #[cfg(kani)]
 pub(crate) use budget::sum_withheld;
 pub use budget::{BEFORE_AUTHENTICATION, WithheldLines};
-use third_party::{CountedFields, Sampled, ThirdPartyLines};
+#[cfg(not(test))]
+use third_party::ThirdPartyLines;
+use third_party::{CountedFields, Sampled};
+#[cfg(test)]
+pub(crate) use third_party::{ThirdPartyLines, Verdict as ThirdPartyVerdict, test_metadata};
 
 mod budget;
 mod third_party;

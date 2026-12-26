@@ -53,7 +53,7 @@ pub(super) fn ours(target: &str) -> bool {
 /// Made once per subscriber and shared by its event formatter and the [`super::LogFilter`] that
 /// replaces its filter, so the counts survive a reload of `log.level`.
 #[derive(Debug)]
-pub(super) struct ThirdPartyLines {
+pub(crate) struct ThirdPartyLines {
     /// Monotonic per-instance identifier preserved across [`Self::follow`] reloads so per-thread
     /// callsite caches isolate distinct subscribers without sharing state.
     id: u64,
@@ -70,7 +70,7 @@ pub(super) struct ThirdPartyLines {
 
 /// What [`ThirdPartyLines::judge`] decides for one event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
+pub(crate) enum Verdict {
     /// Written as it is: a line of ours, DEBUG or TRACE, or a target the filter in force shows at
     /// DEBUG.
     Whole,
@@ -82,7 +82,7 @@ enum Verdict {
 
 impl ThirdPartyLines {
     /// No line seen yet, under the filter whose normalised text is `filter`.
-    pub(super) fn new(filter: &str) -> Self {
+    pub(crate) fn new(filter: &str) -> Self {
         let directives = crate::config::static_directives(filter);
         let any_debug = has_debug(&directives);
         Self {
@@ -96,7 +96,7 @@ impl ThirdPartyLines {
     /// Takes the filter whose normalised text is `filter` as the one in force.
     ///
     /// Called after a reload has replaced the filter. The samplers are kept.
-    pub(super) fn follow(&self, filter: &str) {
+    pub(crate) fn follow(&self, filter: &str) {
         let directives = crate::config::static_directives(filter);
         let any_debug = has_debug(&directives);
         let mut slot = self
@@ -175,6 +175,54 @@ impl ThirdPartyLines {
             None => Verdict::Dropped,
         }
     }
+
+    /// Exposes [`Self::judge`] for Tier-1 formal BFS model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn judge_for_tests(&self, metadata: &Metadata<'_>) -> Verdict {
+        self.judge(metadata)
+    }
+
+    /// Exposes the cached `any_debug` fast-path flag for Tier-1 formal BFS model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn any_debug_for_tests(&self) -> bool {
+        self.any_debug.load(Ordering::Relaxed)
+    }
+
+    /// Number of distinct third-party callsites that have allocated a [`Sampler`] so far (D169).
+    #[cfg(test)]
+    pub(crate) fn sampler_count_for_tests(&self) -> usize {
+        self.samplers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+/// Allocates one static [`Metadata`] callsite for `target` and `level`, for unit and formal BFS
+/// tests driving [`ThirdPartyLines`] (D169).
+#[cfg(test)]
+pub(crate) fn test_metadata(target: &'static str, level: Level) -> &'static Metadata<'static> {
+    struct Site(std::sync::OnceLock<&'static Metadata<'static>>);
+    impl tracing::Callsite for Site {
+        fn set_interest(&self, _: tracing::subscriber::Interest) {}
+        fn metadata(&self) -> &Metadata<'_> {
+            self.0.get().expect("set before use")
+        }
+    }
+
+    let site: &'static Site = Box::leak(Box::new(Site(std::sync::OnceLock::new())));
+    let metadata: &'static Metadata<'static> = Box::leak(Box::new(Metadata::new(
+        "event",
+        target,
+        level,
+        None,
+        None,
+        None,
+        tracing::field::FieldSet::new(&[], Identifier(site)),
+        tracing::metadata::Kind::EVENT,
+    )));
+    site.0.set(metadata).expect("set once");
+    metadata
 }
 
 /// Whether any directive in `directives` enables `DEBUG` or `TRACE`.
@@ -399,26 +447,6 @@ mod tests {
 
     /// Metadata for `target` at `level` with a call site of its own, which a sampler is keyed by.
     fn leaked_metadata(target: &'static str, level: Level) -> &'static Metadata<'static> {
-        struct Site(std::sync::OnceLock<&'static Metadata<'static>>);
-        impl tracing::Callsite for Site {
-            fn set_interest(&self, _: tracing::subscriber::Interest) {}
-            fn metadata(&self) -> &Metadata<'_> {
-                self.0.get().expect("set before use")
-            }
-        }
-
-        let site: &'static Site = Box::leak(Box::new(Site(std::sync::OnceLock::new())));
-        let metadata: &'static Metadata<'static> = Box::leak(Box::new(Metadata::new(
-            "event",
-            target,
-            level,
-            None,
-            None,
-            None,
-            tracing::field::FieldSet::new(&[], Identifier(site)),
-            tracing::metadata::Kind::EVENT,
-        )));
-        site.0.set(metadata).expect("set once");
-        metadata
+        test_metadata(target, level)
     }
 }

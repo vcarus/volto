@@ -4,6 +4,9 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use tracing::Level;
+use tracing::level_filters::LevelFilter;
+
 use super::peer;
 use crate::auth::{
     Authenticator, CREDENTIAL_FIELDS, Denied, MAX_CREDENTIAL_VALUES, credential_values,
@@ -14,7 +17,7 @@ use crate::config::{
 };
 use crate::h3api::{FieldValue, Fields};
 use crate::net::AddressProber;
-use crate::subscriber::Budget;
+use crate::subscriber::{Budget, ThirdPartyLines, ThirdPartyVerdict, test_metadata};
 use crate::tunnel::udp::budget::{
     CONNECTION_UNANSWERED_MULTIPLIER, DatagramRoom, QUEUED_DATAGRAM_COST, Unanswered,
 };
@@ -2408,4 +2411,280 @@ fn model_check_authenticator_dual_header_precedence_and_denial_charges() {
     // `2 * (7 * 43 * 6 + 43 * 7 * 6) = 7,224` transitions.
     assert_eq!(visited.len(), 3_698);
     assert_eq!(transitions, 7_224);
+}
+
+// ---------------------------------------------------------------------------
+// 11. ThirdPartyLines power-of-two sampler and filter reload verdicts (D97, D169)
+// ---------------------------------------------------------------------------
+
+const THIRD_PARTY_MAX_COUNT: u8 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ThirdPartyFilter {
+    Info,
+    Debug,
+    QuinnDebug,
+    VoltoDebugInfo,
+}
+
+impl ThirdPartyFilter {
+    const ALL: [Self; 4] = [
+        Self::Info,
+        Self::Debug,
+        Self::QuinnDebug,
+        Self::VoltoDebugInfo,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::QuinnDebug => "quinn_proto=debug",
+            Self::VoltoDebugInfo => "volto=debug,info",
+        }
+    }
+
+    const fn quinn_shown_at_debug(self) -> bool {
+        matches!(self, Self::Debug | Self::QuinnDebug)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ThirdPartyTarget {
+    Volto,
+    VoltoQuic,
+    QuinnProto,
+}
+
+impl ThirdPartyTarget {
+    const ALL: [Self; 3] = [Self::Volto, Self::VoltoQuic, Self::QuinnProto];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Volto => "volto",
+            Self::VoltoQuic => "volto::quic",
+            Self::QuinnProto => "quinn_proto",
+        }
+    }
+
+    const fn is_ours(self) -> bool {
+        matches!(self, Self::Volto | Self::VoltoQuic)
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Volto => 0,
+            Self::VoltoQuic => 1,
+            Self::QuinnProto => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ThirdPartyLevel {
+    Info,
+    Warn,
+    Debug,
+}
+
+impl ThirdPartyLevel {
+    const ALL: [Self; 3] = [Self::Info, Self::Warn, Self::Debug];
+
+    const fn as_level(self) -> Level {
+        match self {
+            Self::Info => Level::INFO,
+            Self::Warn => Level::WARN,
+            Self::Debug => Level::DEBUG,
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Info => 0,
+            Self::Warn => 1,
+            Self::Debug => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ThirdPartySpec {
+    filter: ThirdPartyFilter,
+    quinn_info_count: u8,
+    quinn_warn_count: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ThirdPartyOp {
+    Reload(ThirdPartyFilter),
+    Emit(ThirdPartyTarget, ThirdPartyLevel),
+}
+
+fn step_third_party_spec(
+    mut s: ThirdPartySpec,
+    op: ThirdPartyOp,
+) -> (ThirdPartySpec, Option<ThirdPartyVerdict>) {
+    match op {
+        ThirdPartyOp::Reload(filter) => {
+            s.filter = filter;
+            (s, None)
+        }
+        ThirdPartyOp::Emit(target, level) => {
+            if target.is_ours() || level == ThirdPartyLevel::Debug {
+                return (s, Some(ThirdPartyVerdict::Whole));
+            }
+            // Third-party INFO/WARN always increments the callsite's sampler before checking
+            // whether the active filter shows that target at DEBUG (so `occurrences=` after a
+            // reload back to `info` includes lines written whole while debugging).
+            let count = match level {
+                ThirdPartyLevel::Info => {
+                    s.quinn_info_count += 1;
+                    u64::from(s.quinn_info_count)
+                }
+                ThirdPartyLevel::Warn => {
+                    s.quinn_warn_count += 1;
+                    u64::from(s.quinn_warn_count)
+                }
+                ThirdPartyLevel::Debug => unreachable!("handled above"),
+            };
+            let verdict = if s.filter.quinn_shown_at_debug() {
+                ThirdPartyVerdict::Whole
+            } else if count.is_power_of_two() {
+                ThirdPartyVerdict::Counted(count)
+            } else {
+                ThirdPartyVerdict::Dropped
+            };
+            (s, Some(verdict))
+        }
+    }
+}
+
+fn replay_third_party_trace(
+    metas: &[[&'static tracing::Metadata<'static>; 3]; 3],
+    trace: &[ThirdPartyOp],
+    expected: &ThirdPartySpec,
+) {
+    let lines = ThirdPartyLines::new(ThirdPartyFilter::Info.as_str());
+    let mut spec = ThirdPartySpec {
+        filter: ThirdPartyFilter::Info,
+        quinn_info_count: 0,
+        quinn_warn_count: 0,
+    };
+
+    let check_any_debug = |lines: &ThirdPartyLines, filter: ThirdPartyFilter| {
+        let dirs = static_directives(filter.as_str());
+        let expected_any_debug = dirs.iter().any(|d| d.level >= LevelFilter::DEBUG);
+        assert_eq!(lines.any_debug_for_tests(), expected_any_debug);
+    };
+    check_any_debug(&lines, spec.filter);
+
+    for &op in trace {
+        let (next_spec, expected_verdict) = step_third_party_spec(spec, op);
+        match op {
+            ThirdPartyOp::Reload(filter) => {
+                lines.follow(filter.as_str());
+                check_any_debug(&lines, filter);
+            }
+            ThirdPartyOp::Emit(target, level) => {
+                let meta = metas[target.index()][level.index()];
+                let got = lines.judge_for_tests(meta);
+                assert_eq!(
+                    Some(got),
+                    expected_verdict,
+                    "verdict mismatch on {target:?}/{level:?} under {:?}",
+                    spec.filter
+                );
+            }
+        }
+        spec = next_spec;
+        let expected_samplers =
+            usize::from(spec.quinn_info_count > 0) + usize::from(spec.quinn_warn_count > 0);
+        assert_eq!(
+            lines.sampler_count_for_tests(),
+            expected_samplers,
+            "ours(target) and DEBUG must never allocate third-party samplers"
+        );
+    }
+
+    assert_eq!(&spec, expected);
+}
+
+/// Exhaustively BFS-explores [`ThirdPartyLines`] (`new`, `follow`, `judge`, `any_debug`) across
+/// targets (`"volto"`, `"volto::quic"`, `"quinn_proto"`), levels (`INFO`, `WARN`, `DEBUG`), and
+/// filter reloads (`"info"`, `"debug"`, `"quinn_proto=debug"`, `"volto=debug,info"`) up to 5
+/// occurrences per third-party callsite (D97, D169), proving:
+/// - `ours(target)` and `level > Level::INFO` always yield `Whole` without mutating sampler state;
+/// - under `"info"` or `"volto=debug,info"`, third-party `INFO`/`WARN` yields `Counted(n)` iff
+///   `n.is_power_of_two()` and `Dropped` otherwise;
+/// - under `"debug"` or `"quinn_proto=debug"`, third-party `INFO`/`WARN` yields `Whole` while
+///   still advancing the callsite sampler so reloading back to `"info"` preserves total
+///   `occurrences=`;
+/// - `any_debug` matches `has_debug(&static_directives(filter))` after every reload.
+#[test]
+fn model_check_third_party_sampler_and_reload_verdicts() {
+    let metas: [[&'static tracing::Metadata<'static>; 3]; 3] = std::array::from_fn(|t| {
+        std::array::from_fn(|l| {
+            test_metadata(
+                ThirdPartyTarget::ALL[t].as_str(),
+                ThirdPartyLevel::ALL[l].as_level(),
+            )
+        })
+    });
+
+    let init = ThirdPartySpec {
+        filter: ThirdPartyFilter::Info,
+        quinn_info_count: 0,
+        quinn_warn_count: 0,
+    };
+    let mut visited: BTreeSet<ThirdPartySpec> = BTreeSet::new();
+    let mut queue: VecDeque<(ThirdPartySpec, Vec<ThirdPartyOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_third_party_trace(&metas, &trace, &state);
+
+        let mut ops = Vec::with_capacity(13);
+        for filter in ThirdPartyFilter::ALL {
+            if filter != state.filter {
+                ops.push(ThirdPartyOp::Reload(filter));
+            }
+        }
+        for target in ThirdPartyTarget::ALL {
+            for level in ThirdPartyLevel::ALL {
+                let allowed = match (target, level) {
+                    (ThirdPartyTarget::QuinnProto, ThirdPartyLevel::Info) => {
+                        state.quinn_info_count < THIRD_PARTY_MAX_COUNT
+                    }
+                    (ThirdPartyTarget::QuinnProto, ThirdPartyLevel::Warn) => {
+                        state.quinn_warn_count < THIRD_PARTY_MAX_COUNT
+                    }
+                    _ => true,
+                };
+                if allowed {
+                    ops.push(ThirdPartyOp::Emit(target, level));
+                }
+            }
+        }
+
+        for op in ops {
+            let (next, _) = step_third_party_spec(state, op);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            } else {
+                replay_third_party_trace(&metas, &next_trace, &next);
+            }
+        }
+    }
+
+    // 4 filters x 6 quinn_info counts x 6 quinn_warn counts = 144 reachable states.
+    assert_eq!(visited.len(), 144);
+    assert!(
+        transitions >= 1_500,
+        "unexpectedly small ThirdPartyLines transition count: {transitions}"
+    );
 }

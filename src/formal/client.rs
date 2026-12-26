@@ -10,10 +10,12 @@ use crate::client::socks5::{Address, AddressRef, Host, HostRef};
 use crate::client::{
     EVENT_FLIGHT_SPACING, EVENT_FLIGHTS, FIRST_RETRY_DELAY, FixedReplayBuf, FlightPlan,
     LAST_RETRY_DELAY, LinkAsker, LinkState, MAX_HANDSHAKE_FLIGHTS, Replay, SILENT_FLIGHTS_AT,
-    STALL_AFTER, STALL_PROBE_AFTER, StallInner, StallStepOutcome, UDP_FLOW_TIMEOUT,
+    STALL_AFTER, STALL_PROBE_AFTER, SleepHeard, StallInner, StallStepOutcome, UDP_FLOW_TIMEOUT,
     UDP_RETRY_AFTER, UdpOutcome, UdpPermit, UdpPermits, UdpTable, UdpTestPermits,
+    sleep_closing_points,
 };
-use crate::quic::clocks::{MEASURABLE_SLEEP, Reading};
+use crate::quic::CLIENT_IDLE_TIMEOUT;
+use crate::quic::clocks::{ClockPoint, MEASURABLE_SLEEP, Reading, SLEEP_IN_A_SILENCE, TickReading};
 
 // ---------------------------------------------------------------------------
 // 9. client::stall::Inner active probe & parallel replacement state machine
@@ -1573,6 +1575,348 @@ fn model_check_tcp_replay_state_machine_and_byte_fidelity() {
     assert!(
         visited.len() >= 15 && transitions >= 120,
         "unexpectedly small Replay state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 15. client::sleep Heard updates and closing_points two-clock state machine
+// ---------------------------------------------------------------------------
+
+/// Discrete clock quantum (`5 s`) so `< SLEEP_IN_A_SILENCE` (`1` tick), `>= SLEEP_IN_A_SILENCE`
+/// (`2` ticks), `< CLIENT_IDLE_TIMEOUT` (`<= 5` ticks), and `>= CLIENT_IDLE_TIMEOUT` (`>= 6`
+/// ticks) are all exact integer multiples.
+const SLEEP_TICK_SECS: u64 = 5;
+const SLEEP_MAX_AWAKE: u8 = 8;
+const SLEEP_MAX_SLEPT: u8 = 6;
+const SLEEP_OPENED: SleepPoint = SleepPoint { awake: 2, slept: 0 };
+
+/// Discrete two-clock point with `awake <= wall` (`wall = awake + slept`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SleepPoint {
+    awake: u8,
+    slept: u8,
+}
+
+impl SleepPoint {
+    fn wall(self) -> u8 {
+        self.awake + self.slept
+    }
+
+    fn to_tick(self) -> TickReading {
+        TickReading {
+            awake: Duration::from_secs(u64::from(self.awake) * SLEEP_TICK_SECS),
+            total: Some(Duration::from_secs(
+                u64::from(self.wall()) * SLEEP_TICK_SECS,
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SleepSpec {
+    now: SleepPoint,
+    heard_count: u8,
+    heard_at: SleepPoint,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LastChoice {
+    None,
+    OlderAwake,
+    SameAwake,
+    Now,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SleepOp {
+    AdvanceAwake(u8),
+    AdvanceSleep(u8),
+    UpdateHeard { bump_count: bool, last: LastChoice },
+}
+
+fn oracle_silence(from: SleepPoint, to: SleepPoint) -> Option<(Duration, Duration)> {
+    let awake_delta =
+        Duration::from_secs(u64::from(to.awake.saturating_sub(from.awake)) * SLEEP_TICK_SECS);
+    let wall_delta =
+        Duration::from_secs(u64::from(to.wall().saturating_sub(from.wall())) * SLEEP_TICK_SECS);
+    let passed = wall_delta.max(awake_delta);
+    let slept = passed.saturating_sub(awake_delta);
+    (passed >= CLIENT_IDLE_TIMEOUT && slept >= SLEEP_IN_A_SILENCE).then_some((passed, slept))
+}
+
+fn oracle_closing(
+    heard_at: SleepPoint,
+    opened: SleepPoint,
+    gap: Option<(SleepPoint, SleepPoint)>,
+    now: SleepPoint,
+) -> Option<(Duration, Duration)> {
+    oracle_silence(heard_at, now).or_else(|| {
+        let (began, ended) = gap?;
+        let from = if opened.awake > began.awake {
+            opened
+        } else {
+            began
+        };
+        oracle_silence(from, ended)
+    })
+}
+
+fn step_sleep_spec(mut s: SleepSpec, op: SleepOp) -> SleepSpec {
+    match op {
+        SleepOp::AdvanceAwake(delta) => {
+            s.now.awake = (s.now.awake + delta).min(SLEEP_MAX_AWAKE);
+        }
+        SleepOp::AdvanceSleep(delta) => {
+            s.now.slept = (s.now.slept + delta).min(SLEEP_MAX_SLEPT);
+        }
+        SleepOp::UpdateHeard { bump_count, last } => {
+            if bump_count && s.heard_count < 2 {
+                s.heard_count += 1;
+                let candidate = match last {
+                    LastChoice::None => None,
+                    LastChoice::OlderAwake => Some(SleepPoint {
+                        awake: s.heard_at.awake.saturating_sub(1),
+                        slept: s.heard_at.slept,
+                    }),
+                    LastChoice::SameAwake => Some(SleepPoint {
+                        awake: s.heard_at.awake,
+                        slept: s.now.slept,
+                    }),
+                    LastChoice::Now => Some(s.now),
+                };
+                if let Some(c) = candidate
+                    && c.awake > s.heard_at.awake
+                {
+                    s.heard_at = c;
+                }
+            }
+        }
+    }
+    s
+}
+
+/// Endpoint gaps covering before `SLEEP_OPENED`, ending at `SLEEP_OPENED`, spanning `SLEEP_OPENED`
+/// (with sub-threshold and closing combinations), and starting after `SLEEP_OPENED`.
+const SLEEP_GAPS: [Option<(SleepPoint, SleepPoint)>; 9] = [
+    None,
+    Some((
+        SleepPoint { awake: 0, slept: 0 },
+        SleepPoint { awake: 1, slept: 6 },
+    )),
+    Some((
+        SleepPoint { awake: 0, slept: 0 },
+        SleepPoint { awake: 2, slept: 0 },
+    )),
+    Some((
+        SleepPoint { awake: 1, slept: 0 },
+        SleepPoint { awake: 5, slept: 1 },
+    )),
+    Some((
+        SleepPoint { awake: 1, slept: 0 },
+        SleepPoint { awake: 3, slept: 3 },
+    )),
+    Some((
+        SleepPoint { awake: 1, slept: 0 },
+        SleepPoint { awake: 8, slept: 1 },
+    )),
+    Some((
+        SleepPoint { awake: 1, slept: 0 },
+        SleepPoint { awake: 6, slept: 2 },
+    )),
+    Some((
+        SleepPoint { awake: 3, slept: 0 },
+        SleepPoint { awake: 7, slept: 2 },
+    )),
+    Some((
+        SleepPoint { awake: 3, slept: 0 },
+        SleepPoint { awake: 6, slept: 1 },
+    )),
+];
+
+fn replay_sleep_trace(trace: &[SleepOp], expected: &SleepSpec) {
+    let opened = SLEEP_OPENED.to_tick();
+    let mut heard = SleepHeard {
+        count: 0,
+        at: opened,
+    };
+    let mut spec = SleepSpec {
+        now: SLEEP_OPENED,
+        heard_count: 0,
+        heard_at: SLEEP_OPENED,
+    };
+
+    for &op in trace {
+        let prev_heard = heard;
+        let next_spec = step_sleep_spec(spec, op);
+        if let SleepOp::UpdateHeard { bump_count, last } = op {
+            let count = if bump_count && spec.heard_count < 2 {
+                u64::from(spec.heard_count + 1)
+            } else {
+                u64::from(spec.heard_count)
+            };
+            let last_tick = match last {
+                LastChoice::None => None,
+                LastChoice::OlderAwake => Some(
+                    SleepPoint {
+                        awake: spec.heard_at.awake.saturating_sub(1),
+                        slept: spec.heard_at.slept,
+                    }
+                    .to_tick(),
+                ),
+                LastChoice::SameAwake => Some(
+                    SleepPoint {
+                        awake: spec.heard_at.awake,
+                        slept: spec.now.slept,
+                    }
+                    .to_tick(),
+                ),
+                LastChoice::Now => Some(spec.now.to_tick()),
+            };
+            heard.update(count, last_tick);
+
+            // Invariant 1: `Heard::update` is a strict no-op when `count == heard.count`.
+            if count == prev_heard.count {
+                assert_eq!(heard.count, prev_heard.count);
+                assert_eq!(heard.at, prev_heard.at);
+            }
+            // Invariant 2: `heard.at` is monotonically non-decreasing in `awake`.
+            assert!(!prev_heard.at.awake_is_after(heard.at));
+            assert!(heard.at.awake >= prev_heard.at.awake);
+        }
+        spec = next_spec;
+        assert_eq!(heard.count, u64::from(spec.heard_count));
+        assert_eq!(heard.at, spec.heard_at.to_tick());
+    }
+
+    assert_eq!(&spec, expected);
+
+    // Invariant 3 & 4: `closing_points` matches the independent reference oracle across all gap
+    // shapes, and any gap ending at or before `opened` never triggers closure on its own.
+    let now_tick = spec.now.to_tick();
+    let primary_closed = oracle_silence(spec.heard_at, spec.now).is_some();
+    for gap in SLEEP_GAPS {
+        let gap_ticks = gap.map(|(b, e)| (b.to_tick(), e.to_tick()));
+        let actual = sleep_closing_points(&heard, opened, gap_ticks, now_tick)
+            .map(|s| (s.passed(), s.slept()));
+        let oracle = oracle_closing(spec.heard_at, SLEEP_OPENED, gap, spec.now);
+        assert_eq!(
+            actual, oracle,
+            "closing_points mismatch for state={spec:?} gap={gap:?}"
+        );
+        if let Some((_, ended)) = gap
+            && ended.awake <= SLEEP_OPENED.awake
+            && ended.wall() <= SLEEP_OPENED.wall()
+            && !primary_closed
+        {
+            assert!(
+                actual.is_none(),
+                "gap ending at or before opened must never trigger closure: gap={gap:?}"
+            );
+        }
+    }
+}
+
+/// Exhaustively explores [`SleepHeard`] and [`sleep_closing_points`] over a bounded two-clock
+/// `(awake, wall)` state space (`awake <= wall`) spanning `< SLEEP_IN_A_SILENCE`,
+/// `>= SLEEP_IN_A_SILENCE`, `< CLIENT_IDLE_TIMEOUT`, and `>= CLIENT_IDLE_TIMEOUT`, `rx_count`
+/// same/incremented updates with `None`/older/same-awake/newer timestamps, and endpoint gaps
+/// ending before, at, spanning, or starting after `opened` (D169).
+#[test]
+fn model_check_sleep_rule_heard_and_closing_transitions() {
+    assert_eq!(Duration::from_secs(2 * SLEEP_TICK_SECS), SLEEP_IN_A_SILENCE);
+    assert_eq!(
+        Duration::from_secs(6 * SLEEP_TICK_SECS),
+        CLIENT_IDLE_TIMEOUT
+    );
+
+    let init = SleepSpec {
+        now: SLEEP_OPENED,
+        heard_count: 0,
+        heard_at: SLEEP_OPENED,
+    };
+    let mut visited: BTreeSet<SleepSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(SleepSpec, Vec<SleepOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut saw_primary_close = false;
+    let mut saw_gap_only_close = false;
+    let mut saw_pre_opened_gap_ignored = false;
+    let mut saw_short_sleep_no_close = false;
+
+    let ops = [
+        SleepOp::AdvanceAwake(2),
+        SleepOp::AdvanceAwake(4),
+        SleepOp::AdvanceSleep(1),
+        SleepOp::AdvanceSleep(2),
+        SleepOp::AdvanceSleep(4),
+        SleepOp::UpdateHeard {
+            bump_count: false,
+            last: LastChoice::Now,
+        },
+        SleepOp::UpdateHeard {
+            bump_count: true,
+            last: LastChoice::None,
+        },
+        SleepOp::UpdateHeard {
+            bump_count: true,
+            last: LastChoice::OlderAwake,
+        },
+        SleepOp::UpdateHeard {
+            bump_count: true,
+            last: LastChoice::SameAwake,
+        },
+        SleepOp::UpdateHeard {
+            bump_count: true,
+            last: LastChoice::Now,
+        },
+    ];
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_sleep_trace(&trace, &state);
+
+        let primary = oracle_silence(state.heard_at, state.now);
+        if primary.is_some() {
+            saw_primary_close = true;
+        } else {
+            if state.now.wall() - state.heard_at.wall() >= 6
+                && state.now.slept - state.heard_at.slept == 1
+            {
+                saw_short_sleep_no_close = true;
+            }
+            if oracle_closing(state.heard_at, SLEEP_OPENED, SLEEP_GAPS[6], state.now).is_some() {
+                saw_gap_only_close = true;
+            }
+            if oracle_closing(state.heard_at, SLEEP_OPENED, SLEEP_GAPS[1], state.now).is_none() {
+                saw_pre_opened_gap_ignored = true;
+            }
+        }
+
+        for op in ops {
+            let next = step_sleep_spec(state, op);
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back((next, next_trace));
+            } else {
+                replay_sleep_trace(&next_trace, &next);
+            }
+        }
+    }
+
+    assert!(
+        saw_primary_close
+            && saw_gap_only_close
+            && saw_pre_opened_gap_ignored
+            && saw_short_sleep_no_close,
+        "SleepRule BFS missed a required witness"
+    );
+    assert!(
+        visited.len() >= 150 && transitions >= 1_500,
+        "unexpectedly small SleepRule state graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }
