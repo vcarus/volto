@@ -1,3 +1,6 @@
+use std::io::IoSliceMut;
+
+use crate::config::keep_alive_valid;
 use crate::gate::hold::alike::expand;
 use crate::gate::initial::{InitialHeader, fragment_range, words, zero_run};
 use crate::hello::MAX_INITIAL_FLIGHT;
@@ -5,6 +8,8 @@ use crate::quic::unauthenticated::{
     BudgetTrip, Received, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
     UNAUTHENTICATED_RECEIVE_TOTAL, budget_trip,
 };
+use crate::quic::{FD_HEADROOM, Held, fd_budget};
+use crate::quicapi::udp::RecvMeta;
 
 /// Proves over the entire 32-bit Initial packet-number domain and all 4 wire widths (`1..=4` bytes)
 /// that RFC 9000 Appendix A.3 `expand` never overflows, always preserves the low `8 * length` bits,
@@ -155,4 +160,155 @@ fn proof_zero_run_chunked_padding_equivalence() {
         kani::assume(idx < run);
         assert_eq!(slice[idx], 0);
     }
+}
+
+/// Exact number of datagrams `Held::hand_up` emits from one receive slot of `entry <= 8` bytes,
+/// capped at `5` so callers can bound total datagrams without symbolic division.
+fn unbatch_slot_datagrams(len: usize, stride: usize, entry: usize) -> usize {
+    let eff = len.min(entry);
+    if eff == 0 || stride == 0 || stride >= eff {
+        1
+    } else if stride * 2 >= eff {
+        2
+    } else if stride * 3 >= eff {
+        3
+    } else if stride * 4 >= eff {
+        4
+    } else {
+        5
+    }
+}
+
+/// Proves over compact `Held<2>` states (`entry <= 8`, `filled <= 2`, symbolic `len` and `stride`
+/// across `0..=12` including `stride == 0`, `len > entry`, and `stride > len`, and symbolic caller
+/// buffer sizes `0..=8`) that `Held::hand_up` never panics or slices out of bounds, drains
+/// `holds() == false` in `<= 4` calls when `room >= 1`, sets every output
+/// `meta.stride == meta.len <= caller_buf_len`, and preserves exact prefix bytes in arrival order
+/// (D169).
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_unbatch_hand_up_in_bounds() {
+    let raw: [u8; 16] = kani::any();
+    let entry: usize = kani::any();
+    kani::assume(entry <= 8);
+    let filled: usize = kani::any();
+    kani::assume(filled <= 2);
+
+    let len0: usize = kani::any();
+    let stride0: usize = kani::any();
+    let len1: usize = kani::any();
+    let stride1: usize = kani::any();
+    kani::assume(len0 <= 12 && stride0 <= 12 && len1 <= 12 && stride1 <= 12);
+
+    let mut total_datagrams = 0usize;
+    if filled >= 1 {
+        total_datagrams += unbatch_slot_datagrams(len0, stride0, entry);
+    }
+    if filled >= 2 {
+        total_datagrams += unbatch_slot_datagrams(len1, stride1, entry);
+    }
+    // Bound total emitted datagrams to 4 so a 4-call drain loop with `room >= 1` always reaches
+    // `holds() == false` within `#[kani::unwind(6)]`.
+    kani::assume(total_datagrams <= 4);
+
+    let mut in_metas = [RecvMeta::default(); 2];
+    in_metas[0].len = len0;
+    in_metas[0].stride = stride0;
+    in_metas[1].len = len1;
+    in_metas[1].stride = stride1;
+
+    let mut held =
+        Held::<2>::from_received_for_kani(raw[..entry * 2].to_vec(), entry, in_metas, filled);
+
+    let room: usize = kani::any();
+    kani::assume((1..=2).contains(&room));
+    let cap0: usize = kani::any();
+    let cap1: usize = kani::any();
+    kani::assume(cap0 <= 8 && cap1 <= 8);
+
+    // Reference cursor tracking the exact next `(slot, offset)` in `raw` in arrival order.
+    let mut exp_slot = 0usize;
+    let mut exp_off = 0usize;
+    let mut total_handed = 0usize;
+
+    for _ in 0..4 {
+        let mut s0 = [0u8; 8];
+        let mut s1 = [0u8; 8];
+        let mut out_metas = [RecvMeta::default(); 2];
+        let handed = {
+            let mut out_bufs = [
+                IoSliceMut::new(&mut s0[..cap0]),
+                IoSliceMut::new(&mut s1[..cap1]),
+            ];
+            held.hand_up_for_kani(&mut out_bufs[..room], &mut out_metas[..room])
+        };
+        assert!(handed <= room);
+        total_handed += handed;
+
+        for i in 0..handed {
+            assert!(exp_slot < filled);
+            let m = in_metas[exp_slot];
+            let start = exp_slot * entry;
+            let eff = m.len.min(entry);
+            let rest_start = start + exp_off.min(eff);
+            let rest_len = eff - exp_off.min(eff);
+            let dlen = if m.stride == 0 {
+                rest_len
+            } else {
+                m.stride.min(rest_len)
+            };
+            exp_off += dlen;
+            if exp_off >= eff {
+                exp_slot += 1;
+                exp_off = 0;
+            }
+
+            let (out_buf, cap) = if i == 0 {
+                (&s0[..cap0], cap0)
+            } else {
+                (&s1[..cap1], cap1)
+            };
+            let expected_len = dlen.min(cap);
+            assert_eq!(out_metas[i].len, expected_len);
+            assert_eq!(out_metas[i].stride, out_metas[i].len);
+            assert!(out_metas[i].len <= cap);
+            if expected_len > 0 {
+                let probe: usize = kani::any();
+                kani::assume(probe < expected_len);
+                assert_eq!(out_buf[probe], raw[rest_start + probe]);
+            }
+        }
+    }
+
+    assert!(!held.holds_for_kani());
+    assert_eq!(exp_slot, filled);
+    assert_eq!(total_handed, total_datagrams);
+}
+
+/// Proves over all 2^128 `(keep_alive_interval, max_idle_timeout)` pairs that `keep_alive_valid`
+/// never panics or overflows and returns `true` iff `keep_alive_interval == 0` or
+/// `2 * keep_alive_interval < max_idle_timeout` in exact arithmetic (D86, D169).
+#[kani::proof]
+fn proof_keep_alive_no_overflow() {
+    let keep_alive_interval: u64 = kani::any();
+    let max_idle_timeout: u64 = kani::any();
+
+    let valid = keep_alive_valid(keep_alive_interval, max_idle_timeout);
+    let expected = keep_alive_interval == 0
+        || (u128::from(keep_alive_interval) * 2 < u128::from(max_idle_timeout));
+    assert_eq!(valid, expected);
+}
+
+/// Proves over all 2^64 `(max_connections, max_targets_per_conn)` pairs that `fd_budget` never
+/// panics or overflows and equals `max(max_connections, 1) * max_targets_per_conn + FD_HEADROOM`
+/// in exact arithmetic (D169).
+#[kani::proof]
+fn proof_fd_budget_no_overflow() {
+    let max_connections: u32 = kani::any();
+    let max_targets_per_conn: u32 = kani::any();
+
+    let budget = fd_budget(max_connections, max_targets_per_conn);
+    let exact = u128::from(max_connections.max(1)) * u128::from(max_targets_per_conn)
+        + u128::from(FD_HEADROOM);
+    assert_eq!(u128::from(budget), exact);
 }

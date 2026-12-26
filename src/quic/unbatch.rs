@@ -57,7 +57,7 @@ struct Unbatched {
 }
 
 /// What the inner socket received and quinn has not taken yet.
-struct Held<const SLOTS: usize = BATCH_SIZE> {
+pub(crate) struct Held<const SLOTS: usize = BATCH_SIZE> {
     /// `SLOTS` buffers of `entry` bytes, which the inner socket receives into.
     buffers: Vec<u8>,
     /// One of the caller's buffers times the datagrams the inner socket joins in one: the size
@@ -152,6 +152,41 @@ impl<const SLOTS: usize> Held<SLOTS> {
             handed += 1;
         }
         handed
+    }
+}
+
+#[cfg(kani)]
+impl<const SLOTS: usize> Held<SLOTS> {
+    /// Seeds a `Held<SLOTS>` directly from pre-populated buffer bytes, entry stride, metadata, and
+    /// filled slot count for bounded model checking without a socket (D169).
+    pub(crate) fn from_received_for_kani(
+        buffers: Vec<u8>,
+        entry: usize,
+        metas: [RecvMeta; SLOTS],
+        filled: usize,
+    ) -> Self {
+        Self {
+            buffers,
+            entry,
+            metas,
+            filled: filled.min(SLOTS),
+            next: 0,
+            offset: 0,
+        }
+    }
+
+    /// Exposes [`Held::holds`] to `crate::kani`.
+    pub(crate) fn holds_for_kani(&self) -> bool {
+        self.holds()
+    }
+
+    /// Exposes [`Held::hand_up`] to `crate::kani`.
+    pub(crate) fn hand_up_for_kani(
+        &mut self,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+    ) -> usize {
+        self.hand_up(bufs, metas)
     }
 }
 

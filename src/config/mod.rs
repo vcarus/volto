@@ -56,6 +56,8 @@ pub(crate) use filter::{
 pub(crate) use parse_error::parse_error;
 pub use refused::is_refused;
 pub(crate) use refused::refused;
+#[cfg(kani)]
+pub(crate) use validate::keep_alive_valid;
 pub(crate) use validate::{Bound, validate_fec, validate_log_level};
 pub use warnings::copy_hidden_warnings;
 pub(crate) use warnings::readable_by_others;

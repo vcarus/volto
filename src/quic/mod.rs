@@ -35,6 +35,8 @@ pub(crate) use received::{Gap, Received};
 pub use reload::ReloadHandle;
 pub use server::Server;
 pub use socket::FD_HEADROOM;
+#[cfg(kani)]
+pub(crate) use socket::fd_budget;
 pub(crate) use status::Refusals;
 pub use status::{REFUSAL_SUMMARY_PERIOD, StatusHandle};
 pub use transport::{
@@ -52,6 +54,8 @@ pub use unauthenticated::{
     UNAUTHENTICATED_CLOSING_PERIOD, UNAUTHENTICATED_DATAGRAM_CHARGE, UNAUTHENTICATED_FRAME_CHARGE,
     UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR, UNAUTHENTICATED_RECEIVE_TOTAL,
 };
+#[cfg(kani)]
+pub(crate) use unbatch::Held;
 pub(crate) use unbatch::unbatched;
 
 // For `nw`, and for the tests of `obfuscation`, which name them through here.

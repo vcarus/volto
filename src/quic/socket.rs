@@ -54,7 +54,7 @@ fn fd_budget_is_tight(limit: u64, max_connections: u32, max_targets_per_conn: u3
 /// `max_connections = 0` means no cap on connections at all, which makes the product meaningless;
 /// the check falls back to one connection's quota there, which is the weakest claim that is still
 /// true.
-pub(super) fn fd_budget(max_connections: u32, max_targets_per_conn: u32) -> u64 {
+pub(crate) fn fd_budget(max_connections: u32, max_targets_per_conn: u32) -> u64 {
     let connections = u64::from(max_connections.max(1));
     connections * u64::from(max_targets_per_conn) + FD_HEADROOM
 }

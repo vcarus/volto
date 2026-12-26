@@ -274,18 +274,22 @@ const SOCKET_BUFFER_WHY: &str = "the value is passed to setsockopt as a signed 3
                                  integer, so a larger one is truncated before the kernel \
                                  sees it, and 0 keeps the operating system default";
 
+/// Whether `keep_alive_interval` is strictly below half of `max_idle_timeout` (or disabled with
+/// `0`).
+///
+/// Written as `interval < ceil(idle / 2)` rather than the more obvious `interval * 2 < idle`: both
+/// admit the same pairs of integers, and this form cannot overflow. The doubling overflows above
+/// `u64::MAX / 2`, which the file can hold, and the release profile keeps overflow checks on (D86,
+/// D169).
+pub(crate) fn keep_alive_valid(keep_alive_interval: u64, max_idle_timeout: u64) -> bool {
+    keep_alive_interval == 0 || keep_alive_interval < max_idle_timeout.div_ceil(2)
+}
+
 /// `limits.keep_alive_interval` against `limits.max_idle_timeout`, the one `[limits]` rule that is
 /// not a fixed range.
 fn validate_keep_alive(limits: &Limits) -> Result<()> {
     // Strictly below half; see `DEFAULT_KEEP_ALIVE_INTERVAL`.
-    //
-    // Written as `interval >= ceil(idle / 2)` rather than the more obvious `interval * 2 >= idle`:
-    // the two reject exactly the same pairs of integers, and this one cannot overflow. The doubling
-    // overflows above `u64::MAX / 2`, which the file can hold, and the release profile keeps
-    // overflow checks on (D86).
-    if limits.keep_alive_interval > 0
-        && limits.keep_alive_interval >= limits.max_idle_timeout.div_ceil(2)
-    {
+    if !keep_alive_valid(limits.keep_alive_interval, limits.max_idle_timeout) {
         // The ceiling on this field is 3600 seconds, so the halving is always exact in an `f64`;
         // `From` has no `u64` impl to say so.
         #[allow(clippy::as_conversions)]
