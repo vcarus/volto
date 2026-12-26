@@ -226,11 +226,143 @@ fn compatible_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
 ///
 /// [`Policy::allows_address`] calls this on the routed form ([`routed_form`]), after
 /// [`is_never_allowed`], so a transition address meets these rows as the IPv4 address it carries.
+/// The lookup runs over compile-time pre-masked tables derived from [`PRIVATE_PREFIXES`]: an IPv4
+/// table of all IPv4 rows, and an IPv6 fast path that checks `2000::/3` against the four global
+/// special-purpose rows after a compile-time proof that `PRIVATE_PREFIXES` covers 100% of
+/// non-multicast space outside `2000::/3`.
 fn is_private(ip: IpAddr) -> bool {
-    PRIVATE_PREFIXES
-        .iter()
-        .any(|prefix| prefix.net.contains(ip))
+    match ip {
+        IpAddr::V4(v4) => {
+            let bits = v4.to_bits();
+            PRIVATE_V4
+                .iter()
+                .any(|&(base, mask)| (bits ^ base) & mask == 0)
+        }
+        IpAddr::V6(v6) => {
+            let bits = v6.to_bits();
+            // Every non-multicast IPv6 address outside `2000::/3` is covered by a row in
+            // `PRIVATE_PREFIXES` (proven at compile time below); `ff00::/8` is excluded here so
+            // `is_private` matches `PRIVATE_PREFIXES` identically for every address.
+            if (bits >> 125) != 0b001 {
+                return (bits >> 120) != 0xff;
+            }
+            PRIVATE_V6_GLOBAL
+                .iter()
+                .any(|&(base, mask)| (bits ^ base) & mask == 0)
+        }
+    }
 }
+
+/// Number of IPv4 rows in [`PRIVATE_PREFIXES`].
+const PRIVATE_V4_COUNT: usize = {
+    let mut count = 0;
+    let mut index = 0;
+    while index < PRIVATE_PREFIXES.len() {
+        if matches!(PRIVATE_PREFIXES[index].net, Net::V4(_, _)) {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+};
+
+/// Pre-masked `(base_bits, mask_bits)` table for every IPv4 row in [`PRIVATE_PREFIXES`].
+const PRIVATE_V4: [(u32, u32); PRIVATE_V4_COUNT] = {
+    let mut table = [(0u32, 0u32); PRIVATE_V4_COUNT];
+    let mut out = 0;
+    let mut index = 0;
+    while index < PRIVATE_PREFIXES.len() {
+        if let Net::V4(base, len) = PRIVATE_PREFIXES[index].net {
+            table[out] = (base.to_bits(), v4_mask(len));
+            out += 1;
+        }
+        index += 1;
+    }
+    table
+};
+
+/// Number of IPv6 rows in [`PRIVATE_PREFIXES`] that fall inside global unicast `2000::/3`.
+const PRIVATE_V6_GLOBAL_COUNT: usize = {
+    let mut count = 0;
+    let mut index = 0;
+    while index < PRIVATE_PREFIXES.len() {
+        if let Net::V6(base, len) = PRIVATE_PREFIXES[index].net
+            && len >= 3
+            && (base.to_bits() >> 125) == 0b001
+        {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+};
+
+/// Pre-masked `(base_bits, mask_bits)` table for the IPv6 rows of [`PRIVATE_PREFIXES`] inside
+/// `2000::/3`.
+const PRIVATE_V6_GLOBAL: [(u128, u128); PRIVATE_V6_GLOBAL_COUNT] = {
+    let mut table = [(0u128, 0u128); PRIVATE_V6_GLOBAL_COUNT];
+    let mut out = 0;
+    let mut index = 0;
+    while index < PRIVATE_PREFIXES.len() {
+        if let Net::V6(base, len) = PRIVATE_PREFIXES[index].net
+            && len >= 3
+            && (base.to_bits() >> 125) == 0b001
+        {
+            table[out] = (base.to_bits(), v6_mask(len));
+            out += 1;
+        }
+        index += 1;
+    }
+    table
+};
+
+// Compile-time proof that `is_private`'s IPv6 fast path matches `PRIVATE_PREFIXES` identically
+// across the entire 128-bit IPv6 space:
+// 1. No IPv6 row has prefix length < 3 (which would straddle `2000::/3` and outside space).
+// 2. Every `/10` block outside `2000::/3` and `ff00::/8` is wholly covered by a row with `len <= 10`.
+// 3. No IPv6 row overlaps `ff00::/8`.
+const _: () = {
+    let mut index = 0;
+    while index < PRIVATE_PREFIXES.len() {
+        if let Net::V6(base, len) = PRIVATE_PREFIXES[index].net {
+            assert!(
+                len >= 3,
+                "an IPv6 prefix shorter than /3 would straddle 2000::/3"
+            );
+            assert!(
+                (base.to_bits() >> 120) != 0xff,
+                "multicast ff00::/8 belongs in is_never_allowed, not PRIVATE_PREFIXES"
+            );
+        }
+        index += 1;
+    }
+
+    let mut block: u128 = 0;
+    while block < 1024 {
+        let in_global = (block >> 7) == 0b001;
+        let in_multicast = (block >> 2) == 0xff;
+        if !in_global && !in_multicast {
+            let addr = block << 118;
+            let mut covered = false;
+            let mut row = 0;
+            while row < PRIVATE_PREFIXES.len() {
+                if let Net::V6(base, len) = PRIVATE_PREFIXES[row].net
+                    && len <= 10
+                    && (addr ^ base.to_bits()) & v6_mask(len) == 0
+                {
+                    covered = true;
+                    break;
+                }
+                row += 1;
+            }
+            assert!(
+                covered,
+                "every non-multicast /10 outside 2000::/3 must be covered by PRIVATE_PREFIXES"
+            );
+        }
+        block += 1;
+    }
+};
 
 /// One row of [`PRIVATE_PREFIXES`].
 struct Prefix {
@@ -251,6 +383,7 @@ enum Net {
     V6(Ipv6Addr, u32),
 }
 
+#[cfg(test)]
 impl Net {
     /// Whether `ip` is inside the prefix. An address of the other family never is.
     fn contains(self, ip: IpAddr) -> bool {

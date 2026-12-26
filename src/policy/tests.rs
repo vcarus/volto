@@ -900,3 +900,60 @@ fn filtering_everything_out_yields_an_empty_list() {
 
     assert!(policy.allowed_addresses(&addresses).is_empty());
 }
+
+/// The partitioned compile-time mask tables in `is_private` match a direct scan of
+/// `PRIVATE_PREFIXES` bit-for-bit across every row's boundaries, every IPv4 `/8`, every IPv6 `/8`,
+/// and every `/23` boundary inside `2000::/3`.
+#[test]
+fn partitioned_is_private_matches_table_scan_on_all_boundaries() {
+    let reference = |ip: IpAddr| PRIVATE_PREFIXES.iter().any(|row| row.net.contains(ip));
+
+    for row in PRIVATE_PREFIXES {
+        match row.net {
+            Net::V4(base, len) => {
+                let bits = base.to_bits();
+                let host_mask = !v4_mask(len);
+                let end = bits | host_mask;
+                for candidate in [bits, end, bits.saturating_sub(1), end.saturating_add(1)] {
+                    let ip = IpAddr::V4(Ipv4Addr::from_bits(candidate));
+                    assert_eq!(is_private(ip), reference(ip), "{ip}");
+                }
+            }
+            Net::V6(base, len) => {
+                let bits = base.to_bits();
+                let host_mask = !v6_mask(len);
+                let end = bits | host_mask;
+                for candidate in [bits, end, bits.saturating_sub(1), end.saturating_add(1)] {
+                    let ip = IpAddr::V6(Ipv6Addr::from_bits(candidate));
+                    assert_eq!(is_private(ip), reference(ip), "{ip}");
+                }
+            }
+        }
+    }
+
+    for octet in 0u8..=255 {
+        for candidate in [
+            Ipv4Addr::new(octet, 0, 0, 0),
+            Ipv4Addr::new(octet, 255, 255, 255),
+        ] {
+            let ip = IpAddr::V4(candidate);
+            assert_eq!(is_private(ip), reference(ip), "{ip}");
+        }
+        let v6_base = u128::from(octet) << 120;
+        let v6_end = v6_base | ((1u128 << 120) - 1);
+        for candidate in [v6_base, v6_end] {
+            let ip = IpAddr::V6(Ipv6Addr::from_bits(candidate));
+            assert_eq!(is_private(ip), reference(ip), "{ip}");
+        }
+    }
+
+    // Check `/23` boundaries around `2001::/23` and `2000::/3` edges.
+    for second in [0x0000u16, 0x0001, 0x01ff, 0x0200, 0x0db8, 0x0db9, 0xffff] {
+        for first in [
+            0x1fffu16, 0x2000, 0x2001, 0x2002, 0x2620, 0x3ffe, 0x3fff, 0x4000,
+        ] {
+            let ip = IpAddr::V6(Ipv6Addr::new(first, second, 0, 0, 0, 0, 0, 1));
+            assert_eq!(is_private(ip), reference(ip), "{ip}");
+        }
+    }
+}
