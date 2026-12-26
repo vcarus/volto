@@ -630,8 +630,10 @@ impl Socks5UdpRelay {
                         port: upstream.port(),
                     };
                     let mut client_peer: Option<SocketAddr> = None;
+                    let mut last_target: Option<Address> = None;
                     let mut c_buf = vec![0u8; 4096];
                     let mut s_buf = vec![0u8; 4096];
+                    let mut wrapped = Vec::with_capacity(4128);
                     let mut ctrl_buf = [0u8; 8];
                     loop {
                         tokio::select! {
@@ -650,14 +652,17 @@ impl Socks5UdpRelay {
                                 let Ok((len, src)) = got else { break };
                                 client_peer = Some(src);
                                 if let Ok((target, payload)) = udp_header(&c_buf[..len]) {
-                                    seen_conn.lock().expect("seen lock").push(target);
+                                    if last_target.as_ref() != Some(&target) {
+                                        last_target = Some(target.clone());
+                                        seen_conn.lock().expect("seen lock").push(target);
+                                    }
                                     let _ = server_facing.send_to(payload, upstream).await;
                                 }
                             }
                             got = server_facing.recv_from(&mut s_buf) => {
                                 let Ok((len, _)) = got else { break };
                                 if let Some(dst) = client_peer {
-                                    let mut wrapped = Vec::with_capacity(16 + len);
+                                    wrapped.clear();
                                     put_udp_header(&mut wrapped, &return_addr);
                                     wrapped.extend_from_slice(&s_buf[..len]);
                                     let _ = client_facing.send_to(&wrapped, dst).await;

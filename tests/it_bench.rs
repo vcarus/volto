@@ -94,6 +94,8 @@
 //! | `VOLTO_BENCH_FLIGHTS` | 20000 | first flights per gate-cost measurement |
 //! | `VOLTO_BENCH_HANDSHAKES` | 2000 | TLS handshakes per gate-cost comparison |
 //! | `VOLTO_BENCH_MASK` | 1 | 0 runs the `bauta` scenarios without `obfuscation_key`, so the mask's cost is the difference |
+//! | `VOLTO_BENCH_PROXY_WORKERS` | unset (`TOKIO_WORKER_THREADS`) | explicit Tokio worker count for `volto-proxy` alone |
+//! | `VOLTO_BENCH_BAUTA_WORKERS` | unset (`TOKIO_WORKER_THREADS`) | explicit Tokio worker count for `volto-bauta` alone |
 
 // An argued exception to the package's `unsafe_code = "deny"`: `getrusage`, `getloadavg`, and on
 // macOS `pthread_mach_thread_np` and `thread_info`, called in `bench/measure.rs`, are raw libc FFI
@@ -134,7 +136,10 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 use volto::datagram;
 
-use measure::{Kind, PROXY_THREAD, Rep, Window, load_average, max_rss_bytes, report, start_proxy};
+use measure::{
+    Kind, PROXY_THREAD, Rep, Window, load_average, max_rss_bytes, proxy_runtime, report,
+    start_proxy,
+};
 
 // ---------------------------------------------------------------------------
 // Counting allocator
@@ -307,9 +312,10 @@ fn header() {
             ),
         }
         println!(
-            "bench header: threads={}, mb={}, packets={}, cycles={}, concurrent={}, sessions={}, \
-             connections={}, reps={}, seconds={:?}",
+            "bench header: threads={}, proxy_workers={}, mb={}, packets={}, cycles={}, \
+             concurrent={}, sessions={}, connections={}, reps={}, seconds={:?}",
             std::thread::available_parallelism().map_or(0, |n| n.get()),
+            proxy_runtime().metrics().num_workers(),
             megabytes() / (1024 * 1024),
             packets(),
             cycles(),

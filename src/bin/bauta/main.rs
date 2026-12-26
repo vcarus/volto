@@ -66,9 +66,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    tokio::runtime::Runtime::new()
-        .context("failed to build the async runtime")?
-        .block_on(run(cli.config, loaded.config, loaded.stamp))
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(4)
+        .build()
+        .context("failed to build the async runtime")?;
+    volto::shutdown::block_on_then_stop(runtime, run(cli.config, loaded.config, loaded.stamp))
 }
 
 /// Everything that needs a runtime.

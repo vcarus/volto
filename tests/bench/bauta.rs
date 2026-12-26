@@ -36,7 +36,9 @@ use crate::common::bauta::{
     udp_datagram, with_obfuscation,
 };
 use crate::common::{ALLOW_PRIVATE, TIMEOUT, TempDir, TestServer, spawn_udp_echo_target};
-use crate::measure::{BAUTA_THREAD, Kind, Rep, Window, bauta_runtime, report, start_proxy};
+use crate::measure::{
+    BAUTA_THREAD, Kind, Rep, Window, bauta_runtime, proxy_runtime, report, start_proxy,
+};
 use crate::{
     Bench, EXCHANGE_REQUEST, EXCHANGE_RESPONSE, EchoRun, FLOW_ACK, FLOW_BURST, IN_FLIGHT,
     SOURCE_SIGNAL, UNMETERED, UPLINK_IN_FLIGHT, begin, cycles, echo_rep, env_u64, megabytes,
@@ -65,10 +67,12 @@ fn begin_bauta(name: &'static str) -> Bench {
         ""
     };
     println!(
-        "bench header {name}: bauta on datapath {datapath}, mask {}, on its own runtime, threads \
-         named {BAUTA_THREAD}; bauta cpu and the bauta-cpu figures are those threads' user plus \
-         system time, read as the proxy's are{unnamed}.",
+        "bench header {name}: bauta on datapath {datapath}, mask {}, proxy_workers={}, \
+         bauta_workers={}, threads named {BAUTA_THREAD}; bauta cpu and the bauta-cpu figures are \
+         those threads' user plus system time, read as the proxy's are{unnamed}.",
         if masked() { "on" } else { "off" },
+        proxy_runtime().metrics().num_workers(),
+        bauta_runtime().metrics().num_workers(),
     );
     bench
 }
@@ -130,11 +134,57 @@ async fn start_custom(
 // ---------------------------------------------------------------------------
 
 async fn tcp_download(total: usize) -> Rep {
-    tcp_download_with(total, false).await
+    tcp_download_with(total, false, false, false).await
 }
 
-async fn tcp_download_with(total: usize, fec: bool) -> Rep {
-    let (_server, bauta) = start_custom(ALLOW_PRIVATE, fec, None).await;
+async fn tcp_download_with(
+    total: usize,
+    fec: bool,
+    via_socks5_proxy: bool,
+    session_auth: bool,
+) -> Rep {
+    let extra = if session_auth {
+        format!(
+            "session_auth = true\n\
+             [auth]\nusers = [{{ username = \"user1\", password = \"secret\" }}]\n\
+             {ALLOW_PRIVATE}"
+        )
+    } else {
+        ALLOW_PRIVATE.to_owned()
+    };
+    let (_server, bauta, _upstream_proxy) = if via_socks5_proxy {
+        let mask = if fec || masked() {
+            obfuscation(OBFUSCATION_KEY)
+        } else {
+            String::new()
+        };
+        let fec_server = if fec { "fec = true\n" } else { "" };
+        let server = start_proxy(&format!("{mask}{fec_server}{extra}"));
+        let relay = Socks5UdpRelay::start(server.addr, false).await;
+        let mut text = at_default_log_level(&config_text_on(
+            server.addr,
+            &server.ca,
+            "secret",
+            "127.0.0.1:0",
+            Some("socket"),
+        ));
+        if fec || masked() {
+            text = with_obfuscation(&text, OBFUSCATION_KEY);
+        }
+        if fec {
+            text = text.replacen("[server]\n", "[server]\nfec = true\n", 1);
+        }
+        text = text.replacen(
+            "[server]\n",
+            &format!("[server]\nsocks5_proxy = \"{}\"\n", relay.addr),
+            1,
+        );
+        let bauta = start_bauta_in(bauta_runtime(), TempDir::new("bench-bauta"), &text).await;
+        (server, bauta, Some(relay))
+    } else {
+        let (server, bauta) = start_custom(&extra, fec, None).await;
+        (server, bauta, None)
+    };
     let target = spawn_tcp_source(total).await;
     let mut socket = tcp_connect(&bauta, target).await;
     let mut buf = vec![0u8; 256 * 1024];
@@ -704,11 +754,11 @@ async fn bench_bauta_udp_echo() {
 async fn bench_bauta_fec_tcp_download() {
     let _bench = begin_bauta("bauta_fec_tcp_download");
     let total = megabytes();
-    tcp_download_with(total / 8, true).await;
+    tcp_download_with(total / 8, true, false, false).await;
 
     let mut results = Vec::new();
     for _ in 0..reps() {
-        results.push(tcp_download_with(total, true).await);
+        results.push(tcp_download_with(total, true, false, false).await);
     }
     report("bauta_fec_tcp_download", Kind::Bytes, &results);
 }
@@ -735,12 +785,12 @@ async fn bench_bauta_tcp_exchange_session_auth() {
     let count = cycles();
     let per_stream_cfg = format!(
         "session_auth = false\n\
-         [auth]\nusers = [{{ username = \"user\", password = \"secret\" }}]\n\
+         [auth]\nusers = [{{ username = \"user1\", password = \"secret\" }}]\n\
          [limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"
     );
     let session_cfg = format!(
         "session_auth = true\n\
-         [auth]\nusers = [{{ username = \"user\", password = \"secret\" }}]\n\
+         [auth]\nusers = [{{ username = \"user1\", password = \"secret\" }}]\n\
          [limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"
     );
 
@@ -776,6 +826,20 @@ async fn bench_bauta_socks5_proxy_udp_flow() {
         |size, count, budget| udp_flow_with(size, count, budget, false, true),
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_bauta_socks5_proxy_tcp_download() {
+    let _bench = begin_bauta("bauta_socks5_proxy_tcp_download");
+    let total = megabytes();
+    tcp_download_with(total / 8, true, true, true).await;
+
+    let mut results = Vec::new();
+    for _ in 0..reps() {
+        results.push(tcp_download_with(total, true, true, true).await);
+    }
+    report("bauta_socks5_proxy_tcp_download", Kind::Bytes, &results);
 }
 
 /// Regression test (`X3-B1`): `EchoSession::run` keeps its 400 ms idle deadline alive across 64

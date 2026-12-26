@@ -78,22 +78,44 @@ pub(crate) const PROXY_THREAD: &str = "volto-proxy";
 /// the threads of this name carry all of `bauta`'s work only on the socket datapath.
 pub(crate) const BAUTA_THREAD: &str = "volto-bauta";
 
+/// Reads an optional per-runtime worker-count override (`VOLTO_BENCH_PROXY_WORKERS` or
+/// `VOLTO_BENCH_BAUTA_WORKERS`), falling back to `TOKIO_WORKER_THREADS` / Tokio's CPU default when
+/// unset or empty.
+fn worker_override(var: &'static str) -> Option<usize> {
+    match std::env::var(var) {
+        Ok(value) if value.trim().is_empty() => None,
+        Ok(value) => {
+            let workers: usize = value
+                .parse()
+                .unwrap_or_else(|_| panic!("{var}={value:?} is not a positive whole number"));
+            assert!(workers >= 1, "{var} must be at least 1");
+            Some(workers)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(value)) => panic!("{var}={value:?} is not UTF-8"),
+    }
+}
+
 /// The runtime in `cell`, built on first use with its threads named `name`.
 ///
-/// Multi-thread, every driver enabled, one worker per CPU unless `TOKIO_WORKER_THREADS` says
-/// otherwise. That is what `tokio::runtime::Runtime::new` builds for `src/bin/bauta/main.rs`, and
-/// what `volto::shutdown::runtime` builds for `src/bin/volto/main.rs`, which also bounds the
-/// blocking pool. The bound is not copied: no benchmark target needs name resolution, so the
-/// blocking pool stays idle. Two things are added: the thread name, and an hour of keep-alive for
-/// idle blocking threads. Outside Linux the thread hooks of [`mach`] are added too. The runtime
-/// lives in a static and is never shut down, so its workers exist before the first window opens
-/// and none of its threads exits inside a window. [`cpu_since`] relies on both.
+/// Multi-thread, every driver enabled, one worker per CPU unless `workers_var` or
+/// `TOKIO_WORKER_THREADS` says otherwise. That is what `tokio::runtime::Runtime::new` builds for
+/// `src/bin/bauta/main.rs`, and what `volto::shutdown::runtime` builds for `src/bin/volto/main.rs`,
+/// which also bounds the blocking pool. The bound is not copied: no benchmark target needs name
+/// resolution, so the blocking pool stays idle. Two things are added: the thread name, and an hour
+/// of keep-alive for idle blocking threads. Outside Linux the thread hooks of [`mach`] are added
+/// too. The runtime lives in a static and is never shut down, so its workers exist before the first
+/// window opens and none of its threads exits inside a window. [`cpu_since`] relies on both.
 fn named_runtime(
     cell: &'static OnceLock<tokio::runtime::Runtime>,
     name: &'static str,
+    workers_var: Option<&'static str>,
 ) -> &'static tokio::runtime::Handle {
     cell.get_or_init(|| {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
+        if let Some(workers) = workers_var.and_then(worker_override) {
+            builder.worker_threads(workers);
+        }
         builder
             .enable_all()
             .thread_name(name)
@@ -108,15 +130,15 @@ fn named_runtime(
 }
 
 /// The runtime every benchmark's proxy runs on.
-fn proxy_runtime() -> &'static tokio::runtime::Handle {
+pub(crate) fn proxy_runtime() -> &'static tokio::runtime::Handle {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    named_runtime(&RUNTIME, PROXY_THREAD)
+    named_runtime(&RUNTIME, PROXY_THREAD, Some("VOLTO_BENCH_PROXY_WORKERS"))
 }
 
 /// The runtime the `bauta` of every benchmark that runs one runs on.
 pub(crate) fn bauta_runtime() -> &'static tokio::runtime::Handle {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    named_runtime(&RUNTIME, BAUTA_THREAD)
+    named_runtime(&RUNTIME, BAUTA_THREAD, Some("VOLTO_BENCH_BAUTA_WORKERS"))
 }
 
 /// Starts the proxy for one repetition on [`proxy_runtime`].
@@ -704,7 +726,7 @@ fn named_threads_read_the_cpu_their_workers_burn() {
     let _serial = crate::SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let runtime = named_runtime(&RUNTIME, NAME);
+    let runtime = named_runtime(&RUNTIME, NAME, None);
     let workers = runtime.metrics().num_workers();
     let deadline = Instant::now() + Duration::from_secs(5);
     while threads(NAME).map_or(0, |threads| threads.len()) < workers {
