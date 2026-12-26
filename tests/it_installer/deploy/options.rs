@@ -4,10 +4,11 @@
 use super::*;
 
 /// The installer's new options, as an operator would pass them to `deploy.sh`.
-const NEW_OPTIONS: [&str; 8] = [
+const NEW_OPTIONS: [&str; 9] = [
     "--ml-dsa",
     "--obfuscation-key",
     "--fec",
+    "--session-auth",
     "--sni-gate",
     "--require-ech",
     "--ech-public-name",
@@ -30,7 +31,7 @@ fn a_dry_run_names_the_options_the_installer_would_get() {
         stdout_of(&output),
         "dry-run: would install v0.2.4 (missing: config unit)\n\
          dry-run: install-selfsigned.sh would get: --sni volto.test --ml-dsa --obfuscation-key \
-         --fec --sni-gate --require-ech --ech-public-name public.example --interactive\n"
+         --fec --session-auth --sni-gate --require-ech --ech-public-name public.example --interactive\n"
     );
 }
 
@@ -132,6 +133,7 @@ fn an_option_the_releases_installer_does_not_know_is_refused_before_anything_is_
         "--ml-dsa",
         "--obfuscation-key",
         "--fec",
+        "--session-auth",
         "--sni-gate",
         "--require-ech",
         "--interactive",

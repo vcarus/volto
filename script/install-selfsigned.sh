@@ -63,6 +63,7 @@ ECH_PUBLIC_NAME="${ECH_PUBLIC_NAME:-}"
 ML_DSA="${ML_DSA:-}"
 OBFUSCATION_KEY="${OBFUSCATION_KEY:-}"
 FEC="${FEC:-}"
+SESSION_AUTH="${SESSION_AUTH:-}"
 SNI_GATE="${SNI_GATE:-}"
 REQUIRE_ECH="${REQUIRE_ECH:-}"
 # The key --obfuscation-key generates, once it has been generated.
@@ -156,6 +157,12 @@ Options:
                        and the report says what it costs. Needs
                        --obfuscation-key, because volto refuses fec without
                        an obfuscation key. Needs volto 2.5.0 or newer
+      --session-auth   also turn on session authentication on a first install:
+                       write session_auth = true under [server], so a bauta
+                       that negotiates the setting authenticates once per QUIC
+                       connection and gets RFC 9114 section 4.4 statuses on
+                       failed TCP connects. Reloadable. Needs volto 2.9.0 or
+                       newer
   -i, --interactive    on a first install, ask for every choice that neither
                        the options nor the environment gave, show the choices,
                        and ask before anything is written. The questions go
@@ -180,8 +187,9 @@ Options:
   -h, --help           show this help
 
 Every option can also be given as an environment variable: BINARY, SNI, PORT,
-USERNAME, PASSWORD, ECH_PUBLIC_NAME, and ML_DSA, OBFUSCATION_KEY, FEC, SNI_GATE
-and REQUIRE_ECH as 1 for yes or 0 for no. A 0 is a choice given, so
+USERNAME, PASSWORD, ECH_PUBLIC_NAME, and ML_DSA, OBFUSCATION_KEY, FEC,
+SESSION_AUTH, SNI_GATE and REQUIRE_ECH as 1 for yes or 0 for no. A 0 is a
+choice given, so
 --interactive does not ask for it. VOLTO_INSTALL_ROOT prefixes every path this
 script installs into (/etc/volto, /etc/systemd/system, /usr/local/bin), and
 VOLTO_TTY names a file --interactive reads its answers from and appends its
@@ -215,11 +223,11 @@ installed. --force regenerates the certificate only; it never rewrites
 config.toml, so edits you made there survive. Note that regenerating the
 certificate changes the fingerprint, so every client has to be updated.
 --replace-binary is the one way this script replaces an installed binary.
---ech-public-name, --require-ech, --sni-gate, --ml-dsa, --obfuscation-key and
---fec write nothing on such a host either: the run prints the steps that add
-each to an existing config. --fec prints them only when the config does not
-set fec = true already, and there it needs --obfuscation-key only when the
-config holds no obfuscation key. Once the config names an ECH key, every run
+--ech-public-name, --require-ech, --sni-gate, --ml-dsa, --obfuscation-key,
+--fec and --session-auth write nothing on such a host either: the run prints
+the steps that add each to an existing config. --fec and --session-auth print
+them only when the config does not set each already, and --fec needs
+--obfuscation-key only when the config holds no obfuscation key. Once the config names an ECH key, every run
 prints the policy line with its ech-config and the sing-box outbound with its
 ech object. Once it holds an obfuscation key, every run prints the bauta
 configuration file, with the ML-DSA pin when the config names an ML-DSA
@@ -519,6 +527,7 @@ while [ $# -gt 0 ]; do
         --ml-dsa)      ML_DSA=1; shift ;;
         --obfuscation-key) OBFUSCATION_KEY=1; shift ;;
         --fec)         FEC=1; shift ;;
+        --session-auth) SESSION_AUTH=1; shift ;;
         -i|--interactive) INTERACTIVE=1; shift ;;
         -f|--force)    FORCE=1; shift ;;
         --replace-binary) REPLACE_BINARY=1; shift ;;
@@ -543,7 +552,8 @@ EXAMPLE_SRC="$SCRIPT_DIR/config.example.toml"
 # that is on turns the example's commented line of its key into the value it
 # sets: --ech-public-name `#ech_key`, --ml-dsa `#ml_dsa_cert` and
 # `#ml_dsa_key`, --obfuscation-key `#obfuscation_key`, --fec `#fec`,
-# --sni-gate `#expected_sni` and --require-ech `#require_ech`.
+# --session-auth `#session_auth`, --sni-gate `#expected_sni` and --require-ech
+# `#require_ech`.
 #
 # Shell builtins only, here and in verify_config: the password and the
 # obfuscation key must never be an argument of another program, because every
@@ -565,6 +575,7 @@ generate_config() {
             '#obfuscation_key = '*)
                 replace_if "$OBFUSCATION_KEY" "$line" "obfuscation_key = \"$OBFUSCATION_VALUE\"" ;;
             '#fec = '*) replace_if "$FEC" "$line" "fec = true" ;;
+            '#session_auth = '*) replace_if "$SESSION_AUTH" "$line" "session_auth = true" ;;
             '#expected_sni = '*) replace_if "$SNI_GATE" "$line" "expected_sni = [\"$SNI\"]" ;;
             '#require_ech = '*) replace_if "$REQUIRE_ECH" "$line" "require_ech = true" ;;
             *) printf '%s\n' "$line" ;;
@@ -602,6 +613,8 @@ verify_config() {
         die "failed to set obfuscation_key in the config"
     [ "$FEC" != 1 ] || [[ "$text" == *$'\n'"fec = true"$'\n'* ]] ||
         die "failed to set fec in the config"
+    [ "$SESSION_AUTH" != 1 ] || [[ "$text" == *$'\n'"session_auth = true"$'\n'* ]] ||
+        die "failed to set session_auth in the config"
     [ "$SNI_GATE" != 1 ] || [[ "$text" == *$'\n'"expected_sni = [\"$SNI\"]"$'\n'* ]] ||
         die "failed to set expected_sni in the config"
     [ "$REQUIRE_ECH" != 1 ] || [[ "$text" == *$'\n'"require_ech = true"$'\n'* ]] ||
@@ -830,7 +843,7 @@ require check_port "$PORT"
 [ "$ECH_GIVEN" -eq 0 ] || require check_ech_public_name "$ECH_PUBLIC_NAME"
 require check_username "$USERNAME"
 require check_password "$PASSWORD"
-for choice in ML_DSA OBFUSCATION_KEY FEC SNI_GATE REQUIRE_ECH; do
+for choice in ML_DSA OBFUSCATION_KEY FEC SESSION_AUTH SNI_GATE REQUIRE_ECH; do
     require check_choice "$choice"
 done
 # An interactive run may still be given the ECH public name, so it makes this
@@ -968,12 +981,16 @@ conf_bool() {
     done <"$CONF" || true
 }
 
-# What a kept config says for --fec: CONF_FEC is 1 when it sets fec = true,
-# and CONF_HAS_OBFUSCATION_KEY is 1 when it holds an obfuscation key.
+# What a kept config says for --fec and --session-auth: CONF_FEC is 1 when it
+# sets fec = true, CONF_SESSION_AUTH is 1 when it sets session_auth = true, and
+# CONF_HAS_OBFUSCATION_KEY is 1 when it holds an obfuscation key.
 CONF_FEC=0
+CONF_SESSION_AUTH=0
 if [ "$HAD_CONFIG" -eq 1 ]; then
     conf_bool fec
     [ "$CONF_VALUE" != true ] || CONF_FEC=1
+    conf_bool session_auth
+    [ "$CONF_VALUE" != true ] || CONF_SESSION_AUTH=1
     conf_string obfuscation_key
     [ -z "$CONF_VALUE" ] || CONF_HAS_OBFUSCATION_KEY=1
 fi
@@ -1355,6 +1372,11 @@ ask_choices() {
             "Turn on forward error correction?" no && check_yes_no "$ANSWER"; do show_problem; done
         FEC="$ANSWER"
     fi
+    if [ -z "$SESSION_AUTH" ]; then
+        until ask "Let a bauta that negotiates it authenticate once per QUIC connection and get HTTP error statuses on failed TCP connects." \
+            "Turn on session authentication?" no && check_yes_no "$ANSWER"; do show_problem; done
+        SESSION_AUTH="$ANSWER"
+    fi
 
     {
         echo
@@ -1373,6 +1395,7 @@ ask_choices() {
         note "ML-DSA pair:      $(yes_no "$ML_DSA")"
         note "obfuscation key:  $(yes_no "$OBFUSCATION_KEY")"
         note "FEC:              $(yes_no "$FEC")"
+        note "session auth:     $(yes_no "$SESSION_AUTH")"
     } >&4
     until ask "" "Install with these choices?" yes && check_yes_no "$ANSWER"; do show_problem; done
     [ "$ANSWER" -eq 1 ] || die "nothing was installed: the choices were not confirmed"
@@ -1801,6 +1824,13 @@ if [ -f "$CONF" ]; then
             "set fec = true under [server] in $CONF (it needs obfuscation_key)" \
             "systemctl restart $SERVICE_NAME (a reload does not change fec)"
         note "then run this script again: it prints the bauta configuration file with fec = true"
+    fi
+    if [ "$SESSION_AUTH" = 1 ] && [ "$CONF_SESSION_AUTH" -eq 1 ]; then
+        note "--session-auth: $CONF sets session_auth = true already, so there is nothing to add"
+    elif [ "$SESSION_AUTH" = 1 ]; then
+        by_hand --session-auth "turn on session authentication for a bauta that negotiates it" \
+            "set session_auth = true under [server] in $CONF" \
+            "systemctl reload $SERVICE_NAME"
     fi
 else
     [ -n "$PASSWORD" ] || PASSWORD="$(openssl rand -base64 18)"

@@ -48,7 +48,7 @@ fn deploy_script() -> PathBuf {
 
 /// The variables `deploy.sh` reads from its environment or hands on to the bundled installer, which
 /// a run clears so that an operator's shell cannot change it.
-const DEPLOY_ENVIRONMENT: [&str; 19] = [
+const DEPLOY_ENVIRONMENT: [&str; 20] = [
     "TAG",
     "REPO",
     "PASSWORD",
@@ -59,6 +59,7 @@ const DEPLOY_ENVIRONMENT: [&str; 19] = [
     "ML_DSA",
     "OBFUSCATION_KEY",
     "FEC",
+    "SESSION_AUTH",
     "SNI_GATE",
     "REQUIRE_ECH",
     "VOLTO_TTY",
@@ -197,6 +198,7 @@ fn the_script_documents_itself() {
         "--ml-dsa",
         "--obfuscation-key",
         "--fec",
+        "--session-auth",
         "--interactive",
         "Re-running is safe",
     ] {

@@ -180,6 +180,11 @@ Options:
                        bauta. Needs --obfuscation-key. The installer of a
                        release up to v2.7.0 does not know the option, and
                        this script then stops before it installs anything
+      --session-auth   first install only: passed to install-selfsigned.sh,
+                       which then also turns on session authentication for
+                       bauta. The installer of a release up to v2.9.2 does not
+                       know the option, and this script then stops before it
+                       installs anything
   -i, --interactive    on a first install, ask whether to enable the timer
                        unless --enable-timer was given, and pass the option to
                        install-selfsigned.sh, which asks for every choice the
@@ -197,7 +202,8 @@ Options:
 
 REPO and TAG can also be given as environment variables, as can the
 install-selfsigned.sh variables (SNI, PORT, USERNAME, PASSWORD,
-ECH_PUBLIC_NAME, ML_DSA, OBFUSCATION_KEY, FEC, SNI_GATE, REQUIRE_ECH) on a
+ECH_PUBLIC_NAME, ML_DSA, OBFUSCATION_KEY, FEC, SESSION_AUTH, SNI_GATE,
+REQUIRE_ECH) on a
 first install. VOLTO_DEPLOY_ROOT prefixes every install path (/usr/local/bin,
 /etc/volto, /etc/systemd/system) and VOLTO_DEPLOY_CANDIDATE names the binary
 the config check runs; both exist for --dry-run tests. VOLTO_TTY names a file
@@ -827,7 +833,7 @@ while [ $# -gt 0 ]; do
         -s|--sni|-p|--port|-u|--username|-e|--ech-public-name)
                         [ $# -ge 2 ] || die "$1 needs a value"
                         INSTALL_ARGS+=("$1" "$2"); INSTALL_OPTIONS+=("$1"); shift 2 ;;
-        --require-ech|--sni-gate|--ml-dsa|--obfuscation-key|--fec)
+        --require-ech|--sni-gate|--ml-dsa|--obfuscation-key|--fec|--session-auth)
                         INSTALL_ARGS+=("$1"); INSTALL_OPTIONS+=("$1"); shift ;;
         -i|--interactive)
                         INTERACTIVE=1; INSTALL_ARGS+=("$1"); INSTALL_OPTIONS+=("$1"); shift ;;

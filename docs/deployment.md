@@ -22,7 +22,7 @@ Pressing Enter at every prompt accepts the defaults (generating a random passwor
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh |
   sudo bash -s -- --enable-timer --sni volto.internal --username yourname \
-    --ech-public-name public.example --require-ech --sni-gate --ml-dsa --obfuscation-key --fec
+    --ech-public-name public.example --require-ech --sni-gate --ml-dsa --obfuscation-key --fec --session-auth
 ```
 
 | Flag | Default | Meaning |
@@ -37,10 +37,11 @@ curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh 
 | `--ml-dsa` | off | Generate a secondary ML-DSA certificate chain for `bauta` ([A second chain for ML-DSA](#a-second-chain-for-ml-dsa)). |
 | `--obfuscation-key` | off | Generate `[server].obfuscation_key` ([Obfuscation](configuration.md#obfuscation)) and print a matching `bauta.toml`. |
 | `--fec` | off | Enable `[server].fec = true` ([Forward error correction](configuration.md#forward-error-correction)); requires `--obfuscation-key`. |
+| `--session-auth` | off | Enable `[server].session_auth = true` ([`[server]`](configuration.md#server)) so `bauta` authenticates once per QUIC connection and receives RFC 9114 §4.4 statuses on failed TCP connects. |
 | `--enable-timer` | off (`on` under `--interactive`) | Install `/usr/local/sbin/volto-deploy` and a daily systemd update timer. |
 | `--interactive` | off | Prompt on `/dev/tty` for any option above not already set. |
 
-The first five options can also be supplied via `SNI`, `PORT`, `USERNAME`, `PASSWORD` and `ECH_PUBLIC_NAME`, and the next five boolean flags via `REQUIRE_ECH`, `SNI_GATE`, `ML_DSA`, `OBFUSCATION_KEY` and `FEC` (`1` or `0`). `deploy.sh --help` lists all flags; if an older target `--tag` predates a passed installer flag, `deploy.sh` stops before installing.
+The first five options can also be supplied via `SNI`, `PORT`, `USERNAME`, `PASSWORD` and `ECH_PUBLIC_NAME`, and the next six boolean flags via `REQUIRE_ECH`, `SNI_GATE`, `ML_DSA`, `OBFUSCATION_KEY`, `FEC` and `SESSION_AUTH` (`1` or `0`). `deploy.sh --help` lists all flags; if an older target `--tag` predates a passed installer flag, `deploy.sh` stops before installing.
 
 At the end of the run, the installer prints the certificate SHA-256 fingerprint and expiry date, a ready-to-paste Surge `masque` policy line, a sing-box `http` outbound JSON block, and (when `--obfuscation-key` is active) a ready-to-save [`bauta` configuration file](bauta.md#the-configuration-file):
 

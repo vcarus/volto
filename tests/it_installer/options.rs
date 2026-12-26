@@ -1,5 +1,5 @@
-//! The first-install options `--ml-dsa`, `--obfuscation-key`, `--fec`, `--sni-gate` and
-//! `--require-ech`:
+//! The first-install options `--ml-dsa`, `--obfuscation-key`, `--fec`, `--session-auth`,
+//! `--sni-gate` and `--require-ech`:
 //! the keys each writes, the binary's verdict on the result, the files a first install makes, the
 //! report a `bauta` client reads its values from, and the refusals before anything is written.
 
@@ -16,6 +16,7 @@ const ALL_OPTIONS: &[&str] = &[
     "--ml-dsa",
     "--obfuscation-key",
     "--fec",
+    "--session-auth",
 ];
 
 /// Whether `config` has the line `line`, whole.
@@ -137,16 +138,21 @@ fn each_option_writes_its_key_and_the_binary_loads_the_result() {
     let gate = ["expected_sni = [\"volto.test\"]"];
     let require = ["require_ech = true", "ech_key = \"/etc/volto/ech.pem\""];
     let fec = ["fec = true"];
-    let cases: [(&[&str], Vec<&str>); 6] = [
+    let session_auth = ["session_auth = true"];
+    let cases: [(&[&str], Vec<&str>); 7] = [
         (&["--ml-dsa"], ml_dsa.to_vec()),
         (&["--obfuscation-key"], vec![]),
         (&["--obfuscation-key", "--fec"], fec.to_vec()),
+        (&["--session-auth"], session_auth.to_vec()),
         (&["--sni", "volto.test", "--sni-gate"], gate.to_vec()),
         (
             &["--ech-public-name", ECH_PUBLIC_NAME, "--require-ech"],
             require.to_vec(),
         ),
-        (ALL_OPTIONS, [&ml_dsa[..], &gate, &require, &fec].concat()),
+        (
+            ALL_OPTIONS,
+            [&ml_dsa[..], &gate, &require, &fec, &session_auth].concat(),
+        ),
     ];
     let root = root_with_every_key("options-check");
     for (args, lines) in cases {
@@ -187,6 +193,7 @@ fn each_option_writes_its_key_and_the_binary_loads_the_result() {
         "#ml_dsa_key = \"/etc/volto/ml-dsa-key.pem\"",
         "#obfuscation_key = \"replace-me-with-the-output-of-openssl-rand\"",
         "#fec = false",
+        "#session_auth = false",
         "#expected_sni = []",
         "#require_ech = false",
     ] {
@@ -212,6 +219,7 @@ fn the_environment_gives_the_same_choices() {
         ("ML_DSA", "1"),
         ("OBFUSCATION_KEY", "1"),
         ("FEC", "1"),
+        ("SESSION_AUTH", "1"),
         ("SNI_GATE", "1"),
         ("REQUIRE_ECH", "1"),
     ]);
@@ -222,6 +230,7 @@ fn the_environment_gives_the_same_choices() {
         "expected_sni = [\"volto.internal\"]",
         "require_ech = true",
         "fec = true",
+        "session_auth = true",
     ] {
         assert!(has_line(&config, line), "no line {line:?}:\n{config}");
     }
@@ -231,6 +240,7 @@ fn the_environment_gives_the_same_choices() {
         ("ML_DSA", "0"),
         ("OBFUSCATION_KEY", "0"),
         ("FEC", "0"),
+        ("SESSION_AUTH", "0"),
         ("SNI_GATE", "0"),
         ("REQUIRE_ECH", "0"),
     ]);
@@ -240,6 +250,7 @@ fn the_environment_gives_the_same_choices() {
         "#ml_dsa_cert = \"/etc/volto/ml-dsa-cert.pem\"",
         "#obfuscation_key = \"replace-me-with-the-output-of-openssl-rand\"",
         "#fec = false",
+        "#session_auth = false",
         "#expected_sni = []",
         "#require_ech = false",
     ] {
@@ -619,6 +630,9 @@ fn the_options_on_a_configured_host_write_nothing_and_say_what_to_do() {
         "--fec writes nothing on a host that has a config.",
         "set fec = true under [server] in ",
         "systemctl restart volto (a reload does not change fec)",
+        "--session-auth writes nothing on a host that has a config.",
+        "set session_auth = true under [server] in ",
+        "systemctl reload volto",
     ] {
         assert!(
             stdout.contains(expected),
@@ -867,6 +881,67 @@ fn fec_with_the_key_option_on_a_configured_host_without_a_key_prints_both_steps(
         assert!(
             stdout.contains(expected),
             "the run must print {expected:?}: {stdout}"
+        );
+    }
+}
+
+/// On a host that has a config, `--session-auth` writes nothing and prints reload steps only when
+/// `session_auth = true` is not already set in the config.
+#[test]
+fn session_auth_on_a_configured_host_writes_nothing_and_follows_the_config() {
+    let steps = "--session-auth writes nothing on a host that has a config.";
+    for (name, extra, args, has_steps, already_on) in [
+        (
+            "options-session-auth-on",
+            "session_auth = true\n",
+            &["--session-auth"][..],
+            false,
+            true,
+        ),
+        (
+            "options-session-auth-off",
+            "",
+            &["--session-auth"][..],
+            true,
+            false,
+        ),
+        (
+            "options-session-auth-commented",
+            "#session_auth = true\n",
+            &["--session-auth"][..],
+            true,
+            false,
+        ),
+    ] {
+        let root = configured_root_with(name, extra);
+        let stubs = plant_root_stubs(&root, 0, "active");
+        let config_path = root.join("etc/volto/config.toml");
+        let before = fs::read(&config_path).expect("the planted config");
+        let entries = conf_dir_entries(&root);
+
+        let output = run_full_install_with_stubs(&root, &stubs, args);
+
+        let stdout = stdout_of(&output);
+        assert!(output.status.success(), "{name}: {}", stderr_of(&output));
+        assert_eq!(fs::read(&config_path).ok(), Some(before), "{name}");
+        assert_eq!(
+            conf_dir_entries(&root),
+            entries,
+            "{name}: no file may appear"
+        );
+        assert_eq!(stdout.contains(steps), has_steps, "{name}: {stdout}");
+        if has_steps {
+            for expected in [
+                "set session_auth = true under [server] in ",
+                "systemctl reload volto",
+            ] {
+                assert!(stdout.contains(expected), "{name}: {expected:?}: {stdout}");
+            }
+        }
+        assert_eq!(
+            stdout.contains("sets session_auth = true already, so there is nothing to add"),
+            already_on,
+            "{name}: {stdout}"
         );
     }
 }

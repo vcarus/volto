@@ -11,7 +11,7 @@
 use super::*;
 
 /// The question each choice is asked with, in the order they are asked.
-const QUESTIONS: [&str; 11] = [
+const QUESTIONS: [&str; 12] = [
     "Certificate name (SNI) [",
     "UDP port [",
     "Username [",
@@ -22,6 +22,7 @@ const QUESTIONS: [&str; 11] = [
     "Generate an ML-DSA certificate? [",
     "Generate an obfuscation key? [",
     "Turn on forward error correction? [",
+    "Turn on session authentication? [",
     "Install with these choices? [",
 ];
 
@@ -113,7 +114,7 @@ fn every_answer_is_taken_as_the_option_would_be() {
         &real_binary(),
         &[],
         &[],
-        "volto.test\n4433\nalice\ncorrect-horse-battery\npublic.example\nyes\ny\nYes\nYES\ny\n\n",
+        "volto.test\n4433\nalice\ncorrect-horse-battery\npublic.example\nyes\ny\nYes\nYES\ny\ny\n\n",
     );
 
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
@@ -128,6 +129,7 @@ fn every_answer_is_taken_as_the_option_would_be() {
         "  require ECH:      yes",
         "  ML-DSA pair:      yes",
         "  FEC:              yes",
+        "  session auth:     yes",
     ] {
         assert!(
             written.lines().any(|printed| printed == line),
@@ -151,6 +153,7 @@ fn every_answer_is_taken_as_the_option_would_be() {
         "ml_dsa_key = ",
         "obfuscation_key = ",
         "fec = true",
+        "session_auth = true",
     ] {
         assert!(
             config.lines().any(|line| line.starts_with(prefix)),
@@ -165,7 +168,7 @@ fn every_answer_is_taken_as_the_option_would_be() {
 #[test]
 fn enter_on_every_question_is_the_run_without_options() {
     let root = host_root("interactive-enter");
-    let (output, written) = run_interactive(&root, &real_binary(), &[], &[], &"\n".repeat(9));
+    let (output, written) = run_interactive(&root, &real_binary(), &[], &[], &"\n".repeat(10));
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
     assert_eq!(
         questions_asked(&written),
@@ -208,7 +211,7 @@ fn a_choice_given_is_not_asked_again() {
         &root,
         &real_binary(),
         &["--sni", "volto.test", "-u", "alice", "--ml-dsa"],
-        &[("SNI_GATE", "0")],
+        &[("SNI_GATE", "0"), ("SESSION_AUTH", "0")],
         &"\n".repeat(5),
     );
 
@@ -263,7 +266,7 @@ fn a_refused_answer_is_asked_again_with_the_options_reason() {
         &real_binary(),
         &[],
         &[],
-        "a..b\nvolto.test\n99999\nabc\n99999999999999999999\n4433\na:b\nalice\n\n192.0.2.1\n\nmaybe\nno\n\n\n\n",
+        "a..b\nvolto.test\n99999\nabc\n99999999999999999999\n4433\na:b\nalice\n\n192.0.2.1\n\nmaybe\nno\n\n\n\n\n",
     );
 
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
@@ -305,7 +308,7 @@ fn an_answer_that_the_other_choices_rule_out_is_asked_again() {
         &real_binary(),
         &["--require-ech"],
         &[],
-        &format!("\n\n\n\n\n{ECH_PUBLIC_NAME}\n\n\n\n\n"),
+        &format!("\n\n\n\n\n{ECH_PUBLIC_NAME}\n\n\n\n\n\n"),
     );
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
     let reason = refusal(&["--require-ech"]);
@@ -324,7 +327,7 @@ fn an_answer_that_the_other_choices_rule_out_is_asked_again() {
         &old,
         &["--sni", "volto.test", "-u", "alice", "-w", "hunter2"],
         &[],
-        "\n\n\nyes\nno\n\n\n",
+        "\n\n\nyes\nno\n\n\n\n",
     );
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
     assert!(
@@ -355,7 +358,7 @@ fn fec_given_rules_out_no_obfuscation_key_and_is_not_asked() {
         &real_binary(),
         &[&given[..], &["--fec"]].concat(),
         &[],
-        "\n\n\n\nno\nyes\n\n",
+        "\n\n\n\nno\nyes\n\n\n",
     );
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
     let reason = refusal(&["--fec"]);
@@ -382,7 +385,7 @@ fn fec_given_rules_out_no_obfuscation_key_and_is_not_asked() {
         &real_binary(),
         &given,
         &[("FEC", "0")],
-        "\n\n\n\nyes\n\n",
+        "\n\n\n\nyes\n\n\n",
     );
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
     assert!(
@@ -444,7 +447,7 @@ fn the_word_shown_as_a_default_means_the_default() {
         &real_binary(),
         &[],
         &[],
-        "\n\n\ngenerated\nnone\n\n\n\n\n",
+        "\n\n\ngenerated\nnone\n\n\n\n\n\n",
     );
 
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
@@ -476,7 +479,7 @@ fn the_word_shown_as_a_default_means_the_default() {
         &real_binary(),
         &["--require-ech"],
         &[],
-        &format!("\n\n\n\nnone\n{ECH_PUBLIC_NAME}\n\n\n\n\n"),
+        &format!("\n\n\n\nnone\n{ECH_PUBLIC_NAME}\n\n\n\n\n\n"),
     );
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
     let reason = refusal(&["--require-ech"]);
@@ -498,7 +501,7 @@ fn no_at_the_confirmation_writes_nothing() {
         &real_binary(),
         &[],
         &[],
-        &format!("{}no\n", "\n".repeat(8)),
+        &format!("{}no\n", "\n".repeat(9)),
     );
 
     assert!(!output.status.success(), "{}", stdout_of(&output));
@@ -724,7 +727,7 @@ fn the_name_question_offers_no_default_when_the_certificate_gives_none() {
         &real_binary(),
         &[],
         &[],
-        &format!("\nvolto.test\n{}", "\n".repeat(8)),
+        &format!("\nvolto.test\n{}", "\n".repeat(9)),
     );
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
     assert!(
@@ -753,7 +756,7 @@ fn the_name_question_offers_no_default_when_the_certificate_gives_none() {
         &real_binary(),
         &["--force"],
         &[],
-        &format!("volto.test\n{}", "\n".repeat(8)),
+        &format!("volto.test\n{}", "\n".repeat(9)),
     );
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
     assert_eq!(
