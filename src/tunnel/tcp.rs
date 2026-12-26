@@ -360,23 +360,31 @@ pub(crate) fn too_long(authority: &str, stream_id: u64) -> bool {
 /// after the last colon unless the host is an IP literal, whose brackets keep its colons apart from
 /// the port's.
 pub fn split_authority(authority: &str) -> Result<(&str, u16), &'static str> {
-    if authority.contains('@') {
+    let bytes = authority.as_bytes();
+    if bytes.contains(&b'@') {
         return Err("userinfo is not allowed in a CONNECT authority");
     }
 
-    let (host, port) = if authority.starts_with('[') {
-        let end = authority.find(']').ok_or("unterminated IPv6 literal")?;
-        let port = authority[end + 1..]
-            .strip_prefix(':')
-            .ok_or("missing port after IPv6 literal")?;
-        (&authority[..=end], port)
+    let (host, port) = if bytes.first() == Some(&b'[') {
+        let end = bytes
+            .iter()
+            .position(|&b| b == b']')
+            .ok_or("unterminated IPv6 literal")?;
+        if bytes.get(end + 1) != Some(&b':') {
+            return Err("missing port after IPv6 literal");
+        }
+        (&authority[..=end], &authority[end + 2..])
     } else {
-        let (host, port) = authority.rsplit_once(':').ok_or("missing port")?;
-        if host.contains(':') {
+        let colon = bytes
+            .iter()
+            .rposition(|&b| b == b':')
+            .ok_or("missing port")?;
+        let host = &authority[..colon];
+        if host.as_bytes().contains(&b':') {
             // Ambiguous with host:port; brackets are mandatory.
             return Err("unbracketed IPv6 literal");
         }
-        (host, port)
+        (host, &authority[colon + 1..])
     };
 
     let host = tunnel::parse_host(host)?;

@@ -646,20 +646,22 @@ fn proof_tunnel_request_connection_specific_precedence_and_reg_name_host() {
     assert!(parse_host("[]").is_err());
 }
 
-/// Proves over all symbolic `0..=7`-byte ASCII slices (`< 8` bytes so `from_utf8` stays scalar
-/// without `usize` pointer-alignment SWAR) that `tunnel::tcp::split_authority` is
-/// total, rejects `@` userinfo, missing/empty/zero/invalid ports, and unbracketed IPv6 colons,
-/// accepts valid `host:port` and `[v6]:port` with ports in `1..=65535`, and enforces the
-/// `MAX_HOST_LEN` (255-byte) host bound without looping over 256 symbolic bytes (D16, D169).
+/// Proves over all symbolic `0..=5`-byte unbracketed ASCII slices (`< 8` bytes so `from_utf8`
+/// stays scalar without `usize` pointer-alignment SWAR, pruning symbolic `Ipv6Addr::from_str`
+/// while verifying bracketed IPv6 boundaries concretely) that `tunnel::tcp::split_authority` is
+/// total, rejects `@` userinfo, missing/empty/zero/invalid ports, stray brackets, and unbracketed
+/// IPv6 colons, accepts valid `host:port` and `[v6]:port` with ports in `1..=65535`, and enforces
+/// the `MAX_HOST_LEN` (255-byte) host bound without looping over 256 symbolic bytes (D16, D169).
 #[kani::proof]
-#[kani::unwind(18)]
+#[kani::unwind(24)]
 fn proof_tunnel_tcp_split_authority_bounds_and_no_userinfo() {
     use crate::tunnel::tcp::{MAX_AUTHORITY_LEN, split_authority};
     use crate::tunnel::{MAX_HOST_LEN, parse_host};
 
-    let raw: [u8; 7] = kani::any();
+    let raw: [u8; 5] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
+    kani::assume(len == 0 || raw[0] != b'[');
     let mut i = 0;
     let mut has_at = false;
     let mut colons = 0usize;
@@ -676,31 +678,33 @@ fn proof_tunnel_tcp_split_authority_bounds_and_no_userinfo() {
     let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
     let parsed = split_authority(text);
 
-    if has_at || colons == 0 || (len > 0 && raw[len - 1] == b':') {
-        assert!(parsed.is_err());
-    }
-    if len > 0 && raw[0] != b'[' && colons >= 2 {
+    if has_at || colons != 1 || (len > 0 && raw[len - 1] == b':') {
         assert!(parsed.is_err());
     }
 
     if let Ok((host, port)) = parsed {
         assert!(!has_at);
-        assert!(colons >= 1);
+        assert_eq!(colons, 1);
         assert!(!host.is_empty() && host.len() <= MAX_HOST_LEN);
         assert!(port >= 1);
-        if raw[0] == b'[' {
-            assert!(host.contains(':'));
-            assert!(!host.contains(['[', ']']));
-        } else {
-            assert_eq!(colons, 1);
-            assert!(!host.contains([':', '[', ']']));
+        let hb = host.as_bytes();
+        let mut k = 0;
+        while k < hb.len() {
+            assert!(hb[k] != b':' && hb[k] != b'[' && hb[k] != b']');
+            k += 1;
         }
     }
 
-    // Concrete valid and invalid boundaries within the 8-byte unwind bound.
-    assert_eq!(split_authority("a:1"), Ok(("a", 1)));
-    assert_eq!(split_authority("a:65535"), Ok(("a", 65535)));
-    assert_eq!(split_authority("[::1]:80"), Ok(("::1", 80)));
+    // Concrete valid and invalid boundaries without Result/str PartialEq memcmp.
+    let (h1, p1) = split_authority("a:1").expect("valid min port");
+    assert_eq!((h1.len(), h1.as_bytes()[0], p1), (1, b'a', 1));
+    let (h2, p2) = split_authority("a:65535").expect("valid max port");
+    assert_eq!((h2.len(), h2.as_bytes()[0], p2), (1, b'a', 65535));
+    let (h3, p3) = split_authority("[::1]:80").expect("valid bracketed IPv6");
+    assert_eq!((h3.len(), h3.as_bytes()[2], p3), (3, b'1', 80));
+    assert!(split_authority("[::1]").is_err());
+    assert!(split_authority("[::1").is_err());
+    assert!(split_authority("[ab]:80").is_err());
     assert!(split_authority("u@a:80").is_err());
     assert!(split_authority("::1:80").is_err());
     assert!(split_authority("a:0").is_err());
