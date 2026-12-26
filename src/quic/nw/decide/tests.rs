@@ -386,3 +386,21 @@ fn failure_count_and_backoff_saturate_without_overflow() {
     assert_eq!(saturating_deadline(now, SILENT), now + SILENT);
     assert!(saturating_deadline(now, Duration::MAX) > now);
 }
+
+/// `Decide::new_id` wraps across `FlowId::MAX` cleanly under `overflow-checks = true` and yields
+/// distinct consecutive `FlowId`s.
+#[test]
+fn new_id_wraps_cleanly_across_flow_id_max() {
+    let mut decide = Decide::new(Instant::now());
+    decide.next_id = FlowId::MAX;
+
+    let max_id = decide.new_id();
+    let wrapped_zero = decide.new_id();
+    let wrapped_one = decide.new_id();
+
+    assert_eq!(max_id, FlowId::MAX);
+    assert_eq!(wrapped_zero, 0);
+    assert_eq!(wrapped_one, 1);
+    assert_ne!(max_id, wrapped_zero);
+    assert_ne!(wrapped_zero, wrapped_one);
+}

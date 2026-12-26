@@ -303,10 +303,12 @@ impl Decide {
         actions
     }
 
-    /// An id no flow has had.
+    /// Returns the next flow id, wrapping across `FlowId::MAX` without panicking under
+    /// `overflow-checks = true`. `FIRST_FLOW` (`0`) is a valid flow id rather than a sentinel, so
+    /// plain `wrapping_add(1)` preserves distinct consecutive ids across the wrap boundary.
     pub(crate) fn new_id(&mut self) -> FlowId {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
         id
     }
 
