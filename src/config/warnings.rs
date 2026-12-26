@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::{Config, EXAMPLE_PLACEHOLDER_PASSWORD, Limits};
+use super::{Config, DEFAULT_KEEP_ALIVE_INTERVAL, EXAMPLE_PLACEHOLDER_PASSWORD, Limits};
 
 impl Limits {
     /// Configured UDP socket receive buffer size in bytes, or `0` to keep the OS default.
@@ -456,6 +456,16 @@ impl Config {
                 BASE.to_owned()
             };
             warnings.push(warning);
+        } else if self.limits.keep_alive_interval >= 30 {
+            warnings.push(format!(
+                "limits.keep_alive_interval = {}s meets or exceeds the typical 30s UDP conntrack \
+                 timeout of NATs and relays doing UDP DNAT: an idle connection can be dropped \
+                 silently even though limits.max_idle_timeout is {}s; keep it below 30s \
+                 ({} by default)",
+                self.limits.keep_alive_interval,
+                self.limits.max_idle_timeout,
+                DEFAULT_KEEP_ALIVE_INTERVAL,
+            ));
         }
 
         if !self.limits.mtu_discovery {

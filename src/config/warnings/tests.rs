@@ -52,6 +52,45 @@ fn the_keep_alive_warning_gives_its_reason_only_where_it_holds() {
     }
 }
 
+/// Raising `max_idle_timeout` above 60 s lets `keep_alive_interval >= 30` pass the half-idle ratio
+/// check, while still risking silent drops behind NATs and relays whose UDP conntrack entries
+/// expire at 30 s. 29 s is the highest interval that stays quiet; 30 s and above warn.
+#[test]
+fn keep_alive_interval_at_or_above_30s_warns_about_udp_conntrack_expiry() {
+    let quiet = parse("[limits]\nmax_idle_timeout = 120\nkeep_alive_interval = 29");
+    assert_valid_apart_from_certs(&quiet, "keep_alive_interval = 29");
+    assert!(
+        !quiet
+            .warnings()
+            .iter()
+            .any(|w| w.contains("keep_alive_interval")),
+        "29s must not warn: {:?}",
+        quiet.warnings()
+    );
+
+    for interval in [30, 45] {
+        let cfg = parse(&format!(
+            "[limits]\nmax_idle_timeout = 120\nkeep_alive_interval = {interval}"
+        ));
+        assert_valid_apart_from_certs(&cfg, &format!("keep_alive_interval = {interval}"));
+        let warnings = cfg.warnings();
+        let warning = warnings
+            .iter()
+            .find(|w| w.starts_with(&format!("limits.keep_alive_interval = {interval}s")))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected conntrack warning at keep_alive_interval = {interval}: {warnings:?}"
+                )
+            });
+        assert!(
+            warning.contains("30s UDP conntrack")
+                && warning.contains("limits.max_idle_timeout is 120s")
+                && warning.contains("below 30s (20 by default)"),
+            "unexpected warning text: {warning}"
+        );
+    }
+}
+
 /// With discovery off there is no search to bound, and a key the operator wrote deserves a word
 /// about why nothing changed. That holds for a written value equal to the default too: the operator
 /// still set it.
