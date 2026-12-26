@@ -183,16 +183,16 @@ impl Client {
     ) -> crate::quic::Stopped {
         let mut tunnels = JoinSet::new();
         let activity = Arc::new(Activity::new());
-        // Once a quiet stop is asked for: its silence, and the moment its limit ends the wait.
-        let mut asked: Option<(Duration, Instant)> = None;
-        let started = Instant::now();
+        // Once a quiet stop is asked for, its required silence; `stop_deadline` holds its limit.
+        let mut asked: Option<Duration> = None;
+        let stop_deadline = tokio::time::sleep_until(Instant::now());
         let link = self.link.clone();
         let opening = tokio::spawn(async move { link.open_at_start().await });
-        tokio::pin!(stop, quiet);
+        tokio::pin!(stop, quiet, stop_deadline);
         let stopped = loop {
             // The arms that wait on these are polled only once asked, so the defaults are never
             // waited for.
-            let (silence, deadline) = asked.unwrap_or((Duration::ZERO, started));
+            let silence = asked.unwrap_or(Duration::ZERO);
             tokio::select! {
                 // The accept comes before every arm that ends the wait, so that a connection ready
                 // in the same poll as the quiet moment is taken: it is a relay. The reaping comes
@@ -221,7 +221,10 @@ impl Client {
                         "bauta stops when its tunnels have been quiet, or when the limit has passed"
                     );
                     activity.watch();
-                    asked = Some((requested.silence, Instant::now() + requested.limit));
+                    stop_deadline
+                        .as_mut()
+                        .reset(Instant::now() + requested.limit);
+                    asked = Some(requested.silence);
                 }
                 () = std::future::ready(()), if asked.is_some() && tunnels.is_empty() => {
                     break crate::quic::Stopped::Shutdown;
@@ -229,7 +232,7 @@ impl Client {
                 () = activity.quiet_for(silence), if asked.is_some() => {
                     break crate::quic::Stopped::Shutdown;
                 }
-                () = tokio::time::sleep_until(deadline), if asked.is_some() => {
+                () = &mut stop_deadline, if asked.is_some() => {
                     info!(
                         log_id = "k3v8pq2d",
                         connections = tunnels.len(),

@@ -245,6 +245,12 @@ nwshim *nwshim_open(const char *remote_ip, uint16_t remote_port, unsigned interf
     s->cb = *cb;
     s->want_posted = recv_outstanding;
     s->q = dispatch_queue_create("volto.nwflow", DISPATCH_QUEUE_SERIAL);
+    if (!s->q) {
+        nw_release(conn);
+        free(s);
+        errno = ENOMEM;
+        return NULL;
+    }
     dispatch_set_context(s->q, s);
     dispatch_set_finalizer_f(s->q, finalize);
     nw_connection_set_queue(s->conn, s->q);

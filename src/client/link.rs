@@ -479,11 +479,14 @@ impl Link {
             });
             tokio::pin!(controller);
             let mut last_tx_work = tx_work(&quic).unwrap_or(0);
-            let mut next_keep_alive = Instant::now()
-                + crate::jitter::between(
-                    crate::quic::CLIENT_KEEP_ALIVE_MIN,
-                    crate::quic::CLIENT_KEEP_ALIVE_MAX,
-                );
+            let keep_alive = tokio::time::sleep_until(
+                Instant::now()
+                    + crate::jitter::between(
+                        crate::quic::CLIENT_KEEP_ALIVE_MIN,
+                        crate::quic::CLIENT_KEEP_ALIVE_MAX,
+                    ),
+            );
+            tokio::pin!(keep_alive);
             let mut stall_tick = tokio::time::interval_at(
                 Instant::now() + STALL_CHECK_INTERVAL,
                 STALL_CHECK_INTERVAL,
@@ -511,12 +514,13 @@ impl Link {
                     _ = stall_tick.tick(), if goaway.borrow().is_none() => {
                         stall.poll(&weak, &server);
                     }
-                    () = tokio::time::sleep_until(next_keep_alive) => {
-                        next_keep_alive = Instant::now()
+                    () = &mut keep_alive => {
+                        let next_keep_alive = Instant::now()
                             + crate::jitter::between(
                                 crate::quic::CLIENT_KEEP_ALIVE_MIN,
                                 crate::quic::CLIENT_KEEP_ALIVE_MAX,
                             );
+                        keep_alive.as_mut().reset(next_keep_alive);
                         rule.check();
                         if rule.closed().is_none()
                             && let Some(current_work) = tx_work(&quic)
