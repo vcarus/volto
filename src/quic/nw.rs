@@ -334,7 +334,10 @@ impl Supervisor {
             let actions = tokio::select! {
                 Some((id, report)) = inbox.recv() => {
                     if self.decide.path_event(id, &report) {
-                        self.path_events.send_modify(|count| *count += 1);
+                        // Wrapping preserves equality-based retry invalidation (`Retry::holds`)
+                        // without panicking under `overflow-checks = true`.
+                        self.path_events
+                            .send_modify(|count| *count = count.wrapping_add(1));
                     }
                     self.decide.report(id, report, Instant::now())
                 }
@@ -428,9 +431,9 @@ impl Supervisor {
             }
             Action::Rebind { id, old, new } => {
                 let next = self.candidate.take()?;
-                let interface = |path: &Option<volto_nwflow::Path>| {
-                    path.as_ref().map(|path| path.interface.clone())
-                };
+                fn interface(path: &Option<volto_nwflow::Path>) -> Option<&str> {
+                    path.as_ref().map(|path| path.interface.as_str())
+                }
                 let local =
                     |path: &Option<volto_nwflow::Path>| path.as_ref().and_then(|path| path.local);
                 let max_datagram =

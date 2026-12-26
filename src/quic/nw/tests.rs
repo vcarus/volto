@@ -466,3 +466,38 @@ async fn bauta_opens_the_socket_a_failed_fallback_left_out_at_its_next_attempt()
     assert_eq!(running.await.unwrap(), crate::quic::Stopped::Shutdown);
     serving.abort();
 }
+
+/// Advancing `path_events` from `u64::MAX` wraps to `0` without panicking under
+/// `overflow-checks = true`, and notifies subscribers with a distinct value so equality-based
+/// retry invalidation (`Retry::holds`) still triggers.
+#[tokio::test]
+async fn path_events_counter_wraps_from_u64_max_to_zero() {
+    let client = client();
+    let (reports, inbox) = mpsc::unbounded_channel();
+    let path_events = watch::Sender::new(u64::MAX);
+    let mut seen = path_events.subscribe();
+    let target = Target {
+        remote: SERVER,
+        interface: None,
+    };
+    let supervisor = Supervisor::new(&under(&client), target, reports.clone(), path_events)
+        .expect("open supervisor");
+    let (_targets, retargets) = mpsc::unbounded_channel();
+    let running = tokio::spawn(supervisor.run(inbox, retargets));
+
+    // Clear the first flow's initial `retargeted` suppression before sending a viable path event.
+    reports
+        .send((FIRST_FLOW, Report::Event(Event::Viable(false))))
+        .expect("send non-viable report");
+    reports
+        .send((FIRST_FLOW, Report::Event(Event::Viable(true))))
+        .expect("send viable report");
+
+    tokio::time::timeout(Duration::from_secs(5), seen.changed())
+        .await
+        .expect("path_events changed within timeout")
+        .expect("path_events channel stays open");
+    assert_eq!(*seen.borrow(), 0);
+    assert_ne!(*seen.borrow(), u64::MAX);
+    running.abort();
+}
