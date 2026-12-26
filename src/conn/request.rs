@@ -462,17 +462,24 @@ impl MessageRefusal {
 /// credential count lets [`judge`] reuse it for [`session_branch`] without scanning `req.fields`
 /// twice.
 pub(super) fn check_message(req: &Request) -> Result<usize, MessageRefusal> {
-    // RFC 9114 §4.2 makes a message carrying a connection-specific field malformed. The other half
-    // of the same sentence, the `Connection` field itself, is refused in the codec, which is
-    // earlier still. Judging this half after the credentials check would answer one MUST with 407
-    // to an unauthenticated peer and 400 to an authenticated one.
-    if let Some(field) = tunnel::connection_specific_field(req) {
+    // RFC 9114 §4.2 makes a message carrying a connection-specific field malformed. Judging it
+    // before credentials ensures one MUST answers 400 regardless of auth state, and capping
+    // credential values before trying any stops one request from batching guesses. Walk
+    // `req.fields` once, using a bitmask to preserve `CONNECTION_SPECIFIC_FIELDS` precedence.
+    let mut forbidden_mask = 0u8;
+    let mut offered = 0usize;
+    for (name, _) in req.fields.iter() {
+        if let Some(index) = tunnel::connection_specific_index(name) {
+            forbidden_mask |= 1u8 << index;
+        } else if auth::is_credential_field(name) {
+            offered += 1;
+        }
+    }
+
+    if let Some(field) = tunnel::first_connection_specific(forbidden_mask) {
         return Err(MessageRefusal::ConnectionSpecificField(field));
     }
 
-    // Before any credential is tried, so none is charged: without this check a request could carry
-    // a batch of guesses and draw a single 407.
-    let offered = auth::credential_values(&req.fields);
     if offered > auth::MAX_CREDENTIAL_VALUES {
         return Err(MessageRefusal::TooManyCredentials(offered));
     }

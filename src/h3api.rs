@@ -51,6 +51,7 @@ pub use crate::h3::connection::{
 };
 pub use crate::h3::error::{Code, ConnectionError, StreamError, Violation};
 pub use crate::h3::frame::{DATA_HEADER_ROOM, READ_AHEAD_CHUNKS};
+#[cfg(any(test, doc))]
 pub(crate) use crate::h3::message::CONNECTION_SPECIFIC_FIELDS;
 pub use crate::h3::message::{FieldValue, Fields, Method, Request, Status};
 pub use crate::h3::settings::Extensions;

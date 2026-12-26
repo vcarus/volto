@@ -147,6 +147,33 @@ fn the_field_check_comes_before_the_credential_count() {
     );
 }
 
+/// Multiple connection-specific fields keep `CONNECTION_SPECIFIC_FIELDS` precedence regardless of
+/// wire order, and clean requests return the exact credential value count.
+#[test]
+fn check_message_keeps_precedence_and_counts_credentials() {
+    let multi = request_with(&[
+        ("upgrade", "h2c"),
+        ("keep-alive", "timeout=5"),
+        ("authorization", "Basic eA=="),
+    ]);
+    assert_eq!(
+        check_message(&multi),
+        Err(MessageRefusal::ConnectionSpecificField("keep-alive"))
+    );
+
+    let two = request_with(&[
+        ("proxy-authorization", "Basic eA=="),
+        ("authorization", "Basic eQ=="),
+    ]);
+    assert_eq!(check_message(&two), Ok(2));
+
+    let dup = request_with(&[
+        ("proxy-authorization", "Basic eA=="),
+        ("proxy-authorization", "Basic eQ=="),
+    ]);
+    assert_eq!(check_message(&dup), Ok(2));
+}
+
 /// The request dump runs before the credentials check, so a peer that has not authenticated chooses
 /// how long its `:path` and `:method` are. Both are cut to what [`bounded`] keeps, like every other
 /// peer token a log line carries.

@@ -288,6 +288,7 @@ fn credentials(fields: &Fields) -> impl Iterator<Item = &FieldValue> {
 /// Counted rather than judged here, so the caller decides what to do with the number and this stays
 /// the one place that knows which fields carry credentials. Compare it against
 /// [`MAX_CREDENTIAL_VALUES`].
+#[cfg(test)]
 pub(crate) fn credential_values(fields: &Fields) -> usize {
     credentials(fields).count()
 }
