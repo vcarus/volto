@@ -144,29 +144,16 @@ impl ClientConnection {
         use std::pin::Pin;
         use std::task::{Context, Poll, Waker};
 
-        const KEEP_ALIVE_FRAME: [u8; 2] = [0x21, 0x00];
         let Ok(mut control) = self.core.control.try_lock() else {
             return false;
         };
-        let mut pending = if self.keep_alive_pending_zero.load(Ordering::Relaxed) {
-            &KEEP_ALIVE_FRAME[1..]
-        } else {
-            &KEEP_ALIVE_FRAME[..]
-        };
         let mut cx = Context::from_waker(Waker::noop());
-        let mut wrote_any = false;
-        while !pending.is_empty() {
+        write_keep_alive_step(&self.keep_alive_pending_zero, |pending| {
             match Pin::new(&mut *control).poll_write(&mut cx, pending) {
-                Poll::Ready(Ok(n)) if n > 0 => {
-                    wrote_any = true;
-                    pending = &pending[n..];
-                }
-                _ => break,
+                Poll::Ready(Ok(n)) => n,
+                _ => 0,
             }
-        }
-        self.keep_alive_pending_zero
-            .store(pending.len() == 1, Ordering::Relaxed);
-        wrote_any
+        })
     }
 
     /// Sends a classic CONNECT for `authority`, with `fields` after the pseudo-header fields.
@@ -472,16 +459,10 @@ impl DatagramSender {
     /// and the request learns of an ended connection from its stream.
     pub(crate) fn send(&self, payload: UdpPayloadBuf) -> Result<(), UdpPayloadBuf> {
         let len = self.prefix_len.saturating_add(payload.payload().len());
-        let limit = self.limit.load(Ordering::Relaxed);
-        if limit == 0 {
+        if !check_datagram_limit(&self.limit, len, || {
+            self.quic.max_datagram_size().unwrap_or(0)
+        }) {
             return Err(payload);
-        }
-        if len > limit {
-            let fresh = self.quic.max_datagram_size().unwrap_or(0);
-            self.limit.store(fresh, Ordering::Relaxed);
-            if len > fresh {
-                return Err(payload);
-            }
         }
         if let Err(quicapi::SendDatagramError::TooLarge) = self
             .quic
@@ -628,6 +609,53 @@ fn saturating_deadline(now: tokio::time::Instant, mut within: Duration) -> tokio
         }
     }
     now
+}
+
+/// Polls one non-blocking RFC 9114 §7.2.8 `[0x21, 0x00]` keep-alive write through `try_write`,
+/// updating `pending_zero` when only the leading `0x21` byte was accepted so the next tick resumes
+/// with `0x00` without corrupting control-stream framing.
+fn write_keep_alive_step(
+    pending_zero: &AtomicBool,
+    mut try_write: impl FnMut(&[u8]) -> usize,
+) -> bool {
+    const KEEP_ALIVE_FRAME: [u8; 2] = [0x21, 0x00];
+    let mut pending = if pending_zero.load(Ordering::Relaxed) {
+        &KEEP_ALIVE_FRAME[1..]
+    } else {
+        &KEEP_ALIVE_FRAME[..]
+    };
+    let mut wrote_any = false;
+    while !pending.is_empty() {
+        let n = try_write(pending);
+        if n == 0 {
+            break;
+        }
+        wrote_any = true;
+        pending = &pending[n..];
+    }
+    pending_zero.store(pending.len() == 1, Ordering::Relaxed);
+    wrote_any
+}
+
+/// Checks whether `wire_len` fits in `cached`, refreshing from `live_max` on an oversize probe so
+/// PMTUD growth is observed immediately while a peer advertising zero datagram size is refused.
+fn check_datagram_limit(
+    cached: &AtomicUsize,
+    wire_len: usize,
+    live_max: impl FnOnce() -> usize,
+) -> bool {
+    let limit = cached.load(Ordering::Relaxed);
+    if limit == 0 {
+        return false;
+    }
+    if wire_len > limit {
+        let fresh = live_max();
+        cached.store(fresh, Ordering::Relaxed);
+        if wire_len > fresh {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]

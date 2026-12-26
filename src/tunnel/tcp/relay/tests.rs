@@ -583,3 +583,436 @@ async fn an_idle_target_to_client_pump_ends_cleanly_without_target_bytes() {
     .expect("target_to_client exits on teardown");
     assert_eq!(carried.load(Ordering::Relaxed), 0);
 }
+
+// -----------------------------------------------------------------------
+// Exhaustive BFS model check of TCP relay close semantics (D49, D87, D147, D169)
+// -----------------------------------------------------------------------
+
+/// Exhaustively explores the two-pump TCP relay close state machine across RFC 9114 §4.4
+/// half-close, target I/O error, client reset / `STOP_SENDING`, half-close write-stall timeout,
+/// and post-EOF QUIC ACK delivery vs silence-timeout interleavings.
+#[test]
+fn model_check_tcp_relay_close_state_machine() {
+    use std::collections::{BTreeSet, VecDeque};
+
+    use crate::h3api::Code;
+
+    /// Ordered mirror of `super::State` for `BTreeSet` state deduplication.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum SharedState {
+        Running,
+        ClientFinished,
+        TargetEof,
+        TornDownClientAbort,
+        TornDownTargetError,
+    }
+
+    impl SharedState {
+        fn into_relay(self) -> State {
+            match self {
+                Self::Running => State::Running,
+                Self::ClientFinished => State::ClientFinished,
+                Self::TargetEof => State::TargetEof,
+                Self::TornDownClientAbort => State::TornDown(Teardown::ClientAbort),
+                Self::TornDownTargetError => State::TornDown(Teardown::TargetError),
+            }
+        }
+
+        fn teardown(self) -> Option<Teardown> {
+            match self {
+                Self::TornDownClientAbort => Some(Teardown::ClientAbort),
+                Self::TornDownTargetError => Some(Teardown::TargetError),
+                _ => None,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum UploadPhase {
+        Reading,
+        Writing,
+        ExitedCleanFin,
+        ExitedClientAborted,
+        ExitedStoppedClientAbort,
+        ExitedStoppedTargetError,
+    }
+
+    impl UploadPhase {
+        fn is_active(self) -> bool {
+            matches!(self, Self::Reading | Self::Writing)
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum ResponsePhase {
+        Reading,
+        Writing,
+        WaitingAck,
+        ExitedCleanAck,
+        ExitedFinishedThenClientAbort,
+        ExitedClientLeft,
+        ExitedResetClientAbort,
+        ExitedResetTargetError,
+    }
+
+    impl ResponsePhase {
+        fn is_active(self) -> bool {
+            matches!(self, Self::Reading | Self::Writing | Self::WaitingAck)
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum WireCode {
+        None,
+        ConnectError,
+        RequestCancelled,
+    }
+
+    impl WireCode {
+        fn from_teardown(reason: Teardown) -> Self {
+            match reason.code() {
+                c if c == Code::H3_CONNECT_ERROR => Self::ConnectError,
+                c if c == Code::H3_REQUEST_CANCELLED => Self::RequestCancelled,
+                other => panic!("unexpected teardown code {other:?}"),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    struct RelayModel {
+        shared: SharedState,
+        upload: UploadPhase,
+        response: ResponsePhase,
+        target_fin_sent: bool,
+        target_reset_armed: bool,
+        h3_resp_finished: bool,
+        h3_resp_reset: WireCode,
+        h3_req_stop_code: WireCode,
+    }
+
+    let initial = RelayModel {
+        shared: SharedState::Running,
+        upload: UploadPhase::Reading,
+        response: ResponsePhase::Reading,
+        target_fin_sent: false,
+        target_reset_armed: false,
+        h3_resp_finished: false,
+        h3_resp_reset: WireCode::None,
+        h3_req_stop_code: WireCode::None,
+    };
+
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(initial);
+    queue.push_back(initial);
+
+    let mut terminal_count = 0usize;
+    let mut saw_clean_both_fin = false;
+    let mut saw_half_close_parked_read = false;
+    let mut saw_target_error_after_resp_finish = false;
+
+    while let Some(s) = queue.pop_front() {
+        // Invariant 1: Clean client FIN shuts down target write without aborting target read.
+        assert_eq!(s.target_fin_sent, s.upload == UploadPhase::ExitedCleanFin);
+        if s.upload == UploadPhase::ExitedCleanFin && s.response == ResponsePhase::Reading {
+            saw_half_close_parked_read = true;
+            assert!(
+                !s.target_reset_armed,
+                "clean client FIN must not arm target reset while target read is parked: {s:?}"
+            );
+        }
+
+        // Invariant 2: Once the HTTP/3 response stream has cleanly finished (target EOF), a target
+        // error on the upload side never resets the response stream with H3_CONNECT_ERROR.
+        if s.h3_resp_finished {
+            assert_ne!(
+                s.h3_resp_reset,
+                WireCode::ConnectError,
+                "already-finished response must never be reset with H3_CONNECT_ERROR: {s:?}"
+            );
+        }
+        if s.h3_resp_finished && s.shared == SharedState::TornDownTargetError {
+            saw_target_error_after_resp_finish = true;
+        }
+
+        // Invariant 3: Client abort or target error wire codes match `Teardown::code` (RFC 9114
+        // §4.4, D49).
+        if s.upload == UploadPhase::ExitedStoppedClientAbort {
+            assert_eq!(s.h3_req_stop_code, WireCode::RequestCancelled);
+            assert!(s.target_reset_armed);
+        }
+        if s.upload == UploadPhase::ExitedStoppedTargetError {
+            assert_eq!(s.h3_req_stop_code, WireCode::ConnectError);
+            assert!(s.target_reset_armed);
+        }
+        if s.response == ResponsePhase::ExitedResetClientAbort {
+            assert_eq!(s.h3_resp_reset, WireCode::RequestCancelled);
+        }
+        if s.response == ResponsePhase::ExitedResetTargetError {
+            assert_eq!(s.h3_resp_reset, WireCode::ConnectError);
+        }
+
+        let mut next_states = Vec::new();
+
+        // --- Upload pump (`client_to_target`) transitions ---
+        match s.upload {
+            UploadPhase::Reading => {
+                if let Some(reason) = s.shared.teardown() {
+                    // Biased `torn_down` arm wins whenever a teardown is already on the channel.
+                    let mut n = s;
+                    n.upload = match reason {
+                        Teardown::ClientAbort => UploadPhase::ExitedStoppedClientAbort,
+                        Teardown::TargetError => UploadPhase::ExitedStoppedTargetError,
+                    };
+                    n.target_reset_armed = true;
+                    n.h3_req_stop_code = WireCode::from_teardown(reason);
+                    next_states.push(n);
+                } else {
+                    // Client sends DATA -> enters Writing.
+                    let mut n_data = s;
+                    n_data.upload = UploadPhase::Writing;
+                    next_states.push(n_data);
+
+                    // Client sends clean FIN (`Ok(None)`) -> sets ClientFinished + shutdown(Write).
+                    let mut n_fin = s;
+                    n_fin.shared = SharedState::ClientFinished;
+                    n_fin.upload = UploadPhase::ExitedCleanFin;
+                    n_fin.target_fin_sent = true;
+                    next_states.push(n_fin);
+
+                    // Client resets request stream (`Err`) -> ClientAbort + UploadHalf drop RST.
+                    let mut n_rst = s;
+                    n_rst.shared = SharedState::TornDownClientAbort;
+                    n_rst.upload = UploadPhase::ExitedClientAborted;
+                    n_rst.target_reset_armed = true;
+                    next_states.push(n_rst);
+                }
+            }
+            UploadPhase::Writing => {
+                if let Some(reason) = s.shared.teardown() {
+                    let mut n = s;
+                    n.upload = match reason {
+                        Teardown::ClientAbort => UploadPhase::ExitedStoppedClientAbort,
+                        Teardown::TargetError => UploadPhase::ExitedStoppedTargetError,
+                    };
+                    n.target_reset_armed = true;
+                    n.h3_req_stop_code = WireCode::from_teardown(reason);
+                    next_states.push(n);
+                } else {
+                    // Target accepts write -> back to Reading.
+                    let mut n_ok = s;
+                    n_ok.upload = UploadPhase::Reading;
+                    next_states.push(n_ok);
+
+                    // Target write I/O error -> raise TargetError + UploadHalf drop RST + stop.
+                    let mut n_err = s;
+                    n_err.shared = SharedState::TornDownTargetError;
+                    n_err.upload = UploadPhase::ExitedStoppedTargetError;
+                    n_err.target_reset_armed = true;
+                    n_err.h3_req_stop_code = WireCode::ConnectError;
+                    next_states.push(n_err);
+
+                    // Client RESET_STREAM while write is parked (`reader.reset_by_peer`).
+                    let mut n_rst = s;
+                    n_rst.shared = SharedState::TornDownClientAbort;
+                    n_rst.upload = UploadPhase::ExitedClientAborted;
+                    n_rst.target_reset_armed = true;
+                    next_states.push(n_rst);
+
+                    // Half-close write-progress timer fires ONLY when `shared == TargetEof`.
+                    if s.shared == SharedState::TargetEof {
+                        let mut n_stall = s;
+                        n_stall.shared = SharedState::TornDownTargetError;
+                        n_stall.upload = UploadPhase::ExitedStoppedTargetError;
+                        n_stall.target_reset_armed = true;
+                        n_stall.h3_req_stop_code = WireCode::ConnectError;
+                        next_states.push(n_stall);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // --- Response pump (`target_to_client`) transitions ---
+        match s.response {
+            ResponsePhase::Reading => {
+                if let Some(reason) = s.shared.teardown() {
+                    let mut n = s;
+                    n.response = match reason {
+                        Teardown::ClientAbort => ResponsePhase::ExitedResetClientAbort,
+                        Teardown::TargetError => ResponsePhase::ExitedResetTargetError,
+                    };
+                    n.h3_resp_reset = WireCode::from_teardown(reason);
+                    next_states.push(n);
+                } else {
+                    // Target sends DATA -> enters Writing.
+                    let mut n_data = s;
+                    n_data.response = ResponsePhase::Writing;
+                    next_states.push(n_data);
+
+                    // Target sends EOF (`Ok(0)`) -> `send_if_modified(Running -> TargetEof)`,
+                    // `writer.finish()`, enters WaitingAck.
+                    let mut n_eof = s;
+                    if n_eof.shared == SharedState::Running {
+                        n_eof.shared = SharedState::TargetEof;
+                    }
+                    n_eof.response = ResponsePhase::WaitingAck;
+                    n_eof.h3_resp_finished = true;
+                    next_states.push(n_eof);
+
+                    // Target read I/O error -> raise TargetError + writer.reset(H3_CONNECT_ERROR).
+                    let mut n_err = s;
+                    n_err.shared = SharedState::TornDownTargetError;
+                    n_err.response = ResponsePhase::ExitedResetTargetError;
+                    n_err.h3_resp_reset = WireCode::ConnectError;
+                    next_states.push(n_err);
+
+                    // Client sends STOP_SENDING while read is parked (including half-close
+                    // parked-read, D87) -> `client_left` arms RST + raises ClientAbort.
+                    let mut n_stop = s;
+                    n_stop.shared = SharedState::TornDownClientAbort;
+                    n_stop.response = ResponsePhase::ExitedClientLeft;
+                    n_stop.target_reset_armed = true;
+                    next_states.push(n_stop);
+                    // Deliberately NO timer expiry while parked in Reading (half-close persistence).
+                }
+            }
+            ResponsePhase::Writing => {
+                if let Some(reason) = s.shared.teardown() {
+                    let mut n = s;
+                    n.response = match reason {
+                        Teardown::ClientAbort => ResponsePhase::ExitedResetClientAbort,
+                        Teardown::TargetError => ResponsePhase::ExitedResetTargetError,
+                    };
+                    n.h3_resp_reset = WireCode::from_teardown(reason);
+                    next_states.push(n);
+                } else {
+                    // Client accepts DATA -> back to Reading.
+                    let mut n_ok = s;
+                    n_ok.response = ResponsePhase::Reading;
+                    next_states.push(n_ok);
+
+                    // Client sends STOP_SENDING / send fails -> `client_left`.
+                    let mut n_stop = s;
+                    n_stop.shared = SharedState::TornDownClientAbort;
+                    n_stop.response = ResponsePhase::ExitedClientLeft;
+                    n_stop.target_reset_armed = true;
+                    next_states.push(n_stop);
+
+                    // Half-close write-progress timer fires ONLY when `shared == ClientFinished`.
+                    if s.shared == SharedState::ClientFinished {
+                        let mut n_stall = s;
+                        n_stall.shared = SharedState::TornDownClientAbort;
+                        n_stall.response = ResponsePhase::ExitedResetClientAbort;
+                        n_stall.target_reset_armed = true;
+                        n_stall.h3_resp_reset = WireCode::RequestCancelled;
+                        next_states.push(n_stall);
+                    }
+                }
+            }
+            ResponsePhase::WaitingAck => {
+                if s.shared == SharedState::TornDownClientAbort {
+                    // `Teardown::ClientAbort = torn_down(...) => return` (does not reset finished
+                    // response stream).
+                    let mut n = s;
+                    n.response = ResponsePhase::ExitedFinishedThenClientAbort;
+                    next_states.push(n);
+                } else {
+                    // QUIC ACK delivery completes -> clean return.
+                    let mut n_ack = s;
+                    n_ack.response = ResponsePhase::ExitedCleanAck;
+                    next_states.push(n_ack);
+
+                    // Client sends STOP_SENDING before FIN ACK -> `client_left`.
+                    let mut n_stop = s;
+                    n_stop.shared = SharedState::TornDownClientAbort;
+                    n_stop.response = ResponsePhase::ExitedClientLeft;
+                    n_stop.target_reset_armed = true;
+                    next_states.push(n_stop);
+
+                    // Silence timeout fires ONLY once upload has ended (`ClientFinished` or
+                    // `TornDown(TargetError)`), raising `ClientAbort` and resetting writer with
+                    // `H3_REQUEST_CANCELLED`.
+                    if matches!(
+                        s.shared,
+                        SharedState::ClientFinished | SharedState::TornDownTargetError
+                    ) {
+                        let mut n_silent = s;
+                        n_silent.shared = SharedState::TornDownClientAbort;
+                        n_silent.response = ResponsePhase::ExitedResetClientAbort;
+                        n_silent.h3_resp_reset = WireCode::RequestCancelled;
+                        next_states.push(n_silent);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if next_states.is_empty() {
+            // Terminal state: neither pump may remain active!
+            assert!(
+                !s.upload.is_active() && !s.response.is_active(),
+                "deadlocked or leaked active pump in terminal state: {s:?}"
+            );
+            assert_ne!(
+                s.shared.into_relay(),
+                State::Running,
+                "terminal state cannot leave shared channel in Running: {s:?}"
+            );
+            if s.upload == UploadPhase::ExitedCleanFin
+                && s.response == ResponsePhase::ExitedCleanAck
+            {
+                saw_clean_both_fin = true;
+                assert!(matches!(
+                    s.shared,
+                    SharedState::ClientFinished | SharedState::TargetEof
+                ));
+                assert!(!s.target_reset_armed);
+                assert_eq!(s.h3_resp_reset, WireCode::None);
+                assert_eq!(s.h3_req_stop_code, WireCode::None);
+            }
+            // Any terminal state with ClientAbort must have armed target reset unless both FINs
+            // already crossed and delivery went silent after clean upload FIN.
+            if s.shared == SharedState::TornDownClientAbort
+                && !(s.upload == UploadPhase::ExitedCleanFin
+                    && s.response == ResponsePhase::ExitedResetClientAbort
+                    && s.h3_resp_finished)
+            {
+                assert!(
+                    s.target_reset_armed,
+                    "client abort must arm target socket reset: {s:?}"
+                );
+            }
+            terminal_count += 1;
+        } else {
+            // Whenever a teardown is on the channel and a pump is still active, at least one
+            // transition must strictly drain an active pump (no teardown leak).
+            if s.shared.teardown().is_some() && (s.upload.is_active() || s.response.is_active()) {
+                assert!(
+                    next_states.iter().any(|n| {
+                        (s.upload.is_active() && !n.upload.is_active())
+                            || (s.response.is_active() && !n.response.is_active())
+                    }),
+                    "active pump failed to drain under teardown: {s:?}"
+                );
+            }
+            for next in next_states {
+                if visited.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+
+    assert!(visited.len() > 20, "expected rich reachable state graph");
+    assert!(terminal_count > 5, "expected multiple terminal close paths");
+    assert!(saw_clean_both_fin, "clean bidirectional FIN path reached");
+    assert!(
+        saw_half_close_parked_read,
+        "half-close parked-read state reached"
+    );
+    assert!(
+        saw_target_error_after_resp_finish,
+        "target error after clean response EOF reached"
+    );
+}

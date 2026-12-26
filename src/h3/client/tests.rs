@@ -1598,3 +1598,230 @@ async fn send_keep_alive_never_blocks_and_resumes_a_one_byte_partial_frame() {
         .expect("read tail");
     assert_eq!(tail, [0x00, 0x21, 0x00]);
 }
+
+/// Exhaustively BFS-verifies both (a) `DatagramSender` cached `max_datagram_size` refresh, shrink,
+/// and PMTUD growth transitions against payload + prefix lengths, and (b)
+/// `ClientConnection::send_keep_alive`'s non-blocking partial-write resume state machine across
+/// `0..=2`-byte partial accepts, `WouldBlock`, and lock contention (RFC 9114 §7.2.8, D169).
+#[test]
+fn model_check_client_datagram_sender_limit_and_keep_alive_framing() {
+    use std::collections::{BTreeSet, VecDeque};
+
+    // Part A: Exhaustive BFS over `DatagramSender` cached limit vs live QUIC `max_datagram_size`.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    struct DgramState {
+        prefix_len: usize,
+        live_max: usize,
+        cached_limit: usize,
+        ever_shrunk: bool,
+        ever_grew: bool,
+    }
+
+    let mut dgram_visited = BTreeSet::new();
+    let mut dgram_queue = VecDeque::new();
+    for prefix_len in [2usize, 3, 5] {
+        for init_max in [0usize, 4, 8, 12] {
+            let s = DgramState {
+                prefix_len,
+                live_max: init_max,
+                cached_limit: init_max,
+                ever_shrunk: false,
+                ever_grew: false,
+            };
+            if dgram_visited.insert(s) {
+                dgram_queue.push_back(s);
+            }
+        }
+    }
+
+    let mut saw_pmtu_shrink_refresh = false;
+    let mut saw_pmtu_grow_admit = false;
+    let mut saw_zero_disabled_refusal = false;
+
+    while let Some(s) = dgram_queue.pop_front() {
+        // Transition 1: Path PMTU shrink or growth when datagrams were negotiated (`live_max > 0`).
+        if s.live_max > 0 {
+            for next_max in [4usize, 8, 12] {
+                if next_max == s.live_max {
+                    continue;
+                }
+                let next = DgramState {
+                    live_max: next_max,
+                    ever_shrunk: s.ever_shrunk || next_max < s.live_max,
+                    ever_grew: s.ever_grew || next_max > s.live_max,
+                    ..s
+                };
+                if dgram_visited.insert(next) {
+                    dgram_queue.push_back(next);
+                }
+            }
+        }
+
+        // Transition 2: Send payloads spanning below, equal to, and above `live_max - prefix_len`.
+        for payload_len in [0usize, 2, 4, 6, 9] {
+            let wire_len = s.prefix_len.saturating_add(payload_len);
+            let cached = AtomicUsize::new(s.cached_limit);
+            let passed_precheck = check_datagram_limit(&cached, wire_len, || s.live_max);
+            let mut emitted_on_wire = false;
+            if passed_precheck {
+                if wire_len > s.live_max {
+                    // Mirrors `SendDatagramError::TooLarge` refresh in `DatagramSender::send`.
+                    cached.store(s.live_max, Ordering::Relaxed);
+                    saw_pmtu_shrink_refresh = true;
+                } else {
+                    emitted_on_wire = true;
+                }
+            } else if s.live_max == 0 {
+                saw_zero_disabled_refusal = true;
+            }
+            let next_cached = cached.load(Ordering::Relaxed);
+
+            // Safety invariant: a payload exceeding live `max_datagram_size` is NEVER emitted on
+            // the wire, and `live_max == 0` never admits any payload.
+            if emitted_on_wire {
+                assert!(s.live_max > 0);
+                assert!(wire_len <= s.live_max);
+                if wire_len > s.cached_limit {
+                    saw_pmtu_grow_admit = true;
+                    assert_eq!(next_cached, s.live_max);
+                }
+            }
+            if s.live_max == 0 {
+                assert!(!passed_precheck);
+                assert!(!emitted_on_wire);
+                assert_eq!(next_cached, 0);
+            }
+            if passed_precheck && wire_len > s.live_max {
+                // After a `TooLarge` shrink error, the cache immediately equals `live_max`.
+                assert_eq!(next_cached, s.live_max);
+            }
+
+            let next = DgramState {
+                cached_limit: next_cached,
+                ..s
+            };
+            if dgram_visited.insert(next) {
+                dgram_queue.push_back(next);
+            }
+        }
+    }
+
+    assert!(saw_pmtu_shrink_refresh);
+    assert!(saw_pmtu_grow_admit);
+    assert!(saw_zero_disabled_refusal);
+
+    // Part B: Exhaustive BFS over `ClientConnection::send_keep_alive` partial-write resume.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    struct KeepAliveState {
+        pending_zero: bool,
+        /// `0` = at frame boundary, `1` = `0x21` emitted and awaiting trailing `0x00`.
+        wire_phase: u8,
+        credit: u8,
+        frames_done: u8,
+    }
+
+    const MAX_CREDIT: u8 = 4;
+    const MAX_FRAMES: u8 = 3;
+
+    let init_ka = KeepAliveState {
+        pending_zero: false,
+        wire_phase: 0,
+        credit: 0,
+        frames_done: 0,
+    };
+    let mut ka_visited = BTreeSet::new();
+    let mut ka_queue = VecDeque::new();
+    ka_visited.insert(init_ka);
+    ka_queue.push_back(init_ka);
+
+    let mut saw_partial_resume = false;
+    let mut saw_split_within_one_call = false;
+
+    while let Some(s) = ka_queue.pop_front() {
+        // Core framing invariant: `pending_zero` tracks the exact wire half-frame boundary.
+        assert_eq!(s.pending_zero, s.wire_phase == 1);
+
+        // Transition 1: Control-stream flow-control credit refills (`MAX_STREAM_DATA`).
+        for add in [1u8, 2] {
+            let next_credit = s.credit.saturating_add(add).min(MAX_CREDIT);
+            if next_credit != s.credit {
+                let next = KeepAliveState {
+                    credit: next_credit,
+                    ..s
+                };
+                if ka_visited.insert(next) {
+                    ka_queue.push_back(next);
+                }
+            }
+        }
+
+        // Transition 2: `send_keep_alive` tick under `try_lock` contention (no-op).
+        // State is unchanged; invariant holds trivially.
+
+        // Transition 3: `send_keep_alive` tick with `try_lock` acquired and per-poll accept cap
+        // `step_cap in 0..=2` (`0` = WouldBlock, `1` = 1-byte partial write, `2` = full write),
+        // plus optional second-poll WouldBlock after a 1-byte first poll.
+        if s.frames_done < MAX_FRAMES {
+            for (first_cap, second_cap) in [(0u8, 0u8), (1, 0), (1, 1), (2, 0)] {
+                let flag = AtomicBool::new(s.pending_zero);
+                let mut rem_credit = s.credit;
+                let mut poll_idx = 0u8;
+                let mut emitted = [0u8; 2];
+                let mut emitted_len = 0usize;
+
+                let wrote = write_keep_alive_step(&flag, |pending| {
+                    let cap = if poll_idx == 0 { first_cap } else { second_cap };
+                    poll_idx = poll_idx.saturating_add(1);
+                    let take = usize::from(cap.min(rem_credit)).min(pending.len());
+                    if take > 0 {
+                        emitted[emitted_len..emitted_len + take].copy_from_slice(&pending[..take]);
+                        emitted_len += take;
+                        rem_credit -= u8::try_from(take).expect("<= 2");
+                    }
+                    take
+                });
+
+                assert_eq!(wrote, emitted_len > 0);
+                if poll_idx >= 2 && emitted_len == 2 {
+                    saw_split_within_one_call = true;
+                }
+
+                // Verify every emitted byte against RFC 9114 §7.2.8 `[0x21, 0x00]` framing.
+                let mut phase = s.wire_phase;
+                let mut frames = s.frames_done;
+                for &byte in &emitted[..emitted_len] {
+                    if phase == 0 {
+                        assert_eq!(byte, 0x21, "frame boundary must start with 0x21");
+                        phase = 1;
+                    } else {
+                        assert_eq!(byte, 0x00, "second byte of keep-alive frame must be 0x00");
+                        phase = 0;
+                        frames += 1;
+                        if s.pending_zero {
+                            saw_partial_resume = true;
+                        }
+                    }
+                }
+                if emitted_len == 2 && s.wire_phase == 0 {
+                    assert_eq!(crate::varint::peek_two(&emitted), Some((GREASE, 0, 2)));
+                }
+
+                let next = KeepAliveState {
+                    pending_zero: flag.load(Ordering::Relaxed),
+                    wire_phase: phase,
+                    credit: rem_credit,
+                    frames_done: frames,
+                };
+                assert_eq!(next.pending_zero, next.wire_phase == 1);
+                if ka_visited.insert(next) {
+                    ka_queue.push_back(next);
+                }
+            }
+        }
+    }
+
+    assert!(dgram_visited.len() > 20);
+    assert!(ka_visited.len() > 20);
+    assert!(saw_partial_resume);
+    assert!(saw_split_within_one_call);
+}
