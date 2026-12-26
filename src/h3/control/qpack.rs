@@ -327,3 +327,186 @@ mod kani_proofs {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, VecDeque};
+
+    use crate::varint::VARINT_MAX;
+
+    use super::{MAX_INTEGER_SHIFT, QpackProgress, QpackStream};
+
+    /// Abstract state key for bounded BFS over [`QpackProgress`]: keeps exact `(shift, tier)` so
+    /// zero-continuation (`0x80`), low-bit (`0x81`), and max-prefix (`0xff`) chains are all
+    /// explored through `shift == 56` and `shift == 63` without exponential value blowup (D169).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum ProgressKey {
+        Instruction,
+        Integer { shift: u32, tier: u8 },
+    }
+
+    fn progress_key(progress: QpackProgress) -> ProgressKey {
+        match progress {
+            QpackProgress::Instruction => ProgressKey::Instruction,
+            QpackProgress::Integer { value, shift } => {
+                // Distinguish all-zero continuations (`value == 63`), moderate non-zero sums, and
+                // near-max sums (`value >= 1 << 55`) that hit exact 62-bit overflow at `shift == 56`.
+                let tier = if value == 63 {
+                    0
+                } else if value >= (1u64 << 55) {
+                    2
+                } else {
+                    1
+                };
+                ProgressKey::Integer { shift, tier }
+            }
+        }
+    }
+
+    fn replay_chunks(
+        kind: QpackStream,
+        bytes: &[u8],
+        chunk_size: usize,
+    ) -> Result<QpackProgress, super::Code> {
+        let mut progress = QpackProgress::default();
+        for chunk in bytes.chunks(chunk_size) {
+            for &b in chunk {
+                progress.take(kind, b).map_err(|v| v.code())?;
+            }
+        }
+        Ok(progress)
+    }
+
+    /// Exhaustively explores [`QpackProgress`] (`Instruction` <-> `Integer { value, shift }`) for
+    /// both [`QpackStream::Encoder`] and [`QpackStream::Decoder`] across representative byte
+    /// classes (`0x00`, `0x20`, `0x21`, `0x3f`, `0x40`, `0x7e`, `0x7f`, `0x80`, `0x81`, `0xff`),
+    /// proving accepted Encoder instructions stay in `Instruction`, Decoder `0x7f` returns to
+    /// `Instruction` iff a terminal byte arrives within `shift <= 56` and `value <= VARINT_MAX`,
+    /// 10th continuation (`shift > 56`) or 62-bit overflow fails with connection-level
+    /// `QPACK_DECODER_STREAM_ERROR`, and single-byte vs multi-byte chunking equivalence (D75, D78,
+    /// D169).
+    #[test]
+    fn model_check_qpack_stream_progress_and_overflow_rejection() {
+        // Representative classes covering zero/non-zero capacity, short & continuing Stream
+        // Cancellation, terminal bytes (`0x00`, `0x3f`, `0x7f`), continuation bytes (`0x80`,
+        // `0x81`, `0xff`), and forbidden dynamic-table opcodes on both streams.
+        const BYTES: [u8; 10] = [0x00, 0x20, 0x21, 0x3f, 0x40, 0x7e, 0x7f, 0x80, 0x81, 0xff];
+
+        let mut saw_encoder_zero_cap = false;
+        let mut saw_decoder_short_cancel = false;
+        let mut saw_decoder_long_cancel_done = false;
+        let mut saw_tenth_continuation_err = false;
+        let mut saw_varint_overflow_err = false;
+        let mut transitions = 0usize;
+
+        for kind in [QpackStream::Encoder, QpackStream::Decoder] {
+            let init = QpackProgress::default();
+            let mut visited: BTreeSet<ProgressKey> = BTreeSet::new();
+            let mut queue: VecDeque<(QpackProgress, Vec<u8>)> = VecDeque::new();
+            visited.insert(progress_key(init));
+            queue.push_back((init, Vec::new()));
+
+            while let Some((state, trace)) = queue.pop_front() {
+                for &byte in &BYTES {
+                    transitions += 1;
+                    let mut next = state;
+                    let res = next.take(kind, byte);
+
+                    let mut full_trace = trace.clone();
+                    full_trace.push(byte);
+
+                    match (state, &res) {
+                        (QpackProgress::Instruction, Ok(())) => {
+                            if kind == QpackStream::Encoder {
+                                assert_eq!(byte, 0x20);
+                                assert_eq!(next, QpackProgress::Instruction);
+                                saw_encoder_zero_cap = true;
+                            } else if byte == 0x7f {
+                                assert_eq!(
+                                    next,
+                                    QpackProgress::Integer {
+                                        value: 63,
+                                        shift: 0
+                                    }
+                                );
+                            } else {
+                                assert!((0x40..=0x7e).contains(&byte));
+                                assert_eq!(next, QpackProgress::Instruction);
+                                saw_decoder_short_cancel = true;
+                            }
+                        }
+                        (QpackProgress::Instruction, Err(v)) => {
+                            assert!(v.is_connection_error());
+                            assert_eq!(v.code(), kind.code());
+                            if kind == QpackStream::Encoder {
+                                assert_ne!(byte, 0x20);
+                            } else {
+                                assert!(!(0x40..=0x7f).contains(&byte));
+                            }
+                        }
+                        (QpackProgress::Integer { value, shift }, Ok(())) => {
+                            assert_eq!(kind, QpackStream::Decoder);
+                            assert!(shift <= MAX_INTEGER_SHIFT);
+                            let low = u64::from(byte & 0x7f);
+                            let expected = value + (low << shift);
+                            assert!(expected <= VARINT_MAX);
+                            if byte & 0x80 == 0 {
+                                assert_eq!(next, QpackProgress::Instruction);
+                                saw_decoder_long_cancel_done = true;
+                            } else {
+                                assert_eq!(
+                                    next,
+                                    QpackProgress::Integer {
+                                        value: expected,
+                                        shift: shift + 7,
+                                    }
+                                );
+                            }
+                        }
+                        (QpackProgress::Integer { value, shift }, Err(v)) => {
+                            assert_eq!(kind, QpackStream::Decoder);
+                            assert!(v.is_connection_error());
+                            assert_eq!(v.code(), super::Code::QPACK_DECODER_STREAM_ERROR);
+                            if shift > MAX_INTEGER_SHIFT {
+                                saw_tenth_continuation_err = true;
+                            } else {
+                                let low = u64::from(byte & 0x7f);
+                                let overflows = low
+                                    .checked_shl(shift)
+                                    .filter(|&shifted| (shifted >> shift) == low)
+                                    .and_then(|shifted| value.checked_add(shifted))
+                                    .is_none_or(|total| total > VARINT_MAX);
+                                assert!(overflows, "rejected non-overflowing continuation byte");
+                                saw_varint_overflow_err = true;
+                            }
+                        }
+                    }
+
+                    // Single-byte vs multi-byte chunking equivalence across every transition.
+                    let expected_outcome = res.as_ref().map(|()| next).map_err(|v| v.code());
+                    for chunk_size in [1usize, 2, 3, full_trace.len().max(1)] {
+                        assert_eq!(
+                            replay_chunks(kind, &full_trace, chunk_size),
+                            expected_outcome,
+                            "chunking size {chunk_size} diverged for trace {full_trace:02x?}"
+                        );
+                    }
+
+                    if res.is_ok() && visited.insert(progress_key(next)) {
+                        queue.push_back((next, full_trace));
+                    }
+                }
+            }
+        }
+
+        assert!(saw_encoder_zero_cap);
+        assert!(saw_decoder_short_cancel);
+        assert!(saw_decoder_long_cancel_done);
+        assert!(saw_tenth_continuation_err);
+        assert!(saw_varint_overflow_err);
+        assert!(
+            transitions >= 200,
+            "unexpectedly few transitions: {transitions}"
+        );
+    }
+}

@@ -97,7 +97,7 @@ use gain::WINDOW_PACKETS;
 #[cfg(any(test, kani))]
 pub(crate) use gain::{CWND_GAIN_PERMILLE, GAIN_FLOOR_PERMILLE};
 pub(crate) use guard::Guarded;
-#[cfg(kani)]
+#[cfg(any(test, kani))]
 pub(crate) use guard::{FAILED_WINDOW, guarded_window};
 use min_rtt::Probe;
 #[cfg(any(test, kani))]

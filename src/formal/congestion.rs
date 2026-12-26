@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 
 use crate::congestion::{
     Arrivals, BaseLoss, CONFIRM_INTERVALS, CWND_GAIN_PERMILLE, Closed, DeliveryRate, EMPTY_PROBES,
-    GAIN_FLOOR_PERMILLE, GAIN_MAX_WAIT, Gain, LowSamples, MIN_WINDOW_PACKETS, ProbeSchedule,
-    RATE_SAMPLES, READINGS, Record, RecordCounted, SENDS_PER_SILENCE, SILENCE, Silence, Startup,
-    step_recovery_window,
+    FAILED_WINDOW, GAIN_FLOOR_PERMILLE, GAIN_MAX_WAIT, Gain, LowSamples, MIN_WINDOW_PACKETS,
+    ProbeSchedule, RATE_SAMPLES, READINGS, Record, RecordCounted, SENDS_PER_SILENCE, SILENCE,
+    Silence, Startup, guarded_window, step_recovery_window,
 };
 
 // ---------------------------------------------------------------------------
@@ -2262,6 +2262,7 @@ fn model_check_delivery_rate_filter_and_app_limited_guard() {
 }
 
 // ---------------------------------------------------------------------------
+<<<<<<< HEAD
 // 14. congestion::Record interval accounting, monotonicity, and means (D169)
 // ---------------------------------------------------------------------------
 
@@ -2715,4 +2716,159 @@ fn model_check_congestion_record_interval_accounting_and_means() {
         "unexpectedly small Record state graph: visited={}, transitions={transitions}",
         visited.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// congestion::guard failure monotonicity and closing precedence (D161, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GuardSpec {
+    failed: bool,
+    closing: bool,
+    cloned_failed: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GuardOp {
+    OnEventOk,
+    OnEventPanic,
+    CloseConnection,
+    CloneBox,
+    WindowRead,
+}
+
+fn step_guard_spec(mut s: GuardSpec, op: GuardOp) -> GuardSpec {
+    match op {
+        GuardOp::OnEventOk | GuardOp::WindowRead => {}
+        GuardOp::OnEventPanic => {
+            s.failed = true;
+        }
+        GuardOp::CloseConnection => {
+            s.closing = true;
+        }
+        GuardOp::CloneBox => {
+            // `Guarded::clone_box` returns a failed copy once `failed` is set, sharing the same
+            // `Watch` (and therefore the same `closing` flag).
+            s.cloned_failed = Some(s.failed);
+        }
+    }
+    s
+}
+
+/// Exhaustively explores `(failed, closing, cloned_failed)` against [`guarded_window`] across
+/// `on_event_ok`, `on_event_panic`, `close_connection`, `clone_box`, and `window_read`, proving
+/// monotone `failed`, `closing == true` overriding `failed` with `Some(u64::MAX)`,
+/// `failed && !closing` yielding `Some(FAILED_WINDOW) > 0`, and post-failure clones inheriting
+/// `failed == true` and sharing `closing` (D161, D169).
+#[test]
+fn model_check_congestion_guard_failure_and_closing_precedence() {
+    const OPS: [GuardOp; 5] = [
+        GuardOp::OnEventOk,
+        GuardOp::OnEventPanic,
+        GuardOp::CloseConnection,
+        GuardOp::CloneBox,
+        GuardOp::WindowRead,
+    ];
+
+    let init = GuardSpec {
+        failed: false,
+        closing: false,
+        cloned_failed: None,
+    };
+    let mut visited: BTreeSet<GuardSpec> = BTreeSet::new();
+    let mut queue: VecDeque<GuardSpec> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    let mut saw_healthy = false;
+    let mut saw_failed_open = false;
+    let mut saw_closing_override = false;
+    let mut saw_post_failure_clone = false;
+    let mut saw_clone_closing_shared = false;
+    let mut transitions = 0usize;
+
+    let assert_window_spec = |closing: bool, failed: bool| {
+        let got = guarded_window(closing, failed);
+        if closing {
+            assert_eq!(got, Some(u64::MAX));
+        } else if failed {
+            assert_eq!(got, Some(FAILED_WINDOW));
+            assert!(got.is_some_and(|w| w > 0));
+        } else {
+            assert_eq!(got, None);
+        }
+        got
+    };
+
+    while let Some(state) = queue.pop_front() {
+        let primary = assert_window_spec(state.closing, state.failed);
+        if primary.is_none() {
+            saw_healthy = true;
+        } else if state.failed && !state.closing {
+            saw_failed_open = true;
+        } else if state.failed && state.closing {
+            saw_closing_override = true;
+        }
+
+        if let Some(cloned_failed) = state.cloned_failed {
+            // A clone cannot be failed while the primary is healthy because failure is monotone.
+            assert!(
+                !(!state.failed && cloned_failed),
+                "clone cannot be failed before primary fails"
+            );
+            let clone_win = assert_window_spec(state.closing, cloned_failed);
+            if cloned_failed {
+                saw_post_failure_clone = true;
+            }
+            if cloned_failed && state.closing {
+                assert_eq!(clone_win, Some(u64::MAX));
+                saw_clone_closing_shared = true;
+            }
+        }
+
+        for op in OPS {
+            transitions += 1;
+            let next = step_guard_spec(state, op);
+
+            // Monotonicity: neither `failed` nor `closing` ever clears once set.
+            if state.failed {
+                assert!(next.failed, "failed flag must be monotone");
+            }
+            if state.closing {
+                assert!(next.closing, "closing flag must be monotone");
+            }
+            // Post-failure clone must inherit `failed == true` and share `closing`.
+            if matches!(op, GuardOp::CloneBox) && state.failed {
+                assert_eq!(next.cloned_failed, Some(true));
+                assert_eq!(next.closing, state.closing);
+            }
+            // `window_read` is pure and matches `guarded_window(closing, failed)` on both ends.
+            if matches!(op, GuardOp::WindowRead) {
+                assert_eq!(next, state);
+                assert_window_spec(next.closing, next.failed);
+                if let Some(cf) = next.cloned_failed {
+                    assert_window_spec(next.closing, cf);
+                }
+            }
+
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+
+    assert!(
+        saw_healthy
+            && saw_failed_open
+            && saw_closing_override
+            && saw_post_failure_clone
+            && saw_clone_closing_shared
+    );
+    assert_eq!(
+        visited.len(),
+        10,
+        "all 10 reachable (failed, closing, cloned_failed) guard states must be visited"
+    );
+    assert_eq!(transitions, 50);
 }
