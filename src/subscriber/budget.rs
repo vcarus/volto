@@ -172,7 +172,7 @@ impl Budget {
             state.withheld[line] = state.withheld[line].saturating_add(1);
             return false;
         }
-        state.full_at = Some(full_at + INTERVAL);
+        state.full_at = Some(full_at.checked_add(INTERVAL).unwrap_or(full_at));
         true
     }
 
@@ -205,8 +205,29 @@ impl Budget {
     /// Empties the bucket so that no line is written until `span` has passed.
     fn spend_for(&self, now: Instant, span: Duration) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.full_at = Some(now + span + self.tolerance() + INTERVAL);
+        let total = span
+            .saturating_add(self.tolerance())
+            .saturating_add(INTERVAL);
+        state.full_at = Some(saturating_add_instant(now, total));
     }
+}
+
+/// Adds `delta` to `now`, clamping cleanly if `now + delta` overflows `Instant`'s range.
+///
+/// When `now.checked_add(delta)` overflows (for example when a caller passes `Duration::MAX`),
+/// this halves `delta` until it fits so the returned deadline still lies as far in the future as
+/// `Instant` can represent without panicking under `overflow-checks = true`.
+fn saturating_add_instant(now: Instant, mut delta: Duration) -> Instant {
+    if let Some(target) = now.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = now.checked_add(delta) {
+            return target;
+        }
+    }
+    now
 }
 
 /// The index in [`BEFORE_AUTHENTICATION`] of the `log_id` of `event`, when it is a line of ours at
@@ -348,3 +369,27 @@ impl WithheldLines {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    /// Huge `spend_for` spans such as `Duration::MAX` must saturate cleanly without panicking and
+    /// still withhold subsequent lines.
+    #[test]
+    fn spend_for_saturates_on_duration_max() {
+        let budget = Budget::default();
+        let now = Instant::now();
+
+        budget.spend_for(now, Duration::MAX);
+        assert!(
+            !budget.admit(0, now),
+            "a saturated spend_for must still withhold lines"
+        );
+        assert_eq!(budget.withheld_for_tests(), [1, 0, 0, 0, 0]);
+
+        budget.spend_for(now, Duration::from_secs(u64::MAX - 1));
+        assert!(!budget.admit(1, now));
+        assert_eq!(budget.withheld_for_tests(), [1, 1, 0, 0, 0]);
+    }
+}

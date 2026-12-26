@@ -429,19 +429,20 @@ impl Config {
     /// What keeps an idle connection alive on the path, and the packet size.
     fn path_warnings(&self, warnings: &mut Vec<String>) {
         if self.limits.keep_alive_interval == 0 {
-            let mut warning = "limits.keep_alive_interval = 0 disables QUIC keep-alives: \
-                               behind a relay doing UDP DNAT, an idle connection will be \
-                               dropped when the relay's conntrack entry expires (30s by \
-                               default)"
-                .to_owned();
+            const BASE: &str = "limits.keep_alive_interval = 0 disables QUIC keep-alives: \
+                                behind a relay doing UDP DNAT, an idle connection will be \
+                                dropped when the relay's conntrack entry expires (30s by \
+                                default)";
             // At 30 or below the idle timeout fires first, and both ends know.
-            if self.limits.max_idle_timeout > 30 {
-                warning.push_str(&format!(
-                    " even though both ends still believe it is alive, since \
+            let warning = if self.limits.max_idle_timeout > 30 {
+                format!(
+                    "{BASE} even though both ends still believe it is alive, since \
                      limits.max_idle_timeout is {}s",
                     self.limits.max_idle_timeout
-                ));
-            }
+                )
+            } else {
+                BASE.to_owned()
+            };
             warnings.push(warning);
         }
 
@@ -514,8 +515,17 @@ pub fn copy_hidden_warnings(warnings: &[String], shown: bool) {
     if shown || warnings.is_empty() {
         return;
     }
-    let lines: Vec<String> = warnings.iter().map(|w| format!("warning: {w}")).collect();
-    crate::systemd::write_to_stderr(&lines.join("\n"), &tracing::Level::WARN);
+    // Each warning contributes `"warning: "` (9 bytes) plus one `'\n'` separator.
+    let cap: usize = warnings.iter().map(|w| w.len() + 10).sum();
+    let mut out = String::with_capacity(cap);
+    for (i, w) in warnings.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str("warning: ");
+        out.push_str(w);
+    }
+    crate::systemd::write_to_stderr(&out, &tracing::Level::WARN);
 }
 
 /// The warning for a configuration file at `path` with permission bits `mode` that every user on
