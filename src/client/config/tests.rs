@@ -906,10 +906,67 @@ fn startup_stamp_changed_keys_detects_every_non_log_field_without_exposing_secre
     let diff_sni = load(&base_text.replace("proxy.example.com", "other.example.com")).stamp;
     assert_eq!(base.changed_keys(&diff_sni), vec!["server.sni"]);
 
-    // server.certificate_pin
+    // server.certificate_sha256, server.ml_dsa_certificate_sha256, and server.ml_dsa_algorithm
     let other_fp = FINGERPRINT.replacen("00", "FF", 1);
-    let diff_pin = load(&base_text.replace(FINGERPRINT, &other_fp)).stamp;
-    assert_eq!(base.changed_keys(&diff_pin), vec!["server.certificate_pin"]);
+    let diff_sha = load(&base_text.replace(FINGERPRINT, &other_fp)).stamp;
+    assert_eq!(
+        base.changed_keys(&diff_sha),
+        vec!["server.certificate_sha256"]
+    );
+
+    let ml_dsa_any = load(&base_text.replace(
+        &format!("certificate_sha256 = \"{FINGERPRINT}\""),
+        &format!("ml_dsa_certificate_sha256 = \"{FINGERPRINT}\""),
+    ))
+    .stamp;
+    assert_eq!(
+        base.changed_keys(&ml_dsa_any),
+        vec![
+            "server.certificate_sha256",
+            "server.ml_dsa_certificate_sha256"
+        ]
+    );
+
+    let ml_dsa_other_fp = load(&base_text.replace(
+        &format!("certificate_sha256 = \"{FINGERPRINT}\""),
+        &format!("ml_dsa_certificate_sha256 = \"{other_fp}\""),
+    ))
+    .stamp;
+    assert_eq!(
+        ml_dsa_any.changed_keys(&ml_dsa_other_fp),
+        vec!["server.ml_dsa_certificate_sha256"]
+    );
+
+    let ml_dsa_44 = load(&base_text.replace(
+        &format!("certificate_sha256 = \"{FINGERPRINT}\""),
+        &format!("ml_dsa_certificate_sha256 = \"{FINGERPRINT}\"\nml_dsa_algorithm = \"ml-dsa-44\""),
+    ))
+    .stamp;
+    assert_eq!(
+        ml_dsa_any.changed_keys(&ml_dsa_44),
+        vec!["server.ml_dsa_algorithm"]
+    );
+    assert_eq!(
+        base.changed_keys(&ml_dsa_44),
+        vec![
+            "server.certificate_sha256",
+            "server.ml_dsa_certificate_sha256",
+            "server.ml_dsa_algorithm"
+        ]
+    );
+
+    let ml_dsa_65_other = load(&base_text.replace(
+        &format!("certificate_sha256 = \"{FINGERPRINT}\""),
+        &format!("ml_dsa_certificate_sha256 = \"{other_fp}\"\nml_dsa_algorithm = \"ml-dsa-65\""),
+    ))
+    .stamp;
+    assert_eq!(
+        ml_dsa_44.changed_keys(&ml_dsa_65_other),
+        vec![
+            "server.ml_dsa_certificate_sha256",
+            "server.ml_dsa_algorithm"
+        ]
+    );
 
     // server.ech_config
     let with_ech = load(&base_text.replace(

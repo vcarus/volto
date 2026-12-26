@@ -26,6 +26,21 @@ pub enum CertificatePin {
     },
 }
 
+impl CertificatePin {
+    /// Splits the pin into the three TOML key values (`server.certificate_sha256`,
+    /// `server.ml_dsa_certificate_sha256`, `server.ml_dsa_algorithm`) for
+    /// [`StartupStamp::changed_keys`].
+    fn toml_fields(&self) -> (Option<[u8; 32]>, Option<[u8; 32]>, Option<MlDsaAlgorithm>) {
+        match *self {
+            Self::Sha256(fp) => (Some(fp), None, None),
+            Self::MlDsa {
+                algorithm,
+                fingerprint,
+            } => (None, Some(fingerprint), algorithm),
+        }
+    }
+}
+
 impl fmt::Display for CertificatePin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -276,8 +291,16 @@ impl StartupStamp {
         if self.sni != other.sni {
             changed.push("server.sni");
         }
-        if self.certificate_pin != other.certificate_pin {
-            changed.push("server.certificate_pin");
+        let (sha1, mldsa1, alg1) = self.certificate_pin.toml_fields();
+        let (sha2, mldsa2, alg2) = other.certificate_pin.toml_fields();
+        if sha1 != sha2 {
+            changed.push("server.certificate_sha256");
+        }
+        if mldsa1 != mldsa2 {
+            changed.push("server.ml_dsa_certificate_sha256");
+        }
+        if alg1 != alg2 {
+            changed.push("server.ml_dsa_algorithm");
         }
         if self.ech_config != other.ech_config {
             changed.push("server.ech_config");

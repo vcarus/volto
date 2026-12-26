@@ -131,7 +131,11 @@ fn write_diagnostics(
 
     writeln!(out, "[file descriptors]")?;
     let (soft, hard) = volto::net::fd_limits();
-    writeln!(out, "RLIMIT_NOFILE soft = {}", or_unlimited(soft))?;
+    writeln!(
+        out,
+        "{}",
+        format_nofile_soft_line(soft, budgets.max_udp_flows)
+    )?;
     writeln!(out, "RLIMIT_NOFILE hard = {}", or_unlimited(hard))?;
     writeln!(out)?;
 
@@ -139,10 +143,58 @@ fn write_diagnostics(
     writeln!(out, "{}", uname())
 }
 
+/// Headroom above `max_udp_flows` reserved for the SOCKS5 listener, QUIC socket, concurrent TCP
+/// tunnels, and stdio/log descriptors when assessing soft `RLIMIT_NOFILE`.
+const NOFILE_TCP_HEADROOM: u64 = 64;
+
+/// Formats the `RLIMIT_NOFILE soft = ...` line with an actionable verdict against `max_udp_flows`
+/// plus [`NOFILE_TCP_HEADROOM`].
+fn format_nofile_soft_line(soft: Option<u64>, max_udp_flows: usize) -> String {
+    let needed = u64::try_from(max_udp_flows)
+        .unwrap_or(u64::MAX)
+        .saturating_add(NOFILE_TCP_HEADROOM);
+    let value = or_unlimited(soft);
+    match soft {
+        Some(limit) if limit < needed => format!(
+            "RLIMIT_NOFILE soft = {value} (tight for max_udp_flows = {max_udp_flows} plus \
+             concurrent TCP tunnels; raise ulimit -n)"
+        ),
+        _ => {
+            format!("RLIMIT_NOFILE soft = {value} (sufficient for max_udp_flows = {max_udp_flows})")
+        }
+    }
+}
+
 /// Formats the `ech = ...` line from decoded `ECHConfigList` entries.
 fn write_ech(out: &mut dyn Write, ech: Option<&[EchConfigEntry]>) -> io::Result<()> {
     match ech {
         Some(entries) => writeln!(out, "ech = {}", format_ech_entries(entries)),
         None => writeln!(out, "ech = none"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nofile_soft_line_reports_tight_sufficient_and_unlimited() {
+        assert_eq!(
+            format_nofile_soft_line(None, 128),
+            "RLIMIT_NOFILE soft = unlimited (sufficient for max_udp_flows = 128)"
+        );
+        assert_eq!(
+            format_nofile_soft_line(Some(191), 128),
+            "RLIMIT_NOFILE soft = 191 (tight for max_udp_flows = 128 plus concurrent TCP tunnels; \
+             raise ulimit -n)"
+        );
+        assert_eq!(
+            format_nofile_soft_line(Some(192), 128),
+            "RLIMIT_NOFILE soft = 192 (sufficient for max_udp_flows = 128)"
+        );
+        assert_eq!(
+            format_nofile_soft_line(Some(4096), 128),
+            "RLIMIT_NOFILE soft = 4096 (sufficient for max_udp_flows = 128)"
+        );
     }
 }
