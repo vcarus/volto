@@ -114,7 +114,7 @@ fn server_cid() -> ConnectionId {
 }
 
 fn client_cid() -> ConnectionId {
-    keys().clients().generate_cid()
+    HashedConnectionIdGenerator::from_key(keys().client_ids).generate_cid()
 }
 
 fn meta(len: usize, stride: usize) -> RecvMeta {
@@ -1444,4 +1444,83 @@ fn receive_returns_true_only_for_fresh_admitted_masked_first_initials() {
         d_plain.as_slice(),
         "the non-first-initial datagram in a mixed buffer must still be unmasked"
     );
+}
+
+#[test]
+fn thread_local_send_buf_reuses_without_leakage_and_handles_reentrancy() {
+    // Sequential sends of shrinking size reuse the retained thread-local buffer without leaking
+    // trailing bytes from the larger prior datagram.
+    let capture = Arc::new(Capture::default());
+    let socket = Obfuscated::new(capture.clone(), keys(), Side::Client, None);
+    let large = noise(1200, 0x11);
+    let small = noise(48, 0x22);
+    for payload in [&large, &small, &large] {
+        socket
+            .try_send(&Transmit {
+                destination: PEER,
+                ecn: None,
+                contents: payload,
+                segment_size: None,
+                src_ip: None,
+            })
+            .expect("send");
+        let sent = capture.0.lock().unwrap().take().expect("captured");
+        assert_eq!(sent.contents.len(), payload.len());
+        assert_eq!(sent.contents, masked(payload));
+    }
+
+    // Oversized capacity above MAX_RETAINED_SEND_BUF is dropped after the call.
+    with_send_buf(|buf| {
+        buf.resize(MAX_RETAINED_SEND_BUF + 1, 0xaa);
+    });
+    with_send_buf(|buf| {
+        assert_eq!(buf.capacity(), 0);
+        // Re-entrant call while the outer buffer is borrowed falls back to a fresh buffer.
+        buf.extend_from_slice(b"outer");
+        let inner_len = with_send_buf(|nested| {
+            assert!(nested.is_empty());
+            nested.extend_from_slice(b"inner");
+            nested.len()
+        });
+        assert_eq!(inner_len, 5);
+        assert_eq!(buf.as_slice(), b"outer");
+    });
+
+    // Multi-threaded sends on a shared Obfuscated socket isolate per-thread scratch buffers.
+    let shared_socket = Arc::new(Obfuscated::new(
+        Arc::new(Capture::default()),
+        keys(),
+        server_side(),
+        None,
+    ));
+    let handles: Vec<_> = (0..4u8)
+        .map(|worker| {
+            let shared_socket = shared_socket.clone();
+            std::thread::spawn(move || {
+                let capture = Arc::new(Capture::default());
+                let local_socket = Obfuscated::new(capture.clone(), keys(), server_side(), None);
+                for round in 0..16u8 {
+                    let datagram = short(&client_cid(), 60 + usize::from(round) * 17);
+                    let transmit = Transmit {
+                        destination: PEER,
+                        ecn: None,
+                        contents: &datagram,
+                        segment_size: None,
+                        src_ip: None,
+                    };
+                    shared_socket.try_send(&transmit).expect("shared send");
+                    local_socket.try_send(&transmit).expect("local send");
+                    let got = capture.0.lock().unwrap().take().expect("captured");
+                    assert_eq!(
+                        got.contents,
+                        masked(&datagram),
+                        "worker {worker} round {round}"
+                    );
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("worker finished");
+    }
 }

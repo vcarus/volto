@@ -100,6 +100,7 @@ mod first;
 mod mask;
 mod seam;
 
+use std::cell::RefCell;
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
@@ -146,12 +147,42 @@ const FEC_FIELDS_LABEL: &[u8] = b"volto fec trailer fields";
 /// without a close. The server then holds each such connection until its idle timeout.
 const ONE_RESET: Duration = Duration::from_secs(1 << 32);
 
+/// Maximum scratch buffer capacity retained per thread after a masked `try_send`. Larger buffers
+/// (e.g. from unusually large GSO batches) are dropped after the call so idle worker threads do not
+/// pin unbounded memory.
+const MAX_RETAINED_SEND_BUF: usize = 256 * 1024;
+
+thread_local! {
+    /// Per-thread scratch buffer reused across masked [`Obfuscated::try_send`] calls so concurrent
+    /// worker threads do not contend on a shared mutex.
+    static SEND_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with this thread's reusable masked-send buffer, dropping capacity above
+/// [`MAX_RETAINED_SEND_BUF`] afterwards. Re-entrant calls fall back to a fresh stack-local `Vec`.
+fn with_send_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    SEND_BUF.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            let result = f(&mut buf);
+            if buf.capacity() > MAX_RETAINED_SEND_BUF {
+                *buf = Vec::new();
+            }
+            result
+        } else {
+            let mut fallback = Vec::new();
+            f(&mut fallback)
+        }
+    })
+}
+
 /// What `[server] obfuscation_key` expands into, once per process.
 pub(crate) struct Keys {
     /// The mask's AES-256 key, expanded once. aws-lc-rs clears it on drop.
     mask: EncryptingKey,
     /// The key of the generator of `bauta`'s connection IDs.
     client_ids: u64,
+    /// Cached generator for `client_ids` so server sends validate client CIDs without rebuilding it.
+    clients: HashedConnectionIdGenerator,
     /// The HMAC-SHA256 key of `bauta`'s first connection IDs.
     first_ids: hmac::Key,
     /// The AES-256 key that masks the fields of an FEC trailer, the one FEC key of every flow.
@@ -174,11 +205,13 @@ impl Keys {
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(key);
         let mut clients = Zeroizing::new([0; 8]);
         expand(&prk, &[CLIENT_IDS_LABEL], &mut *clients);
+        let client_ids = u64::from_le_bytes(*clients);
         let mut first = Zeroizing::new([0; OBFUSCATION_KEY_LEN]);
         expand(&prk, &[FIRST_IDS_LABEL], &mut *first);
         Self {
             mask: aes_256_ctr(&prk, &[MASK_LABEL]),
-            client_ids: u64::from_le_bytes(*clients),
+            client_ids,
+            clients: HashedConnectionIdGenerator::from_key(client_ids),
             first_ids: hmac::Key::new(hmac::HMAC_SHA256, &*first),
             fec_fields: aes_256_ctr(&prk, &[FEC_FIELDS_LABEL]),
             prk,
@@ -190,12 +223,6 @@ impl Keys {
     /// so no flow's info is that of another flow, another label or a key of the mask.
     pub(super) fn fec_flow_key(&self, salt: u64, label: &[u8]) -> EncryptingKey {
         aes_256_ctr(&self.prk, &[&salt.to_be_bytes(), label])
-    }
-
-    /// The generator of `bauta`'s connection IDs. It is a key and a lifetime, so making one costs
-    /// nothing.
-    fn clients(&self) -> HashedConnectionIdGenerator {
-        HashedConnectionIdGenerator::from_key(self.client_ids)
     }
 
     /// `bauta`'s endpoint configuration: quinn's default, with the generator the server tells
@@ -224,7 +251,7 @@ impl Keys {
     /// Whether the first packet of `datagram`, as it is sent, is addressed to one of `bauta`'s
     /// connection IDs.
     fn for_a_client(&self, datagram: &[u8]) -> bool {
-        matches!(header(datagram), Some((_, Some(id))) if self.clients().validate(&id).is_ok())
+        matches!(header(datagram), Some((_, Some(id))) if self.clients.validate(&id).is_ok())
     }
 }
 
@@ -460,11 +487,11 @@ fn first_initial(own: &HashedConnectionIdGenerator, datagram: &[u8]) -> bool {
 /// Everything but sending and receiving is passed to the inner socket, including the capability
 /// answers, for the reason `crate::gate::Gate` gives.
 ///
-/// A transmit the mask leaves plain takes no lock. A masked one takes the spare buffer out of its
-/// lock, is masked into it, framed there too when it is for a flow of `fec`, and sent, and puts
-/// the buffer back. The spare's lock is held only to take and to put, so the one lock a masked send
-/// holds for longer is the sender lock of the flow it frames for, which a close of that flow's
-/// burst holds while it computes and sends its repairs ([`Protected::try_send`]).
+/// A transmit the mask leaves plain takes no lock. A masked one borrows a thread-local scratch
+/// buffer ([`SEND_BUF`]), masks into it, frames there too when it is for a flow of `fec`, and
+/// sends without contending across worker threads. The only lock a masked send takes is the sender
+/// lock of the flow it frames for, which a close of that flow's burst holds while it computes and
+/// sends its repairs ([`Protected::try_send`]).
 pub(crate) struct Obfuscated {
     inner: Arc<dyn AsyncUdpSocket>,
     layer: Layer,
@@ -473,29 +500,6 @@ pub(crate) struct Obfuscated {
     fec: Option<Protected>,
     /// Per-endpoint refusal counters when built by [`super::Server::bind`].
     refusals: Option<Arc<Refusals>>,
-    spare: Spare,
-}
-
-/// The buffer a masked send writes into, kept between sends so that a send allocates nothing once
-/// it has grown to the largest transmit.
-///
-/// A send takes it out and puts it back, and holds the lock only for that, never while it sends.
-/// A send that finds it taken by another starts from an empty buffer, and the larger of the two is
-/// kept. So at most one buffer stays, and one more lives for each send in progress.
-#[derive(Default)]
-struct Spare(Mutex<Vec<u8>>);
-
-impl Spare {
-    fn take(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    fn put(&self, buf: Vec<u8>) {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if buf.capacity() > kept.capacity() {
-            *kept = buf;
-        }
-    }
 }
 
 impl Obfuscated {
@@ -510,7 +514,6 @@ impl Obfuscated {
             inner,
             layer: Layer { keys, side },
             refusals: None,
-            spare: Spare::default(),
         }
     }
 
@@ -574,26 +577,21 @@ impl AsyncUdpSocket for Obfuscated {
         if !self.layer.masks(transmit.contents) {
             return self.inner.try_send(transmit);
         }
-        let mut buf = self.spare.take();
-        let framed = self.fec.as_ref().and_then(|fec| {
-            fec.try_send(
-                transmit,
-                |datagram| self.layer.keys.mask(datagram),
-                &mut buf,
-            )
-        });
-        let sent = framed.unwrap_or_else(|| {
-            self.layer.mask_into(transmit, &mut buf);
-            self.inner.try_send(&Transmit {
-                destination: transmit.destination,
-                ecn: transmit.ecn,
-                contents: &buf,
-                segment_size: transmit.segment_size,
-                src_ip: transmit.src_ip,
+        with_send_buf(|buf| {
+            let framed = self.fec.as_ref().and_then(|fec| {
+                fec.try_send(transmit, |datagram| self.layer.keys.mask(datagram), buf)
+            });
+            framed.unwrap_or_else(|| {
+                self.layer.mask_into(transmit, buf);
+                self.inner.try_send(&Transmit {
+                    destination: transmit.destination,
+                    ecn: transmit.ecn,
+                    contents: buf,
+                    segment_size: transmit.segment_size,
+                    src_ip: transmit.src_ip,
+                })
             })
-        });
-        self.spare.put(buf);
-        sent
+        })
     }
 
     fn poll_recv(
