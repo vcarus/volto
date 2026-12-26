@@ -287,7 +287,7 @@ impl Session {
         let OuterCapture::Collecting(initial) = &mut self.outer else {
             return;
         };
-        if initial.len() + buf.len() > hello::MAX_INITIAL_FLIGHT {
+        if initial.len().saturating_add(buf.len()) > hello::MAX_INITIAL_FLIGHT {
             // Longer than any ClientHello libssl reads; it refuses the flight itself. Stop keeping
             // bytes and log nothing about it.
             self.outer = OuterCapture::Recorded(OuterHello::default());

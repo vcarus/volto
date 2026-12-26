@@ -435,7 +435,7 @@ pub(super) async fn judge(
     if let Some(other) = resolved.other {
         let limit = resolved.deadline.zip(budget);
         let (found, took) = timed(ask_other(other, resolver, limit)).await;
-        resolve += took;
+        resolve = resolve.saturating_add(took);
         if let Ok(found) = found {
             let other = usable(&found);
             unknown |= !other.unknown.is_empty();

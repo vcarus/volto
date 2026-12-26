@@ -244,7 +244,7 @@ where
     use tokio::time::Instant;
 
     // Taken once, before the first attempt: every address draws on the same budget.
-    let deadline = budget.map(|budget| Instant::now() + budget);
+    let deadline = budget.and_then(|budget| Instant::now().checked_add(budget));
     // The remembered addresses this walk has moved and reported.
     let mut moved = Vec::new();
     hold_back(&mut addresses, &remembered, &mut moved);
@@ -344,7 +344,7 @@ where
             })
             .await;
             later_addresses.set(None);
-            waited += wait_started.elapsed();
+            waited = waited.saturating_add(wait_started.elapsed());
             addresses.extend(found);
             hold_back(&mut addresses[next..], &remembered, &mut moved);
             continue;

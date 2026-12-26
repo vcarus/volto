@@ -102,11 +102,24 @@ async fn silent(budget: Duration, mut acks: impl FnMut() -> u64) {
     let interval = budget / READS_PER_BUDGET;
     let mut last = acks();
     let mut acked_at = Instant::now();
-    let next_deadline = |now: Instant, acked_at: Instant| (acked_at + budget).min(now + interval);
+    let next_deadline = |now: Instant, acked_at: Instant| match (
+        acked_at.checked_add(budget),
+        now.checked_add(interval),
+    ) {
+        (Some(budget_at), Some(poll_at)) => Some(budget_at.min(poll_at)),
+        (Some(budget_at), None) => Some(budget_at),
+        (None, Some(poll_at)) => Some(poll_at),
+        (None, None) => None,
+    };
+
+    let Some(first_deadline) = next_deadline(acked_at, acked_at) else {
+        std::future::pending::<()>().await;
+        return;
+    };
 
     // Pin one `Sleep` for the whole wait and reset it per poll instead of allocating a fresh timer
     // on every `budget / READS_PER_BUDGET` iteration.
-    let sleep = tokio::time::sleep_until(next_deadline(acked_at, acked_at));
+    let sleep = tokio::time::sleep_until(first_deadline);
     tokio::pin!(sleep);
 
     loop {
@@ -118,10 +131,14 @@ async fn silent(budget: Duration, mut acks: impl FnMut() -> u64) {
             last = seen;
             acked_at = now;
         }
-        if now >= acked_at + budget {
+        if now.saturating_duration_since(acked_at) >= budget {
             return;
         }
-        sleep.as_mut().reset(next_deadline(now, acked_at));
+        let Some(next) = next_deadline(now, acked_at) else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        sleep.as_mut().reset(next);
     }
 }
 
@@ -235,5 +252,17 @@ mod tests {
             poll_once(with_acknowledgement),
             Some(Delivery::Acknowledged)
         ));
+    }
+
+    /// A huge silence budget such as `Duration::MAX` must not overflow `Instant` arithmetic or end
+    /// the wait early.
+    #[tokio::test(start_paused = true)]
+    async fn huge_budget_does_not_overflow_or_end_early() {
+        let last_move = Cell::new(None);
+        let wait = silent(Duration::MAX, acks(|_| false, &last_move));
+        assert!(
+            tokio::time::timeout(BUDGET, wait).await.is_err(),
+            "a Duration::MAX silence budget must not overflow or end early"
+        );
     }
 }
