@@ -1,13 +1,17 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::time::Duration;
 
 use super::peer;
+use crate::client::{SleepHeard, sleep_closing_points};
 use crate::conn::request::{SessionBranch, session_branch};
+use crate::quic::clocks::{ClockPoint, SLEEP_IN_A_SILENCE, TickReading};
 use crate::quic::drivers::Driver;
 use crate::quic::roster::{Registration, Roster};
 use crate::quic::unauthenticated::{
     AuthGate, MarkOutcome, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
     UnauthenticatedTotal,
 };
+use crate::quic::{CLIENT_IDLE_TIMEOUT, Gap, Stamps};
 
 // ---------------------------------------------------------------------------
 // 1. AuthGate + Share + UnauthenticatedTotal accounting conservation
@@ -569,4 +573,274 @@ fn model_check_request_session_auth_preauth_bounds() {
 
     assert_eq!(visited.len(), 24, "4 configs x 2 auth x 3 settings states");
     assert_eq!(transitions, 120);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Received Stamps + client::sleep rule exhaustive BFS (D158, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SleepModelState {
+    opened: TickReading,
+    now: TickReading,
+    stamps: Stamps<TickReading>,
+    heard_at: TickReading,
+    heard_count: u64,
+    depth: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SleepOp {
+    /// 30 s awake, 0 s sleep: reaches CLIENT_IDLE_TIMEOUT without SLEEP_IN_A_SILENCE.
+    AdvanceAwake,
+    /// 21 s awake, 9 s sleep: reaches CLIENT_IDLE_TIMEOUT with sub-threshold sleep.
+    AdvanceSubSleep,
+    /// 5 s awake, 15 s sleep: reaches SLEEP_IN_A_SILENCE without CLIENT_IDLE_TIMEOUT.
+    AdvanceShortSleep,
+    /// 5 s awake, 25 s sleep: reaches both CLIENT_IDLE_TIMEOUT and SLEEP_IN_A_SILENCE.
+    AdvanceFullSleep,
+    /// Endpoint receives a stray short header while this connection's valid count is unchanged.
+    StrayShortHeader,
+    /// Connection receives its own valid short header (including a post-wake held packet).
+    OwnShortHeader,
+}
+
+fn tick(awake_secs: u64, slept_secs: u64) -> TickReading {
+    let awake = Duration::from_secs(awake_secs);
+    TickReading {
+        awake,
+        total: Some(awake + Duration::from_secs(slept_secs)),
+    }
+}
+
+fn advance_tick(reading: TickReading, awake_secs: u64, slept_secs: u64) -> TickReading {
+    let awake_add = Duration::from_secs(awake_secs);
+    let total_add = awake_add + Duration::from_secs(slept_secs);
+    TickReading {
+        awake: reading.awake + awake_add,
+        total: reading.total.map(|total| total + total_add),
+    }
+}
+
+/// Exhaustively explores multi-step trajectories of [`Stamps::stamp`], [`SleepHeard::update`], and
+/// [`sleep_closing_points`] over a compact discrete clock domain (covering stray short-header
+/// arrivals, full sleep gaps, sub-threshold awake and sleep silences, pre-open gap clamping, and
+/// post-wake held packets), proving:
+/// - stray short headers move `Stamps::last` but never advance `Heard.at` while the connection's
+///   own received-datagram count is unchanged;
+/// - `Stamps::stamp` records a [`Gap`] iff the elapsed silence meets both `CLIENT_IDLE_TIMEOUT`
+///   and `SLEEP_IN_A_SILENCE`, and otherwise preserves any prior `Gap`;
+/// - a post-wake held packet that advances `Heard.at` to `now` still closes the connection via the
+///   recorded `Gap`;
+/// - `sleep_closing_points` clamps any `Gap` starting before `opened` to `opened` and closes iff
+///   at least one silence meets both thresholds (D158, D169).
+#[test]
+fn model_check_received_stamps_and_sleep_rule() {
+    const MAX_DEPTH: u8 = 4;
+    const OPS: [SleepOp; 6] = [
+        SleepOp::AdvanceAwake,
+        SleepOp::AdvanceSubSleep,
+        SleepOp::AdvanceShortSleep,
+        SleepOp::AdvanceFullSleep,
+        SleepOp::StrayShortHeader,
+        SleepOp::OwnShortHeader,
+    ];
+
+    let mut fresh_stamps = Stamps::default();
+    let opened_fresh = tick(0, 0);
+    fresh_stamps.anchor(opened_fresh);
+
+    let mut pre_existing_stamps = Stamps::default();
+    pre_existing_stamps.stamp(tick(0, 0));
+    let opened_later = tick(10, 0);
+    pre_existing_stamps.anchor(opened_later);
+    assert_eq!(pre_existing_stamps.last(), Some(tick(0, 0)));
+
+    let seeds = [
+        SleepModelState {
+            opened: opened_fresh,
+            now: opened_fresh,
+            stamps: fresh_stamps,
+            heard_at: opened_fresh,
+            heard_count: 0,
+            depth: 0,
+        },
+        SleepModelState {
+            opened: opened_later,
+            now: opened_later,
+            stamps: pre_existing_stamps,
+            heard_at: opened_later,
+            heard_count: 0,
+            depth: 0,
+        },
+    ];
+
+    let mut visited: BTreeSet<SleepModelState> = BTreeSet::new();
+    let mut queue: VecDeque<SleepModelState> = VecDeque::new();
+    for seed in seeds {
+        visited.insert(seed);
+        queue.push_back(seed);
+    }
+
+    let mut transitions = 0usize;
+    let mut stray_non_advance = 0usize;
+    let mut post_wake_held_closed = 0usize;
+    let mut sub_threshold_awake_open = 0usize;
+    let mut sub_threshold_short_sleep_open = 0usize;
+    let mut pre_open_gap_clamped = 0usize;
+
+    while let Some(state) = queue.pop_front() {
+        if state.depth >= MAX_DEPTH {
+            continue;
+        }
+
+        for op in OPS {
+            let mut next = state;
+            next.depth += 1;
+            let mut heard = SleepHeard {
+                count: state.heard_count,
+                at: state.heard_at,
+            };
+
+            match op {
+                SleepOp::AdvanceAwake => {
+                    next.now = advance_tick(state.now, 30, 0);
+                }
+                SleepOp::AdvanceSubSleep => {
+                    next.now = advance_tick(state.now, 21, 9);
+                }
+                SleepOp::AdvanceShortSleep => {
+                    next.now = advance_tick(state.now, 5, 15);
+                }
+                SleepOp::AdvanceFullSleep => {
+                    next.now = advance_tick(state.now, 5, 25);
+                }
+                SleepOp::StrayShortHeader => {
+                    let prev_last = next.stamps.last();
+                    let prev_gap = next.stamps.gap();
+                    next.stamps.stamp(next.now);
+                    assert_stamp_spec(prev_last, prev_gap, next.now, next.stamps);
+
+                    heard.update(next.heard_count, next.stamps.last());
+                    assert_eq!(
+                        heard.at, state.heard_at,
+                        "stray short header must never advance Heard.at when count is unchanged"
+                    );
+                    assert_eq!(heard.count, state.heard_count);
+                    if next.stamps.last() != Some(heard.at) {
+                        stray_non_advance += 1;
+                    }
+                }
+                SleepOp::OwnShortHeader => {
+                    let prev_last = next.stamps.last();
+                    let prev_gap = next.stamps.gap();
+                    next.stamps.stamp(next.now);
+                    assert_stamp_spec(prev_last, prev_gap, next.now, next.stamps);
+
+                    next.heard_count += 1;
+                    heard.update(next.heard_count, next.stamps.last());
+                    assert!(heard.at.awake >= state.heard_at.awake);
+                    if next.now.awake_is_after(state.heard_at) {
+                        assert_eq!(heard.at, next.now);
+                    } else {
+                        assert_eq!(heard.at, state.heard_at);
+                    }
+                }
+            }
+
+            next.heard_at = heard.at;
+
+            let gap_pair = next.stamps.gap().map(|gap| (gap.began, gap.ended));
+            let closed = sleep_closing_points(&heard, next.opened, gap_pair, next.now);
+
+            let own_closes = heard.at.passed_until(next.now) >= CLIENT_IDLE_TIMEOUT
+                && heard.at.slept_until(next.now) >= SLEEP_IN_A_SILENCE;
+            let gap_closes = next.stamps.gap().is_some_and(|gap| {
+                let from = if next.opened.awake_is_after(gap.began) {
+                    next.opened
+                } else {
+                    gap.began
+                };
+                from.passed_until(gap.ended) >= CLIENT_IDLE_TIMEOUT
+                    && from.slept_until(gap.ended) >= SLEEP_IN_A_SILENCE
+            });
+            assert_eq!(closed.is_some(), own_closes || gap_closes);
+
+            if let Some(silence) = closed {
+                assert!(silence.passed() >= CLIENT_IDLE_TIMEOUT);
+                assert!(silence.slept() >= SLEEP_IN_A_SILENCE);
+                if matches!(op, SleepOp::OwnShortHeader) && !own_closes && gap_closes {
+                    post_wake_held_closed += 1;
+                }
+            } else {
+                let passed = heard.at.passed_until(next.now);
+                let slept = heard.at.slept_until(next.now);
+                if passed >= CLIENT_IDLE_TIMEOUT && slept < SLEEP_IN_A_SILENCE {
+                    sub_threshold_awake_open += 1;
+                }
+                if passed < CLIENT_IDLE_TIMEOUT && slept >= SLEEP_IN_A_SILENCE {
+                    sub_threshold_short_sleep_open += 1;
+                }
+                if let Some(gap) = next.stamps.gap()
+                    && next.opened.awake_is_after(gap.began)
+                {
+                    pre_open_gap_clamped += 1;
+                }
+            }
+
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 200 && transitions >= 1000,
+        "state space unexpectedly small: visited={}, transitions={transitions}",
+        visited.len()
+    );
+    assert!(
+        stray_non_advance > 0,
+        "must witness stray short headers leaving Heard.at unchanged"
+    );
+    assert!(
+        post_wake_held_closed > 0,
+        "must witness post-wake held packets still closing via recorded Gap"
+    );
+    assert!(
+        sub_threshold_awake_open > 0,
+        "must witness long silence with < 10 s sleep staying open"
+    );
+    assert!(
+        sub_threshold_short_sleep_open > 0,
+        "must witness short silence with >= 10 s sleep staying open"
+    );
+    assert!(
+        pre_open_gap_clamped > 0,
+        "must witness pre-open Gap clamped to opened staying open"
+    );
+}
+
+fn assert_stamp_spec(
+    prev_last: Option<TickReading>,
+    prev_gap: Option<Gap<TickReading>>,
+    now: TickReading,
+    after: Stamps<TickReading>,
+) {
+    assert_eq!(after.last(), Some(now));
+    let qualifies = prev_last.is_some_and(|last| {
+        last.passed_until(now) >= CLIENT_IDLE_TIMEOUT && last.slept_until(now) >= SLEEP_IN_A_SILENCE
+    });
+    if qualifies {
+        assert_eq!(
+            after.gap(),
+            Some(Gap {
+                began: prev_last.expect("qualified stamp had prior last"),
+                ended: now,
+            })
+        );
+    } else {
+        assert_eq!(after.gap(), prev_gap);
+    }
 }

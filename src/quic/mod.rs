@@ -34,6 +34,8 @@ pub(crate) use close::client_ending;
 pub use fec::{FecFlow, FecReceiving, FecRoom, fec_messages};
 #[doc(hidden)]
 pub use obfuscation::Unmasking;
+#[cfg(test)]
+pub(crate) use received::Stamps;
 pub(crate) use received::{Gap, Received};
 pub use reload::ReloadHandle;
 pub use server::Server;

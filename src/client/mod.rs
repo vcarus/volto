@@ -57,7 +57,7 @@ pub(crate) use link::{next_retry_delay, retry_jitter_bounds};
 #[cfg(kani)]
 pub(crate) use proxy::{mtu_overhead, mtu_overhead_for_header_len};
 use quiet::Activity;
-#[cfg(kani)]
+#[cfg(any(test, kani))]
 pub(crate) use sleep::{Heard as SleepHeard, closing_points as sleep_closing_points};
 #[cfg(any(test, kani))]
 pub(crate) use stall::{

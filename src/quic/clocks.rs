@@ -81,9 +81,9 @@ pub(crate) trait ClockPoint: Copy {
 }
 
 /// Zero-syscall clock reading expressed as `Duration` ticks from an arbitrary origin, used by Kani
-/// proofs over `clocks` and `client::sleep` (D169).
-#[cfg(kani)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// proofs and exhaustive BFS model checks over `clocks`, `received`, and `client::sleep` (D169).
+#[cfg(any(test, kani))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TickReading {
     /// Awake clock offset from an arbitrary origin.
     pub(crate) awake: Duration,
@@ -91,7 +91,7 @@ pub(crate) struct TickReading {
     pub(crate) total: Option<Duration>,
 }
 
-#[cfg(kani)]
+#[cfg(any(test, kani))]
 impl ClockPoint for TickReading {
     fn awake_is_after(self, other: Self) -> bool {
         self.awake > other.awake

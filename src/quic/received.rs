@@ -51,7 +51,7 @@ use tokio::sync::watch;
 use tracing::error;
 
 use super::CLIENT_IDLE_TIMEOUT;
-use super::clocks::{Clocks, Reading, SLEEP_IN_A_SILENCE};
+use super::clocks::{ClockPoint, Clocks, Reading, SLEEP_IN_A_SILENCE};
 use crate::logfmt::Sampler;
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{AsyncUdpSocket, UdpPoller};
@@ -100,27 +100,36 @@ struct Shared {
 
 /// A silence of the whole endpoint, with a sleep in it, from one receive call that brought a short
 /// header to the next.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Gap {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Gap<R = Reading> {
     /// The reading of the receive before the silence.
-    pub(crate) began: Reading,
+    pub(crate) began: R,
     /// The reading of the receive that ended it.
-    pub(crate) ended: Reading,
+    pub(crate) ended: R,
 }
 
 /// The readings of the receives of short headers.
-#[derive(Clone, Copy, Debug, Default)]
-struct Stamps {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Stamps<R = Reading> {
     /// The reading of the last one.
-    last: Option<Reading>,
+    last: Option<R>,
     /// The last silence of [`CLIENT_IDLE_TIMEOUT`] or more between two of them with
     /// [`SLEEP_IN_A_SILENCE`] or more slept.
-    gap: Option<Gap>,
+    gap: Option<Gap<R>>,
 }
 
-impl Stamps {
+impl<R> Default for Stamps<R> {
+    fn default() -> Self {
+        Self {
+            last: None,
+            gap: None,
+        }
+    }
+}
+
+impl<R: ClockPoint> Stamps<R> {
     /// A receive call brought a short header at `now`.
-    fn stamp(&mut self, now: Reading) {
+    pub(crate) fn stamp(&mut self, now: R) {
         if let Some(last) = self.last
             && last.passed_until(now) >= CLIENT_IDLE_TIMEOUT
             && last.slept_until(now) >= SLEEP_IN_A_SILENCE
@@ -131,6 +140,25 @@ impl Stamps {
             });
         }
         self.last = Some(now);
+    }
+
+    /// Seeds `last` with `opened` if no short header has arrived yet, mirroring
+    /// [`Received::anchor`].
+    #[cfg(test)]
+    pub(crate) fn anchor(&mut self, opened: R) {
+        self.last.get_or_insert(opened);
+    }
+
+    /// The reading of the last receive call that brought a short header.
+    #[cfg(test)]
+    pub(crate) fn last(self) -> Option<R> {
+        self.last
+    }
+
+    /// The last recorded silence gap, if any.
+    #[cfg(test)]
+    pub(crate) fn gap(self) -> Option<Gap<R>> {
+        self.gap
     }
 }
 

@@ -161,7 +161,7 @@ pub(crate) struct Silence {
 
 impl Silence {
     /// The total time elapsed during the silence, sleep included.
-    #[cfg(kani)]
+    #[cfg(any(test, kani))]
     pub(crate) fn passed(self) -> Duration {
         self.passed
     }
