@@ -286,7 +286,12 @@ impl Recorded {
     /// Sends through `self.inner`, catching panics and sampling error reports through `sampler`.
     fn try_send_with(&self, transmit: &Transmit, sampler: &Sampler) -> io::Result<()> {
         catch_unwind(AssertUnwindSafe(|| self.inner.try_send(transmit))).unwrap_or_else(|_| {
-            let caught = self.received.0.send_panics.fetch_add(1, Ordering::Relaxed) + 1;
+            let caught = self
+                .received
+                .0
+                .send_panics
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
             if caught > SEND_PANIC_LIMIT {
                 self.received.fail_endpoint(Side::Send);
             }

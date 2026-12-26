@@ -167,7 +167,7 @@ struct Flight {
 impl Flight {
     /// Every byte this flight holds, as [`HOLD_FLIGHT_BYTES`] counts it.
     fn bytes(&self) -> usize {
-        self.datagram_bytes + self.stream.footprint()
+        self.datagram_bytes.saturating_add(self.stream.footprint())
     }
 
     /// The Source Connection ID and the token of the flight's first packet.
@@ -305,22 +305,27 @@ impl Hold {
     /// a bound checked against the count alone cannot see a count that has drifted below what is
     /// held.
     pub(crate) fn recount(&self) -> usize {
-        let flights: usize = self
-            .flights
+        let flights: usize = self.flights.iter().fold(0usize, |acc, flight| {
+            let datagrams: usize = flight
+                .datagrams
+                .iter()
+                .fold(0usize, |sum, d| sum.saturating_add(d.bytes.len()));
+            acc.saturating_add(datagrams.saturating_add(flight.stream.footprint()))
+        });
+        let released: usize = self
+            .released
             .iter()
-            .map(|flight| {
-                let datagrams: usize = flight.datagrams.iter().map(|d| d.bytes.len()).sum();
-                datagrams + flight.stream.footprint()
-            })
-            .sum();
-        let released: usize = self.released.iter().map(|d| d.bytes.len()).sum();
-        flights + released
+            .fold(0usize, |sum, d| sum.saturating_add(d.bytes.len()));
+        flights.saturating_add(released)
     }
 
     /// Drops every held flight, reporting none: for a reload that removed the key, after which
     /// nothing would ever judge them.
     pub(crate) fn clear(&mut self) {
-        let released: usize = self.released.iter().map(|d| d.bytes.len()).sum();
+        let released: usize = self
+            .released
+            .iter()
+            .fold(0usize, |sum, d| sum.saturating_add(d.bytes.len()));
         self.flights.clear();
         self.bytes = released;
     }
@@ -328,14 +333,14 @@ impl Hold {
     /// Takes the next released datagram, keeping the byte count.
     pub(crate) fn pop_released(&mut self) -> Option<HeldDatagram> {
         let datagram = self.released.pop_front()?;
-        self.bytes -= datagram.bytes.len();
+        self.bytes = self.bytes.saturating_sub(datagram.bytes.len());
         Some(datagram)
     }
 
     /// Removes the flight at `index`, releasing its accounting.
     fn remove(&mut self, index: usize) -> Option<Flight> {
         let flight = self.flights.remove(index)?;
-        self.bytes -= flight.bytes();
+        self.bytes = self.bytes.saturating_sub(flight.bytes());
         Some(flight)
     }
 
@@ -366,8 +371,11 @@ impl Hold {
     /// [`HOLD_HELLO_BYTES`] and an eighth more.
     fn bytes_after(&self, found: Option<usize>, datagram: usize, end: usize) -> usize {
         match found.and_then(|index| self.flights.get(index)) {
-            Some(flight) => flight.datagram_bytes + datagram + flight.stream.footprint_at(end),
-            None => datagram + Stream::default().footprint_at(end),
+            Some(flight) => flight
+                .datagram_bytes
+                .saturating_add(datagram)
+                .saturating_add(flight.stream.footprint_at(end)),
+            None => datagram.saturating_add(Stream::default().footprint_at(end)),
         }
     }
 
@@ -413,13 +421,13 @@ impl Hold {
         report: &mut dyn FnMut(SocketAddr, Dropped),
     ) -> Result<usize, usize> {
         let limit = self.max_total_bytes();
-        while self.bytes + growth > limit && index > 0 {
+        while self.bytes.saturating_add(growth) > limit && index > 0 {
             if let Some(oldest) = self.remove(0) {
                 report(oldest.from, Dropped::Evicted);
             }
             index -= 1;
         }
-        if self.bytes + growth > limit {
+        if self.bytes.saturating_add(growth) > limit {
             Err(index)
         } else {
             Ok(index)
@@ -435,7 +443,7 @@ impl Hold {
         report: &mut dyn FnMut(SocketAddr, Dropped),
     ) -> bool {
         let limit = self.max_total_bytes();
-        while self.bytes + datagram_len > limit {
+        while self.bytes.saturating_add(datagram_len) > limit {
             let Some(oldest) = self.remove(0) else {
                 return false;
             };
@@ -471,9 +479,11 @@ impl Hold {
                 meta: arrival.meta,
                 bytes: arrival.datagram.to_vec(),
             });
-            flight.datagram_bytes += arrival.datagram.len();
+            flight.datagram_bytes = flight.datagram_bytes.saturating_add(arrival.datagram.len());
         }
-        self.bytes += flight.bytes() - before;
+        self.bytes = self
+            .bytes
+            .saturating_add(flight.bytes().saturating_sub(before));
         written.map_err(|refused| match refused {
             Refused::TooLong => Dropped::TooLong,
             Refused::Conflict => Dropped::Conflict,
@@ -611,7 +621,7 @@ impl Memory {
         };
         // `bytes_after` is at least what the flight counts now, because `footprint_at` is at least
         // `footprint` and the datagram is added, so the subtraction cannot underflow.
-        let growth = after - self.hold.flights[index].bytes();
+        let growth = after.saturating_sub(self.hold.flights[index].bytes());
         let index = match self.hold.make_room(index, growth, report) {
             Ok(index) => index,
             Err(index) => return self.drop_flight(Some(index), from, Dropped::Evicted, report),
@@ -676,7 +686,7 @@ impl Memory {
             let admitted = self.replay.admit(enc, from);
             debug_assert!(admitted, "caller checked is_replayed before release_direct");
         }
-        self.hold.bytes += arrival.datagram.len();
+        self.hold.bytes = self.hold.bytes.saturating_add(arrival.datagram.len());
         self.hold.released.push_back(HeldDatagram {
             meta: arrival.meta,
             bytes: arrival.datagram.to_vec(),
@@ -692,7 +702,7 @@ impl Memory {
     fn release(&mut self, index: usize) -> Screened {
         if let Some(flight) = self.hold.remove(index) {
             for datagram in flight.datagrams {
-                self.hold.bytes += datagram.bytes.len();
+                self.hold.bytes = self.hold.bytes.saturating_add(datagram.bytes.len());
                 self.hold.released.push_back(datagram);
             }
         }

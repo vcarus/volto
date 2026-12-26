@@ -375,7 +375,11 @@ struct Share {
 impl Share {
     /// Adds `more` and returns the total just after.
     fn add(&self, more: u64) -> u64 {
-        let total = self.total.0.fetch_add(more, Ordering::SeqCst) + more;
+        let total = self
+            .total
+            .0
+            .fetch_add(more, Ordering::SeqCst)
+            .saturating_add(more);
         self.counted.fetch_add(more, Ordering::SeqCst);
         total
     }
