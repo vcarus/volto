@@ -22,6 +22,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::digest;
 use aws_lc_sys as sys;
+use bytes::BufMut;
+use bytes::buf::UninitSlice;
 use tracing::warn;
 
 use super::boundary::{Callback, PANIC_REASON, guarded};
@@ -187,8 +189,8 @@ fn append_padding(encoded: &[u8], value_len: usize) -> Vec<u8> {
 }
 
 /// `encoded` with [`PADDING_PARAMETER`] after it, long enough that a ClientHello of `hello_base`
-/// bytes plus the parameters is at least `min_hello_len` bytes long, or `encoded` alone when it
-/// already is.
+/// bytes plus the parameters is at least `min_hello_len` bytes long, or `None` when `encoded`
+/// already reaches `min_hello_len` so the caller can borrow `encoded` without allocating.
 ///
 /// `hello_base` is the length of the ClientHello the configuration check wrote, less its
 /// transport parameters ([`ClientConfig::new`]). libssl writes the parameters as one extension
@@ -196,11 +198,9 @@ fn append_padding(encoded: &[u8], value_len: usize) -> Vec<u8> {
 /// clear, and the encrypted inner ClientHello does not grow, because libssl writes the inner one's
 /// copy as a reference to the outer extension. The server name is not counted, so the ClientHello
 /// is longer than the minimum by the name's extension when it has one.
-fn pad_parameters(encoded: &[u8], hello_base: usize, min_hello_len: usize) -> Vec<u8> {
-    match padding_value_len(encoded.len(), hello_base, min_hello_len) {
-        Some(value_len) => append_padding(encoded, value_len),
-        None => encoded.to_vec(),
-    }
+fn pad_parameters(encoded: &[u8], hello_base: usize, min_hello_len: usize) -> Option<Vec<u8>> {
+    padding_value_len(encoded.len(), hello_base, min_hello_len)
+        .map(|value_len| append_padding(encoded, value_len))
 }
 
 /// The server certificate a client accepts: the SHA-256 fingerprint of its leaf, taken over the
@@ -430,6 +430,85 @@ pub(super) fn sni(server_name: &str) -> Result<Option<CString>, ConnectError> {
     CString::new(name.as_ref()).map(Some).map_err(|_| invalid())
 }
 
+/// Stack capacity for QUIC `TransportParameters` encoding in
+/// [`crypto::ClientConfig::start_session`]. quinn-proto's client transport parameters fit well
+/// under 128 bytes; 256 bytes keeps the common path off the heap while leaving room for future
+/// extensions before spilling to `Vec<u8>`.
+const STACK_PARAMS_CAP: usize = 256;
+
+/// Stack-first [`BufMut`] buffer for encoding client `TransportParameters` without a heap
+/// allocation on the common `<= 256`-byte path, spilling seamlessly to `Vec<u8>` if an encoding
+/// exceeds [`STACK_PARAMS_CAP`].
+struct ParamsBuf {
+    stack: [u8; STACK_PARAMS_CAP],
+    len: usize,
+    heap: Option<Vec<u8>>,
+}
+
+impl ParamsBuf {
+    const fn new() -> Self {
+        Self {
+            stack: [0; STACK_PARAMS_CAP],
+            len: 0,
+            heap: None,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.heap.as_deref().unwrap_or(&self.stack[..self.len])
+    }
+}
+
+// SAFETY: `chunk_mut` returns the writable tail of `self.stack` until it reaches
+// `STACK_PARAMS_CAP`, then copies `self.stack` into a heap `Vec<u8>` and delegates all subsequent
+// `chunk_mut`, `advance_mut`, and `remaining_mut` calls to that `Vec<u8>`. `advance_mut` checks
+// bounds before advancing `self.len`, so `as_slice` never exposes uninitialized memory.
+unsafe impl BufMut for ParamsBuf {
+    fn remaining_mut(&self) -> usize {
+        match &self.heap {
+            Some(heap) => heap.remaining_mut(),
+            None => usize::MAX - self.len,
+        }
+    }
+
+    /// Advances the initialized length by `cnt` bytes after writing into [`Self::chunk_mut`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must have initialized at least `cnt` bytes at the start of the slice returned by
+    /// the most recent [`Self::chunk_mut`] call, with `cnt <= Self::chunk_mut().len()`.
+    unsafe fn advance_mut(&mut self, cnt: usize) {
+        if let Some(heap) = &mut self.heap {
+            // SAFETY: caller upholds `BufMut::advance_mut`'s contract that `cnt` bytes were
+            // initialized in the slice returned by `chunk_mut`, which was delegated to `heap`.
+            unsafe { heap.advance_mut(cnt) };
+        } else {
+            let next = self
+                .len
+                .checked_add(cnt)
+                .expect("ParamsBuf::advance_mut overflow");
+            assert!(
+                next <= STACK_PARAMS_CAP,
+                "ParamsBuf::advance_mut past stack capacity"
+            );
+            self.len = next;
+        }
+    }
+
+    fn chunk_mut(&mut self) -> &mut UninitSlice {
+        if self.heap.is_none() && self.len == STACK_PARAMS_CAP {
+            let mut heap = Vec::with_capacity(STACK_PARAMS_CAP * 2);
+            heap.extend_from_slice(&self.stack);
+            self.heap = Some(heap);
+        }
+        if let Some(heap) = &mut self.heap {
+            heap.chunk_mut()
+        } else {
+            UninitSlice::new(&mut self.stack[self.len..])
+        }
+    }
+}
+
 impl crypto::ClientConfig for ClientConfig {
     fn start_session(
         self: Arc<Self>,
@@ -439,9 +518,9 @@ impl crypto::ClientConfig for ClientConfig {
     ) -> Result<Box<dyn crypto::Session>, ConnectError> {
         let version = Version::from_wire(version).ok_or(ConnectError::UnsupportedVersion)?;
         let name = sni(server_name)?;
-        let mut encoded = Vec::with_capacity(128);
+        let mut encoded = ParamsBuf::new();
         params.write(&mut encoded);
-        match Session::client(self, version, name.as_deref(), &encoded) {
+        match Session::client(self, version, name.as_deref(), encoded.as_slice()) {
             Ok(session) => Ok(Box::new(session)),
             // `ClientConfig::new` ran every call this makes on the same configuration, so what is
             // left to fail is an allocation inside AWS-LC. quinn's error type has no variant for
@@ -476,7 +555,7 @@ impl Session {
             pinned: Some(config.fingerprint),
             ..Shared::default()
         };
-        let padded = config.hello_padding.map(|padding| match padding {
+        let padded = config.hello_padding.and_then(|padding| match padding {
             HelloPadding::Fixed { base, min_len } => pad_parameters(encoded, base, min_len),
             HelloPadding::RandomizedMin {
                 base,
@@ -487,9 +566,10 @@ impl Session {
                 base,
                 min_len.saturating_add(crate::jitter::range_usize(0, spread)),
             ),
-            HelloPadding::RandomizedExtra { max_extra } => {
-                append_padding(encoded, crate::jitter::range_usize(0, max_extra))
-            }
+            HelloPadding::RandomizedExtra { max_extra } => Some(append_padding(
+                encoded,
+                crate::jitter::range_usize(0, max_extra),
+            )),
         });
         let encoded = padded.as_deref().unwrap_or(encoded);
         let mut session = start(Origin::Client(config.clone()), shared, version, encoded)?;

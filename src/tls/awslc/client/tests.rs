@@ -902,3 +902,65 @@ fn padding_value_len_clamps_to_two_byte_varint_and_preserves_prefix() {
         .is_ok()
     );
 }
+
+#[test]
+fn params_buf_stays_inline_up_to_stack_cap_and_spills_seamlessly() {
+    use bytes::BufMut as _;
+
+    // Empty and <= 256 B stay on the stack without allocating.
+    let mut inline = super::ParamsBuf::new();
+    assert!(inline.as_slice().is_empty());
+    assert!(inline.heap.is_none());
+    let first_chunk: Vec<u8> = (0..100_u8).collect();
+    let second_chunk: Vec<u8> = (100..=255_u8).collect();
+    inline.put_slice(&first_chunk);
+    inline.put_slice(&second_chunk);
+    assert!(inline.heap.is_none());
+    assert_eq!(inline.as_slice().len(), super::STACK_PARAMS_CAP);
+    assert_eq!(&inline.as_slice()[..100], first_chunk.as_slice());
+    assert_eq!(&inline.as_slice()[100..], second_chunk.as_slice());
+
+    // Writing across the 256-byte boundary via both `put_slice` and multi-byte integers spills
+    // transparently to `Vec<u8>` with identical contents.
+    let mut spilled = super::ParamsBuf::new();
+    let prefix = vec![0xab_u8; super::STACK_PARAMS_CAP - 2];
+    spilled.put_slice(&prefix);
+    assert!(spilled.heap.is_none());
+    spilled.put_u32(0x1122_3344);
+    assert!(spilled.heap.is_some());
+    let tail = vec![0xcd_u8; 300];
+    spilled.put_slice(&tail);
+    let mut expected = prefix;
+    expected.extend_from_slice(&0x1122_3344_u32.to_be_bytes());
+    expected.extend_from_slice(&tail);
+    assert_eq!(spilled.as_slice(), expected.as_slice());
+
+    // Real quinn-proto client transport parameters stay inline on the stack.
+    let parsed = quicapi::crypto::TransportParameters::read(
+        quicapi::crypto::Side::Server,
+        &mut std::io::Cursor::new(&PARAMS),
+    )
+    .expect("valid transport parameters");
+    let mut encoded = super::ParamsBuf::new();
+    parsed.write(&mut encoded);
+    assert!(encoded.heap.is_none());
+    assert!(
+        quicapi::crypto::TransportParameters::read(
+            quicapi::crypto::Side::Server,
+            &mut std::io::Cursor::new(encoded.as_slice()),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn pad_parameters_returns_none_when_no_padding_needed() {
+    assert!(super::pad_parameters(&PARAMS, 1000, 1000 + PARAMS.len()).is_none());
+    let padded = super::pad_parameters(&PARAMS, 1000, 1000 + PARAMS.len() + 1)
+        .expect("shortfall by 1 byte adds the padding parameter header");
+    assert_eq!(&padded[..PARAMS.len()], &PARAMS);
+    assert_eq!(
+        &padded[PARAMS.len()..PARAMS.len() + 2],
+        &super::PADDING_PARAMETER
+    );
+}
