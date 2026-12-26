@@ -396,9 +396,9 @@ impl Bbr {
         match self.min_rtt {
             Some((min, at)) if rtt > min => {
                 let expired =
-                    self.probe_due || now.saturating_duration_since(at) > MIN_RTT_LIFETIME;
+                    self.probes.probe_due() || now.saturating_duration_since(at) > MIN_RTT_LIFETIME;
                 if !app_limited && expired && !self.base.open() {
-                    self.probe_due = false;
+                    self.probes.on_probe_start();
                     // The round trip before the probe, by send time.
                     self.base.enter(now, min);
                     // This ACK is already in the open sample interval, and it did not count as a

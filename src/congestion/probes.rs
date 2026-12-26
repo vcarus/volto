@@ -40,27 +40,67 @@ use super::{Bbr, rate};
 /// How many sample intervals after a first reading of 5 percent or more the probe that confirms it
 /// is due: the estimate's window, so that the reading acts for about as long as the estimate holds
 /// a sample. Our own value (D117).
-const CONFIRM_INTERVALS: usize = rate::SAMPLES;
+pub(crate) const CONFIRM_INTERVALS: usize = rate::SAMPLES;
 
-impl Bbr {
-    /// Makes the first probe due at once when this interval ended the startup and the rule above
-    /// applies. `was_ended` is whether the startup had ended before the interval.
-    pub(super) fn after_startup_interval(&mut self, was_ended: bool) {
-        if self.startup.ended
-            && !was_ended
-            && !self.base.has_reading()
-            && self.startup.lost_ppm() >= self.base.early_probe_ppm()
-        {
+/// Early, repeat, and confirming probe schedule for base-loss readings (D117, D150, D169).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ProbeSchedule {
+    /// Whether the minimum RTT's lifetime is treated as over, so that a probe starts at the next
+    /// ACK whose sample is above the minimum RTT, that does not find the sender app-limited and
+    /// that comes while no reading is open: set when a startup that lost
+    /// [`EARLY_PROBE_PPM`](super::base_loss::EARLY_PROBE_PPM) of its bytes or more ends with no
+    /// reading kept, again for `repeat`, and when `confirm` runs out.
+    pub(super) probe_due: bool,
+    /// Whether the early probe repeats: set with `probe_due` at the end of a startup. Cleared once
+    /// a reading is kept, when a probe closes short having counted under a quarter of
+    /// [`READING_PACKETS`] or with its carry under
+    /// [`EARLY_PROBE_PPM`](super::base_loss::EARLY_PROBE_PPM) lost, and when a probe is unverified
+    /// or clears the base loss. A probe dropped as an outage leaves it as it is. While it is set,
+    /// a probe whose reading closes short makes the next one due at once.
+    pub(super) repeat: bool,
+    /// Sample intervals, not counting those of a probe, until the probe that confirms a first
+    /// reading is due.
+    pub(super) confirm: Option<usize>,
+}
+
+impl ProbeSchedule {
+    /// Whether a scheduled probe is due to start on the next eligible ACK.
+    pub(crate) fn probe_due(&self) -> bool {
+        self.probe_due
+    }
+
+    /// Consumes a due flag when a probe starts.
+    pub(crate) fn on_probe_start(&mut self) {
+        self.probe_due = false;
+    }
+
+    /// Discards any pending confirming countdown and arms an immediate repeating early probe on
+    /// transition from FEC-protected to unprotected sending (D150).
+    pub(crate) fn on_unprotected_handoff(&mut self) {
+        self.confirm = None;
+        self.probe_due = true;
+        self.repeat = true;
+    }
+
+    /// Arms the early probe and its repeat when a startup ends without a kept reading and with
+    /// loss at or above `early_probe_ppm`.
+    pub(crate) fn after_startup_interval(
+        &mut self,
+        startup_ended: bool,
+        was_ended: bool,
+        has_reading: bool,
+        startup_lost_ppm: u64,
+        early_probe_ppm: u64,
+    ) {
+        if startup_ended && !was_ended && !has_reading && startup_lost_ppm >= early_probe_ppm {
             self.probe_due = true;
             self.repeat = true;
         }
     }
 
-    /// Counts down a sample interval outside a probe to the probe that confirms a first reading.
-    pub(super) fn count_confirm(&mut self) {
-        if self.probe.is_none()
-            && let Some(left) = self.confirm
-        {
+    /// Counts down one sample interval outside a probe toward the confirming probe.
+    pub(crate) fn count_confirm(&mut self, probing: bool) {
+        if !probing && let Some(left) = self.confirm {
             if left <= 1 {
                 self.confirm = None;
                 self.probe_due = true;
@@ -70,14 +110,83 @@ impl Bbr {
         }
     }
 
+    /// Updates the schedule after a base-loss reading closes (or `Closed::No` when no reading
+    /// closed).
+    pub(crate) fn on_reading(
+        &mut self,
+        closed: Closed,
+        was_zero: bool,
+        base_ppm: u64,
+        has_reading: bool,
+        least: u64,
+        early_probe_ppm: u64,
+    ) {
+        match closed {
+            Closed::Kept { .. } if was_zero && base_ppm >= early_probe_ppm => {
+                // A reading that takes the base loss up from zero acts at once and is confirmed by
+                // one more probe.
+                self.confirm = Some(CONFIRM_INTERVALS);
+            }
+            Closed::Unverified { .. } | Closed::Cleared { .. } => {
+                // What arrived did not fall with what was sent: the startup's loss was a limit's,
+                // and probing again soon tells nothing more.
+                self.repeat = false;
+            }
+            Closed::Short { own, lost_ppm, .. } if self.repeat => {
+                // At least a quarter of a reading, so that four such probes complete one, and a
+                // loss that a reading is needed for. Under either, the regular probes take the
+                // carry further.
+                if own.saturating_mul(4) >= least && lost_ppm >= early_probe_ppm {
+                    self.probe_due = true;
+                } else {
+                    self.repeat = false;
+                }
+            }
+            _ => {}
+        }
+        if has_reading {
+            self.repeat = false;
+        }
+    }
+
+    /// Whether the early probe repeat flag is armed, for Tier-1 formal model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn repeat(&self) -> bool {
+        self.repeat
+    }
+
+    /// Remaining intervals until the confirming probe, for Tier-1 formal model checking (D169).
+    #[cfg(test)]
+    pub(crate) fn confirm(&self) -> Option<usize> {
+        self.confirm
+    }
+}
+
+impl Bbr {
+    /// Makes the first probe due at once when this interval ended the startup and the rule above
+    /// applies. `was_ended` is whether the startup had ended before the interval.
+    pub(super) fn after_startup_interval(&mut self, was_ended: bool) {
+        self.probes.after_startup_interval(
+            self.startup.ended,
+            was_ended,
+            self.base.has_reading(),
+            self.startup.lost_ppm(),
+            self.base.early_probe_ppm(),
+        );
+    }
+
+    /// Counts down a sample interval outside a probe to the probe that confirms a first reading.
+    pub(super) fn count_confirm(&mut self) {
+        self.probes.count_confirm(self.probe.is_some());
+    }
+
     /// Closes the base-loss reading when it is due, and moves the probes it makes due: the
     /// confirming probe and the repeat of the early probe. Returns whether a reading closed, which
     /// can change the window.
     pub(super) fn on_reading(&mut self, now: Instant) -> bool {
         if !self.base.open() {
-            if self.base.has_reading() {
-                self.repeat = false;
-            }
+            self.probes
+                .on_reading(Closed::No, false, 0, self.base.has_reading(), 0, 0);
             return false;
         }
         let least = READING_PACKETS * self.mtu;
@@ -94,32 +203,14 @@ impl Bbr {
                 "bbr reading"
             );
         }
-        match closed {
-            Closed::Kept { .. } if was_zero && self.base.ppm() >= self.base.early_probe_ppm() => {
-                // A reading that takes the base loss up from zero acts at once and is confirmed by
-                // one more probe.
-                self.confirm = Some(CONFIRM_INTERVALS);
-            }
-            Closed::Unverified { .. } | Closed::Cleared { .. } => {
-                // What arrived did not fall with what was sent: the startup's loss was a limit's,
-                // and probing again soon tells nothing more.
-                self.repeat = false;
-            }
-            Closed::Short { own, lost_ppm, .. } if self.repeat => {
-                // At least a quarter of a reading, so that four such probes complete one, and a
-                // loss that a reading is needed for. Under either, the regular probes take the
-                // carry further.
-                if own.saturating_mul(4) >= least && lost_ppm >= self.base.early_probe_ppm() {
-                    self.probe_due = true;
-                } else {
-                    self.repeat = false;
-                }
-            }
-            _ => {}
-        }
-        if self.base.has_reading() {
-            self.repeat = false;
-        }
+        self.probes.on_reading(
+            closed,
+            was_zero,
+            self.base.ppm(),
+            self.base.has_reading(),
+            least,
+            self.base.early_probe_ppm(),
+        );
         closed != Closed::No
     }
 }
@@ -153,20 +244,20 @@ mod tests {
         };
 
         let (mut c, t) = ended(51_000, false);
-        assert!(c.probe_due);
+        assert!(c.probes.probe_due);
         ack(&mut c, t + ms(1), ms(70), 0, true);
         assert!(c.probe.is_none(), "an app-limited ACK does not start it");
         ack(&mut c, t + ms(2), ms(70), 0, false);
         assert!(c.probe.is_some(), "the next ACK does, 10 s early");
-        assert!(!c.probe_due);
+        assert!(!c.probes.probe_due);
 
         let (c, _) = ended(49_000, false);
         assert!(
-            !c.probe_due,
+            !c.probes.probe_due,
             "4.9 percent waits for the minimum RTT to expire"
         );
         let (c, _) = ended(51_000, true);
-        assert!(!c.probe_due, "a reading is kept");
+        assert!(!c.probes.probe_due, "a reading is kept");
     }
 
     /// Closes one reading on `c`: a probe entered at `t` after a round trip of 100 ms in which 150
@@ -192,33 +283,33 @@ mod tests {
         let mut t = reading(&mut c, t0, 150_000, 30_000);
         assert_eq!(c.base.ppm(), 166_666);
         assert_eq!(
-            c.confirm,
+            c.probes.confirm,
             Some(CONFIRM_INTERVALS),
             "from zero to 16.7 percent"
         );
         for _ in 0..CONFIRM_INTERVALS - 1 {
             t = interval(&mut c, t, BANDWIDTH, false);
-            assert!(!c.probe_due);
+            assert!(!c.probes.probe_due);
         }
         // The next ACK would start the probe, so the interval is closed by hand.
         let end = t + SRTT;
         c.record_ack(end, end - MIN_RTT, BANDWIDTH / 10, false, SRTT);
         end_acks(&mut c, end, false);
-        assert!(c.probe_due, "the tenth interval");
-        assert_eq!(c.confirm, None, "once");
+        assert!(c.probes.probe_due, "the tenth interval");
+        assert_eq!(c.probes.confirm, None, "once");
 
         // A further reading while the base loss is in force is not confirmed.
         let mut c = estimated(t0);
         c.startup.ended = true;
         c.base.push(200_000);
         reading(&mut c, t0, 150_000, 30_000);
-        assert_eq!(c.confirm, None, "not from zero");
+        assert_eq!(c.probes.confirm, None, "not from zero");
         // Nor is a first reading under 5 percent.
         let mut c = estimated(t0);
         c.startup.ended = true;
         reading(&mut c, t0, 150_000, 6_000);
         assert_eq!(c.base.ppm(), 38_461);
-        assert_eq!(c.confirm, None, "3.8 percent");
+        assert_eq!(c.probes.confirm, None, "3.8 percent");
     }
 
     #[test]
@@ -234,7 +325,7 @@ mod tests {
             for rate in [10_000_000, 20_000_000, 40_000_000, 40_000_000] {
                 t = share_interval(&mut c, t, rate, 51_000);
             }
-            assert!(c.repeat && c.probe_due);
+            assert!(c.probes.repeat && c.probes.probe_due);
             let t1 = t + ms(2);
             ack(&mut c, t1, ms(70), 0, false);
             c.on_end_acks(t1, 0, false, None);
@@ -242,7 +333,7 @@ mod tests {
                 c.probe.as_ref().is_some_and(|p| p.clock().is_some()),
                 "drained"
             );
-            assert!(!c.probe_due);
+            assert!(!c.probes.probe_due);
             ack(&mut c, t1 + ms(50), ms(100), before, false);
             ack(&mut c, t1 + ms(100), MIN_RTT, acked, false);
             c.on_congestion_event(t1 + ms(100), t1 + ms(50), false, lost);
@@ -255,22 +346,25 @@ mod tests {
         // As much arriving before as in the probe: a ratio of 0.3.
         let c = early(28_500, 28_500, 1_500);
         assert!(
-            c.probe_due && c.repeat,
+            c.probes.probe_due && c.probes.repeat,
             "25 packets of 1200 bytes with 5 percent lost: the next is due"
         );
         let c = early(29_000, 29_000, 1_000);
         assert!(
-            !c.probe_due && !c.repeat,
+            !c.probes.probe_due && !c.probes.repeat,
             "under 5 percent lost: the repeat ends"
         );
         let c = early(28_000, 28_000, 1_999);
         assert!(
-            !c.probe_due && !c.repeat,
+            !c.probes.probe_due && !c.probes.repeat,
             "under 25 packets: one early probe"
         );
         let c = early(150_000, 150_000, 0);
         assert!(c.base.has_reading());
-        assert!(!c.probe_due && !c.repeat, "a kept reading stops the repeat");
+        assert!(
+            !c.probes.probe_due && !c.probes.repeat,
+            "a kept reading stops the repeat"
+        );
         // A third as much arriving before: a ratio of 0.9.
         let c = early(9_500, 28_500, 1_500);
         assert!(matches!(
@@ -278,7 +372,7 @@ mod tests {
             Some((_, Closed::Unverified { .. }))
         ));
         assert!(
-            !c.probe_due && !c.repeat,
+            !c.probes.probe_due && !c.probes.repeat,
             "arrivals that did not fall end the repeat"
         );
     }
@@ -291,7 +385,7 @@ mod tests {
         for _ in 0..4 {
             c.base.push(10_000);
         }
-        c.confirm = Some(5);
+        c.probes.confirm = Some(5);
         assert_eq!(c.base.ppm(), 10_000);
 
         c.watch().note_unprotected_transition();
@@ -299,14 +393,17 @@ mod tests {
 
         assert!(!c.base.has_reading(), "stale FEC-masked readings cleared");
         assert_eq!(c.base.ppm(), 0);
-        assert_eq!(c.confirm, None);
-        assert!(c.probe_due && c.repeat, "early unprotected probe armed");
+        assert_eq!(c.probes.confirm, None);
+        assert!(
+            c.probes.probe_due && c.probes.repeat,
+            "early unprotected probe armed"
+        );
 
         // Consuming the epoch once does not re-trigger on subsequent ACK batches.
-        c.probe_due = false;
-        c.repeat = false;
+        c.probes.probe_due = false;
+        c.probes.repeat = false;
         end_acks(&mut c, t0 + 2 * SRTT, false);
-        assert!(!c.probe_due && !c.repeat);
+        assert!(!c.probes.probe_due && !c.probes.repeat);
     }
 
     #[test]
@@ -319,7 +416,7 @@ mod tests {
         c.watch().note_unprotected_transition();
         t = share_interval(&mut c, t, 20_000_000, 10_000);
         assert!(!c.startup.ended);
-        assert!(!c.probe_due, "must not probe mid-Startup");
+        assert!(!c.probes.probe_due, "must not probe mid-Startup");
 
         for rate in [40_000_000, 40_000_000, 40_000_000] {
             t = share_interval(&mut c, t, rate, 10_000);
@@ -330,7 +427,7 @@ mod tests {
             "startup loss alone would not have armed an early probe"
         );
         assert!(
-            c.probe_due && c.repeat,
+            c.probes.probe_due && c.probes.repeat,
             "deferred unprotected transition arms early probe when Startup ends"
         );
     }
@@ -341,20 +438,20 @@ mod tests {
         let mut c = estimated(t0);
         c.startup.ended = true;
         c.base.push(10_000);
-        c.probe_due = true;
+        c.probes.probe_due = true;
         // Enter ProbeRTT on an ACK above min_rtt.
         let t1 = t0 + ms(20);
         ack(&mut c, t1, ms(70), 1200, false);
         c.on_end_acks(t1, 0, false, None);
         assert!(c.probe.is_some());
-        assert!(!c.probe_due);
+        assert!(!c.probes.probe_due);
 
         // Cutoff arrives mid-probe: probe continues and stale reading is not cleared yet.
         c.watch().note_unprotected_transition();
         end_acks(&mut c, t1 + ms(50), false);
         assert!(c.probe.is_some());
         assert!(c.base.has_reading());
-        assert!(!c.probe_due);
+        assert!(!c.probes.probe_due);
 
         // Once a packet sent during the probe is acknowledged and PROBE_TIME elapses, the probe
         // ends, the mixed reading is discarded, and a clean unprotected probe is armed immediately.
@@ -363,6 +460,6 @@ mod tests {
         assert!(c.probe.is_none());
         assert!(!c.base.has_reading());
         assert!(!c.base.open());
-        assert!(c.probe_due && c.repeat);
+        assert!(c.probes.probe_due && c.probes.repeat);
     }
 }

@@ -2,8 +2,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::congestion::{
-    BaseLoss, CWND_GAIN_PERMILLE, Closed, EMPTY_PROBES, GAIN_FLOOR_PERMILLE, GAIN_MAX_WAIT, Gain,
-    READINGS, SENDS_PER_SILENCE, SILENCE, Silence, Startup,
+    BaseLoss, CONFIRM_INTERVALS, CWND_GAIN_PERMILLE, Closed, EMPTY_PROBES, GAIN_FLOOR_PERMILLE,
+    GAIN_MAX_WAIT, Gain, ProbeSchedule, READINGS, SENDS_PER_SILENCE, SILENCE, Silence, Startup,
 };
 
 // ---------------------------------------------------------------------------
@@ -1044,4 +1044,275 @@ fn model_check_base_loss_ring_carry_and_clearing() {
         "unexpectedly small BaseLoss graph: visited={}, transitions={transitions}",
         visited.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// 12. congestion::probes::ProbeSchedule invariants and countdown (D117, D150, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum ProbeOp {
+    AfterStartup {
+        qualifying: bool,
+    },
+    CountConfirm {
+        probing: bool,
+    },
+    OnReading {
+        closed: Closed,
+        was_zero: bool,
+        base_ppm: u64,
+        has_reading: bool,
+    },
+    ProbeStart,
+    UnprotectedHandoff,
+}
+
+/// Exhaustively explores 100% of reachable [`ProbeSchedule`] states across
+/// `after_startup_interval`, `count_confirm` (active probe vs non-probe), `on_reading` across all
+/// 6 [`Closed`] variants (`has_reading` false/true), probe launch consumption, and D150
+/// unprotected handoff, verifying `confirm` range bounds, strict `CONFIRM_INTERVALS` countdown
+/// termination, `repeat` clearing on `Unverified`/`Cleared`/`has_reading`, and unprotected handoff
+/// arming (D117, D150, D169).
+#[test]
+fn model_check_congestion_probe_schedule() {
+    const LEAST: u64 = 120_000;
+    const EARLY: u64 = 50_000;
+
+    let ops = [
+        ProbeOp::AfterStartup { qualifying: true },
+        ProbeOp::AfterStartup { qualifying: false },
+        ProbeOp::CountConfirm { probing: true },
+        ProbeOp::CountConfirm { probing: false },
+        ProbeOp::OnReading {
+            closed: Closed::No,
+            was_zero: false,
+            base_ppm: 0,
+            has_reading: false,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::No,
+            was_zero: false,
+            base_ppm: 0,
+            has_reading: true,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Kept {
+                ratio_ppm: 500_000,
+                share_ppm: 100_000,
+            },
+            was_zero: true,
+            base_ppm: EARLY,
+            has_reading: true,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Kept {
+                ratio_ppm: 500_000,
+                share_ppm: 40_000,
+            },
+            was_zero: true,
+            base_ppm: EARLY - 1,
+            has_reading: true,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Kept {
+                ratio_ppm: 500_000,
+                share_ppm: 100_000,
+            },
+            was_zero: false,
+            base_ppm: 100_000,
+            has_reading: true,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Short {
+                own: LEAST / 4,
+                lost_ppm: EARLY,
+                ratio_ppm: 500_000,
+                cleared: false,
+            },
+            was_zero: true,
+            base_ppm: 0,
+            has_reading: false,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Short {
+                own: LEAST / 4 - 1,
+                lost_ppm: EARLY,
+                ratio_ppm: 500_000,
+                cleared: false,
+            },
+            was_zero: true,
+            base_ppm: 0,
+            has_reading: false,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Short {
+                own: LEAST / 4,
+                lost_ppm: EARLY - 1,
+                ratio_ppm: 500_000,
+                cleared: false,
+            },
+            was_zero: true,
+            base_ppm: 0,
+            has_reading: false,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Short {
+                own: LEAST / 4,
+                lost_ppm: EARLY,
+                ratio_ppm: 500_000,
+                cleared: false,
+            },
+            was_zero: false,
+            base_ppm: EARLY,
+            has_reading: true,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Unverified {
+                ratio_ppm: Some(900_000),
+                sent_ppm: Some(900_000),
+            },
+            was_zero: true,
+            base_ppm: 0,
+            has_reading: false,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Unverified {
+                ratio_ppm: Some(900_000),
+                sent_ppm: Some(900_000),
+            },
+            was_zero: false,
+            base_ppm: EARLY,
+            has_reading: true,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Cleared {
+                ratio_ppm: 900_000,
+                sent_ppm: 500_000,
+            },
+            was_zero: false,
+            base_ppm: 0,
+            has_reading: false,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Cleared {
+                ratio_ppm: 900_000,
+                sent_ppm: 500_000,
+            },
+            was_zero: false,
+            base_ppm: 0,
+            has_reading: true,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Dropped { cleared: false },
+            was_zero: true,
+            base_ppm: 0,
+            has_reading: false,
+        },
+        ProbeOp::OnReading {
+            closed: Closed::Dropped { cleared: false },
+            was_zero: false,
+            base_ppm: EARLY,
+            has_reading: true,
+        },
+        ProbeOp::ProbeStart,
+        ProbeOp::UnprotectedHandoff,
+    ];
+
+    let init = ProbeSchedule::default();
+    let mut visited: BTreeSet<ProbeSchedule> = BTreeSet::new();
+    let mut queue: VecDeque<ProbeSchedule> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    let mut transitions = 0usize;
+
+    while let Some(state) = queue.pop_front() {
+        assert!(
+            state
+                .confirm()
+                .is_none_or(|left| (1..=CONFIRM_INTERVALS).contains(&left)),
+            "confirm out of range: {:?}",
+            state.confirm()
+        );
+
+        // Verify strict countdown termination from any newly armed confirming probe.
+        if state.confirm() == Some(CONFIRM_INTERVALS) {
+            let mut countdown = state;
+            countdown.on_probe_start();
+            for step in 1..CONFIRM_INTERVALS {
+                countdown.count_confirm(false);
+                assert_eq!(countdown.confirm(), Some(CONFIRM_INTERVALS - step));
+                assert!(!countdown.probe_due());
+            }
+            countdown.count_confirm(false);
+            assert_eq!(countdown.confirm(), None);
+            assert!(countdown.probe_due());
+        }
+
+        for op in ops {
+            let mut next = state;
+            match op {
+                ProbeOp::AfterStartup { qualifying } => {
+                    if qualifying {
+                        next.after_startup_interval(true, false, false, EARLY, EARLY);
+                        assert!(next.probe_due() && next.repeat());
+                    } else {
+                        next.after_startup_interval(true, false, false, EARLY - 1, EARLY);
+                        assert_eq!(next, state);
+                    }
+                }
+                ProbeOp::CountConfirm { probing } => {
+                    next.count_confirm(probing);
+                    if probing {
+                        assert_eq!(
+                            next.confirm(),
+                            state.confirm(),
+                            "count_confirm must not mutate confirm while probing"
+                        );
+                        assert_eq!(next, state);
+                    }
+                }
+                ProbeOp::OnReading {
+                    closed,
+                    was_zero,
+                    base_ppm,
+                    has_reading,
+                } => {
+                    next.on_reading(closed, was_zero, base_ppm, has_reading, LEAST, EARLY);
+                    if matches!(closed, Closed::Unverified { .. } | Closed::Cleared { .. })
+                        || has_reading
+                    {
+                        assert!(
+                            !next.repeat(),
+                            "Unverified, Cleared, and has_reading must always clear repeat"
+                        );
+                    }
+                }
+                ProbeOp::ProbeStart => {
+                    next.on_probe_start();
+                    assert!(!next.probe_due());
+                }
+                ProbeOp::UnprotectedHandoff => {
+                    next.on_unprotected_handoff();
+                    assert_eq!(next.confirm(), None);
+                    assert!(next.probe_due() && next.repeat());
+                }
+            }
+            assert!(
+                next.confirm()
+                    .is_none_or(|left| (1..=CONFIRM_INTERVALS).contains(&left)),
+                "confirm out of range after {op:?}: {:?}",
+                next.confirm()
+            );
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+
+    // All 2 (probe_due) x 2 (repeat) x 11 (None | Some(1..=10)) = 44 states are reachable.
+    assert_eq!(visited.len(), 2 * 2 * (CONFIRM_INTERVALS + 1));
+    assert_eq!(transitions, visited.len() * ops.len());
 }

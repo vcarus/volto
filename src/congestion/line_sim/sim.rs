@@ -494,8 +494,8 @@ impl Sim {
             self.sender.in_flight,
             self.sender.app_limited,
             self.c.probe.is_some(),
-            self.c.probe_due,
-            self.c.repeat,
+            self.c.probes.probe_due,
+            self.c.probes.repeat,
         );
     }
 

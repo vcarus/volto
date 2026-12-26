@@ -55,7 +55,7 @@ fn a_probe_waits_for_the_previous_reading_to_close() {
     c.on_end_acks(ended, 0, false, None);
     assert!(c.probe.is_none(), "the probe ended");
 
-    c.probe_due = true;
+    c.probes.probe_due = true;
     ack(&mut c, ended + ms(10), ms(130), 0, false);
     assert!(
         c.probe.is_none(),

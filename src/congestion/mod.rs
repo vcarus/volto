@@ -104,6 +104,10 @@ use min_rtt::Probe;
 pub(crate) use min_rtt::{Arrivals, LowSamples};
 #[cfg(not(kani))]
 use min_rtt::{Arrivals, LowSamples};
+#[cfg(not(test))]
+use probes::ProbeSchedule;
+#[cfg(test)]
+pub(crate) use probes::{CONFIRM_INTERVALS, ProbeSchedule};
 #[cfg(kani)]
 pub(crate) use rate::DeliveryRate;
 #[cfg(not(kani))]
@@ -287,25 +291,11 @@ pub(super) struct Bbr {
     gain: Gain,
     /// The path's base loss and the reading in progress.
     base: BaseLoss,
-    /// Whether the minimum RTT's lifetime is treated as over, so that a probe starts at the next
-    /// ACK whose sample is above the minimum RTT, that does not find the sender app-limited and
-    /// that comes while no reading is open: set when a startup that lost
-    /// [`base_loss::EARLY_PROBE_PPM`] of its bytes or more ends with no reading kept, again for
-    /// `repeat`, and when `confirm` runs out. The rules of these three fields are in the [`probes`]
-    /// documentation (D117).
-    probe_due: bool,
     /// When the latest ACK batches arrived, for the rule on a sample after a silence
     /// (`min_rtt.rs`).
     acks: Arrivals,
-    /// Whether the early probe repeats: set with `probe_due` at the end of a startup. Cleared once
-    /// a reading is kept, when a probe closes short having counted under a quarter of
-    /// [`READING_PACKETS`] or with its carry under [`base_loss::EARLY_PROBE_PPM`] lost, and when a
-    /// probe is unverified or clears the base loss. A probe dropped as an outage leaves it as it
-    /// is. While it is set, a probe whose reading closes short makes the next one due at once.
-    repeat: bool,
-    /// Sample intervals, not counting those of a probe, until the probe that confirms a first
-    /// reading is due.
-    confirm: Option<usize>,
+    /// Early, repeat, and confirming probe schedule for base-loss readings (`probes.rs`, D117).
+    probes: ProbeSchedule,
     /// When the latest reading closed and what became of it, for `line_sim`.
     #[cfg(test)]
     last_closed: Option<(Instant, Closed)>,
@@ -355,10 +345,8 @@ impl Bbr {
             slow_start: Some(INITIAL_WINDOW),
             gain: Gain::default(),
             base: BaseLoss::default(),
-            probe_due: false,
             acks: Arrivals::default(),
-            repeat: false,
-            confirm: None,
+            probes: ProbeSchedule::default(),
             #[cfg(test)]
             last_closed: None,
             #[cfg(test)]
@@ -647,9 +635,7 @@ impl Controller for Bbr {
             && self.silence.take_unprotected_transition()
         {
             self.base.clear_unprotected();
-            self.confirm = None;
-            self.probe_due = true;
-            self.repeat = true;
+            self.probes.on_unprotected_handoff();
             true
         } else {
             false
