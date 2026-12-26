@@ -21,7 +21,7 @@ use crate::quicapi::udp::RecvMeta;
 
 use super::initial::{Opened, Packet, Refused, Stream, fragment_range};
 use super::judge::{FlightOutcome, judge_flight, judge_flight_without_replay};
-use super::replay::Replay;
+use super::replay::{Replay, ReplayProbe};
 use super::{Policy, Screened};
 use alike::{Numbers, read_alike};
 
@@ -606,12 +606,17 @@ impl Memory {
                 FlightOutcome::AdmitPlain => {
                     return self.release_direct(arrival, None, report);
                 }
-                FlightOutcome::AdmitEch(enc) => {
-                    if self.replay.is_replayed(enc, from) {
+                FlightOutcome::AdmitEch(enc) => match self.replay.probe(enc, from) {
+                    ReplayProbe::Replayed => {
                         return self.drop_flight(None, from, Dropped::Replayed, report);
                     }
-                    return self.release_direct(arrival, Some(enc), report);
-                }
+                    ReplayProbe::Retransmit => {
+                        return self.release_direct(arrival, None, report);
+                    }
+                    ReplayProbe::New { tag, place } => {
+                        return self.release_direct(arrival, Some((tag, place)), report);
+                    }
+                },
             }
         }
 
@@ -667,12 +672,13 @@ impl Memory {
     /// Releases an admitted single-packet flight directly to `released` without opening a slot in
     /// `flights`, evicting oldest held flights only if `HOLD_TOTAL_BYTES` requires it.
     ///
-    /// For an ECH flight (`enc = Some(..)`), the replay tag is recorded only after room is secured
-    /// so a `Dropped::Evicted` outcome never burns the client's replay token.
+    /// For a new ECH flight (`new_replay = Some((tag, place))`), the precomputed replay tag is
+    /// recorded only after room is secured so a `Dropped::Evicted` outcome never burns the
+    /// client's replay token. Same-address retransmits pass `None` and skip table mutation.
     fn release_direct(
         &mut self,
         arrival: &Arrival<'_>,
-        enc: Option<&[u8]>,
+        new_replay: Option<(u64, u64)>,
         report: &mut dyn FnMut(SocketAddr, Dropped),
     ) -> Screened {
         let from = arrival.meta.addr;
@@ -682,9 +688,8 @@ impl Memory {
         {
             return self.drop_flight(None, from, Dropped::Evicted, report);
         }
-        if let Some(enc) = enc {
-            let admitted = self.replay.admit(enc, from);
-            debug_assert!(admitted, "caller checked is_replayed before release_direct");
+        if let Some((tag, place)) = new_replay {
+            self.replay.insert_new(tag, place);
         }
         self.hold.bytes = self.hold.bytes.saturating_add(arrival.datagram.len());
         self.hold.released.push_back(HeldDatagram {
@@ -936,5 +941,103 @@ mod tests {
         assert_eq!(drops, vec![(addr(9002), Dropped::EchRequired)]);
         assert_eq!(ech_memory.hold.flights(), HOLD_FLIGHTS);
         assert_eq!(ech_memory.hold.bytes(), ech_memory.hold.recount());
+    }
+
+    /// Builds a real single-packet ECH ClientHello encrypted to `key`.
+    fn ech_client_hello(key: &crate::tls::EchKey) -> Vec<u8> {
+        use rustls::client::{EchConfig, EchMode};
+        use rustls::crypto::aws_lc_rs::{self as provider, hpke};
+        use rustls::pki_types::{EchConfigListBytes, ServerName};
+
+        let mode = EchMode::from(
+            EchConfig::new(
+                EchConfigListBytes::from(key.config_list()),
+                hpke::ALL_SUPPORTED_SUITES,
+            )
+            .expect("valid ECHConfigList"),
+        );
+        let config =
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider::default_provider()))
+                .with_ech(mode)
+                .expect("ECH with TLS 1.3")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+        let mut client = rustls::quic::ClientConnection::new(
+            Arc::new(config),
+            rustls::quic::Version::V1,
+            ServerName::try_from("localhost").expect("valid SNI"),
+            vec![0x01, 0x01, 0x00],
+        )
+        .expect("start client");
+        let mut hello = Vec::new();
+        let _ = client.write_hs(&mut hello);
+        assert!(
+            hello::client_hello_body(&hello).is_some(),
+            "client must emit a complete ClientHello"
+        );
+        hello
+    }
+
+    /// Evicting an admitted single-packet ECH flight when `released` leaves no byte room does not
+    /// burn its replay token; once room frees up, the original sender admits once, retransmits
+    /// idempotently without growing the replay table, and another address is rejected as replayed.
+    #[test]
+    fn single_packet_ech_eviction_preserves_replay_token_and_retransmit_is_idempotent() {
+        let key = Arc::new(crate::tls::EchKey::generate("public.example", 7, 32).expect("ECH key"));
+        let ech_hello = ech_client_hello(&key);
+        let plain_hello = client_hello_with_sni("allowed.example");
+        let policy = Arc::new(Policy::new(
+            super::super::Names::new(&["allowed.example".to_owned()]),
+            Some(Arc::new(crate::tls::EchKeySet::new(key))),
+            false,
+        ));
+        let datagram = vec![0u8; 1200];
+        let mut memory = Memory::with_limits_for_tests(
+            policy,
+            HoldLimits {
+                max_flights: 4,
+                max_flight_bytes: 8 * 1024,
+                max_total_bytes: datagram.len(),
+            },
+        );
+
+        // Fill the entire byte budget with one released plaintext datagram so `flights` is empty
+        // and the next direct release cannot secure room.
+        let plain_frags: &[(u64, &[u8])] = &[(0, plain_hello.as_slice())];
+        let (kept, drops) = take_one(&mut memory, addr(100), 1, &datagram, Ok(plain_frags));
+        assert!(kept && drops.is_empty());
+        assert_eq!(memory.hold.released_len(), 1);
+        assert_eq!(memory.replay.len(), 0);
+
+        // Single-packet ECH flight hits `Dropped::Evicted` and must not consume its replay token.
+        let ech_frags: &[(u64, &[u8])] = &[(0, ech_hello.as_slice())];
+        let (kept, drops) = take_one(&mut memory, addr(200), 2, &datagram, Ok(ech_frags));
+        assert!(!kept);
+        assert_eq!(drops, vec![(addr(200), Dropped::Evicted)]);
+        assert_eq!(
+            memory.replay.len(),
+            0,
+            "Dropped::Evicted must not burn the client's ECH replay token"
+        );
+
+        // Free room: the same client now admits on first try, recording one replay entry.
+        assert!(memory.hold.pop_released().is_some());
+        let (kept, drops) = take_one(&mut memory, addr(200), 2, &datagram, Ok(ech_frags));
+        assert!(kept && drops.is_empty());
+        assert_eq!(memory.replay.len(), 1);
+
+        // Same-address retransmit admits idempotently without growing the replay table.
+        assert!(memory.hold.pop_released().is_some());
+        let (kept, drops) = take_one(&mut memory, addr(200), 2, &datagram, Ok(ech_frags));
+        assert!(kept && drops.is_empty());
+        assert_eq!(memory.replay.len(), 1);
+
+        // Cross-address copy is rejected as `Dropped::Replayed` without mutating the table.
+        assert!(memory.hold.pop_released().is_some());
+        let (kept, drops) = take_one(&mut memory, addr(201), 3, &datagram, Ok(ech_frags));
+        assert!(!kept);
+        assert_eq!(drops, vec![(addr(201), Dropped::Replayed)]);
+        assert_eq!(memory.replay.len(), 1);
+        assert_eq!(memory.hold.bytes(), memory.hold.recount());
     }
 }

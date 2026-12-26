@@ -56,6 +56,18 @@ pub const REPLAY_ENTRIES: usize = 1 << 20;
 /// The most entries one map of the record holds: half of [`REPLAY_ENTRIES`].
 const GENERATION: usize = REPLAY_ENTRIES / 2;
 
+/// Result of probing [`Replay`] for an `(enc, from)` pair without mutating either generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReplayProbe {
+    /// `enc` was already recorded from another address; reject the flight.
+    Replayed,
+    /// `enc` was already recorded from `from`; admit without mutating either generation.
+    Retransmit,
+    /// `enc` is absent from both generations; caller may record `(tag, place)` via
+    /// [`Replay::insert_new`] once buffer room is secured.
+    New { tag: u64, place: u64 },
+}
+
 /// The record of every ECH flight a key opened: its HPKE `enc` and the address it came from, both
 /// as keyed 64-bit tags, in two maps that [`REPLAY_ENTRIES`] describes.
 ///
@@ -122,15 +134,33 @@ impl Replay {
         (self.current.len(), self.previous.len())
     }
 
-    /// Whether `enc` was already admitted from a different address than `from`, without mutating
-    /// either generation.
-    pub(super) fn is_replayed(&self, enc: &[u8], from: SocketAddr) -> bool {
+    /// Probes both generations for `(enc, from)` without mutating either map, returning the
+    /// precomputed SipHash tags when the entry is new so the caller can insert without rehashing.
+    pub(super) fn probe(&self, enc: &[u8], from: SocketAddr) -> ReplayProbe {
         let tag = self.keys.hash_one(enc);
         let place = self.keys.hash_one(from);
-        self.current
-            .get(&tag)
-            .or_else(|| self.previous.get(&tag))
-            .is_some_and(|seen| *seen != place)
+        match self.current.get(&tag).or_else(|| self.previous.get(&tag)) {
+            Some(&seen) if seen == place => ReplayProbe::Retransmit,
+            Some(_) => ReplayProbe::Replayed,
+            None => ReplayProbe::New { tag, place },
+        }
+    }
+
+    /// Inserts a fresh `(tag, place)` pair returned by [`Self::probe`], rotating generations when
+    /// `current` reaches its bound.
+    pub(super) fn insert_new(&mut self, tag: u64, place: u64) {
+        if self.current.len() >= self.generation() {
+            self.previous.clear();
+            std::mem::swap(&mut self.current, &mut self.previous);
+        }
+        self.current.insert(tag, place);
+    }
+
+    /// Whether `enc` was already admitted from a different address than `from`, without mutating
+    /// either generation.
+    #[cfg(test)]
+    pub(super) fn is_replayed(&self, enc: &[u8], from: SocketAddr) -> bool {
+        self.probe(enc, from) == ReplayProbe::Replayed
     }
 
     /// Whether a flight whose ECH opened with `enc`, from `from`, is admitted, recording it if it
@@ -144,17 +174,14 @@ impl Replay {
     /// It protects against a copy that arrives after the original, not one that overtakes it; the
     /// gate's module documentation says so under *Limits*.
     pub(crate) fn admit(&mut self, enc: &[u8], from: SocketAddr) -> bool {
-        let tag = self.keys.hash_one(enc);
-        let place = self.keys.hash_one(from);
-        if let Some(seen) = self.current.get(&tag).or_else(|| self.previous.get(&tag)) {
-            return *seen == place;
+        match self.probe(enc, from) {
+            ReplayProbe::Replayed => false,
+            ReplayProbe::Retransmit => true,
+            ReplayProbe::New { tag, place } => {
+                self.insert_new(tag, place);
+                true
+            }
         }
-        if self.current.len() >= self.generation() {
-            self.previous.clear();
-            std::mem::swap(&mut self.current, &mut self.previous);
-        }
-        self.current.insert(tag, place);
-        true
     }
 
     /// How many entries the record holds, in both maps. A tag is in one map at most, so this is
@@ -292,5 +319,39 @@ mod tests {
             assert_eq!(replay.current.capacity(), TABLE_CAPACITY);
             assert_eq!(replay.previous.capacity(), TABLE_CAPACITY);
         }
+    }
+
+    /// Single-pass `probe` + `insert_new` matches `admit` across both generations, keeps
+    /// same-address retransmits idempotent, and leaves both maps untouched on cross-address
+    /// replays.
+    #[test]
+    fn probe_and_insert_new_match_admit_and_retransmit_is_idempotent() {
+        let mut replay = Replay::with_generation_for_tests(2);
+
+        let ReplayProbe::New { tag, place } = replay.probe(b"enc-a", addr(1)) else {
+            panic!("fresh enc must probe as New");
+        };
+        assert!(!replay.is_replayed(b"enc-a", addr(1)));
+        assert_eq!(replay.len(), 0, "probe alone must not mutate");
+
+        replay.insert_new(tag, place);
+        assert_eq!(replay.generation_lens_for_tests(), (1, 0));
+        assert_eq!(replay.probe(b"enc-a", addr(1)), ReplayProbe::Retransmit);
+        assert_eq!(replay.probe(b"enc-a", addr(2)), ReplayProbe::Replayed);
+        assert!(replay.is_replayed(b"enc-a", addr(2)));
+        assert_eq!(replay.generation_lens_for_tests(), (1, 0));
+
+        // Rotate `enc-a` into `previous`.
+        assert!(replay.admit(b"enc-b", addr(1)));
+        assert!(replay.admit(b"enc-c", addr(1)));
+        assert_eq!(replay.generation_lens_for_tests(), (1, 2));
+
+        assert_eq!(replay.probe(b"enc-a", addr(1)), ReplayProbe::Retransmit);
+        assert_eq!(replay.probe(b"enc-a", addr(2)), ReplayProbe::Replayed);
+        assert_eq!(
+            replay.generation_lens_for_tests(),
+            (1, 2),
+            "probing previous generation must not copy forward or mutate"
+        );
     }
 }
