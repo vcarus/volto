@@ -908,20 +908,18 @@ fn a_session_holds_one_unfinished_capsule_and_no_more() {
     });
 }
 
-/// Live bytes a capsule decoder alone may hold after a chunk that ends inside a maximal DATAGRAM
-/// capsule.
-///
-/// One and a half times the value. With no stream under it and no reads in flight there is nothing
-/// to cost but the value buffer, which is allocated once at the declared length, so the four of
-/// [`HELD_PER_SESSION_CEILING`] would pass a decoder that held two capsules' worth.
-const HELD_BY_DECODER_CEILING: i64 = MAX_CAPSULE_VALUE as i64 * 3 / 2;
+/// Live bytes a capsule decoder alone may hold after a chunk that ends 1,000 bytes into a maximal
+/// DATAGRAM capsule: geometric partial-buffer growth holds at most twice the arrived tail bytes
+/// (capped at [`MAX_CAPSULE_VALUE`]) while releasing the 2 MiB parent chunk.
+const HELD_BY_DECODER_CEILING: i64 = 2048;
 
 /// Bytes in the one stream chunk the next test feeds the decoder: about the 2 MiB stream receive
 /// window, which is as large as one chunk from quinn can be once it has merged a run of small
 /// stream frames into one buffer.
 const LARGE_CHUNK: usize = 2 * 1024 * 1024;
 
-/// The decoder holds one unfinished capsule however large the chunk that carried it was.
+/// The decoder holds only the arrived tail of one unfinished capsule however large the chunk that
+/// carried it was.
 ///
 /// The session test above sends packet-sized chunks, which is what an ordinary client produces. A
 /// peer that orders its own stream frames can instead make quinn hand the server one chunk as large
@@ -937,13 +935,14 @@ const LARGE_CHUNK: usize = 2 * 1024 * 1024;
 ///
 /// # Measured
 ///
-/// On the dev host (macOS, debug build): 65535 bytes, the value buffer allocated once at the
-/// declared length. The decoder that copied every chunk into its own buffer held about 2 MiB here.
+/// On the dev host (macOS, debug build): 1000 bytes, the geometrically grown partial buffer for the
+/// 1000 arrived bytes of the unfinished capsule. The decoder that pre-allocated the declared length
+/// upfront held 65535 bytes here; one that copied every chunk held about 2 MiB.
 #[test]
 fn a_decoder_keeps_one_unfinished_capsule_of_a_large_chunk() {
     let _scales = take_the_scales();
 
-    let (decoder, held) = while_holding_here(|| {
+    let (mut decoder, held) = while_holding_here(|| {
         let complete = volto::capsule::encode_datagram(0, &[0x5a; 1000]);
         let mut chunk = BytesMut::with_capacity(LARGE_CHUNK);
         while chunk.len() + complete.len() < LARGE_CHUNK - 2048 {
@@ -965,16 +964,29 @@ fn a_decoder_keeps_one_unfinished_capsule_of_a_large_chunk() {
     });
 
     assert!(
-        held >= MAX_CAPSULE_VALUE as i64 - 1000,
+        held >= 1000,
         "the decoder holds only {held} bytes: the unfinished value is not being \
          collected, so this measures nothing"
     );
     assert!(
-        held < HELD_BY_DECODER_CEILING,
+        held <= HELD_BY_DECODER_CEILING,
         "the decoder holds {held} bytes after a {LARGE_CHUNK}-byte chunk, past the \
-         {HELD_BY_DECODER_CEILING} that one maximal capsule can account for"
+         {HELD_BY_DECODER_CEILING} ceiling for 1000 arrived partial bytes"
     );
 
+    let remaining = usize::try_from(MAX_CAPSULE_VALUE - 1000).expect("fits in usize");
+    decoder.push(bytes::Bytes::from(vec![0x5a; remaining]));
+    match decoder.next_capsule().expect("complete tail") {
+        Some(volto::capsule::Capsule::Datagram {
+            context_id,
+            payload,
+        }) => {
+            // Leading `0x5a 0x5a` (`0b01...`) decodes as a 2-byte varint `context_id`.
+            assert_eq!(context_id, 0x1a5a);
+            assert_eq!(payload.len(), remaining + 1000 - 2);
+        }
+        other => panic!("expected finished maximal datagram capsule, got {other:?}"),
+    }
     drop(decoder);
 }
 
