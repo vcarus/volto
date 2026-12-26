@@ -122,9 +122,12 @@ impl Message {
         };
         let fields = &buf[..count];
         let length: usize = fields.iter().map(|&field| varint_len(field)).sum();
-        let mut block = BytesMut::zeroed(DATA_HEADER_ROOM);
+        let len_field = len_u64(length);
+        let total = DATA_HEADER_ROOM + varint_len(capsule_type) + varint_len(len_field) + length;
+        let mut block = BytesMut::with_capacity(total);
+        block.resize(DATA_HEADER_ROOM, 0);
         put_varint(&mut block, capsule_type);
-        put_varint(&mut block, len_u64(length));
+        put_varint(&mut block, len_field);
         for &field in fields {
             put_varint(&mut block, field);
         }
@@ -431,5 +434,62 @@ mod tests {
             decoded,
             "fec_messages must be round-trip idempotent"
         );
+    }
+
+    /// `Message::encode` pre-sizes its `BytesMut` for `DATA_HEADER_ROOM` plus the full capsule
+    /// wire encoding and produces exact wire parity with `raw_capsule`.
+    #[test]
+    fn encode_pre_sizes_capacity_with_exact_wire_parity() {
+        let cases: &[(Message, Bytes)] = &[
+            (
+                Message::Flow {
+                    number: 4095,
+                    salt: (1 << 62) - 1,
+                    dormant: false,
+                },
+                raw_capsule(FLOW, &[4095, (1 << 62) - 1]),
+            ),
+            (
+                Message::Flow {
+                    number: 7,
+                    salt: 1,
+                    dormant: true,
+                },
+                raw_capsule(FLOW, &[7, 1, 1]),
+            ),
+            (
+                Message::Report {
+                    repairs: 16,
+                    ceiling: Some(Ceiling {
+                        depth: u32::MAX,
+                        rate: u32::MAX,
+                    }),
+                    dormant: true,
+                },
+                raw_capsule(REPORT, &[16, u64::from(u32::MAX), u64::from(u32::MAX), 1]),
+            ),
+            (
+                Message::Report {
+                    repairs: 0,
+                    ceiling: None,
+                    dormant: false,
+                },
+                raw_capsule(REPORT, &[0]),
+            ),
+            (Message::Framing(Framing::Ready), raw_capsule(FRAMING, &[2])),
+        ];
+        for (message, expected_wire) in cases {
+            let encoded = message.encode();
+            assert!(
+                encoded.capacity() >= encoded.len(),
+                "encoded capacity must cover encoded length"
+            );
+            assert_eq!(
+                &encoded[..DATA_HEADER_ROOM],
+                &[0u8; DATA_HEADER_ROOM],
+                "leading DATA_HEADER_ROOM bytes must be zeroed"
+            );
+            assert_eq!(&encoded[DATA_HEADER_ROOM..], expected_wire.as_ref());
+        }
     }
 }

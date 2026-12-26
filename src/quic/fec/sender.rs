@@ -254,15 +254,15 @@ impl Sender {
             if let Some(pending) = &mut self.pending {
                 pending.paid = pending.paid.saturating_add(datagram.len());
                 self.encoder.push(self.next, datagram, now);
-                self.counts.sources_protected += 1;
+                self.counts.sources_protected = self.counts.sources_protected.saturating_add(1);
                 if self.encoder.is_full() {
                     self.send_pending(now);
                 }
             } else if over {
-                self.counts.sources_over += 1;
+                self.counts.sources_over = self.counts.sources_over.saturating_add(1);
             }
             self.next = add(self.next, 1);
-            self.counts.sources_sent += 1;
+            self.counts.sources_sent = self.counts.sources_sent.saturating_add(1);
         }
         opened && self.pending.is_some()
     }
@@ -289,7 +289,7 @@ impl Sender {
         };
         let (window, quiet) = match pending.stage {
             Stage::Open => {
-                self.counts.bursts_closed += 1;
+                self.counts.bursts_closed = self.counts.bursts_closed.saturating_add(1);
                 self.encoder.close(now, self.age)
             }
             Stage::Quiet(window) => (window, None),
@@ -327,7 +327,7 @@ impl Sender {
             };
             frame(&self.keys, &self.sending, body, fields, &mut self.scratch);
             (framed.each, framed.size) = (body.len() + TRAILER_LEN, repair.size);
-            framed.ordinary += usize::from(!repair.extra);
+            framed.ordinary = framed.ordinary.saturating_add(usize::from(!repair.extra));
         }
         framed
     }
@@ -355,20 +355,23 @@ impl Sender {
                 src_ip: route.src_ip,
             };
             let ordinary = framed.ordinary.saturating_sub(before).min(count);
-            let extra = u64::try_from(count - ordinary).unwrap_or(u64::MAX);
-            before += count;
-            let bodies = count * (each - TRAILER_LEN);
+            let extra = u64::try_from(count.saturating_sub(ordinary)).unwrap_or(u64::MAX);
+            before = before.saturating_add(count);
+            let bodies = count.saturating_mul(each.saturating_sub(TRAILER_LEN));
             let count = u64::try_from(count).unwrap_or(u64::MAX);
             if route.socket.try_send(&transmit).is_ok() {
-                if bodies > *paid && self.ceiling.drain(bodies - *paid, now) {
+                if bodies > *paid && self.ceiling.drain(bodies.saturating_sub(*paid), now) {
                     note_ceiling_over(&mut self.protected_under_ceiling, &self.watch);
                 }
                 *paid = paid.saturating_sub(bodies);
-                self.counts.repairs_sent += count;
-                self.counts.repairs_extra += extra;
-                self.counts.covered += count * u64::from(framed.size);
+                self.counts.repairs_sent = self.counts.repairs_sent.saturating_add(count);
+                self.counts.repairs_extra = self.counts.repairs_extra.saturating_add(extra);
+                self.counts.covered = self
+                    .counts
+                    .covered
+                    .saturating_add(count.saturating_mul(u64::from(framed.size)));
             } else {
-                self.counts.repairs_refused += count;
+                self.counts.repairs_refused = self.counts.repairs_refused.saturating_add(count);
             }
         }
     }
@@ -384,5 +387,125 @@ pub(crate) fn note_ceiling_over(
         if let Some(watch) = watch {
             watch.note_unprotected_transition();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, IoSliceMut};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::*;
+    use crate::quic::fec::trailer::Origin;
+    use crate::quicapi::UdpPoller;
+    use crate::quicapi::udp::RecvMeta;
+
+    #[derive(Debug)]
+    struct StubSocket {
+        allow_send: bool,
+    }
+
+    impl AsyncUdpSocket for StubSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            unimplemented!()
+        }
+
+        fn try_send(&self, _: &Transmit) -> io::Result<()> {
+            if self.allow_send {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+        }
+
+        fn poll_recv(
+            &self,
+            _: &mut Context,
+            _: &mut [IoSliceMut<'_>],
+            _: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            unimplemented!()
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+        }
+    }
+
+    /// Every `SenderCounts` telemetry counter saturates at `u64::MAX` instead of overflowing
+    /// across protected sources, ceiling-over sources, closed bursts, sent/extra/covered repairs,
+    /// and refused repairs.
+    #[test]
+    fn sender_counts_saturate_at_u64_max() {
+        let keys = Arc::new(Keys::derive(&[7u8; 32]));
+        let mut sender = Sender::new(
+            1,
+            keys.clone(),
+            Direction::new(&keys, 42, Origin::Server),
+            2,
+        );
+        sender.counts = SenderCounts {
+            sources_sent: u64::MAX,
+            sources_protected: u64::MAX,
+            sources_over: u64::MAX,
+            bursts_closed: u64::MAX,
+            repairs_sent: u64::MAX,
+            repairs_extra: u64::MAX,
+            repairs_refused: u64::MAX,
+            covered: u64::MAX,
+        };
+
+        let ok_sock: Arc<dyn AsyncUdpSocket> = Arc::new(StubSocket { allow_send: true });
+        let err_sock: Arc<dyn AsyncUdpSocket> = Arc::new(StubSocket { allow_send: false });
+        let dest = SocketAddr::from(([127, 0, 0, 1], 4433));
+        let now = Instant::now();
+
+        // Protected burst close with accepted repairs (including extra quiet-style repairs).
+        let payload = [0xab; 64];
+        sender.sent(
+            std::iter::once(&payload[..]),
+            RouteRef {
+                socket: &ok_sock,
+                destination: dest,
+                src_ip: None,
+            },
+            now,
+        );
+        sender.send_if_due(now + BURST_TIME);
+
+        // Protected burst close with refused repairs.
+        sender.sent(
+            std::iter::once(&payload[..]),
+            RouteRef {
+                socket: &err_sock,
+                destination: dest,
+                src_ip: None,
+            },
+            now + BURST_TIME,
+        );
+        sender.send_if_due(now + BURST_TIME + BURST_TIME);
+
+        // Ceiling-over source when budget is zero.
+        sender.ceiling.set(0, 0, now + BURST_TIME + BURST_TIME);
+        sender.sent(
+            std::iter::once(&payload[..]),
+            RouteRef {
+                socket: &ok_sock,
+                destination: dest,
+                src_ip: None,
+            },
+            now + BURST_TIME + BURST_TIME,
+        );
+
+        let counts = sender.counts();
+        assert_eq!(counts.sources_sent, u64::MAX);
+        assert_eq!(counts.sources_protected, u64::MAX);
+        assert_eq!(counts.sources_over, u64::MAX);
+        assert_eq!(counts.bursts_closed, u64::MAX);
+        assert_eq!(counts.repairs_sent, u64::MAX);
+        assert_eq!(counts.repairs_extra, u64::MAX);
+        assert_eq!(counts.repairs_refused, u64::MAX);
+        assert_eq!(counts.covered, u64::MAX);
     }
 }
