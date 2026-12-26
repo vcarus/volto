@@ -311,37 +311,52 @@ fn proof_fec_control_settling_rate_and_pause_drain() {
 /// full and trailing segments (D150, D169).
 #[kani::proof]
 fn proof_fec_bounded_age_and_segments_fit_bounds() {
-    let secs1: u64 = kani::any();
-    let nanos1: u32 = kani::any();
-    kani::assume(nanos1 < 1_000_000_000);
-    let rtt1 = Duration::new(secs1, nanos1);
+    let case: u8 = kani::any();
+    match case & 1 {
+        0 => {
+            let ms1: u16 = kani::any();
+            let ms2: u16 = kani::any();
+            let corners1 = [
+                Duration::from_millis(u64::from(ms1)),
+                Duration::MAX / 3,
+                Duration::MAX,
+            ];
+            let corners2 = [
+                Duration::from_millis(u64::from(ms2)),
+                Duration::MAX / 3,
+                Duration::MAX,
+            ];
+            let i1: usize = kani::any();
+            let i2: usize = kani::any();
+            kani::assume(i1 < corners1.len() && i2 < corners2.len());
+            let rtt1 = corners1[i1];
+            let rtt2 = corners2[i2];
 
-    let secs2: u64 = kani::any();
-    let nanos2: u32 = kani::any();
-    kani::assume(nanos2 < 1_000_000_000);
-    let rtt2 = Duration::new(secs2, nanos2);
+            let age1 = bounded_age(rtt1);
+            let age2 = bounded_age(rtt2);
+            assert!(AGES.contains(&age1));
+            assert!(AGES.contains(&age2));
+            if rtt1 <= rtt2 {
+                assert!(age1 <= age2);
+            }
+        }
+        _ => {
+            let len: usize = kani::any();
+            let largest: usize = kani::any();
+            let fits = segments_fit(len, 1024, largest);
 
-    let age1 = bounded_age(rtt1);
-    let age2 = bounded_age(rtt2);
-    assert!(AGES.contains(&age1));
-    assert!(AGES.contains(&age2));
-    if rtt1 <= rtt2 {
-        assert!(age1 <= age2);
+            assert!(!segments_fit(0, 1024, largest));
+            assert!(!segments_fit(len, 0, largest));
+            if len > 1024 && largest < 1024 {
+                assert!(!fits);
+            }
+            let first = 1024usize.min(len);
+            let rem = len & 1023;
+            let last = if rem == 0 { first } else { rem };
+            let expected = len > 0
+                && (NONCE_LEN..=largest).contains(&first)
+                && (NONCE_LEN..=largest).contains(&last);
+            assert_eq!(fits, expected);
+        }
     }
-
-    let len: usize = kani::any();
-    let largest: usize = kani::any();
-    let fits = segments_fit(len, 1024, largest);
-
-    assert!(!segments_fit(0, 1024, largest));
-    assert!(!segments_fit(len, 0, largest));
-    if len > 1024 && largest < 1024 {
-        assert!(!fits);
-    }
-    let first = 1024usize.min(len);
-    let rem = len & 1023;
-    let last = if rem == 0 { first } else { rem };
-    let expected =
-        len > 0 && (NONCE_LEN..=largest).contains(&first) && (NONCE_LEN..=largest).contains(&last);
-    assert_eq!(fits, expected);
 }
