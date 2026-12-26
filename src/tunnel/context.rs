@@ -1,7 +1,7 @@
 //! The per-connection context, the configuration generation it was accepted under, the count of a
 //! connection's failed setups, and its authentication failure buckets.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -54,6 +54,12 @@ pub(crate) struct Context {
     /// lookup and a sum and never across an await; it is here rather than an atomic because the
     /// buckets and the total taken from them have to move together.
     pub(crate) auth_failures: Mutex<AuthFailures>,
+    /// Whether `auth_failures` holds any bucket that [`AuthFailures::clear_for`] can reset.
+    ///
+    /// Updated only while holding `auth_failures` (with `Release`) and checked with `Acquire` in
+    /// [`Self::mark_authenticated`], so clean connections skip locking `auth_failures` on every
+    /// authenticated request.
+    has_clearable_failures: AtomicBool,
     /// Failures tolerated before the connection is closed. Zero disables it.
     pub(crate) max_auth_failures: u32,
     /// Whether any request on this connection has passed the credentials check.
@@ -274,6 +280,7 @@ impl Context {
         Self {
             remote: quic.remote_address(),
             auth_failures: Mutex::new(AuthFailures::default()),
+            has_clearable_failures: AtomicBool::new(false),
             max_auth_failures: config.security.max_auth_failures,
             authenticated,
             quic,
@@ -310,8 +317,11 @@ impl Context {
         &self,
         claims: impl IntoIterator<Item = Option<&'a str>>,
     ) -> AuthCap {
-        self.auth_failures()
-            .record_batch(&self.generation.auth, claims, self.max_auth_failures)
+        let mut failures = self.auth_failures();
+        let cap = failures.record_batch(&self.generation.auth, claims, self.max_auth_failures);
+        self.has_clearable_failures
+            .store(failures.has_clearable(), Ordering::Release);
+        cap
     }
 
     /// Poisoning would mean a panic between the bucket writes in [`AuthFailures::record_batch`];
@@ -362,7 +372,12 @@ impl Context {
             MarkOutcome::Evicted => return false,
         }
 
-        self.auth_failures().clear_for(username);
+        if self.has_clearable_failures.load(Ordering::Acquire) {
+            let mut failures = self.auth_failures();
+            failures.clear_for(username);
+            self.has_clearable_failures
+                .store(failures.has_clearable(), Ordering::Release);
+        }
         true
     }
 
@@ -584,6 +599,14 @@ impl AuthFailures {
         if let Some(username) = username {
             self.configured.remove(username);
         }
+    }
+
+    /// Whether any bucket that [`Self::clear_for`] can reset is currently non-empty.
+    ///
+    /// `unconfigured` is never cleared by a successful request, so failures there alone do not
+    /// require [`Context::mark_authenticated`] to acquire the failure mutex.
+    pub(crate) fn has_clearable(&self) -> bool {
+        !self.configured.is_empty() || self.anonymous > 0
     }
 
     /// Failures across every bucket, which is what the cap is measured against.

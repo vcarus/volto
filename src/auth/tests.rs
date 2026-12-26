@@ -297,3 +297,33 @@ fn the_challenge_names_the_realm() {
         Some("Basic realm=\"proxy\"")
     );
 }
+
+#[test]
+fn authenticate_handles_credentials_across_stack_decode_boundary() {
+    // Decoded `user:password` lengths 20 and 255 stay on the stack; 256 and 258 exercise the heap
+    // fallback in `base64::decode_with`.
+    for total_len in [20usize, 255, 256, 258] {
+        let username = "user1";
+        let password = "p".repeat(total_len - username.len() - 1);
+        let auth = authenticator(&[(username, &password)]);
+        let good = fields(&[(PROXY_AUTHORIZATION, basic(username, &password))]);
+        assert_eq!(auth.authenticate(&good), Ok(Some(username)));
+
+        let wrong_pw = format!("{}x", &password[..password.len() - 1]);
+        let bad = fields(&[(PROXY_AUTHORIZATION, basic(username, &wrong_pw))]);
+        assert_eq!(
+            auth.authenticate(&bad),
+            Err(Denied::Rejected {
+                username: username.to_owned(),
+            }
+            .into())
+        );
+    }
+
+    let auth = authenticator(&[("user1", "s3cret")]);
+    let long_malformed = format!("Basic {}!AAA", "AAAA".repeat(86));
+    let denials = auth
+        .authenticate(&fields(&[(PROXY_AUTHORIZATION, value(&long_malformed))]))
+        .expect_err("malformed long base64 must fail");
+    assert_matches!(denials.reported(), Denied::Malformed(_));
+}

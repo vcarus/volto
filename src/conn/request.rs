@@ -227,11 +227,14 @@ pub(super) fn judge(
     // indexed fields, each field a vector entry and two allocations, is the 125 KB that
     // `handle_request` gives, so 16 held across their writes kept about 2 MB on a connection that
     // had proved nothing (D153).
-    if let Some(refusal) = refused_as_a_message(&req) {
-        refusal.log(stream_id);
-        drop(req);
-        return Next::Refuse(None, stream, Status::BAD_REQUEST, h3api::Fields::new());
-    }
+    let offered = match check_message(&req) {
+        Ok(offered) => offered,
+        Err(refusal) => {
+            refusal.log(stream_id);
+            drop(req);
+            return Next::Refuse(None, stream, Status::BAD_REQUEST, h3api::Fields::new());
+        }
+    };
 
     // Connection-level session auth (D139): once a connection has authenticated and `[server]
     // session_auth` is on, a stream with no credential header skips Base64 decoding and user
@@ -239,7 +242,7 @@ pub(super) fn judge(
     // credential header still runs `authenticate` in full so wrong guesses are verified and
     // charged.
     match session_branch(
-        auth::credential_values(&req.fields) > 0,
+        offered > 0,
         context.generation.auth.is_disabled(),
         context.session_auth,
         context.is_authenticated(),
@@ -425,27 +428,36 @@ impl MessageRefusal {
     }
 }
 
-/// The 400 verdicts on the message itself, in the order they are judged.
+/// Checks the 400 verdicts on the message itself, in the order they are judged, returning the
+/// count of credential field values when the message is well-formed.
 ///
-/// Both come before authentication, before the quota and before routing, because each is a
-/// judgement about the message rather than about who sent it or what it asks for.
-pub(super) fn refused_as_a_message(req: &Request) -> Option<MessageRefusal> {
+/// Both checks come before authentication, before the quota and before routing, because each is a
+/// judgement about the message rather than about who sent it or what it asks for. Returning the
+/// credential count lets [`judge`] reuse it for [`session_branch`] without scanning `req.fields`
+/// twice.
+pub(super) fn check_message(req: &Request) -> Result<usize, MessageRefusal> {
     // RFC 9114 §4.2 makes a message carrying a connection-specific field malformed. The other half
     // of the same sentence, the `Connection` field itself, is refused in the codec, which is
     // earlier still. Judging this half after the credentials check would answer one MUST with 407
     // to an unauthenticated peer and 400 to an authenticated one.
     if let Some(field) = tunnel::connection_specific_field(req) {
-        return Some(MessageRefusal::ConnectionSpecificField(field));
+        return Err(MessageRefusal::ConnectionSpecificField(field));
     }
 
     // Before any credential is tried, so none is charged: without this check a request could carry
     // a batch of guesses and draw a single 407.
     let offered = auth::credential_values(&req.fields);
     if offered > auth::MAX_CREDENTIAL_VALUES {
-        return Some(MessageRefusal::TooManyCredentials(offered));
+        return Err(MessageRefusal::TooManyCredentials(offered));
     }
 
-    None
+    Ok(offered)
+}
+
+/// The 400 verdicts on the message itself, in the order they are judged.
+#[cfg(test)]
+pub(super) fn refused_as_a_message(req: &Request) -> Option<MessageRefusal> {
+    check_message(req).err()
 }
 
 /// What [`authenticate`] decided about a request.

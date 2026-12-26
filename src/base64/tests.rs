@@ -112,3 +112,39 @@ fn the_two_directions_read_each_other_back() {
         );
     }
 }
+
+#[test]
+fn decode_with_handles_stack_boundary_and_heap_fallback() {
+    // 255 decoded bytes fit in `STACK_DECODE_CAP` (max_out = 255); 256 and 258 decoded bytes
+    // produce max_out = 258 > STACK_DECODE_CAP and exercise the heap fallback.
+    for len in [1usize, 19, 64, 255, 256, 258, 300] {
+        let plain: Vec<u8> = (0..len)
+            .map(|i| u8::try_from(i % 251).expect("mod 251 fits in u8"))
+            .collect();
+        let encoded = encode(&plain);
+        let decoded = decode_with(encoded.as_bytes(), |bytes| bytes.to_vec());
+        assert_eq!(decoded.as_deref(), Some(plain.as_slice()), "len={len}");
+    }
+}
+
+#[test]
+fn decode_with_rejects_malformed_tokens() {
+    let long_bad = format!("{}!", "AAAA".repeat(86));
+    let long_invalid_char = format!("{}!AAA", "AAAA".repeat(86));
+    for case in [
+        &b""[..],
+        &b"YQ"[..],
+        &b"===="[..],
+        &b"YQ==YQ=="[..],
+        &b"YQ-="[..],
+        long_bad.as_bytes(),
+        long_invalid_char.as_bytes(),
+    ] {
+        let mut called = false;
+        let result = decode_with(case, |_| {
+            called = true;
+        });
+        assert_eq!(result, None, "{:?} must not decode", case);
+        assert!(!called, "closure must not run on malformed input");
+    }
+}

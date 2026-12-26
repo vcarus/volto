@@ -219,22 +219,22 @@ impl Authenticator {
             .ok_or(Denied::Malformed("credentials are not valid UTF-8"))?;
 
         let token = basic_token(value)?;
-        let decoded = crate::base64::decode(token.as_bytes())
-            .ok_or(Denied::Malformed("credentials are not valid base64"))?;
+        crate::base64::decode_with(token.as_bytes(), |decoded| {
+            // RFC 7617 §2: `user-id ":" password`, split at the *first* colon since a password may
+            // contain colons of its own.
+            let (username, password) =
+                decoded
+                    .split_once(|&byte| byte == b':')
+                    .ok_or(Denied::Malformed(
+                        "credentials have no user-id/password colon",
+                    ))?;
 
-        // RFC 7617 §2: `user-id ":" password`, split at the *first* colon since a password may
-        // contain colons of its own.
-        let (username, password) =
-            decoded
-                .split_once(|&byte| byte == b':')
-                .ok_or(Denied::Malformed(
-                    "credentials have no user-id/password colon",
-                ))?;
-
-        self.verify(username, password)
-            .ok_or_else(|| Denied::Rejected {
-                username: crate::logfmt::bounded_bytes(username).into_owned(),
-            })
+            self.verify(username, password)
+                .ok_or_else(|| Denied::Rejected {
+                    username: crate::logfmt::bounded_bytes(username).into_owned(),
+                })
+        })
+        .ok_or(Denied::Malformed("credentials are not valid base64"))?
     }
 
     /// Constant-time lookup of a username/password pair.

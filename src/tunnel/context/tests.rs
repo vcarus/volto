@@ -93,3 +93,57 @@ fn spent_latch_emits_just_spent_at_most_once_even_across_clear_for() {
         AuthCap::AlreadySpent
     );
 }
+
+#[tokio::test]
+async fn clean_connection_skips_auth_failures_mutex_on_mark_authenticated() {
+    let (_client, server) = crate::tunnel::lab::loopback_pair_with_client_window(65_536).await;
+    let ctx = crate::tunnel::lab::test_context(
+        server,
+        true,
+        "\n[[auth.users]]\nusername = \"user1\"\npassword = \"pw1\"\n",
+    );
+
+    assert!(!ctx.has_clearable_failures.load(Ordering::Acquire));
+    // Holding the mutex on the same thread proves `mark_authenticated` skips locking on a clean
+    // connection instead of deadlocking.
+    let _guard = ctx.auth_failures.lock().expect("unpoisoned");
+    assert!(ctx.mark_authenticated(Some("user1")));
+}
+
+#[tokio::test]
+async fn clearable_failures_flag_tracks_configured_anonymous_and_unconfigured_buckets() {
+    let (_client, server) = crate::tunnel::lab::loopback_pair_with_client_window(65_536).await;
+    let ctx = crate::tunnel::lab::test_context(
+        server,
+        true,
+        "\n[security]\nmax_auth_failures = 100\n\
+         [[auth.users]]\nusername = \"user1\"\npassword = \"pw1\"\n\
+         [[auth.users]]\nusername = \"user2\"\npassword = \"pw2\"\n",
+    );
+
+    // Unconfigured-only failures are never cleared by `clear_for`, so the flag stays false and
+    // `mark_authenticated` still skips the mutex.
+    assert_eq!(ctx.record_auth_failures([Some("nobody")]), AuthCap::Within);
+    assert!(!ctx.has_clearable_failures.load(Ordering::Acquire));
+    {
+        let _guard = ctx.auth_failures.lock().expect("unpoisoned");
+        assert!(ctx.mark_authenticated(Some("user1")));
+    }
+
+    // Anonymous failures set the flag; any authentication clears them and resets the flag.
+    assert_eq!(ctx.record_auth_failures([None]), AuthCap::Within);
+    assert!(ctx.has_clearable_failures.load(Ordering::Acquire));
+    assert!(ctx.mark_authenticated(Some("user1")));
+    assert!(!ctx.has_clearable_failures.load(Ordering::Acquire));
+
+    // Multi-user failures keep the flag true until every configured user's bucket is cleared.
+    assert_eq!(
+        ctx.record_auth_failures([Some("user1"), Some("user2")]),
+        AuthCap::Within
+    );
+    assert!(ctx.has_clearable_failures.load(Ordering::Acquire));
+    assert!(ctx.mark_authenticated(Some("user1")));
+    assert!(ctx.has_clearable_failures.load(Ordering::Acquire));
+    assert!(ctx.mark_authenticated(Some("user2")));
+    assert!(!ctx.has_clearable_failures.load(Ordering::Acquire));
+}

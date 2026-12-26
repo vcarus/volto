@@ -31,6 +31,32 @@ pub(crate) fn decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     Some(out)
 }
 
+/// Maximum decoded output length handled on the stack by [`decode_with`].
+///
+/// Covers typical HTTP Basic credentials (`user:password` up to 255 bytes) without heap
+/// allocation while bounding stack frame growth.
+const STACK_DECODE_CAP: usize = 256;
+
+/// Decodes standard base64 (RFC 4648 §4) and passes the decoded slice to `f`.
+///
+/// Decodes into a zeroized stack buffer when the decoded ceiling fits in [`STACK_DECODE_CAP`]
+/// bytes, avoiding a heap allocation on the request authentication hot path, and falls back to
+/// [`decode`] for longer inputs. Stack output is zeroized on drop even on malformed-input early
+/// returns.
+pub(crate) fn decode_with<R>(input: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    if input.is_empty() || !input.len().is_multiple_of(4) {
+        return None;
+    }
+    let max_out = (input.len() / 4).checked_mul(3)?;
+    if max_out <= STACK_DECODE_CAP {
+        let mut stack = Zeroizing::new([0u8; STACK_DECODE_CAP]);
+        let len = decode_into(input, &mut stack[..max_out])?;
+        Some(f(&stack[..len]))
+    } else {
+        decode(input).map(|vec| f(&vec))
+    }
+}
+
 /// Decodes standard base64 (RFC 4648 §4) into `out` without heap allocation, returning the number
 /// of decoded bytes written. `out` must hold at least `(input.len() / 4) * 3` bytes; callers
 /// decoding secrets must wrap `out` in [`Zeroizing`] before calling so early `None` returns still
