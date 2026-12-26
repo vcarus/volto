@@ -501,7 +501,7 @@ fn symbolic_blackhole_addr() -> SocketAddr {
 /// unless `is_authenticated && session_auth_config && !has_credentials && !auth_disabled`, and
 /// `AdmitSession` requires `peer_settings_read && peer_session_auth` (D49, D139, D167, D169).
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(12)]
 fn proof_policy_is_dns_blackhole_and_session_branch_invariants() {
     // 1. `is_dns_blackhole` over 0..=3 symbolic addresses.
     assert!(!is_dns_blackhole(&[]));

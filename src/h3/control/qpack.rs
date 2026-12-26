@@ -350,7 +350,7 @@ mod tests {
             QpackProgress::Instruction => ProgressKey::Instruction,
             QpackProgress::Integer { value, shift } => {
                 // Distinguish all-zero continuations (`value == 63`), moderate non-zero sums, and
-                // near-max sums (`value >= 1 << 55`) that hit exact 62-bit overflow at `shift == 56`.
+                // near-max sums (`value >= 1 << 55`) hitting exact 62-bit overflow at `shift == 56`.
                 let tier = if value == 63 {
                     0
                 } else if value >= (1u64 << 55) {
