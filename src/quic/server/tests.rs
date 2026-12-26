@@ -1399,10 +1399,20 @@ mod obfuscation_gate_bypass {
                 .expect("start connecting");
             let mut flight = Vec::new();
             let mut buf = [0u8; 2048];
-            while let Ok(Ok(len)) =
-                tokio::time::timeout(Duration::from_millis(120), silent.recv(&mut buf)).await
-            {
-                flight.push(buf[..len].to_vec());
+            // Wait up to 5 s for packet 0 so unoptimized ML-KEM + ECH handshake assembly never
+            // loses a wall-clock race before `ConnectionDriver`'s first transmit, then drain the
+            // remaining datagrams of that burst well inside the 300 ms initial PTO.
+            loop {
+                let wait = if flight.is_empty() {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_millis(80)
+                };
+                match tokio::time::timeout(wait, silent.recv(&mut buf)).await {
+                    Ok(Ok(len)) => flight.push(buf[..len].to_vec()),
+                    Ok(Err(error)) => panic!("silent recv failed: {error}"),
+                    Err(_) => break,
+                }
             }
             flight
         }
