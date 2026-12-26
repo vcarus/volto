@@ -1470,21 +1470,22 @@ fn thread_local_send_buf_reuses_without_leakage_and_handles_reentrancy() {
     }
 
     // Oversized capacity above MAX_RETAINED_SEND_BUF is dropped after the call.
-    with_send_buf(|buf| {
-        buf.resize(MAX_RETAINED_SEND_BUF + 1, 0xaa);
-    });
-    with_send_buf(|buf| {
-        assert_eq!(buf.capacity(), 0);
-        // Re-entrant call while the outer buffer is borrowed falls back to a fresh buffer.
-        buf.extend_from_slice(b"outer");
-        let inner_len = with_send_buf(|nested| {
-            assert!(nested.is_empty());
-            nested.extend_from_slice(b"inner");
-            nested.len()
-        });
-        assert_eq!(inner_len, 5);
-        assert_eq!(buf.as_slice(), b"outer");
-    });
+    {
+        let mut buf = SendBufGuard::take();
+        buf.0.resize(MAX_RETAINED_SEND_BUF + 1, 0xaa);
+    }
+    {
+        let mut outer = SendBufGuard::take();
+        assert_eq!(outer.0.capacity(), 0);
+        // Re-entrant take_send_buf while the outer buffer is checked out succeeds without panic.
+        outer.0.extend_from_slice(b"outer");
+        let mut inner = take_send_buf();
+        assert!(inner.is_empty());
+        inner.extend_from_slice(b"inner");
+        assert_eq!(inner.len(), 5);
+        put_send_buf(inner);
+        assert_eq!(outer.0.as_slice(), b"outer");
+    }
 
     // Multi-threaded sends on a shared Obfuscated socket isolate per-thread scratch buffers.
     let shared_socket = Arc::new(Obfuscated::new(
@@ -1523,4 +1524,79 @@ fn thread_local_send_buf_reuses_without_leakage_and_handles_reentrancy() {
     for handle in handles {
         handle.join().expect("worker finished");
     }
+}
+
+/// An unwinding panic during a masked send (such as one caught by `Gate::try_send`) still runs
+/// `SendBufGuard::drop`, dropping oversized buffers above `MAX_RETAINED_SEND_BUF` and returning
+/// normal buffers cleared.
+#[test]
+fn send_buf_guard_drops_oversized_and_clears_normal_buffers_on_unwind() {
+    #[derive(Debug)]
+    struct PanickingSend;
+
+    impl AsyncUdpSocket for PanickingSend {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            unreachable!("the test calls try_send directly")
+        }
+
+        fn try_send(&self, _: &Transmit) -> io::Result<()> {
+            panic!("simulated inner send panic");
+        }
+
+        fn poll_recv(
+            &self,
+            _: &mut Context,
+            _: &mut [IoSliceMut<'_>],
+            _: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(PEER)
+        }
+    }
+
+    // Drain any retained buffer on this thread first.
+    drop(take_send_buf());
+
+    let socket = Obfuscated::new(Arc::new(PanickingSend), keys(), Side::Client, None);
+
+    // Oversized transmit that panics in inner.try_send must not remain pinned in TLS.
+    let oversized = vec![0x55u8; MAX_RETAINED_SEND_BUF + 64];
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = socket.try_send(&Transmit {
+            destination: PEER,
+            ecn: None,
+            contents: &oversized,
+            segment_size: None,
+            src_ip: None,
+        });
+    }));
+    assert!(panicked.is_err());
+    let after_oversized = take_send_buf();
+    assert_eq!(
+        after_oversized.capacity(),
+        0,
+        "oversized buffer must be dropped even when try_send unwinds"
+    );
+
+    // Normal-sized transmit that panics in inner.try_send must be cleared and returned to TLS.
+    let normal = noise(1200, 0x33);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = socket.try_send(&Transmit {
+            destination: PEER,
+            ecn: None,
+            contents: &normal,
+            segment_size: None,
+            src_ip: None,
+        });
+    }));
+    assert!(panicked.is_err());
+    let after_normal = take_send_buf();
+    assert!(after_normal.is_empty());
+    assert!(
+        after_normal.capacity() >= normal.len() && after_normal.capacity() <= MAX_RETAINED_SEND_BUF
+    );
+    put_send_buf(after_normal);
 }

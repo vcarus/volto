@@ -161,21 +161,43 @@ thread_local! {
     static SEND_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Runs `f` with this thread's reusable masked-send buffer, dropping capacity above
-/// [`MAX_RETAINED_SEND_BUF`] afterwards. Re-entrant calls fall back to a fresh stack-local `Vec`.
-fn with_send_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    SEND_BUF.with(|cell| {
-        if let Ok(mut buf) = cell.try_borrow_mut() {
-            let result = f(&mut buf);
-            if buf.capacity() > MAX_RETAINED_SEND_BUF {
-                *buf = Vec::new();
-            }
-            result
-        } else {
-            let mut fallback = Vec::new();
-            f(&mut fallback)
+/// Takes this thread's reusable masked-send buffer out of [`SEND_BUF`], leaving an empty `Vec` in
+/// place so re-entrant sends never conflict on an open `RefCell` borrow.
+fn take_send_buf() -> Vec<u8> {
+    SEND_BUF
+        .try_with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+        .unwrap_or_default()
+}
+
+/// Clears and returns `buf` to [`SEND_BUF`], dropping buffers whose capacity exceeds
+/// [`MAX_RETAINED_SEND_BUF`] so idle worker threads never retain oversized GSO allocations.
+fn put_send_buf(mut buf: Vec<u8>) {
+    if buf.capacity() > MAX_RETAINED_SEND_BUF {
+        return;
+    }
+    buf.clear();
+    let _ = SEND_BUF.try_with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if buf.capacity() > slot.capacity() {
+            *slot = buf;
         }
-    })
+    });
+}
+
+/// RAII guard that checks out [`SEND_BUF`] via [`take_send_buf`] and restores or drops it via
+/// [`put_send_buf`] on normal return or unwind.
+struct SendBufGuard(Vec<u8>);
+
+impl SendBufGuard {
+    fn take() -> Self {
+        Self(take_send_buf())
+    }
+}
+
+impl Drop for SendBufGuard {
+    fn drop(&mut self) {
+        put_send_buf(std::mem::take(&mut self.0));
+    }
 }
 
 /// What `[server] obfuscation_key` expands into, once per process.
@@ -581,19 +603,22 @@ impl AsyncUdpSocket for Obfuscated {
         if !self.layer.masks(transmit.contents) {
             return self.inner.try_send(transmit);
         }
-        with_send_buf(|buf| {
-            let framed = self.fec.as_ref().and_then(|fec| {
-                fec.try_send(transmit, |datagram| self.layer.keys.mask(datagram), buf)
-            });
-            framed.unwrap_or_else(|| {
-                self.layer.mask_into(transmit, buf);
-                self.inner.try_send(&Transmit {
-                    destination: transmit.destination,
-                    ecn: transmit.ecn,
-                    contents: buf,
-                    segment_size: transmit.segment_size,
-                    src_ip: transmit.src_ip,
-                })
+        let mut buf = SendBufGuard::take();
+        let framed = self.fec.as_ref().and_then(|fec| {
+            fec.try_send(
+                transmit,
+                |datagram| self.layer.keys.mask(datagram),
+                &mut buf.0,
+            )
+        });
+        framed.unwrap_or_else(|| {
+            self.layer.mask_into(transmit, &mut buf.0);
+            self.inner.try_send(&Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: &buf.0,
+                segment_size: transmit.segment_size,
+                src_ip: transmit.src_ip,
             })
         })
     }
