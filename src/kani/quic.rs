@@ -13,9 +13,12 @@ use crate::quic::unauthenticated::{
     BudgetTrip, Received, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
     UNAUTHENTICATED_RECEIVE_TOTAL, budget_trip,
 };
-use crate::quic::{FD_HEADROOM, Held, fd_budget, is_crypto_error, socket_buffer_was_capped_with};
+use crate::quic::{
+    FD_HEADROOM, Held, fd_budget, is_crypto_error, is_crypto_error_raw,
+    socket_buffer_was_capped_with,
+};
+use crate::quicapi::TransportErrorCode;
 use crate::quicapi::udp::RecvMeta;
-use crate::quicapi::{TransportErrorCode, VarInt};
 use crate::systemd::{SHORTEST_HEARTBEAT, heartbeat_duration};
 
 /// Proves over the entire 32-bit Initial packet-number domain and all 4 wire widths (`1..=4` bytes)
@@ -457,12 +460,14 @@ fn proof_gate_numbers_dedup_window_and_first_non_reuse() {
 #[kani::proof]
 fn proof_status_is_crypto_error_and_sockbuf_cap() {
     let raw: u64 = kani::any();
-    if let Ok(varint) = VarInt::from_u64(raw) {
-        let code = TransportErrorCode::from(varint);
-        assert_eq!(is_crypto_error(code), (0x0100..=0x01ff).contains(&raw));
-    }
+    assert_eq!(is_crypto_error_raw(raw), (0x0100..=0x01ff).contains(&raw));
+
     let alert: u8 = kani::any();
     assert!(is_crypto_error(TransportErrorCode::crypto(alert)));
+    assert!(!is_crypto_error(TransportErrorCode::NO_ERROR));
+    assert!(!is_crypto_error(TransportErrorCode::INTERNAL_ERROR));
+    assert!(!is_crypto_error(TransportErrorCode::PROTOCOL_VIOLATION));
+    assert!(!is_crypto_error(TransportErrorCode::APPLICATION_ERROR));
 
     let doubled: bool = kani::any();
     let requested: usize = kani::any();

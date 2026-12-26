@@ -38,9 +38,15 @@ const HANDSHAKE_CRYPTO: usize = 9;
 const HANDSHAKE_OTHER: usize = 10;
 const HANDSHAKE_TIMEOUT: usize = 11;
 
+/// Whether a raw 62-bit QUIC transport error code lies in the RFC 9000 section 20.1
+/// `CRYPTO_ERROR` range (`0x0100..=0x01ff`).
+pub(crate) const fn is_crypto_error_raw(raw: u64) -> bool {
+    raw & !0xff == 0x0100
+}
+
 /// Whether `code` lies in the RFC 9000 section 20.1 `CRYPTO_ERROR` range (`0x0100..=0x01ff`).
-pub(super) fn is_crypto_error(code: quicapi::TransportErrorCode) -> bool {
-    u64::from(code) & !0xff == 0x0100
+pub(crate) fn is_crypto_error(code: quicapi::TransportErrorCode) -> bool {
+    is_crypto_error_raw(u64::from(code))
 }
 
 /// Per-endpoint monotonic counters for pre-handshake and handshake refusals.

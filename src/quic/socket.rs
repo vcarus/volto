@@ -282,7 +282,7 @@ fn socket_buffer_was_capped(requested: usize, granted: usize) -> bool {
 
 /// The platform's read-back convention as a parameter: `doubled_read_back` is `true` on Linux,
 /// where the kernel reports twice what it granted.
-pub(super) fn socket_buffer_was_capped_with(
+pub(crate) fn socket_buffer_was_capped_with(
     doubled_read_back: bool,
     requested: usize,
     granted: usize,
