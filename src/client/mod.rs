@@ -199,13 +199,15 @@ impl Client {
         let mut tunnels = JoinSet::new();
         let activity = Arc::new(Activity::new());
         // Once a quiet stop is asked for, its required silence; `stop_deadline` holds its limit
-        // when `Instant::now().checked_add(requested.limit)` fits in `Instant`.
+        // when `Instant::now().checked_add(requested.limit)` fits in `Instant`, and `quiet_sleep`
+        // is reused across `select!` turns while draining.
         let mut asked: Option<Duration> = None;
         let mut deadline_armed = false;
         let stop_deadline = tokio::time::sleep_until(Instant::now());
+        let quiet_sleep = tokio::time::sleep_until(Instant::now());
         let link = self.link.clone();
         let opening = tokio::spawn(async move { link.open_at_start().await });
-        tokio::pin!(stop, quiet, stop_deadline);
+        tokio::pin!(stop, quiet, stop_deadline, quiet_sleep);
         let stopped = loop {
             // The arms that wait on these are polled only once asked, so the defaults are never
             // waited for.
@@ -247,7 +249,7 @@ impl Client {
                 () = std::future::ready(()), if asked.is_some() && tunnels.is_empty() => {
                     break crate::quic::Stopped::Shutdown;
                 }
-                () = activity.quiet_for(silence), if asked.is_some() => {
+                () = activity.quiet_for_using(silence, quiet_sleep.as_mut()), if asked.is_some() => {
                     break crate::quic::Stopped::Shutdown;
                 }
                 () = &mut stop_deadline, if deadline_armed => {
@@ -330,14 +332,7 @@ mod tests {
     use crate::quic::Datapath;
     use crate::quicapi;
 
-    /// A quiet stop ends at its limit while a SOCKS5 connection stays open, though its silence has
-    /// not come.
-    ///
-    /// The connection is a UDP association that carries nothing, so the run needs no server. The
-    /// clock is paused once the association is open, and moves only when every task waits.
-    #[tokio::test]
-    async fn a_quiet_stop_ends_at_its_limit() {
-        const LIMIT: Duration = Duration::from_secs(3600);
+    async fn loopback_client() -> (Client, SocketAddr) {
         let (_, tls) = crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
         let config = Config {
             server: config::Address::Ip((Ipv4Addr::LOCALHOST, 9).into()),
@@ -354,11 +349,10 @@ mod tests {
         };
         let client = Client::bind(config).await.expect("bind the client");
         let listen = client.local_addr().expect("the listener's address");
-        let (ask, asked) = oneshot::channel();
-        let run = tokio::spawn(client.run(std::future::pending(), async {
-            asked.await.expect("a quiet stop")
-        }));
+        (client, listen)
+    }
 
+    async fn open_udp_association(listen: SocketAddr) -> TcpStream {
         let mut socks = TcpStream::connect(listen)
             .await
             .expect("reach the listener");
@@ -378,6 +372,23 @@ mod tests {
         let mut reply = [0; 10];
         socks.read_exact(&mut reply).await.expect("read the reply");
         assert_eq!(reply[..2], [5, 0], "an association");
+        socks
+    }
+
+    /// A quiet stop ends at its limit while a SOCKS5 connection stays open, though its silence has
+    /// not come.
+    ///
+    /// The connection is a UDP association that carries nothing, so the run needs no server. The
+    /// clock is paused once the association is open, and moves only when every task waits.
+    #[tokio::test]
+    async fn a_quiet_stop_ends_at_its_limit() {
+        const LIMIT: Duration = Duration::from_secs(3600);
+        let (client, listen) = loopback_client().await;
+        let (ask, asked) = oneshot::channel();
+        let run = tokio::spawn(client.run(std::future::pending(), async {
+            asked.await.expect("a quiet stop")
+        }));
+        let _socks = open_udp_association(listen).await;
 
         tokio::time::pause();
         let start = Instant::now();
@@ -403,46 +414,12 @@ mod tests {
     #[tokio::test]
     async fn a_quiet_stop_with_max_limit_waits_for_silence_without_overflow() {
         const SILENCE: Duration = Duration::from_secs(3600);
-        let (_, tls) = crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
-        let config = Config {
-            server: config::Address::Ip((Ipv4Addr::LOCALHOST, 9).into()),
-            sni: "localhost".to_owned(),
-            tls,
-            datapath: Datapath::Socket,
-            obfuscation_key: None,
-            fec: None,
-            initial_rtt: crate::config::Limits::default().initial_rtt(),
-            credentials: Fields::new(),
-            listen: (Ipv4Addr::LOCALHOST, 0).into(),
-            log_level: "info".to_owned(),
-            warnings: Vec::new(),
-        };
-        let client = Client::bind(config).await.expect("bind the client");
-        let listen = client.local_addr().expect("the listener's address");
+        let (client, listen) = loopback_client().await;
         let (ask, asked) = oneshot::channel();
         let run = tokio::spawn(client.run(std::future::pending(), async {
             asked.await.expect("a quiet stop")
         }));
-
-        let mut socks = TcpStream::connect(listen)
-            .await
-            .expect("reach the listener");
-        socks
-            .write_all(&[5, 1, 0])
-            .await
-            .expect("send the greeting");
-        let mut method = [0; 2];
-        socks
-            .read_exact(&mut method)
-            .await
-            .expect("read the method");
-        socks
-            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-            .await
-            .expect("send UDP ASSOCIATE");
-        let mut reply = [0; 10];
-        socks.read_exact(&mut reply).await.expect("read the reply");
-        assert_eq!(reply[..2], [5, 0], "an association");
+        let _socks = open_udp_association(listen).await;
 
         tokio::time::pause();
         let start = Instant::now();
@@ -459,6 +436,65 @@ mod tests {
         assert!(
             waited >= SILENCE && waited <= SILENCE + Duration::from_millis(1),
             "{waited:?}"
+        );
+    }
+
+    /// A quiet stop resets its silence window when a new SOCKS5 connection opens and closes
+    /// mid-drain while an earlier association stays open, and exits only after the full silence
+    /// window passes with no further activity.
+    #[tokio::test]
+    async fn a_quiet_stop_resets_silence_when_tunnels_open_and_close_mid_drain() {
+        const SILENCE: Duration = Duration::from_secs(60);
+        const MID_DRAIN: Duration = Duration::from_secs(20);
+        let (client, listen) = loopback_client().await;
+        let (ask, asked) = oneshot::channel();
+        let run = tokio::spawn(client.run(std::future::pending(), async {
+            asked.await.expect("a quiet stop")
+        }));
+        // Keep one UDP association open across the entire drain so `tunnels.is_empty()` stays
+        // false and the quiet-stop exit is governed by `quiet_sleep`.
+        let _socks = open_udp_association(listen).await;
+
+        tokio::time::pause();
+        let start = Instant::now();
+        ask.send(QuietStop {
+            silence: SILENCE,
+            limit: SILENCE * 10,
+        })
+        .expect("the client runs");
+
+        tokio::time::sleep(MID_DRAIN).await;
+        // Open and immediately close a second SOCKS5 connection mid-drain; accepting it touches
+        // `Activity` and closing it triggers `tunnels.join_next()`, cancelling and re-entering
+        // `quiet_for_using` with the same pinned `quiet_sleep`.
+        let mut transient = TcpStream::connect(listen)
+            .await
+            .expect("reach the listener mid-drain");
+        transient
+            .write_all(&[5, 1, 0])
+            .await
+            .expect("send mid-drain greeting");
+        let mut method = [0; 2];
+        transient
+            .read_exact(&mut method)
+            .await
+            .expect("read mid-drain method");
+        drop(transient);
+        let second_touch = Instant::now();
+
+        assert_eq!(
+            run.await.expect("the run ends"),
+            crate::quic::Stopped::Shutdown
+        );
+        let since_start = start.elapsed();
+        let since_touch = second_touch.elapsed();
+        assert!(
+            since_start >= MID_DRAIN + SILENCE,
+            "exited before full silence after mid-drain activity: {since_start:?}"
+        );
+        assert!(
+            since_touch >= SILENCE && since_touch <= SILENCE + Duration::from_millis(5),
+            "unexpected wait after mid-drain activity: {since_touch:?}"
         );
     }
 
@@ -484,23 +520,7 @@ mod tests {
             .expect("a current-thread runtime");
         let logged = crate::logfmt::captured("volto=error", || {
             rt.block_on(async {
-                let (_, tls) =
-                    crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
-                let config = Config {
-                    server: config::Address::Ip((Ipv4Addr::LOCALHOST, 9).into()),
-                    sni: "localhost".to_owned(),
-                    tls,
-                    datapath: Datapath::Socket,
-                    obfuscation_key: None,
-                    fec: None,
-                    initial_rtt: crate::config::Limits::default().initial_rtt(),
-                    credentials: Fields::new(),
-                    listen: (Ipv4Addr::LOCALHOST, 0).into(),
-                    log_level: "info".to_owned(),
-                    warnings: Vec::new(),
-                };
-                let client = Client::bind(config).await.expect("bind the client");
-                let listen = client.local_addr().expect("the listener's address");
+                let (client, listen) = loopback_client().await;
                 let received = client.link.received().clone();
                 let run = tokio::spawn(client.run(std::future::pending(), std::future::pending()));
                 // Let `Client::run` enter its select loop before triggering endpoint loss.

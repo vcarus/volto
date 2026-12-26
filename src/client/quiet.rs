@@ -6,10 +6,11 @@
 //! it. After the request, a relay also reads the clock and raises the recorded time with one
 //! `fetch_max`.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
 
 /// When the tunnels and associations last relayed something, once a quiet stop is asked for.
 pub(super) struct Activity {
@@ -48,29 +49,32 @@ impl Activity {
     }
 
     /// Completes once nothing has been relayed for `quiet`, counted from [`Activity::watch`] at the
-    /// earliest.
-    pub(super) async fn quiet_for(&self, quiet: Duration) {
-        let Some(deadline) = self.deadline(quiet) else {
-            std::future::pending::<()>().await;
-            return;
-        };
-        if Instant::now() >= deadline {
-            return;
-        }
-        // Reuse one stack-pinned Sleep across relay wakeups instead of registering a fresh timer on
-        // each loop iteration.
-        let mut sleep = std::pin::pin!(tokio::time::sleep_until(deadline));
+    /// earliest, reusing the caller's pinned [`Sleep`] across `select!` cancellations and relay
+    /// wakeups so no fresh timer registration is created per loop turn.
+    pub(super) async fn quiet_for_using(&self, quiet: Duration, mut sleep: Pin<&mut Sleep>) {
         loop {
-            sleep.as_mut().await;
-            let Some(next) = self.deadline(quiet) else {
+            let Some(deadline) = self.deadline(quiet) else {
                 std::future::pending::<()>().await;
                 return;
             };
-            if Instant::now() >= next {
+            if Instant::now() >= deadline {
                 return;
             }
-            sleep.as_mut().reset(next);
+            // Only reset when the target deadline actually moved so a cancelled `select!` turn
+            // with no new relay keeps the existing timer wheel entry untouched.
+            if sleep.deadline() != deadline {
+                sleep.as_mut().reset(deadline);
+            }
+            sleep.as_mut().await;
         }
+    }
+
+    /// Completes once nothing has been relayed for `quiet`, counted from [`Activity::watch`] at the
+    /// earliest.
+    #[cfg(test)]
+    pub(super) async fn quiet_for(&self, quiet: Duration) {
+        let sleep = std::pin::pin!(tokio::time::sleep_until(Instant::now()));
+        self.quiet_for_using(quiet, sleep).await;
     }
 
     /// Computes the quiet deadline without panicking on extreme `quiet` durations or `Instant`
@@ -82,7 +86,7 @@ impl Activity {
 
     /// The nanoseconds from `origin` to `now`. A u64 holds 584 years of them.
     fn since_origin(&self, now: Instant) -> u64 {
-        u64::try_from(now.duration_since(self.origin).as_nanos()).unwrap_or(u64::MAX)
+        u64::try_from(now.saturating_duration_since(self.origin).as_nanos()).unwrap_or(u64::MAX)
     }
 }
 
@@ -144,6 +148,48 @@ mod tests {
             Instant::now(),
             asked + Duration::from_secs(20 + 25 + 10 + 29) + QUIET
         );
+    }
+
+    /// An instant before `origin` saturates to zero instead of panicking.
+    #[tokio::test(start_paused = true)]
+    async fn since_origin_saturates_for_instant_before_origin() {
+        let before = Instant::now();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let activity = Activity::new();
+        assert_eq!(activity.since_origin(before), 0);
+    }
+
+    /// Reusing a single pinned `Sleep` across `select!` cancellations still waits until the full
+    /// `QUIET` window after the final touch.
+    #[tokio::test(start_paused = true)]
+    async fn quiet_for_using_reuses_pinned_sleep_across_cancellations() {
+        let activity = Activity::new();
+        let asked = Instant::now();
+        activity.watch();
+        let sleep = tokio::time::sleep_until(Instant::now());
+        tokio::pin!(sleep);
+
+        // Cancel halfway through without touching; deadline must remain unchanged.
+        tokio::select! {
+            () = activity.quiet_for_using(QUIET, sleep.as_mut()) => {
+                panic!("quiet_for_using completed early");
+            }
+            () = tokio::time::sleep(QUIET / 2) => {}
+        }
+        assert_eq!(sleep.deadline(), asked + QUIET);
+
+        // Touch on a second cancellation and confirm the reused sleep advances to the new end.
+        tokio::select! {
+            () = activity.quiet_for_using(QUIET, sleep.as_mut()) => {
+                panic!("quiet_for_using completed early");
+            }
+            () = tokio::time::sleep(Duration::from_secs(5)) => {
+                activity.touch();
+            }
+        }
+        let last_touch = Instant::now();
+        activity.quiet_for_using(QUIET, sleep.as_mut()).await;
+        assert_eq!(Instant::now(), last_touch + QUIET);
     }
 
     /// Extreme `quiet` durations saturate instead of panicking on `Duration` or `Instant` overflow.
