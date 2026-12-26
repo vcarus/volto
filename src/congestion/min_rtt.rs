@@ -191,6 +191,21 @@ pub(super) const MIN_RTT_LIFETIME: Duration = Duration::from_secs(10);
 /// ProbeRTTDuration.
 pub(super) const PROBE_TIME: Duration = Duration::from_millis(200);
 
+/// Adds `delta` to `now`, halving `delta` on overflow so probe deadlines clamp cleanly instead of
+/// panicking under `overflow-checks = true`.
+pub(super) fn saturating_deadline(now: Instant, mut delta: Duration) -> Instant {
+    if let Some(target) = now.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = now.checked_add(delta) {
+            return target;
+        }
+    }
+    now
+}
+
 /// How many ACK batches with different arrival times have to give an RTT sample under the minimum
 /// before the minimum comes down, to the highest of their lowest samples.
 const MIN_RTT_CONFIRMATIONS: usize = 3;
@@ -407,7 +422,8 @@ impl Bbr {
                 // The reading counts the packets sent from the clock's start for as long as the
                 // probe's time or its round trip, whichever is longer, as a timer of one round trip
                 // would have.
-                self.base.span_ends(*since + PROBE_TIME.max(rtt));
+                self.base
+                    .span_ends(saturating_deadline(*since, PROBE_TIME.max(rtt)));
             }
             return;
         }
@@ -466,7 +482,10 @@ impl Bbr {
                 self.base.begin(now);
             }
             ProbePhase::Timing { since, round }
-                if (round && now >= since + PROBE_TIME) || now >= since + MIN_RTT_LIFETIME =>
+                if {
+                    let elapsed = now.saturating_duration_since(since);
+                    (round && elapsed >= PROBE_TIME) || elapsed >= MIN_RTT_LIFETIME
+                } =>
             {
                 // A probe too short for the confirmations takes its lowest sample.
                 let min = self.low.confirmed().unwrap_or(probe.min);

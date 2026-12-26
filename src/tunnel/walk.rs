@@ -146,6 +146,67 @@ where
     std::task::Poll::Pending
 }
 
+/// Adds `delta` to `now`, halving `delta` on overflow so an extreme budget or delay clamps to a
+/// far-future instant instead of becoming uncapped or panicking under `overflow-checks = true`.
+fn saturating_deadline(now: tokio::time::Instant, mut delta: Duration) -> tokio::time::Instant {
+    if let Some(target) = now.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = now.checked_add(delta) {
+            return target;
+        }
+    }
+    now
+}
+
+/// Compact 1-byte state replacing `later_started: Option<bool>` while also tracking whether the
+/// next loop pass can reuse `due` as `now`, keeping `first_reachable_then`'s future frame compact.
+#[derive(Clone, Copy)]
+struct WalkFlags(u8);
+
+impl WalkFlags {
+    const LATER_PRESENT: u8 = 1 << 0;
+    const LATER_STARTED: u8 = 1 << 1;
+    const REUSE_DUE: u8 = 1 << 2;
+
+    fn new(later_started: Option<bool>) -> Self {
+        let mut bits = Self::REUSE_DUE;
+        if let Some(started) = later_started {
+            bits |= Self::LATER_PRESENT;
+            if started {
+                bits |= Self::LATER_STARTED;
+            }
+        }
+        Self(bits)
+    }
+
+    fn take_reuse_due(&mut self) -> bool {
+        let reuse = self.0 & Self::REUSE_DUE != 0;
+        self.0 &= !Self::REUSE_DUE;
+        reuse
+    }
+
+    fn mark_reuse_due(&mut self) {
+        self.0 |= Self::REUSE_DUE;
+    }
+
+    fn take_later(&mut self) -> bool {
+        let present = self.0 & Self::LATER_PRESENT != 0;
+        self.clear_later();
+        present
+    }
+
+    fn clear_later(&mut self) {
+        self.0 &= !(Self::LATER_PRESENT | Self::LATER_STARTED);
+    }
+
+    fn poll_later_beside(self, all_started: bool) -> bool {
+        (self.0 & Self::LATER_PRESENT != 0) && ((self.0 & Self::LATER_STARTED != 0) || all_started)
+    }
+}
+
 /// Initializes or resets the walk's single reused timer to `at`.
 fn reset_timer(
     mut timer: std::pin::Pin<&mut Option<tokio::time::Sleep>>,
@@ -243,14 +304,22 @@ where
 {
     use tokio::time::Instant;
 
-    // Taken once, before the first attempt: every address draws on the same budget.
-    let deadline = budget.and_then(|budget| Instant::now().checked_add(budget));
+    // Taken once on entry so every address draws on the same budget and the entry pass reuses
+    // `due` before any `.await`, avoiding redundant `clock_gettime` syscalls without keeping
+    // `start` live in the async future frame.
+    let (deadline, mut due) = {
+        let start = Instant::now();
+        (
+            budget.map(|budget| saturating_deadline(start, budget)),
+            start,
+        )
+    };
     // The remembered addresses this walk has moved and reported.
     let mut moved = Vec::new();
     hold_back(&mut addresses, &remembered, &mut moved);
     // Stack-pin `later`'s future directly instead of `Box::pin(later.addresses)` so hostname
     // tunnels avoid a per-tunnel heap allocation.
-    let mut later_started = later.as_ref().map(|later| later.started);
+    let mut flags = WalkFlags::new(later.as_ref().map(|later| later.started));
     let later_addresses = later.map(|later| later.addresses);
     tokio::pin!(later_addresses);
     let mut waited = Duration::ZERO;
@@ -271,19 +340,20 @@ where
     // Single lazily initialized timer reused for both deadline and stagger waits.
     let wake_timer: Option<tokio::time::Sleep> = None;
     tokio::pin!(wake_timer);
-    // When the next address is due to start beside the attempts in flight.
-    let mut due = Instant::now();
-
     loop {
-        let now = Instant::now();
+        let now = if flags.take_reuse_due() {
+            due
+        } else {
+            Instant::now()
+        };
         // Checked before anything starts, so no address is dialled on a budget that is already
         // spent, however far the clock moved past it at once.
         if deadline.is_some_and(|deadline| now >= deadline) {
             break;
         }
 
-        let total_in_flight = usize::from(primary_meta.is_some()) + overflow.len();
-        if next < addresses.len()
+        let mut total_in_flight = usize::from(primary_meta.is_some()) + overflow.len();
+        while next < addresses.len()
             && total_in_flight < MAX_ATTEMPTS_IN_FLIGHT
             && (total_in_flight == 0 || now >= due)
         {
@@ -292,28 +362,29 @@ where
             let room = total_in_flight == 0
                 || spares.len() >= total_in_flight
                 || spare().map(|slot| spares.push(slot)).is_some();
-            due = now + CONNECT_ATTEMPT_DELAY;
-            if room {
-                let addr_index = next;
-                let address = addresses[addr_index];
-                next += 1;
-                // An attempt on an address that recently did not answer holds the next address back
-                // for the shorter delay only (D134).
-                if remembered(address).is_some() {
-                    due = now + REMEMBERED_ATTEMPT_DELAY;
-                }
-                if primary_meta.is_none() && overflow.is_empty() {
-                    primary_meta = Some((addr_index, now));
-                    primary_dial.set(Some(dial(address)));
-                } else {
-                    overflow.push(Attempt {
-                        address,
-                        began: now,
-                        dial: Box::pin(dial(address)),
-                    });
-                }
-                continue;
+            due = saturating_deadline(now, CONNECT_ATTEMPT_DELAY);
+            if !room {
+                break;
             }
+            let addr_index = next;
+            let address = addresses[addr_index];
+            next += 1;
+            // An attempt on an address that recently did not answer holds the next address back
+            // for the shorter delay only (D134).
+            if remembered(address).is_some() {
+                due = saturating_deadline(now, REMEMBERED_ATTEMPT_DELAY);
+            }
+            if primary_meta.is_none() && overflow.is_empty() {
+                primary_meta = Some((addr_index, now));
+                primary_dial.set(Some(dial(address)));
+            } else {
+                overflow.push(Attempt {
+                    address,
+                    began: now,
+                    dial: Box::pin(dial(address)),
+                });
+            }
+            total_in_flight += 1;
         }
         // The slots the attempts in flight no longer need go back now.
         spares.truncate(total_in_flight.saturating_sub(1));
@@ -321,10 +392,10 @@ where
         if total_in_flight == 0 {
             // Every known address has failed. What is left is the other family, and nothing else is
             // in flight while the walk waits.
-            if later_started.take().is_none() {
+            if !flags.take_later() {
                 break;
             }
-            let wait_started = Instant::now();
+            let wait_started = now;
             if let Some(at) = deadline {
                 reset_timer(wake_timer.as_mut(), at);
             }
@@ -350,7 +421,7 @@ where
             continue;
         }
 
-        let beside = later_started.is_some_and(|started| started || next == addresses.len());
+        let beside = flags.poll_later_beside(next == addresses.len());
         let more = next < addresses.len() && total_in_flight < MAX_ATTEMPTS_IN_FLIGHT;
         let next_wake = match (deadline, more.then_some(due)) {
             (Some(d), Some(s)) => Some(d.min(s)),
@@ -447,12 +518,13 @@ where
                             error,
                         });
                         due = Instant::now();
+                        flags.mark_reuse_due();
                     }
                 }
             }
             Step::Timer => {}
             Step::Later(found) => {
-                later_started = None;
+                flags.clear_later();
                 later_addresses.set(None);
                 addresses.extend(found);
                 hold_back(&mut addresses[next..], &remembered, &mut moved);

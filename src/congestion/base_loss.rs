@@ -248,7 +248,11 @@ struct Reading {
 
 impl Reading {
     fn covers(&self, sent: Instant) -> bool {
-        sent >= self.from && sent < self.until.unwrap_or(self.from + PROBE_TIME)
+        sent >= self.from
+            && match self.until {
+                Some(until) => sent < until,
+                None => sent.saturating_duration_since(self.from) < PROBE_TIME,
+            }
     }
 
     fn nanos(&self) -> u128 {
@@ -375,7 +379,9 @@ impl BaseLoss {
     /// ended without its round trip has a span of [`PROBE_TIME`].
     pub(super) fn probe_ended(&mut self, now: Instant) {
         if let Some(reading) = &mut self.reading {
-            let until = *reading.until.get_or_insert(reading.from + PROBE_TIME);
+            let until = *reading.until.get_or_insert_with(|| {
+                super::min_rtt::saturating_deadline(reading.from, PROBE_TIME)
+            });
             reading.ended = Some(until.max(now));
         }
     }
