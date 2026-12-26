@@ -361,11 +361,10 @@ pub(crate) fn too_long(authority: &str, stream_id: u64) -> bool {
 /// the port's.
 pub fn split_authority(authority: &str) -> Result<(&str, u16), &'static str> {
     let bytes = authority.as_bytes();
-    if bytes.contains(&b'@') {
-        return Err("userinfo is not allowed in a CONNECT authority");
-    }
-
-    let (host, port) = if bytes.first() == Some(&b'[') {
+    if bytes.first() == Some(&b'[') {
+        if bytes.contains(&b'@') {
+            return Err("userinfo is not allowed in a CONNECT authority");
+        }
         let end = bytes
             .iter()
             .position(|&b| b == b']')
@@ -373,24 +372,32 @@ pub fn split_authority(authority: &str) -> Result<(&str, u16), &'static str> {
         if bytes.get(end + 1) != Some(&b':') {
             return Err("missing port after IPv6 literal");
         }
-        (&authority[..=end], &authority[end + 2..])
-    } else {
-        let colon = bytes
-            .iter()
-            .rposition(|&b| b == b':')
-            .ok_or("missing port")?;
-        let host = &authority[..colon];
-        if host.as_bytes().contains(&b':') {
-            // Ambiguous with host:port; brackets are mandatory.
-            return Err("unbracketed IPv6 literal");
-        }
-        (host, &authority[colon + 1..])
-    };
+        let host = tunnel::parse_host(&authority[..=end])?;
+        // RFC 3986 §3.2.3's `port = *DIGIT`: see [`tunnel::parse_port`].
+        let port = tunnel::parse_port(&authority[end + 2..])?;
+        return Ok((host, port));
+    }
 
-    let host = tunnel::parse_host(host)?;
-    // RFC 3986 §3.2.3's `port = *DIGIT`: see [`tunnel::parse_port`].
-    let port = tunnel::parse_port(port)?;
+    split_authority_unbracketed(authority)
+}
 
+/// Splits an unbracketed `host:port` authority without making `Ipv6Addr::from_str` reachable.
+pub(crate) fn split_authority_unbracketed(authority: &str) -> Result<(&str, u16), &'static str> {
+    let bytes = authority.as_bytes();
+    if bytes.contains(&b'@') {
+        return Err("userinfo is not allowed in a CONNECT authority");
+    }
+    let colon = bytes
+        .iter()
+        .rposition(|&b| b == b':')
+        .ok_or("missing port")?;
+    let host = &authority[..colon];
+    if host.as_bytes().contains(&b':') {
+        // Ambiguous with host:port; brackets are mandatory.
+        return Err("unbracketed IPv6 literal");
+    }
+    let host = tunnel::parse_reg_name_host(host)?;
+    let port = tunnel::parse_port(&authority[colon + 1..])?;
     Ok((host, port))
 }
 

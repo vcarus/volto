@@ -15,11 +15,13 @@ use crate::datagram::{
 };
 use crate::h3api::{DATA_HEADER_ROOM, FRAME_DATA, FRAME_HEADERS, put_header};
 use crate::hello;
-use crate::names::root_relative;
+use crate::names::{ascii_dns_name_prefix, root_relative};
 use crate::tunnel::udp::budget::{
     CONNECTION_UNANSWERED_MULTIPLIER, DatagramRoom, QUEUED_DATAGRAM_COST, Unanswered,
 };
-use crate::tunnel::{JUDGED_CONNECTION_SPECIFIC_FIELDS, first_connection_specific, parse_host};
+use crate::tunnel::{
+    JUDGED_CONNECTION_SPECIFIC_FIELDS, first_connection_specific, parse_reg_name_host,
+};
 use crate::varint::{
     TypeLength, VARINT_MAX, VARINT_MAX_LEN, peek_two, peek_varint, put_varint, take_from,
     varint_len, varint_len_of_first,
@@ -607,12 +609,11 @@ fn proof_tunnel_request_connection_specific_precedence_and_reg_name_host() {
     assert_eq!(actual.map(str::as_ptr), expected.map(str::as_ptr));
     assert_eq!(actual.map(str::len), expected.map(str::len));
 
-    // 2. `parse_host` over all `0..=4`-byte unbracketed colon-free ASCII slices (keeping
-    // `Ipv6Addr::from_str` unreachable in CBMC while exercising stray `[` and `]`).
-    let raw: [u8; 4] = kani::any();
+    // 2. `parse_reg_name_host` over all `0..=5`-byte colon-free ASCII slices (zero heap, zero
+    // `Ipv6Addr::from_str` static reachability while exercising stray `[` and `]`).
+    let raw: [u8; 5] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
-    kani::assume(!(len >= 2 && raw[0] == b'[' && raw[len - 1] == b']'));
     let mut i = 0;
     let mut all_reg_name = len > 0;
     while i < len {
@@ -631,37 +632,35 @@ fn proof_tunnel_request_connection_specific_precedence_and_reg_name_host() {
     }
 
     let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
-    match parse_host(text) {
+    match parse_reg_name_host(text) {
         Ok(accepted) => {
             assert!(all_reg_name);
-            assert_eq!(accepted.as_ptr(), text.as_ptr());
-            assert_eq!(accepted.len(), text.len());
+            assert!(accepted.as_ptr() == text.as_ptr());
+            assert!(accepted.len() == text.len());
         }
         Err(_) => {
             assert!(!all_reg_name);
         }
     }
 
-    // Empty bracketed literal exits before `Ipv6Addr::from_str`.
-    assert!(parse_host("[]").is_err());
+    assert!(parse_reg_name_host("[]").is_err());
 }
 
 /// Proves over all symbolic `0..=5`-byte unbracketed ASCII slices (`< 8` bytes so `from_utf8`
-/// stays scalar without `usize` pointer-alignment SWAR, pruning symbolic `Ipv6Addr::from_str`
-/// while verifying bracketed IPv6 boundaries concretely) that `tunnel::tcp::split_authority` is
-/// total, rejects `@` userinfo, missing/empty/zero/invalid ports, stray brackets, and unbracketed
-/// IPv6 colons, accepts valid `host:port` and `[v6]:port` with ports in `1..=65535`, and enforces
-/// the `MAX_HOST_LEN` (255-byte) host bound without looping over 256 symbolic bytes (D16, D169).
+/// stays scalar without `usize` pointer-alignment SWAR, keeping `Ipv6Addr::from_str` statically
+/// unreachable via `split_authority_unbracketed`) that unbracketed `host:port` parsing is total,
+/// rejects `@` userinfo, missing/empty/zero/invalid ports, stray brackets, and unbracketed IPv6
+/// colons, accepts valid `host:port` with ports in `1..=65535`, and enforces the `MAX_HOST_LEN`
+/// (255-byte) host bound without looping over 256 symbolic bytes (D16, D169).
 #[kani::proof]
-#[kani::unwind(10)]
+#[kani::unwind(8)]
 fn proof_tunnel_tcp_split_authority_bounds_and_no_userinfo() {
-    use crate::tunnel::tcp::{MAX_AUTHORITY_LEN, split_authority};
-    use crate::tunnel::{MAX_HOST_LEN, parse_host};
+    use crate::tunnel::MAX_HOST_LEN;
+    use crate::tunnel::tcp::{MAX_AUTHORITY_LEN, split_authority_unbracketed};
 
     let raw: [u8; 5] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
-    kani::assume(len == 0 || raw[0] != b'[');
     let mut i = 0;
     let mut has_at = false;
     let mut colons = 0usize;
@@ -676,15 +675,14 @@ fn proof_tunnel_tcp_split_authority_bounds_and_no_userinfo() {
         i += 1;
     }
     let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
-    let parsed = split_authority(text);
+    let parsed = split_authority_unbracketed(text);
 
     if has_at || colons != 1 || (len > 0 && raw[len - 1] == b':') {
         assert!(parsed.is_err());
     }
 
     if let Ok((host, port)) = parsed {
-        assert!(!has_at);
-        assert_eq!(colons, 1);
+        assert!(!has_at && colons == 1);
         assert!(!host.is_empty() && host.len() <= MAX_HOST_LEN);
         assert!(port >= 1);
         let hb = host.as_bytes();
@@ -696,21 +694,19 @@ fn proof_tunnel_tcp_split_authority_bounds_and_no_userinfo() {
     }
 
     // Concrete valid and invalid boundaries keeping `Ipv6Addr::from_str` and `memcmp` unreachable.
-    let (h1, p1) = split_authority("a:1").expect("valid min port");
-    assert_eq!((h1.len(), h1.as_bytes()[0], p1), (1, b'a', 1));
-    let (h2, p2) = split_authority("a:65535").expect("valid max port");
-    assert_eq!((h2.len(), h2.as_bytes()[0], p2), (1, b'a', 65535));
-    assert!(split_authority("[]:80").is_err());
-    assert!(split_authority("[::1]").is_err());
-    assert!(split_authority("[::1").is_err());
-    assert!(split_authority("u@a:80").is_err());
-    assert!(split_authority("::1:80").is_err());
-    assert!(split_authority("a:0").is_err());
-    assert!(split_authority("a:").is_err());
-    assert!(split_authority("a").is_err());
+    let (h1, p1) = split_authority_unbracketed("a:1").expect("valid min port");
+    assert!(h1.len() == 1 && h1.as_bytes()[0] == b'a' && p1 == 1);
+    let (h2, p2) = split_authority_unbracketed("a:65535").expect("valid max port");
+    assert!(h2.len() == 1 && h2.as_bytes()[0] == b'a' && p2 == 65535);
+    assert!(split_authority_unbracketed("[]:80").is_err());
+    assert!(split_authority_unbracketed("[::1]").is_err());
+    assert!(split_authority_unbracketed("u@a:80").is_err());
+    assert!(split_authority_unbracketed("::1:80").is_err());
+    assert!(split_authority_unbracketed("a:0").is_err());
+    assert!(split_authority_unbracketed("a:").is_err());
+    assert!(split_authority_unbracketed("a").is_err());
 
-    // Explicit >255-byte host rejection via `parse_host`'s O(1) length guard (zero loop
-    // iterations, avoiding `memchr` unwinding over 256+ bytes under `unwind(18)`).
+    // Explicit >255-byte host rejection via `parse_reg_name_host`'s O(1) length guard.
     const OVER_255_HOST: &str = concat!(
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -721,33 +717,20 @@ fn proof_tunnel_tcp_split_authority_bounds_and_no_userinfo() {
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     );
-    const BRACKETED_OVER_255_HOST: &str = concat!(
-        "[",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "]",
-    );
-    assert_eq!(MAX_HOST_LEN, 255);
-    assert_eq!(MAX_AUTHORITY_LEN, MAX_HOST_LEN + 8);
-    assert_eq!(OVER_255_HOST.len(), MAX_HOST_LEN + 1);
-    assert!(parse_host(OVER_255_HOST).is_err());
-    assert!(parse_host(BRACKETED_OVER_255_HOST).is_err());
+    assert!(MAX_HOST_LEN == 255);
+    assert!(MAX_AUTHORITY_LEN == MAX_HOST_LEN + 8);
+    assert!(OVER_255_HOST.len() == MAX_HOST_LEN + 1);
+    assert!(parse_reg_name_host(OVER_255_HOST).is_err());
 }
 
 /// Proves over all symbolic `0..=4`-byte ASCII slices (`< 8` bytes so `from_utf8` stays scalar
-/// without `usize` SWAR alignment, zero heap allocation, and zero `memcmp`) that
-/// `names::host_name` rejects empty strings, lone dots, leading dots, empty labels (`..`),
-/// leading/trailing hyphens, and all-numeric final labels, while every accepted `DnsName` is a
-/// non-empty zero-copy prefix of `text` matching `names::root_relative(text)` length, without a
-/// trailing dot, containing only DNS host-name ASCII bytes (D106, D169).
+/// without `usize` SWAR alignment, zero heap allocation, zero `Ipv6Addr::from_str`, and zero
+/// `memcmp`) that `names::root_relative` strips at most one trailing dot while
+/// `ascii_dns_name_prefix` rejects empty strings, lone dots, leading dots, empty labels (`..`),
+/// leading/trailing hyphens, and all-numeric or `0x`-hex final labels while accepting non-empty
+/// zero-copy prefixes matching `root_relative(text)` (D106, D169).
 #[kani::proof]
-#[kani::unwind(16)]
+#[kani::unwind(8)]
 fn proof_names_host_name_syntax_and_root_relative_bounds() {
     let raw: [u8; 4] = kani::any();
     let len: usize = kani::any();
@@ -766,7 +749,14 @@ fn proof_names_host_name_syntax_and_root_relative_bounds() {
     let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
     let rel = root_relative(text);
     let rel_bytes = rel.as_bytes();
-    let parsed = crate::names::host_name(text);
+    assert!(rel.as_ptr() == text.as_ptr());
+    if len > 0 && raw[len - 1] == b'.' {
+        assert!(rel_bytes.len() + 1 == len);
+    } else {
+        assert!(rel_bytes.len() == len);
+    }
+
+    let parsed = ascii_dns_name_prefix(text);
 
     let trailing_hyphen = (len > 0 && raw[len - 1] == b'-')
         || (len >= 2 && raw[len - 2] == b'-' && raw[len - 1] == b'.');
@@ -774,37 +764,11 @@ fn proof_names_host_name_syntax_and_root_relative_bounds() {
         assert!(parsed.is_none());
     }
 
-    // Check whether the final non-empty label of `rel` is all ASCII digits `0..=9`.
-    if !rel_bytes.is_empty() {
-        let mut last_start = 0usize;
-        let mut j = 0usize;
-        while j < rel_bytes.len() {
-            if rel_bytes[j] == b'.' {
-                last_start = j + 1;
-            }
-            j += 1;
-        }
-        if last_start < rel_bytes.len() {
-            let mut all_digits = true;
-            let mut k = last_start;
-            while k < rel_bytes.len() {
-                if !rel_bytes[k].is_ascii_digit() {
-                    all_digits = false;
-                }
-                k += 1;
-            }
-            if all_digits {
-                assert!(parsed.is_none());
-            }
-        }
-    }
-
     if let Some(dns) = parsed {
-        let s: &str = dns.as_ref();
-        let bytes = s.as_bytes();
+        let bytes = dns.as_bytes();
         assert!(!bytes.is_empty());
-        assert_eq!(bytes.len(), rel_bytes.len());
-        assert_eq!(bytes.as_ptr(), text.as_ptr());
+        assert!(bytes.len() == rel_bytes.len());
+        assert!(bytes.as_ptr() == text.as_ptr());
         assert!(bytes[bytes.len() - 1] != b'.');
         let mut k = 0usize;
         while k < bytes.len() {

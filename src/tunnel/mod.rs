@@ -44,7 +44,7 @@ pub(crate) use request::JUDGED_CONNECTION_SPECIFIC_FIELDS;
 pub use request::connection_specific_field;
 pub(crate) use request::{
     MAX_HOST_LEN, Route, connection_specific_index, first_connection_specific, parse_host,
-    parse_port, route,
+    parse_port, parse_reg_name_host, route,
 };
 #[cfg(test)]
 pub(crate) use resolve::resolve_within;

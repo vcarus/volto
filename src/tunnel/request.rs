@@ -226,6 +226,17 @@ pub(crate) fn parse_host(host: &str) -> Result<&str, &'static str> {
         };
     }
 
+    parse_reg_name_host(literal)
+}
+
+/// Judges an unbracketed registered name or IPv4 host without invoking `Ipv6Addr::from_str`.
+pub(crate) fn parse_reg_name_host(literal: &str) -> Result<&str, &'static str> {
+    if literal.is_empty() {
+        return Err("empty host");
+    }
+    if literal.len() > MAX_HOST_LEN {
+        return Err("host is longer than any name or address");
+    }
     if literal.as_bytes().iter().any(|&b| b == b'[' || b == b']') {
         return Err("stray bracket in host");
     }

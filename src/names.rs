@@ -60,7 +60,72 @@ impl Names {
 /// "without a trailing dot") and judged covered by the certificate, so the D106 warning would not
 /// fire.
 pub(crate) fn root_relative(name: &str) -> &str {
-    name.trim_suffix('.')
+    match name.as_bytes() {
+        [.., b'.'] => &name[..name.len() - 1],
+        _ => name,
+    }
+}
+
+/// Pure byte-slice DNS host-name syntax check matching `rustls_pki_types::DnsName::try_from`
+/// without `CharSearcher` or `Ipv6Addr::from_str` loops (D106, D169).
+#[cfg(any(test, kani))]
+pub(crate) fn ascii_dns_name_prefix(name: &str) -> Option<&str> {
+    let rel = root_relative(name);
+    let bytes = rel.as_bytes();
+    if bytes.is_empty() || bytes.len() > 253 {
+        return None;
+    }
+    let mut label_start = 0usize;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'.' {
+            let label_len = i - label_start;
+            if label_len == 0 || label_len > 63 {
+                return None;
+            }
+            if bytes[label_start] == b'-' || bytes[i - 1] == b'-' {
+                return None;
+            }
+            if i == bytes.len() {
+                // Final label must contain at least one non-digit and must not be hex `0x...`.
+                let mut all_digits = true;
+                let mut k = label_start;
+                while k < i {
+                    if !bytes[k].is_ascii_digit() {
+                        all_digits = false;
+                    }
+                    k += 1;
+                }
+                if all_digits {
+                    return None;
+                }
+                if label_len >= 2
+                    && bytes[label_start] == b'0'
+                    && (bytes[label_start + 1] | 0x20) == b'x'
+                {
+                    let mut all_hex = label_len > 2;
+                    let mut h = label_start + 2;
+                    while h < i {
+                        if !bytes[h].is_ascii_hexdigit() {
+                            all_hex = false;
+                        }
+                        h += 1;
+                    }
+                    if all_hex {
+                        return None;
+                    }
+                }
+            }
+            label_start = i + 1;
+        } else if !matches!(
+            bytes[i],
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'
+        ) {
+            return None;
+        }
+        i += 1;
+    }
+    Some(rel)
 }
 
 /// `name` as a DNS host name by the rustls-pki-types rules, or `None`.
@@ -151,7 +216,13 @@ mod tests {
             &too_long,
         ] {
             assert!(host_name(name).is_none(), "{name:?}");
+            assert!(ascii_dns_name_prefix(name).is_none(), "{name:?}");
         }
+        assert_eq!(ascii_dns_name_prefix("Host.TW."), Some("Host.TW"));
+        assert_eq!(
+            ascii_dns_name_prefix("_acme.example"),
+            Some("_acme.example")
+        );
     }
 
     #[test]

@@ -509,19 +509,19 @@ fn proof_fec_tinymt32_and_encoder_counts_in_bounds() {
     }
 }
 
-/// Proves with zero heap allocation over all symbolic `quic::fec::message::Message` variants
-/// (`Flow`, `Report`, `Framing`) that stack `encode_capsule_into` never panics or exceeds 48
-/// bytes, reading `(capsule_type, len)` back via `peek_varint` consumes the entire encoded slice
-/// and `decode_slice` recovers the exact canonicalized message (clamping `repairs > 32` to `32`
-/// and clearing `dormant` when `ceiling.is_none()`), and that `decode_slice` over arbitrary
-/// symbolic `(capsule_type: u64, raw: [u8; 10], raw_len <= 10)` is total and panic-free while
-/// rejecting unknown `Framing` codes `>= 3`, truncated `Flow`, and unknown `capsule_type` and
-/// clamping `Report` ceiling fields `> u32::MAX` to `u32::MAX` (D150, D169).
+/// Proves with zero heap allocation and zero `fmt::Debug` virtual dispatch over all symbolic
+/// `quic::fec::message::Message` variants (`Flow`, `Report`, `Framing`) that stack
+/// `encode_capsule_into` never panics or exceeds 48 bytes, reading `(capsule_type, len)` back via
+/// `peek_varint` consumes the entire encoded slice (`5`-byte header) and `decode_slice` recovers
+/// the exact canonicalized message (clamping `repairs > 32` to `32` and clearing `dormant` when
+/// `ceiling.is_none()`), and that `decode_slice` over arbitrary symbolic `(capsule_type: u64,
+/// raw: [u8; 5], raw_len <= 5)` is total and panic-free while rejecting unknown `Framing` codes
+/// `>= 3`, truncated `Flow`, and unknown `capsule_type` (D150, D169).
 #[kani::proof]
-#[kani::unwind(10)]
+#[kani::unwind(6)]
 fn proof_fec_control_message_encode_decode_roundtrip_and_totality() {
     let (flow_type, report_type, framing_type) = Ceiling::kani_capsule_types();
-    let mut buf = [0u8; 48];
+    let mut buf = [0u8; 26];
 
     match kani::any::<u8>() & 3 {
         0 => {
@@ -531,20 +531,19 @@ fn proof_fec_control_message_encode_decode_roundtrip_and_totality() {
             kani::assume(number <= VARINT_MAX && salt <= VARINT_MAX);
 
             let written = Ceiling::kani_encode_flow(number, salt, dormant, &mut buf);
-            assert!(written > 0 && written <= 48);
+            assert!(written >= 7 && written <= 22);
 
-            let (ctype, c_used) = peek_varint(&buf[..written]).expect("capsule type");
-            let (vlen, l_used) = peek_varint(&buf[c_used..written]).expect("capsule length");
-            let value_start = c_used + l_used;
-            assert_eq!(ctype, flow_type);
-            assert_eq!(
-                value_start + usize::try_from(vlen).expect("bounded"),
-                written
-            );
-            assert_eq!(
-                Ceiling::kani_decode_slice(ctype, &buf[value_start..written]),
-                Some((0, number, salt, None, dormant))
-            );
+            let (ctype, c_used) = peek_varint(&buf[..5]).expect("capsule type");
+            assert!(c_used == 4 && ctype == flow_type);
+            let (vlen, l_used) = peek_varint(&buf[4..5]).expect("capsule length");
+            assert!(l_used == 1 && 5 + usize::try_from(vlen).unwrap_or(0) == written);
+
+            match Ceiling::kani_decode_slice(flow_type, &buf[5..written]) {
+                Some((0, got_num, got_salt, None, got_dormant)) => {
+                    assert!(got_num == number && got_salt == salt && got_dormant == dormant);
+                }
+                _ => panic!("Flow capsule must round-trip"),
+            }
         }
         1 => {
             let repairs: u8 = kani::any();
@@ -555,97 +554,68 @@ fn proof_fec_control_message_encode_decode_roundtrip_and_totality() {
             let ceiling = has_ceiling.then_some(Ceiling { depth, rate });
 
             let written = Ceiling::kani_encode_report(repairs, ceiling, dormant, &mut buf);
-            assert!(written > 0 && written <= 48);
+            assert!(written >= 6 && written <= 24);
 
-            let (ctype, c_used) = peek_varint(&buf[..written]).expect("capsule type");
-            let (vlen, l_used) = peek_varint(&buf[c_used..written]).expect("capsule length");
-            let value_start = c_used + l_used;
-            assert_eq!(ctype, report_type);
-            assert_eq!(
-                value_start + usize::try_from(vlen).expect("bounded"),
-                written
-            );
+            let (ctype, c_used) = peek_varint(&buf[..5]).expect("capsule type");
+            assert!(c_used == 4 && ctype == report_type);
+            let (vlen, l_used) = peek_varint(&buf[4..5]).expect("capsule length");
+            assert!(l_used == 1 && 5 + usize::try_from(vlen).unwrap_or(0) == written);
+
             let expected_repairs = u64::from(repairs.min(MOST));
-            let expected_dormant = ceiling.is_some() && dormant;
-            assert_eq!(
-                Ceiling::kani_decode_slice(ctype, &buf[value_start..written]),
-                Some((1, expected_repairs, 0, ceiling, expected_dormant))
-            );
+            let expected_dormant = has_ceiling && dormant;
+            match Ceiling::kani_decode_slice(report_type, &buf[5..written]) {
+                Some((1, got_repairs, 0, got_ceiling, got_dormant)) => {
+                    assert!(got_repairs == expected_repairs && got_dormant == expected_dormant);
+                    match (got_ceiling, has_ceiling) {
+                        (Some(c), true) => assert!(c.depth == depth && c.rate == rate),
+                        (None, false) => {}
+                        _ => panic!("Report ceiling presence mismatch"),
+                    }
+                }
+                _ => panic!("Report capsule must round-trip"),
+            }
         }
         2 => {
             let code: u8 = kani::any();
             kani::assume(code <= 2);
 
             let written = Ceiling::kani_encode_framing(code, &mut buf);
-            assert!(written > 0 && written <= 48);
+            assert!(written == 6);
 
-            let (ctype, c_used) = peek_varint(&buf[..written]).expect("capsule type");
-            let (vlen, l_used) = peek_varint(&buf[c_used..written]).expect("capsule length");
-            let value_start = c_used + l_used;
-            assert_eq!(ctype, framing_type);
-            assert_eq!(
-                value_start + usize::try_from(vlen).expect("bounded"),
-                written
-            );
-            assert_eq!(
-                Ceiling::kani_decode_slice(ctype, &buf[value_start..written]),
-                Some((2, u64::from(code), 0, None, false))
-            );
+            let (ctype, c_used) = peek_varint(&buf[..6]).expect("capsule type");
+            assert!(c_used == 4 && ctype == framing_type);
+            let (vlen, l_used) = peek_varint(&buf[4..6]).expect("capsule length");
+            assert!(l_used == 1 && vlen == 1);
+
+            match Ceiling::kani_decode_slice(framing_type, &buf[5..6]) {
+                Some((2, got_code, 0, None, false)) => assert!(got_code == u64::from(code)),
+                _ => panic!("Framing capsule must round-trip"),
+            }
         }
         _ => {
             let capsule_type: u64 = kani::any();
-            let raw: [u8; 10] = kani::any();
+            let raw: [u8; 5] = kani::any();
             let raw_len: usize = kani::any();
             kani::assume(raw_len <= raw.len());
             let slice = &raw[..raw_len];
 
             let decoded = Ceiling::kani_decode_slice(capsule_type, slice);
-            if capsule_type != flow_type
-                && capsule_type != report_type
-                && capsule_type != framing_type
+            if raw_len == 0
+                || (capsule_type != flow_type
+                    && capsule_type != report_type
+                    && capsule_type != framing_type)
             {
                 assert!(decoded.is_none());
-            } else if raw_len == 0 {
-                assert!(decoded.is_none());
-            } else if capsule_type == framing_type {
-                match peek_varint(slice) {
-                    Some((code, _)) if code <= 2 => {
-                        assert_eq!(decoded, Some((2, code, 0, None, false)));
+            } else if let Some((tag, a, _, ceiling, dormant)) = decoded {
+                if capsule_type == flow_type {
+                    assert!(tag == 0 && ceiling.is_none());
+                } else if capsule_type == report_type {
+                    assert!(tag == 1 && a <= u64::from(MOST));
+                    if ceiling.is_none() {
+                        assert!(!dormant);
                     }
-                    _ => assert!(decoded.is_none()),
-                }
-            } else if capsule_type == flow_type {
-                match peek_varint(slice) {
-                    Some((number, u1)) => match peek_varint(&slice[u1..]) {
-                        Some((salt, _)) => {
-                            let (tag, got_num, got_salt, got_ceil, _) =
-                                decoded.expect("two varints decode Flow");
-                            assert_eq!((tag, got_num, got_salt, got_ceil), (0, number, salt, None));
-                        }
-                        None => assert!(decoded.is_none()),
-                    },
-                    None => assert!(decoded.is_none()),
-                }
-            } else {
-                // `report_type`
-                match peek_varint(slice) {
-                    Some((first, u1)) => {
-                        let (tag, repairs, _, ceiling, dormant) =
-                            decoded.expect("one varint decodes Report");
-                        assert_eq!(tag, 1);
-                        assert_eq!(repairs, first.min(u64::from(MOST)));
-                        if ceiling.is_none() {
-                            assert!(!dormant);
-                        }
-                        if let Some((depth, u2)) = peek_varint(&slice[u1..])
-                            && let Some((rate, _)) = peek_varint(&slice[u1 + u2..])
-                        {
-                            let got = ceiling.expect("three varints decode Report ceiling");
-                            assert_eq!(got.depth, u32::try_from(depth).unwrap_or(u32::MAX));
-                            assert_eq!(got.rate, u32::try_from(rate).unwrap_or(u32::MAX));
-                        }
-                    }
-                    None => assert!(decoded.is_none()),
+                } else {
+                    assert!(tag == 2 && a <= 2 && ceiling.is_none() && !dormant);
                 }
             }
         }

@@ -150,17 +150,24 @@ pub fn take_varint(buf: &mut Bytes) -> Option<u64> {
 /// for incremental parsers, not an error.
 pub fn peek_varint(buf: &[u8]) -> Option<(u64, usize)> {
     let first = *buf.first()?;
-    let length = varint_len_of_first(first);
-    if buf.len() < length {
-        return None;
+    match first >> 6 {
+        0 => Some((u64::from(first), 1)),
+        1 => {
+            let &[_, b1] = buf.first_chunk::<2>()?;
+            Some((u64::from(u16::from_be_bytes([first & 0x3f, b1])), 2))
+        }
+        2 => {
+            let &[_, b1, b2, b3] = buf.first_chunk::<4>()?;
+            Some((u64::from(u32::from_be_bytes([first & 0x3f, b1, b2, b3])), 4))
+        }
+        _ => {
+            let &[_, b1, b2, b3, b4, b5, b6, b7] = buf.first_chunk::<8>()?;
+            Some((
+                u64::from_be_bytes([first & 0x3f, b1, b2, b3, b4, b5, b6, b7]),
+                8,
+            ))
+        }
     }
-
-    let mut value = u64::from(first & 0x3f);
-    for byte in &buf[1..length] {
-        value = (value << 8) | u64::from(*byte);
-    }
-
-    Some((value, length))
 }
 
 #[cfg(test)]

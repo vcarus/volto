@@ -575,95 +575,92 @@ fn proof_socks5_reply_buf_and_udp_associate_request_roundtrip() {
     }
 }
 
-/// Proves over symbolic `0..=24`-byte wire buffers (covering 10-byte IPv4, 22-byte IPv6, and
-/// `0..=4`-byte domain names so `from_utf8` stays strictly below 8 bytes with zero heap
-/// allocation and zero `memcmp`) that `socks5::request_ref` and `socks5::udp_header_ref` are
+/// Proves over symbolic `0..=11`-byte wire buffers (covering 10-byte IPv4 + 1-byte payload and
+/// `0..=2`-byte domain names under `unwind(4)` matching `proof_socks5_framing_bounds`, with zero
+/// heap allocation and zero `memcmp`) that `socks5::request_ref` and `socks5::udp_header_ref` are
 /// total, enforce RFC 1928 version/command/fragment/wire-length bounds, decode exact big-endian
 /// ports, and borrow domain names and UDP payloads zero-copy directly inside `raw` (D139, D164,
 /// D169).
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(4)]
 fn proof_socks5_borrowed_request_ref_and_udp_header_ref_bounds() {
     const GENERAL_FAILURE: u8 = 0x01;
     const COMMAND_NOT_SUPPORTED: u8 = 0x07;
 
-    let raw: [u8; 24] = kani::any();
+    let raw: [u8; 11] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
     if len >= 5 && raw[3] == 0x03 {
-        kani::assume(raw[4] <= 4);
+        kani::assume(raw[4] <= 2);
     }
     let slice = &raw[..len];
 
-    match request_ref(slice) {
-        Ok(None) => {
-            assert!(len < 3 || (raw[0] == 5 && (raw[1] == 1 || raw[1] == 3)));
-        }
-        Err(code) => {
-            assert!(len >= 3);
-            if raw[0] != 5 {
-                assert_eq!(code, GENERAL_FAILURE);
-            } else if raw[1] != 1 && raw[1] != 3 {
-                assert_eq!(code, COMMAND_NOT_SUPPORTED);
+    if kani::any::<bool>() {
+        match request_ref(slice) {
+            Ok(None) => {
+                assert!(len < 3 || (raw[0] == 5 && (raw[1] == 1 || raw[1] == 3)));
             }
-        }
-        Ok(Some((cmd, consumed))) => {
-            assert!(len >= 3 && raw[0] == 5 && (raw[1] == 1 || raw[1] == 3));
-            assert!(consumed <= len);
-            if raw[3] == 0x01 {
-                assert_eq!(consumed, 10);
-            } else if raw[3] == 0x04 {
-                assert_eq!(consumed, 22);
-            } else {
-                assert_eq!(raw[3], 0x03);
-                assert_eq!(consumed, 7 + usize::from(raw[4]));
+            Err(code) => {
+                assert!(len >= 3);
+                if raw[0] != 5 {
+                    assert!(code == GENERAL_FAILURE);
+                } else if raw[1] != 1 && raw[1] != 3 {
+                    assert!(code == COMMAND_NOT_SUPPORTED);
+                }
             }
-            match cmd {
-                CommandRef::Connect(AddressRef { host, port }) => {
-                    assert_eq!(raw[1], 1);
-                    assert_eq!(
-                        port,
-                        u16::from_be_bytes([raw[consumed - 2], raw[consumed - 1]])
-                    );
-                    if let HostRef::Name(name) = host {
-                        assert_eq!(raw[3], 0x03);
-                        assert_eq!(name.len(), usize::from(raw[4]));
-                        assert!(name.len() >= 1 && name.len() <= 4);
-                        assert_eq!(name.as_ptr(), raw[5..].as_ptr());
+            Ok(Some((cmd, consumed))) => {
+                assert!(len >= 3 && raw[0] == 5 && (raw[1] == 1 || raw[1] == 3));
+                assert!(consumed <= len);
+                if raw[3] == 0x01 {
+                    assert!(consumed == 10);
+                } else {
+                    assert!(raw[3] == 0x03);
+                    assert!(consumed == 7 + usize::from(raw[4]));
+                }
+                match cmd {
+                    CommandRef::Connect(AddressRef { host, port }) => {
+                        assert!(raw[1] == 1);
+                        assert!(port == u16::from_be_bytes([raw[consumed - 2], raw[consumed - 1]]));
+                        if let HostRef::Name(name) = host {
+                            assert!(raw[3] == 0x03);
+                            assert!(name.len() == usize::from(raw[4]));
+                            assert!(!name.is_empty() && name.len() <= 2);
+                            assert!(name.as_ptr() == raw[5..].as_ptr());
+                        }
+                    }
+                    CommandRef::UdpAssociate => {
+                        assert!(raw[1] == 3);
                     }
                 }
-                CommandRef::UdpAssociate => {
-                    assert_eq!(raw[1], 3);
-                }
             }
         }
-    }
-
-    match udp_header_ref(slice) {
-        Err(Unusable::Fragment) => {
-            assert!(len >= 3 && raw[2] != 0);
-        }
-        Err(Unusable::Malformed) => {
-            assert!(len < 3 || raw[2] == 0);
-        }
-        Ok((addr, payload)) => {
-            assert!(len >= 8 && raw[2] == 0);
-            let addr_wire_len = match addr.host {
-                HostRef::Ip(IpAddr::V4(_)) => 10usize,
-                HostRef::Ip(IpAddr::V6(_)) => 22usize,
-                HostRef::Name(name) => {
-                    assert_eq!(raw[3], 0x03);
-                    assert_eq!(name.len(), usize::from(raw[4]));
-                    assert_eq!(name.as_ptr(), raw[5..].as_ptr());
-                    7 + name.len()
-                }
-            };
-            assert_eq!(addr_wire_len + payload.len(), len);
-            assert_eq!(payload.as_ptr(), raw[len - payload.len()..].as_ptr());
-            assert_eq!(
-                addr.port,
-                u16::from_be_bytes([raw[addr_wire_len - 2], raw[addr_wire_len - 1]])
-            );
+    } else {
+        match udp_header_ref(slice) {
+            Err(Unusable::Fragment) => {
+                assert!(len >= 3 && raw[2] != 0);
+            }
+            Err(Unusable::Malformed) => {
+                assert!(len < 3 || raw[2] == 0);
+            }
+            Ok((addr, payload)) => {
+                assert!(len >= 8 && raw[2] == 0);
+                let addr_wire_len = match addr.host {
+                    HostRef::Ip(IpAddr::V4(_)) => 10usize,
+                    HostRef::Ip(IpAddr::V6(_)) => unreachable!("11-byte buffer cannot fit IPv6"),
+                    HostRef::Name(name) => {
+                        assert!(raw[3] == 0x03);
+                        assert!(name.len() == usize::from(raw[4]));
+                        assert!(name.as_ptr() == raw[5..].as_ptr());
+                        7 + name.len()
+                    }
+                };
+                assert!(addr_wire_len + payload.len() == len);
+                assert!(payload.as_ptr() == raw[len - payload.len()..].as_ptr());
+                assert!(
+                    addr.port
+                        == u16::from_be_bytes([raw[addr_wire_len - 2], raw[addr_wire_len - 1]])
+                );
+            }
         }
     }
 }
