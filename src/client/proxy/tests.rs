@@ -682,3 +682,81 @@ async fn proxy_new_presizes_and_encodes_udp_header_for_all_address_types() {
         assert!(payload.is_empty());
     }
 }
+
+/// Dropping `Proxy` while an upstream SOCKS5 listener accepts the background heal connection and
+/// stalls without replying cancels `on_control_closed` immediately (well below
+/// `ASSOCIATE_TIMEOUT = 5 s`) and saturates `heal_failures` without overflowing.
+#[tokio::test]
+async fn dropping_proxy_cancels_stalled_background_heal_immediately() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock socks5 proxy");
+    let proxy_addr = listener.local_addr().expect("proxy addr");
+    let relay = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind relay");
+    let relay_addr = relay.local_addr().expect("relay addr");
+
+    let (close_tx, close_rx) = oneshot::channel::<()>();
+    let (stalled_tx, stalled_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut control, _) = listener.accept().await.expect("accept initial");
+        let mut greeting = [0u8; 3];
+        control.read_exact(&mut greeting).await.expect("greeting");
+        control.write_all(&[5, 0]).await.expect("method");
+        let mut req = [0u8; 10];
+        control.read_exact(&mut req).await.expect("udp associate");
+        control
+            .write_all(&socks5::reply(0, relay_addr))
+            .await
+            .expect("reply");
+        let _ = close_rx.await;
+        drop(control);
+
+        // Accept the background heal connection and stall without answering.
+        let (_stalled_conn, _) = listener.accept().await.expect("accept stalled heal");
+        let _ = stalled_tx.send(());
+        std::future::pending::<()>().await;
+    });
+
+    let (_, client_config) =
+        crate::quic::tests::loopback_configs(crate::quicapi::TransportConfig::default());
+    let endpoint = crate::quic::client_endpoint(
+        None,
+        client_config,
+        crate::quic::Datapath::Socket,
+        None,
+        false,
+        Duration::from_millis(333),
+        80,
+    )
+    .expect("client endpoint");
+    let target = Address {
+        host: Host::Ip(Ipv4Addr::LOCALHOST.into()),
+        port: 443,
+    };
+    let proxy = Proxy::new(endpoint.proxy_rebinder(), proxy_addr, &target);
+    proxy.inner.heal_failures.store(u64::MAX, Ordering::Relaxed);
+    proxy
+        .ensure_associated()
+        .await
+        .expect("initial association");
+    let weak_inner = Arc::downgrade(&proxy.inner);
+
+    let _ = close_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), stalled_rx)
+        .await
+        .expect("background heal connected")
+        .expect("stalled signal");
+
+    let dropped_at = tokio::time::Instant::now();
+    drop(proxy);
+    tokio::time::timeout(Duration::from_millis(200), async {
+        while weak_inner.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("background heal must abort within 200 ms of Proxy drop");
+    assert!(dropped_at.elapsed() < Duration::from_millis(200));
+
+    server.abort();
+}

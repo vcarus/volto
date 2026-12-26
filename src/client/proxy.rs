@@ -201,7 +201,10 @@ impl Inner {
         if self.alive.load(Ordering::Acquire) {
             return Ok(());
         }
-        let first = self.open_and_rebind(notify).await;
+        if *self.shutdown.borrow() {
+            return Err(anyhow!("bauta is stopping"));
+        }
+        let first = self.open_until_shutdown(notify).await;
         match first {
             Ok(control) => {
                 self.install(state, control);
@@ -220,7 +223,7 @@ impl Inner {
         let second = if stopped {
             Err(anyhow!("bauta is stopping"))
         } else {
-            self.open_and_rebind(notify).await
+            self.open_until_shutdown(notify).await
         };
         match second {
             Ok(control) => {
@@ -229,9 +232,25 @@ impl Inner {
             }
             Err(error) => {
                 state.last_heal_error = Some(format!("{error:#}"));
-                self.heal_failures.fetch_add(1, Ordering::Release);
+                let _ = self
+                    .heal_failures
+                    .try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_add(1));
                 Err(error)
             }
+        }
+    }
+
+    /// Runs [`Self::open_and_rebind`] until it completes or [`Proxy`] signals shutdown, so a
+    /// stalled `ASSOCIATE_TIMEOUT` handshake cancels immediately when `bauta` stops.
+    async fn open_until_shutdown(&self, notify: bool) -> Result<TcpStream> {
+        let mut shutdown = self.shutdown.clone();
+        if *shutdown.borrow() {
+            return Err(anyhow!("bauta is stopping"));
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => Err(anyhow!("bauta is stopping")),
+            result = self.open_and_rebind(notify) => result,
         }
     }
 
@@ -302,7 +321,15 @@ async fn on_control_closed(weak: Weak<Inner>, generation: u64) {
         proxy = %inner.proxy,
         "the SOCKS5 proxy closed its UDP association; opening a new one"
     );
-    let _ = inner.ensure_locked(&mut state, true, true).await;
+    if let Err(error) = inner.ensure_locked(&mut state, true, true).await
+        && !*inner.shutdown.borrow()
+    {
+        debug!(
+            proxy = %inner.proxy,
+            %error,
+            "failed to reopen the SOCKS5 UDP association"
+        );
+    }
 }
 
 /// Runs the client half of a SOCKS5 no-auth greeting and `UDP ASSOCIATE` with `proxy`, returning
