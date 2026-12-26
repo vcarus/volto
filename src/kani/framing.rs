@@ -513,11 +513,11 @@ fn proof_udp_budget_unanswered_and_datagram_room_bounds() {
 /// `[u8; 16]` (zero heap allocation) that the in-place sealing room arithmetic of
 /// `DATA_HEADER_ROOM = 5` satisfies `start <= DATA_HEADER_ROOM`, `DATA_HEADER_ROOM - start == 1 +
 /// varint_len(payload_len)`, and round-trips `(kind, payload_len)` via `put_header` and
-/// `peek_varint`; and proves over symbolic `0..=8`-byte ASCII slices that `names::root_relative`
-/// is total, strips at most one trailing `'.'`, and satisfies `s.len() - root_relative(s).len() <=
-/// 1` (D78, D106, D169).
+/// `peek_varint`; and proves over symbolic `0..=6`-byte ASCII slices (`< 8` bytes so `from_utf8`
+/// stays scalar without `usize` pointer-alignment SWAR) that `names::root_relative` is total,
+/// strips at most one trailing `'.'`, and preserves prefix bytes (D78, D106, D169).
 #[kani::proof]
-#[kani::unwind(10)]
+#[kani::unwind(8)]
 fn proof_h3_seal_header_room_and_names_root_relative() {
     // 1. In-place HTTP/3 frame header sealing room arithmetic on a 16-byte stack buffer.
     let kind = if kani::any::<bool>() {
@@ -550,8 +550,8 @@ fn proof_h3_seal_header_room_and_names_root_relative() {
     assert_eq!(dec_len, payload_len);
     assert_eq!(kind_used + len_used, header.len());
 
-    // 2. `names::root_relative` totality and single-trailing-dot stripping over 0..=8 ASCII bytes.
-    let raw: [u8; 8] = kani::any();
+    // 2. `names::root_relative` totality and single-trailing-dot stripping over 0..=6 ASCII bytes.
+    let raw: [u8; 6] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
     let mut i = 0;
@@ -561,14 +561,17 @@ fn proof_h3_seal_header_room_and_names_root_relative() {
     }
     let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
     let rel = root_relative(text);
-
-    assert!(rel.len() <= text.len());
-    assert!(text.len() - rel.len() <= 1);
-    if len > 0 && raw[len - 1] == b'.' {
-        assert_eq!(rel.len(), len - 1);
-        assert_eq!(rel.as_bytes(), &raw[..len - 1]);
+    let expected_len = if len > 0 && raw[len - 1] == b'.' {
+        len - 1
     } else {
-        assert_eq!(rel, text);
+        len
+    };
+    assert_eq!(rel.len(), expected_len);
+    assert!(text.len() - rel.len() <= 1);
+    if expected_len > 0 {
+        let probe: usize = kani::any();
+        kani::assume(probe < expected_len);
+        assert_eq!(rel.as_bytes()[probe], raw[probe]);
     }
     assert_eq!(root_relative(".."), ".");
     assert_eq!(root_relative("a."), "a");

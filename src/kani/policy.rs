@@ -305,56 +305,68 @@ fn proof_default_deny_private_and_blackhole() {
     }
 }
 
-/// Proves over symbolic `0..=16`-byte ASCII strings that `auth::basic_token` is total, accepts iff
-/// the input begins with case-insensitive `"Basic "` (6-byte prefix), and returns the exact
-/// leading-space-trimmed suffix byte slice; and proves over 4 symbolic `u64` setting IDs that
-/// `SettingsSeen` (within its 16-entry inline array, zero `HashSet` spill) returns `false` on the
-/// `k`-th ID iff `id_k` equals one of `id_0..id_{k-1}` (D3, D78, D169).
+/// Proves over symbolic `0..=7`-byte ASCII strings (`< 8` bytes so `from_utf8` avoids 64-bit
+/// `usize` pointer-alignment SWAR, with scalar byte checks avoiding symbolic-offset `memcmp`) that
+/// `auth::basic_token` is total, accepts iff the input begins with case-insensitive `"Basic "`
+/// (6-byte prefix), and strips leading spaces; and proves over 4 symbolic `u64` setting IDs that
+/// `SettingsInlineSeen` returns `Some(false)` on the `k`-th ID iff `id_k` equals an earlier ID
+/// (D3, D78, D169).
 #[kani::proof]
-#[kani::unwind(18)]
+#[kani::unwind(12)]
 fn proof_auth_basic_token_and_h3_settings_inline_seen() {
-    // 1. `auth::basic_token` over 0..=16 ASCII bytes.
-    let raw: [u8; 16] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= raw.len());
-    let mut i = 0;
-    while i < len {
-        kani::assume(raw[i] < 0x80);
-        i += 1;
-    }
-    let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
-    let has_basic_prefix = len >= 6 && raw[..5].eq_ignore_ascii_case(b"basic") && raw[5] == b' ';
-
-    match basic_token(text) {
-        Ok(token) => {
-            assert!(has_basic_prefix);
-            let mut start = 6;
-            while start < len && raw[start] == b' ' {
-                start += 1;
+    match kani::any::<u8>() & 1 {
+        0 => {
+            let raw: [u8; 7] = kani::any();
+            let len: usize = kani::any();
+            kani::assume(len <= raw.len());
+            let mut i = 0;
+            while i < len {
+                kani::assume(raw[i] < 0x80);
+                i += 1;
             }
-            assert_eq!(token.as_bytes(), &raw[start..len]);
-            if !token.is_empty() {
-                assert_ne!(token.as_bytes()[0], b' ');
+            let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
+            let has_basic_prefix = len >= 6
+                && (raw[0] | 0x20) == b'b'
+                && (raw[1] | 0x20) == b'a'
+                && (raw[2] | 0x20) == b's'
+                && (raw[3] | 0x20) == b'i'
+                && (raw[4] | 0x20) == b'c'
+                && raw[5] == b' ';
+
+            match basic_token(text) {
+                Ok(token) => {
+                    assert!(has_basic_prefix);
+                    if len == 6 || raw[6] == b' ' {
+                        assert!(token.is_empty());
+                    } else {
+                        assert_eq!(token.len(), 1);
+                        assert_eq!(token.as_bytes()[0], raw[6]);
+                    }
+                }
+                Err(Denied::Malformed(_)) => {
+                    assert!(!has_basic_prefix);
+                }
+                Err(_) => unreachable!("basic_token only produces Denied::Malformed"),
             }
+
+            assert_eq!(basic_token("Basic   abc"), Ok("abc"));
+            assert_eq!(basic_token("BASIC dGVzdA=="), Ok("dGVzdA=="));
+            assert!(basic_token("Bearer tok").is_err());
         }
-        Err(Denied::Malformed(_)) => {
-            assert!(!has_basic_prefix);
+        _ => {
+            let ids: [u64; 4] = kani::any();
+            let mut seen = SettingsInlineSeen::new();
+
+            assert_eq!(seen.try_insert(ids[0]), Some(true));
+            assert_eq!(seen.try_insert(ids[1]), Some(ids[1] != ids[0]));
+            assert_eq!(
+                seen.try_insert(ids[2]),
+                Some(ids[2] != ids[0] && ids[2] != ids[1])
+            );
+            assert_eq!(
+                seen.try_insert(ids[3]),
+                Some(ids[3] != ids[0] && ids[3] != ids[1] && ids[3] != ids[2])
+            );
         }
-        Err(_) => unreachable!("basic_token only produces Denied::Malformed"),
     }
-
-    // 2. `h3::settings::InlineSeen` duplicate detection across 4 symbolic `u64` setting IDs.
-    let ids: [u64; 4] = kani::any();
-    let mut seen = SettingsInlineSeen::new();
-
-    assert_eq!(seen.try_insert(ids[0]), Some(true));
-    assert_eq!(seen.try_insert(ids[1]), Some(ids[1] != ids[0]));
-    assert_eq!(
-        seen.try_insert(ids[2]),
-        Some(ids[2] != ids[0] && ids[2] != ids[1])
-    );
-    assert_eq!(
-        seen.try_insert(ids[3]),
-        Some(ids[3] != ids[0] && ids[3] != ids[1] && ids[3] != ids[2])
-    );
 }
