@@ -243,7 +243,7 @@ impl<'a> Tunnel<'a> {
     }
 }
 
-/// Storage backing [`Replay`]: `Vec<u8>` in production, or [`FixedReplayBuf`] on the stack under
+/// Storage backing [`Replay`]: `Vec<u8>` in production, or `FixedReplayBuf` on the stack under
 /// Kani so bounded model checking avoids heap reallocation and `BytesMut` pointer-tagging.
 pub(crate) trait ReplayStorage {
     fn new_empty() -> Self;
