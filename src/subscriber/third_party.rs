@@ -15,10 +15,10 @@
 //!
 //! The rule names no crate. A dependency added later is covered by the same "not ours".
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use tracing::callsite::Identifier;
@@ -34,6 +34,13 @@ use crate::logfmt::Sampler;
 /// The target of this server's own lines. Every module's target is this followed by `::`.
 const OWN_TARGET: &str = "volto";
 
+/// Maximum entries retained in a thread's [`CALLSITE_SAMPLER`] cache before clearing it so
+/// synthetic tests constructing many [`ThirdPartyLines`] instances stay bounded in memory.
+const MAX_THREAD_SAMPLER_CACHE: usize = 256;
+
+/// Monotonic identifier assigned to each [`ThirdPartyLines`] instance to key per-thread caches.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Whether `target` is this server's: `volto` or a module under it.
 pub(super) fn ours(target: &str) -> bool {
     target
@@ -47,9 +54,12 @@ pub(super) fn ours(target: &str) -> bool {
 /// replaces its filter, so the counts survive a reload of `log.level`.
 #[derive(Debug)]
 pub(super) struct ThirdPartyLines {
+    /// Monotonic per-instance identifier preserved across [`Self::follow`] reloads so per-thread
+    /// callsite caches isolate distinct subscribers without sharing state.
+    id: u64,
     /// One sampler per call site, made at the call site's first line that reaches the formatter.
     /// The call sites are the static ones compiled into the binary, so the map is bounded by them.
-    samplers: RwLock<HashMap<Identifier, Sampler>>,
+    samplers: RwLock<HashMap<Identifier, Arc<Sampler>>>,
     /// The static directives of the filter in force, as [`crate::config::static_directives`] reads
     /// them.
     directives: RwLock<Vec<crate::config::StaticDirective>>,
@@ -76,6 +86,7 @@ impl ThirdPartyLines {
         let directives = crate::config::static_directives(filter);
         let any_debug = has_debug(&directives);
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             samplers: RwLock::new(HashMap::new()),
             directives: RwLock::new(directives),
             any_debug: AtomicBool::new(any_debug),
@@ -112,20 +123,43 @@ impl ThirdPartyLines {
         // Counted whether or not it is sampled, so `occurrences=` after a reload back to `info`
         // includes the lines written whole before it.
         let callsite = metadata.callsite();
-        let recorded = self
-            .samplers
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&callsite)
-            .map(Sampler::record);
-        let recorded = recorded.unwrap_or_else(|| {
-            self.samplers
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(callsite)
-                .or_default()
-                .record()
+        let key = (self.id, callsite.clone());
+        let cached = CALLSITE_SAMPLER.with(|cache| {
+            cache
+                .try_borrow()
+                .ok()
+                .and_then(|map| map.get(&key).map(|sampler| sampler.record()))
         });
+        let recorded = match cached {
+            Some(recorded) => recorded,
+            None => {
+                let existing = self
+                    .samplers
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&callsite)
+                    .cloned();
+                let sampler = existing.unwrap_or_else(|| {
+                    Arc::clone(
+                        self.samplers
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .entry(callsite)
+                            .or_insert_with(|| Arc::new(Sampler::default())),
+                    )
+                });
+                let recorded = sampler.record();
+                CALLSITE_SAMPLER.with(|cache| {
+                    if let Ok(mut map) = cache.try_borrow_mut() {
+                        if map.len() >= MAX_THREAD_SAMPLER_CACHE {
+                            map.clear();
+                        }
+                        map.insert(key, sampler);
+                    }
+                });
+                recorded
+            }
+        };
 
         let shown_at_debug = self.any_debug.load(Ordering::Relaxed)
             && shows_debug(
@@ -157,6 +191,11 @@ thread_local! {
     /// The count [`CountedFields`] writes after the fields of the event being formatted on this
     /// thread. Set by [`Sampled`] only for the length of one call to the formatter it wraps.
     static OCCURRENCES: Cell<Option<u64>> = const { Cell::new(None) };
+
+    /// Per-thread cache of `(ThirdPartyLines::id, Identifier) -> Arc<Sampler>` so repeated
+    /// third-party log events avoid taking the shared `RwLock` on `ThirdPartyLines::samplers`.
+    static CALLSITE_SAMPLER: RefCell<HashMap<(u64, Identifier), Arc<Sampler>>> =
+        RefCell::new(HashMap::new());
 }
 
 /// The event formatter that applies [`ThirdPartyLines`]: wraps the one that writes the line.
@@ -301,6 +340,61 @@ mod tests {
             judged("volto_other"),
             [Verdict::Counted(1), Verdict::Counted(2)]
         );
+    }
+
+    /// Multi-threaded callers sharing one [`ThirdPartyLines`] observe the exact power-of-two
+    /// doubling schedule across worker threads while caching samplers per thread.
+    #[test]
+    fn thread_local_sampler_cache_preserves_multithreaded_doubling_schedule() {
+        let lines = Arc::new(ThirdPartyLines::new("info"));
+        let metadata = leaked_metadata("dep::worker", Level::WARN);
+        let workers = 4usize;
+        let per_worker = 64usize;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let lines = Arc::clone(&lines);
+                std::thread::spawn(move || {
+                    let mut counted = Vec::new();
+                    for _ in 0..per_worker {
+                        match lines.judge(metadata) {
+                            Verdict::Counted(n) => counted.push(n),
+                            Verdict::Dropped => {}
+                            Verdict::Whole => panic!("unexpected Whole under info filter"),
+                        }
+                    }
+                    counted
+                })
+            })
+            .collect();
+        let mut all_counted: Vec<u64> = handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("worker joined"))
+            .collect();
+        all_counted.sort_unstable();
+        assert_eq!(all_counted, vec![1, 2, 4, 8, 16, 32, 64, 128, 256]);
+    }
+
+    /// Reloading the filter via [`ThirdPartyLines::follow`] keeps sampler counts, and distinct
+    /// [`ThirdPartyLines`] instances on the same thread do not share cached samplers.
+    #[test]
+    fn thread_local_sampler_cache_persists_across_follow_and_isolates_instances() {
+        let first = ThirdPartyLines::new("info");
+        let second = ThirdPartyLines::new("info");
+        let metadata = leaked_metadata("dep::reload", Level::WARN);
+
+        assert_eq!(first.judge(metadata), Verdict::Counted(1));
+        assert_eq!(first.judge(metadata), Verdict::Counted(2));
+        // Second instance starts at 1 despite sharing the same thread and callsite.
+        assert_eq!(second.judge(metadata), Verdict::Counted(1));
+
+        // Reload to debug: events are written whole, but the sampler still advances.
+        first.follow("info,dep::reload=debug");
+        assert_eq!(first.judge(metadata), Verdict::Whole);
+        // Reload back to info: the 4th occurrence is emitted with occurrences=4.
+        first.follow("info");
+        assert_eq!(first.judge(metadata), Verdict::Counted(4));
+        // Second instance remains unaffected at occurrence 2.
+        assert_eq!(second.judge(metadata), Verdict::Counted(2));
     }
 
     /// Metadata for `target` at `level` with a call site of its own, which a sampler is keyed by.
