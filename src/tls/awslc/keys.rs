@@ -735,8 +735,8 @@ mod tests {
             hex("ff000000010008f067a5502a4262b574 6f6b656e04a265ba2eff4d829058fb3f 0f2496ba");
         let (body, tag) = retry.split_at(retry.len() - 16);
         assert_eq!(retry_tag(Version::V1, &hex(CID), &[body])[..], tag[..]);
-        // Exercises both the stack buffer (<= RETRY_STACK_BUF) and heap fallback (> RETRY_STACK_BUF)
-        // paths for V1 and Draft against direct AES-128-GCM sealing.
+        // Exercises both the stack buffer (<= RETRY_STACK_BUF) and heap fallback
+        // (> RETRY_STACK_BUF) paths for V1 and Draft against direct AES-128-GCM sealing.
         let cid = hex(CID);
         for version in [Version::V1, Version::Draft] {
             for len in [RETRY_STACK_BUF - cid.len() - 1, RETRY_STACK_BUF + 32] {

@@ -27,6 +27,20 @@ use crate::tls::{EchKey, EchKeySet};
 #[doc(hidden)]
 pub use crate::hello::{FirstFlight, first_flight};
 
+/// Exercises [`crate::hello::client_hello_body`] and [`crate::hello::ech`] directly on raw CRYPTO
+/// bytes, asserting ECH range bounds whenever an outer extension parses.
+#[doc(hidden)]
+pub fn probe_client_hello_ech(crypto: &[u8]) {
+    if let Some(body) = crate::hello::client_hello_body(crypto)
+        && let Some(crate::hello::Ech::Outer(outer)) = crate::hello::ech(body)
+    {
+        assert!(outer.enc.start <= outer.enc.end);
+        assert!(outer.enc.end <= outer.payload.start);
+        assert!(outer.payload.start < outer.payload.end);
+        assert!(outer.payload.end <= body.len());
+    }
+}
+
 /// The hold's bounds, for the fuzz target and the tests that assert them.
 #[doc(hidden)]
 pub use super::hold::{

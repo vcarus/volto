@@ -31,8 +31,8 @@ pub(crate) use awslc::panic_error;
 pub(crate) use awslc::server_config;
 #[doc(hidden)]
 pub use awslc::{
-    ClientConfig, PROBE_HELD_LIMIT, ProbeSession, ServerConfig, probe_client_config,
-    probe_server_config, probe_server_config_gated,
+    ClientConfig, PROBE_HELD_LIMIT, ProbeSession, ServerConfig, fuzz_inspect_leaf_and_key,
+    probe_client_config, probe_server_config, probe_server_config_gated,
 };
 pub(crate) use awslc::{ClientInitialKeys, HandshakeData, client_initial_keys, ended_on_panic};
 pub use awslc::{

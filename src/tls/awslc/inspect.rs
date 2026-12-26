@@ -244,5 +244,27 @@ fn check_key_pair(cert: &X509, key_der: &[u8]) -> KeyMatch {
     }
 }
 
+/// Fuzz entry point for static X.509 and private-key DER inspection, asserting output format
+/// invariants and an empty AWS-LC error queue after every call.
+#[doc(hidden)]
+pub fn fuzz_inspect_leaf_and_key(leaf_der: &[u8], key_der: Option<&[u8]>) {
+    if let Ok(meta) = inspect_leaf_der(leaf_der) {
+        assert_eq!(meta.sha256.len(), 95);
+        assert!(meta.not_before.ends_with('Z'));
+        assert!(meta.not_after.ends_with('Z'));
+    }
+    // SAFETY: `ERR_peek_error` takes no arguments and inspects the calling thread's error queue.
+    assert_eq!(unsafe { sys::ERR_peek_error() }, 0);
+
+    let key_arg = key_der.ok_or_else(|| "missing".to_owned());
+    if let Ok((meta, _)) = inspect_leaf_and_key(leaf_der, key_arg) {
+        assert_eq!(meta.sha256.len(), 95);
+        assert!(meta.not_before.ends_with('Z'));
+        assert!(meta.not_after.ends_with('Z'));
+    }
+    // SAFETY: `ERR_peek_error` takes no arguments and inspects the calling thread's error queue.
+    assert_eq!(unsafe { sys::ERR_peek_error() }, 0);
+}
+
 #[cfg(test)]
 mod tests;

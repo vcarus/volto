@@ -384,6 +384,7 @@ fn read_a_first_flight(crypto: &[u8]) {
         read,
         "the same CRYPTO bytes read twice"
     );
+    gate::probe_client_hello_ech(crypto);
 
     match crypto.first() {
         None => assert_eq!(

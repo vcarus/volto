@@ -21,10 +21,13 @@
 //!   with its key.
 //! * 9: a gated server with `expected_sni = ["localhost"]`, `require_ech = true`, and a two-key
 //!   `EchKeySet`, exercising SNI refusal, `require_ech` refusal, and previous-key ECH rotation.
+//! * 10: static X.509 and private-key DER inspection (`fuzz_inspect_leaf_and_key`) on arbitrary
+//!   bytes and mutated classical/ML-DSA leaf certificates and keys, asserting output invariants
+//!   and an empty AWS-LC error queue after every call.
 //!
 //! Every server holds two chains, a classical one and an ML-DSA one (D146), and libssl picks one
-//! from the client's `signature_algorithms`. First bytes `0..=9` select their mode directly; larger
-//! bytes select `byte % 10`.
+//! from the client's `signature_algorithms`. First bytes `0..=10` select their mode directly;
+//! larger bytes select `byte % 11`.
 //!
 //! The oracles besides "no panic and no abort": after every read the provider holds at most
 //! `PROBE_HELD_LIMIT` bytes of its own, and a session never moves back a level.
@@ -41,7 +44,10 @@ use rustls::crypto::aws_lc_rs::kx_group;
 use rustls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
 use rustls::quic::{ClientConnection, Version};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use volto::tls::{EchKey, EchKeySet, ProbeSession, ServerConfig, probe_server_config_gated};
+use volto::tls::{
+    EchKey, EchKeySet, ProbeSession, ServerConfig, fuzz_inspect_leaf_and_key,
+    probe_server_config_gated,
+};
 
 #[path = "tls/common.rs"]
 mod common;
@@ -65,6 +71,10 @@ struct Fixture {
     /// client sent after it.
     plain_retry: (Vec<u8>, Vec<u8>),
     ech_retry: (Vec<u8>, Vec<u8>),
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    ml_dsa_cert_der: Vec<u8>,
+    ml_dsa_key_der: Vec<u8>,
 }
 
 /// Accepts any certificate: the fuzz target is about the server's parsing. The client offers the
@@ -305,6 +315,10 @@ fn fixture() -> &'static Fixture {
             ech,
             gated,
             plain_client,
+            cert_der: cert,
+            key_der: key,
+            ml_dsa_cert_der: ml_dsa_cert,
+            ml_dsa_key_der: ml_dsa_key,
         }
     })
 }
@@ -379,7 +393,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let f = fixture();
-    let mode = if mode <= 9 { mode } else { mode % 10 };
+    let mode = if mode <= 10 { mode } else { mode % 11 };
     match mode {
         0 | 1 => {
             let config = if mode == 0 { &f.plain } else { &f.ech };
@@ -426,6 +440,36 @@ fuzz_target!(|data: &[u8]| {
                 }
                 _ => {
                     Checked::server(&f.gated).step(&mutated(&f.gated_other_sni_hello, rest));
+                }
+            }
+        }
+        10 => {
+            let Some((&sub, rest)) = rest.split_first() else {
+                fuzz_inspect_leaf_and_key(&[], None);
+                return;
+            };
+            match sub & 3 {
+                0 => fuzz_inspect_leaf_and_key(rest, None),
+                1 => {
+                    let Some((&cut, tail)) = rest.split_first() else {
+                        fuzz_inspect_leaf_and_key(rest, Some(&[]));
+                        return;
+                    };
+                    let at = usize::from(cut).min(tail.len());
+                    let (leaf, key) = tail.split_at(at);
+                    fuzz_inspect_leaf_and_key(leaf, Some(key));
+                }
+                2 => {
+                    let (leaf_flips, key_flips) = rest.split_at(rest.len() / 2);
+                    let leaf = mutated(&f.cert_der, leaf_flips);
+                    let key = mutated(&f.key_der, key_flips);
+                    fuzz_inspect_leaf_and_key(&leaf, Some(&key));
+                }
+                _ => {
+                    let (leaf_flips, key_flips) = rest.split_at(rest.len() / 2);
+                    let leaf = mutated(&f.ml_dsa_cert_der, leaf_flips);
+                    let key = mutated(&f.ml_dsa_key_der, key_flips);
+                    fuzz_inspect_leaf_and_key(&leaf, Some(&key));
                 }
             }
         }

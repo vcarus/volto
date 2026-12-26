@@ -958,7 +958,8 @@ fn model_check_base_loss_ring_carry_and_clearing() {
                     saw_kept = true;
                 }
                 BaseLossOp::KeptAboveBound => {
-                    // before: 200 acked, probe: 50 acked + 50 lost (50% loss > BOUND_PPM, < OUTAGE).
+                    // before: 200 acked, probe: 50 acked + 50 lost (50% loss > BOUND_PPM,
+                    // < OUTAGE).
                     let closed = next.run_probe_for_tests(200, 0, 50, 50, LEAST);
                     assert!(matches!(closed, Closed::Kept { .. }));
                     assert!(next.ppm_for_tests() <= next.bound_ppm_for_tests());

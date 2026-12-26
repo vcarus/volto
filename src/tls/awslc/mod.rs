@@ -66,7 +66,7 @@ pub(crate) use boundary::ended_on_panic;
 pub(crate) use boundary::panic_error;
 pub use client::{ClientConfig, ClientSettings, client_config};
 pub use ech::{EchConfigEntry, EchKey, EchKeySet, summarize_ech_config_list};
-pub use inspect::KeyMatch;
+pub use inspect::{KeyMatch, fuzz_inspect_leaf_and_key};
 pub(crate) use inspect::{LeafMetadata, inspect_leaf_and_key, inspect_leaf_der};
 pub(crate) use keys::ClientInitialKeys;
 use keys::Version;

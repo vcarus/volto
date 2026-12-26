@@ -184,7 +184,8 @@ pub(crate) struct Keys {
     mask: EncryptingKey,
     /// The key of the generator of `bauta`'s connection IDs.
     client_ids: u64,
-    /// Cached generator for `client_ids` so server sends validate client CIDs without rebuilding it.
+    /// Cached generator for `client_ids` so server sends validate client CIDs without rebuilding
+    /// it.
     clients: HashedConnectionIdGenerator,
     /// The HMAC-SHA256 key of `bauta`'s first connection IDs.
     first_ids: hmac::Key,

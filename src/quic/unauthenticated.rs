@@ -214,7 +214,8 @@ impl AuthGate {
     /// Closes the connection `quic` when it has not authenticated and its count is more than
     /// [`UNAUTHENTICATED_RECEIVE_BUDGET`], or more than [`UNAUTHENTICATED_RECEIVE_FLOOR`] while the
     /// counts of every such connection together are more than [`UNAUTHENTICATED_RECEIVE_TOTAL`],
-    /// and returns once it has. Once a request has authenticated it never returns and reads nothing.
+    /// and returns once it has. Once a request has authenticated it never returns and reads
+    /// nothing.
     ///
     /// A connection's count is the bytes of the UDP datagrams quinn processed for it,
     /// [`UNAUTHENTICATED_DATAGRAM_CHARGE`] for each of them and [`UNAUTHENTICATED_FRAME_CHARGE`]

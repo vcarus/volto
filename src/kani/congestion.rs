@@ -305,7 +305,8 @@ fn proof_delivery_rate_last_app_limited_guard() {
 #[kani::unwind(4)]
 fn proof_congestion_startup_no_overflow_and_restart_bounds() {
     // 1. Extreme 64-bit corner matrix (keeping `__udivti3` bit-widths compact so CaDiCaL solves
-    // 128-bit division in sub-second time while verifying `u64::MAX` saturation and product bounds).
+    // 128-bit division in sub-second time while verifying `u64::MAX` saturation and product
+    // bounds).
     let corners = [0, 1, 1_000_000, u64::from(u32::MAX), u64::MAX];
     let a1_idx: usize = kani::any();
     let l1_idx: usize = kani::any();
@@ -412,8 +413,8 @@ fn proof_congestion_startup_no_overflow_and_restart_bounds() {
 /// flags with zero heap allocation or symbolic division that `step_recovery_window` never panics
 /// or overflows, stays `None` when `!had_recovery && lost == 0`, exits to `None` whenever
 /// `had_recovery && lost == 0 && acked_after_last_loss`, and enforces both
-/// `window >= MIN_WINDOW_PACKETS.saturating_mul(mtu)` and `window >= in_flight.saturating_add(acked)`
-/// whenever `Some` is returned (D117, D169).
+/// `window >= MIN_WINDOW_PACKETS.saturating_mul(mtu)` and
+/// `window >= in_flight.saturating_add(acked)` whenever `Some` is returned (D117, D169).
 #[kani::proof]
 fn proof_congestion_recovery_window_floor_and_exit() {
     let in_flight: u64 = kani::any();

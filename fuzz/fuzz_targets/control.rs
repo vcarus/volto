@@ -14,7 +14,10 @@
 //!   without the fuzzer spelling a frame. Bit 7 of the kind byte is "SETTINGS seen", bit 6 takes
 //!   the value as the varint limit less one byte, and otherwise it is eight bytes with the top two
 //!   bits cleared. A SETTINGS record's body is a length byte and that many bytes of payload, which
-//!   the role's decoder reads into the frame `accept` gets.
+//!   the role's decoder reads into the frame `accept` gets. When bit 3 of the control byte is set
+//!   in mode 1, the input instead drives a structured SETTINGS frame of up to 36 `(id, value)`
+//!   varint pairs across the 16-entry `Seen::Inline` -> `Seen::Overflow` boundary and checks both
+//!   roles against a `HashSet<u64>` reference oracle.
 //! * 2 and 3, the bytes of the QPACK encoder stream and of the decoder stream, one by one into
 //!   the reader's step, as `serve_qpack` does.
 //!
@@ -30,13 +33,17 @@
 
 #![no_main]
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use libfuzzer_sys::fuzz_target;
 use volto::h3::ControlRules;
 use volto::h3::frame::{BufferBudget, Frame, FrameDecoder, Item, StreamKind, put_header};
-use volto::varint::VARINT_MAX;
+use volto::h3::settings::{
+    SETTING_ENABLE_CONNECT_PROTOCOL, SETTING_H3_DATAGRAM, SETTING_VOLTO_FEC, SETTING_VOLTO_SESSION,
+};
+use volto::varint::{VARINT_MAX, put_varint};
 
 /// The SETTINGS frame type, RFC 9114 §7.2.4.
 const SETTINGS: u64 = 0x04;
@@ -245,6 +252,124 @@ fn qpack(client: bool, encoder: bool, data: &[u8]) {
     }
 }
 
+/// Builds up to 36 structured `(id, value)` varint pairs mixing known, reserved HTTP/2, `0x00`,
+/// and fuzzer-chosen identifiers across the 16-entry `Seen::Inline` -> `Seen::Overflow` boundary
+/// and checks both `FrameDecoder` and `ControlRules` against a `HashSet<u64>` reference oracle for
+/// both server and client roles.
+fn structured_settings(mut data: &[u8]) {
+    const MAX_PAIRS: usize = 36;
+    let mut pairs = Vec::with_capacity(MAX_PAIRS);
+    for idx in 0..MAX_PAIRS {
+        let Some((&sel, rest)) = data.split_first() else {
+            break;
+        };
+        data = rest;
+        let id = match sel & 0x0f {
+            0 => SETTING_VOLTO_FEC,
+            1 => SETTING_VOLTO_SESSION,
+            2 => SETTING_H3_DATAGRAM,
+            3 => SETTING_ENABLE_CONNECT_PROTOCOL,
+            4 => 0x02,
+            5 => 0x03,
+            6 => 0x04,
+            7 => 0x05,
+            8 => 0x00,
+            9..=13 => {
+                let low = if let Some((&b, rest)) = data.split_first() {
+                    data = rest;
+                    u64::from(b)
+                } else {
+                    u64::try_from(idx).unwrap_or(0)
+                };
+                0x1000 + (u64::from(sel & 0x0f) << 8) + low
+            }
+            _ => {
+                let mut bytes = [0u8; 8];
+                let take = data.len().min(4);
+                bytes[4..4 + take].copy_from_slice(&data[..take]);
+                data = &data[take..];
+                u64::from_be_bytes(bytes) & VARINT_MAX
+            }
+        };
+        let value = match sel >> 4 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => {
+                let mut bytes = [0u8; 8];
+                let take = data.len().min(2);
+                bytes[6..6 + take].copy_from_slice(&data[..take]);
+                data = &data[take..];
+                u64::from_be_bytes(bytes) & VARINT_MAX
+            }
+        };
+        pairs.push((id, value));
+    }
+
+    // Reference oracle using `HashSet<u64>` for duplicate detection.
+    let mut seen = HashSet::new();
+    let mut decode_ok = true;
+    let mut expected_datagrams = false;
+    let mut expected_connect_protocol = 0u64;
+    for &(id, value) in &pairs {
+        if matches!(id, 0x02..=0x05) {
+            decode_ok = false;
+            break;
+        }
+        if !seen.insert(id) {
+            decode_ok = false;
+            break;
+        }
+        if id == SETTING_H3_DATAGRAM {
+            if value > 1 {
+                decode_ok = false;
+                break;
+            }
+            expected_datagrams = value == 1;
+        } else if id == SETTING_ENABLE_CONNECT_PROTOCOL {
+            expected_connect_protocol = value;
+        }
+    }
+
+    let mut payload = BytesMut::new();
+    for &(id, value) in &pairs {
+        put_varint(&mut payload, id);
+        put_varint(&mut payload, value);
+    }
+
+    for client in [false, true] {
+        let mut wire = BytesMut::new();
+        put_header(
+            &mut wire,
+            SETTINGS,
+            u64::try_from(payload.len()).expect("payload length fits in u64"),
+        );
+        wire.put_slice(&payload);
+        let mut decoder =
+            FrameDecoder::new(control_kind(client), Arc::new(BufferBudget::default()));
+        decoder.push(wire.freeze());
+        match decoder.next_item() {
+            Ok(Some(Item::Frame(Frame::Settings(settings)))) => {
+                assert!(decode_ok, "invalid SETTINGS accepted for client={client}");
+                assert_eq!(settings.datagrams, expected_datagrams);
+                let mut rules = ControlRules::new(client);
+                let accepted = rules
+                    .control(Item::Frame(Frame::Settings(settings)), false)
+                    .is_ok();
+                let expect_control_ok = !client || expected_connect_protocol <= 1;
+                assert_eq!(
+                    accepted, expect_control_ok,
+                    "ControlRules disagreed with oracle for client={client}"
+                );
+            }
+            Err(_) => {
+                assert!(!decode_ok, "valid SETTINGS rejected for client={client}");
+            }
+            other => panic!("unexpected SETTINGS decoder item: {other:?}"),
+        }
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&control, rest)) = data.split_first() else {
         return;
@@ -252,6 +377,7 @@ fuzz_target!(|data: &[u8]| {
     let client = control & 0x04 != 0;
     match control & 0x03 {
         0 => wire(client, 1 + usize::from(control >> 4), rest),
+        1 if control & 0x08 != 0 => structured_settings(rest),
         1 => decoded(client, rest),
         2 => qpack(client, true, rest),
         _ => qpack(client, false, rest),

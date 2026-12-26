@@ -226,7 +226,7 @@ pub use seam::{
     FirstFlight, HOLD_FLIGHT_BYTES, HOLD_FLIGHTS, HOLD_HELLO_BYTES, HOLD_LIFETIME,
     HOLD_TOTAL_BYTES, HoldInput, HoldPolicy, HoldRecord, HoldRoom, HoldStep, REPLAY_ENTRIES,
     Screening, first_flight, held_fragments, hold_input_key, hold_input_previous_key, judgement,
-    sealed_initial,
+    probe_client_hello_ech, sealed_initial,
 };
 
 /// The longest connection ID QUIC version 1 allows, in bytes.
