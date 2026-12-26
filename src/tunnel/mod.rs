@@ -18,7 +18,7 @@
 //!
 //! The two tunnel kinds are the public modules [`tcp`] and [`udp`].
 
-mod admit;
+pub(crate) mod admit;
 mod context;
 #[cfg(test)]
 mod lab;

@@ -82,4 +82,4 @@ jobs:
         run: |
           set -euo pipefail
           cargo kani --lib | tee "$RUNNER_TEMP/kani.log"
-          grep -q 'Complete - 39 successfully verified harnesses, 0 failures, 39 total' "$RUNNER_TEMP/kani.log"
+          grep -q 'Complete - 41 successfully verified harnesses, 0 failures, 41 total' "$RUNNER_TEMP/kani.log"

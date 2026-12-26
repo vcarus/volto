@@ -65,6 +65,16 @@ impl Policy {
         }
     }
 
+    /// Builds a default-deny policy (`allow_private_networks = false`) with no denied ports for
+    /// Kani proofs, avoiding `config::Security` heap initialization in symbolic harnesses (D169).
+    #[cfg(kani)]
+    pub(crate) fn deny_private_for_kani() -> Self {
+        Self {
+            allow_private_networks: false,
+            denied_ports: Vec::new(),
+        }
+    }
+
     /// Whether a target port may be reached at all.
     ///
     /// Checked before name resolution: it needs no address, and refusing early means a denied port

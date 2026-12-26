@@ -114,7 +114,9 @@ fn is_the_proxys_own(
 ///
 /// Pure, so both forms and the scope are tested without a transition or link-local address on the
 /// test host.
-fn own_address_probes_array(address: std::net::SocketAddr) -> [Option<std::net::SocketAddr>; 2] {
+pub(crate) fn own_address_probes_array(
+    address: std::net::SocketAddr,
+) -> [Option<std::net::SocketAddr>; 2] {
     use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 
     let written = match (policy::canonical(address.ip()), address) {
