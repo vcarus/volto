@@ -222,6 +222,35 @@ impl Plan {
     }
 }
 
+/// Which timer deadline wakes [`quic_handshake`] next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeKind {
+    Clock,
+    EventFlight,
+    Offset,
+}
+
+/// Selects the earliest timer deadline for [`quic_handshake`], breaking ties in the biased
+/// priority order `Clock` > `EventFlight` > `Offset`.
+fn next_wake(
+    clock_at: Instant,
+    event_flight: Option<Instant>,
+    offset: Option<Instant>,
+) -> (Instant, WakeKind) {
+    let mut best = (clock_at, WakeKind::Clock);
+    if let Some(at) = event_flight
+        && at < best.0
+    {
+        best = (at, WakeKind::EventFlight);
+    }
+    if let Some(at) = offset
+        && at < best.0
+    {
+        best = (at, WakeKind::Offset);
+    }
+    best
+}
+
 /// The QUIC handshake of an attempt to `remote` on `endpoint`, with `sni`: its first flights, as
 /// the module documentation says, until one of them completes, the last in progress fails, or the
 /// machine has slept for [`ATTEMPT_SLEEP`] since the attempt began, at `began`. It records in
@@ -249,12 +278,19 @@ pub(super) async fn quic_handshake<'p>(
     send_flight(endpoint, sni, &mut flights, remote)?;
     let mut plan = Plan::new(Instant::now());
     progress().flights = 1;
+    // One pinned timer reused across loop iterations so no `Sleep` future is allocated per turn.
+    let wake_sleep = tokio::time::sleep(ATTEMPT_CLOCK_CHECK);
+    tokio::pin!(wake_sleep);
     let ended = loop {
         if slept() {
             break Err(failed_by_sleep());
         }
-        let offset = plan.next_offset();
-        let event_flight = plan.event_flight_at();
+        let (wake_at, wake_kind) = next_wake(
+            Instant::now() + ATTEMPT_CLOCK_CHECK,
+            plan.event_flight_at(),
+            plan.next_offset(),
+        );
+        wake_sleep.as_mut().reset(wake_at);
         let on_event = tokio::select! {
             biased;
             joined = flights.join_next() => {
@@ -291,16 +327,18 @@ pub(super) async fn quic_handshake<'p>(
                 }
                 continue;
             }
-            // Wakes the loop, whose top reads the clocks.
-            () = tokio::time::sleep(ATTEMPT_CLOCK_CHECK) => continue,
-            () = sleep_until_some(event_flight), if event_flight.is_some() => true,
-            () = sleep_until_some(offset), if offset.is_some() => {
-                let silent = endpoint.handshake_datagrams() == heard;
-                if !plan.offset_passed(silent) {
-                    continue;
+            () = wake_sleep.as_mut() => match wake_kind {
+                // Wakes the loop, whose top reads the clocks.
+                WakeKind::Clock => continue,
+                WakeKind::EventFlight => true,
+                WakeKind::Offset => {
+                    let silent = endpoint.handshake_datagrams() == heard;
+                    if !plan.offset_passed(silent) {
+                        continue;
+                    }
+                    false
                 }
-                false
-            }
+            },
         };
         send_flight(endpoint, sni, &mut flights, remote)?;
         plan.sent(Instant::now(), on_event);
@@ -339,13 +377,6 @@ fn send_flight(
         }
     });
     Ok(())
-}
-
-/// Waits until `at`, which the caller has checked is `Some`.
-async fn sleep_until_some(at: Option<Instant>) {
-    if let Some(at) = at {
-        tokio::time::sleep_until(at).await;
-    }
 }
 
 #[cfg(test)]
@@ -437,5 +468,31 @@ mod tests {
         }
         assert!(first_seen.len() > 1, "first offset should vary");
         assert!(second_seen.len() > 1, "second offset should vary");
+    }
+
+    /// `next_wake` selects the earliest armed deadline and breaks ties in the biased priority
+    /// order `Clock` > `EventFlight` > `Offset`.
+    #[test]
+    fn next_wake_picks_earliest_and_preserves_tie_priority() {
+        let base = Instant::now();
+        let t1 = base + Duration::from_millis(100);
+        let t2 = base + Duration::from_millis(200);
+        let t3 = base + Duration::from_millis(300);
+
+        // No flight timers armed -> Clock.
+        assert_eq!(next_wake(t2, None, None), (t2, WakeKind::Clock));
+        // Earliest distinct deadline wins.
+        assert_eq!(
+            next_wake(t3, Some(t1), Some(t2)),
+            (t1, WakeKind::EventFlight)
+        );
+        assert_eq!(next_wake(t3, Some(t2), Some(t1)), (t1, WakeKind::Offset));
+        assert_eq!(next_wake(t1, Some(t2), Some(t3)), (t1, WakeKind::Clock));
+        // Ties preserve Clock > EventFlight > Offset.
+        assert_eq!(next_wake(t1, Some(t1), Some(t1)), (t1, WakeKind::Clock));
+        assert_eq!(
+            next_wake(t2, Some(t1), Some(t1)),
+            (t1, WakeKind::EventFlight)
+        );
     }
 }
