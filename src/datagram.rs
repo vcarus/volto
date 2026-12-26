@@ -110,9 +110,10 @@ pub fn quarter_stream_id(stream_id: u64) -> u64 {
 /// The length of the bytes in front of a raw UDP payload: the Quarter Stream ID and the Context ID
 /// 0, each as a varint.
 ///
-/// Constant for a session, because both values are. [`put_udp_payload_prefix`] writes exactly this
+/// Constant for a session, because both values are. `put_udp_payload_prefix` writes exactly this
 /// many bytes.
-pub(crate) fn udp_payload_prefix_len(quarter_stream_id: u64) -> usize {
+#[doc(hidden)]
+pub fn udp_payload_prefix_len(quarter_stream_id: u64) -> usize {
     varint_len(quarter_stream_id) + varint_len(CONTEXT_ID_UDP_PAYLOAD)
 }
 
@@ -134,16 +135,17 @@ pub(crate) fn put_udp_payload_prefix(buf: &mut impl BufMut, quarter_stream_id: u
 /// Context ID 0.
 pub(crate) const UDP_PAYLOAD_PREFIX_MAX: usize = 9;
 
-/// A raw UDP payload in a buffer of its own, behind [`UDP_PAYLOAD_PREFIX_MAX`] bytes of room.
+/// A raw UDP payload in a buffer of its own, behind `UDP_PAYLOAD_PREFIX_MAX` bytes of room.
 ///
 /// [`Self::encode`] writes the datagram prefix into the room and gives the datagram in the same
 /// allocation, so the payload is copied once, into this buffer, and not again.
+#[doc(hidden)]
 #[derive(Debug)]
-pub(crate) struct UdpPayloadBuf(BytesMut);
+pub struct UdpPayloadBuf(BytesMut);
 
 impl UdpPayloadBuf {
     /// A copy of `payload` behind the room, in one allocation of exactly its size.
-    pub(crate) fn copy_from(payload: &[u8]) -> Self {
+    pub fn copy_from(payload: &[u8]) -> Self {
         let mut buf = BytesMut::with_capacity(UDP_PAYLOAD_PREFIX_MAX + payload.len());
         buf.resize(UDP_PAYLOAD_PREFIX_MAX, 0);
         buf.extend_from_slice(payload);
@@ -151,7 +153,7 @@ impl UdpPayloadBuf {
     }
 
     /// The payload, without the room.
-    pub(crate) fn payload(&self) -> &[u8] {
+    pub fn payload(&self) -> &[u8] {
         &self.0[UDP_PAYLOAD_PREFIX_MAX..]
     }
 
@@ -159,7 +161,7 @@ impl UdpPayloadBuf {
     ///
     /// The prefix is written at the end of the room, and the room in front of it is cut off. The
     /// buffer was allocated for exactly its contents, so it becomes a `Bytes` with no allocation.
-    pub(crate) fn encode(mut self, quarter_stream_id: u64) -> Bytes {
+    pub fn encode(mut self, quarter_stream_id: u64) -> Bytes {
         let skip = UDP_PAYLOAD_PREFIX_MAX - udp_payload_prefix_len(quarter_stream_id);
         put_udp_payload_prefix(
             &mut &mut self.0[skip..UDP_PAYLOAD_PREFIX_MAX],

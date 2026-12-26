@@ -6,13 +6,14 @@
 //! [`varint::take_varint`] must also agree with each other on the raw bytes.
 //!
 //! Odd inputs: a structured round trip through [`datagram::encode`], with [`datagram::encoded_len`]
-//! checked against the bytes actually produced.
+//! checked against the bytes actually produced, plus a byte-for-byte equivalence oracle between
+//! [`UdpPayloadBuf::encode`] and [`datagram::encode`] for raw UDP payloads.
 
 #![no_main]
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use volto::datagram::{self, MAX_QUARTER_STREAM_ID};
+use volto::datagram::{self, CONTEXT_ID_UDP_PAYLOAD, MAX_QUARTER_STREAM_ID, UdpPayloadBuf};
 use volto::varint::{self, VARINT_MAX};
 
 fuzz_target!(|data: &[u8]| {
@@ -34,6 +35,13 @@ fuzz_target!(|data: &[u8]| {
             return;
         };
         let reencoded = datagram::encode(first.quarter_stream_id, first.context_id, &first.payload);
+        if first.context_id == CONTEXT_ID_UDP_PAYLOAD {
+            let via_buf = UdpPayloadBuf::copy_from(&first.payload).encode(first.quarter_stream_id);
+            assert_eq!(
+                via_buf, reencoded,
+                "UdpPayloadBuf must match datagram::encode"
+            );
+        }
         let second = datagram::decode(reencoded).expect("re-encoding must decode");
         assert_eq!(second, first, "meaning must not move across a re-encode");
         return;
@@ -57,4 +65,23 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(decoded.quarter_stream_id, quarter_stream_id);
     assert_eq!(decoded.context_id, context_id);
     assert_eq!(&decoded.payload[..], payload);
+
+    // Equivalence oracle for in-place `UdpPayloadBuf` prefix encoding against `datagram::encode`.
+    let buf = UdpPayloadBuf::copy_from(payload);
+    assert_eq!(buf.payload(), payload);
+    let udp_encoded = buf.encode(quarter_stream_id);
+    let udp_ref = datagram::encode(quarter_stream_id, CONTEXT_ID_UDP_PAYLOAD, payload);
+    assert_eq!(
+        udp_encoded, udp_ref,
+        "UdpPayloadBuf::encode must match datagram::encode byte-for-byte"
+    );
+    assert_eq!(
+        udp_encoded.len(),
+        datagram::udp_payload_prefix_len(quarter_stream_id) + payload.len(),
+        "udp_payload_prefix_len + payload.len() must match encoded length"
+    );
+    let udp_decoded = datagram::decode(udp_encoded).expect("UdpPayloadBuf output must decode");
+    assert_eq!(udp_decoded.quarter_stream_id, quarter_stream_id);
+    assert_eq!(udp_decoded.context_id, CONTEXT_ID_UDP_PAYLOAD);
+    assert_eq!(&udp_decoded.payload[..], payload);
 });
