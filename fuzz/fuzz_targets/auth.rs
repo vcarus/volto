@@ -52,9 +52,23 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    // The log-side bound, reached with raw bytes rather than through base64.
+    // The log-side bound and escaping oracle, reached with raw bytes rather than through base64.
     let bounded = logfmt::bounded_bytes(rest);
     assert!(bounded.len() < MAX_BOUNDED, "an unbounded log token");
+    let escaped = logfmt::escaped_bytes(rest);
+    assert_eq!(
+        escaped,
+        format!("{bounded:?}"),
+        "escaped_bytes must match Debug-formatted bounded_bytes"
+    );
+    assert!(
+        escaped.starts_with('"') && escaped.ends_with('"'),
+        "escaped_bytes must remain quote-framed"
+    );
+    assert!(
+        !escaped.contains('\n') && !escaped.contains('\r'),
+        "escaped_bytes must never emit raw line breaks"
+    );
     if let Ok(text) = std::str::from_utf8(rest) {
         assert!(
             logfmt::bounded(text).len() < MAX_BOUNDED,
@@ -148,8 +162,9 @@ fuzz_target!(|data: &[u8]| {
     );
 });
 
-/// The credentials a configured user offers must be accepted, and one user's name with another
-/// user's password must not be.
+/// The credentials a configured user offers must be accepted on either credential header (D3),
+/// including mixed wrong-then-right and right-then-wrong dual-header requests, and one user's name
+/// with another user's password must not be accepted unless configured.
 fn round_trip(input: &[u8]) {
     let (users, _) = cut_users(input, 2);
     let Some(user) = users.first() else {
@@ -162,40 +177,100 @@ fn round_trip(input: &[u8]) {
     }
     let authenticator = authenticator(users.clone());
 
-    assert_eq!(
-        authenticator.authenticate(&basic(&user.username, &user.password)),
-        Ok(Some(user.username.as_str())),
-        "a configured user's own credentials must be accepted"
-    );
+    for field_name in CREDENTIAL_FIELDS {
+        assert_eq!(
+            authenticator.authenticate(&basic_on(field_name, &user.username, &user.password)),
+            Ok(Some(user.username.as_str())),
+            "a configured user's own credentials must be accepted on {field_name}"
+        );
+    }
+
+    let wrong_password = format!("{}!", user.password);
+    let wrong_is_configured = users.iter().any(|candidate| {
+        candidate.username == user.username && candidate.password == wrong_password
+    });
+    for fields in [
+        dual_basic(
+            (CREDENTIAL_FIELDS[0], &user.username, &wrong_password),
+            (CREDENTIAL_FIELDS[1], &user.username, &user.password),
+        ),
+        dual_basic(
+            (CREDENTIAL_FIELDS[0], &user.username, &user.password),
+            (CREDENTIAL_FIELDS[1], &user.username, &wrong_password),
+        ),
+        dual_basic(
+            (CREDENTIAL_FIELDS[1], &user.username, &wrong_password),
+            (CREDENTIAL_FIELDS[0], &user.username, &user.password),
+        ),
+        dual_basic(
+            (CREDENTIAL_FIELDS[1], &user.username, &user.password),
+            (CREDENTIAL_FIELDS[0], &user.username, &wrong_password),
+        ),
+    ] {
+        assert_eq!(
+            authenticator.authenticate(&fields),
+            Ok(Some(user.username.as_str())),
+            "dual-header Basic auth must accept whichever header carries valid credentials"
+        );
+    }
+    if !wrong_is_configured {
+        let both_wrong = dual_basic(
+            (CREDENTIAL_FIELDS[0], &user.username, &wrong_password),
+            (CREDENTIAL_FIELDS[1], &user.username, &wrong_password),
+        );
+        let denials = authenticator
+            .authenticate(&both_wrong)
+            .expect_err("two wrong Basic headers must be rejected");
+        assert_eq!(
+            denials.charged(),
+            2,
+            "two refused Basic headers must charge two failures"
+        );
+    }
 
     let Some(other) = users.get(1) else {
         return;
     };
-    let mixed = authenticator.authenticate(&basic(&user.username, &other.password));
     let configured = users.iter().any(|candidate| {
         candidate.username == user.username && candidate.password == other.password
     });
-    if configured {
-        assert_eq!(
-            mixed,
-            Ok(Some(user.username.as_str())),
-            "a pair some configured user holds must be accepted"
-        );
-    } else {
-        assert!(
-            mixed.is_err(),
-            "{:?} with another user's password must not pass, got {mixed:?}",
-            user.username
-        );
+    for field_name in CREDENTIAL_FIELDS {
+        let mixed =
+            authenticator.authenticate(&basic_on(field_name, &user.username, &other.password));
+        if configured {
+            assert_eq!(
+                mixed,
+                Ok(Some(user.username.as_str())),
+                "a pair some configured user holds must be accepted on {field_name}"
+            );
+        } else {
+            assert!(
+                mixed.is_err(),
+                "{:?} with another user's password must not pass on {field_name}, got {mixed:?}",
+                user.username
+            );
+        }
     }
 }
 
-/// A request carrying one `Basic` credential for `username` and `password`.
-fn basic(username: &str, password: &str) -> Fields {
+/// Encodes one HTTP Basic `FieldValue` for `username` and `password`.
+fn basic_value(username: &str, password: &str) -> FieldValue {
     let token = encode_base64(format!("{username}:{password}").as_bytes());
-    let value = FieldValue::parse(format!("Basic {token}").as_bytes()).expect("a field value");
+    FieldValue::parse(format!("Basic {token}").as_bytes()).expect("a field value")
+}
+
+/// A request carrying one `Basic` credential on `field_name`.
+fn basic_on(field_name: &str, username: &str, password: &str) -> Fields {
     let mut fields = Fields::new();
-    fields.append(CREDENTIAL_FIELDS[0], value);
+    fields.append(field_name, basic_value(username, password));
+    fields
+}
+
+/// A request carrying two `Basic` credentials in the given header order.
+fn dual_basic(first: (&str, &str, &str), second: (&str, &str, &str)) -> Fields {
+    let mut fields = Fields::new();
+    fields.append(first.0, basic_value(first.1, first.2));
+    fields.append(second.0, basic_value(second.1, second.2));
     fields
 }
 
