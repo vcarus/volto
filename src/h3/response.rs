@@ -192,7 +192,7 @@ fn add_field(
         return Err(malformed("a connection-specific field in a response"));
     }
 
-    fields.append(name, value);
+    fields.append_name(name, value);
     Ok(())
 }
 

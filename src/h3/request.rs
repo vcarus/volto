@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 
 use super::error::{Code, Violation};
-use super::message::{self, FieldValue, Fields, Method, Request};
+use super::message::{self, FieldName, FieldValue, Fields, Method, Request};
 use super::qpack::{self, Field};
 
 /// Incremental request builder fed one decoded QPACK field at a time without an intermediate
@@ -421,8 +421,8 @@ fn percent_encoding_is_complete(component: &[u8]) -> bool {
 ///
 /// Takes the decoded name and value by value. A literal that `qpack::decode_each` allocated becomes
 /// the stored name or value without a copy when it has no spare capacity, and shrinks into a boxed
-/// slice otherwise (`String::into_boxed_str` and `FieldValue::from_vec`). A static-table entry, a
-/// few bytes, is copied.
+/// slice otherwise (`String::into_boxed_str` and `FieldValue::from_vec`). A static-table entry is
+/// stored as a static reference with zero heap allocation.
 ///
 /// # Field value whitespace
 ///
@@ -496,7 +496,7 @@ fn add_field(
         return Err(malformed("more than one Host field"));
     }
 
-    fields.append(name, value);
+    fields.append_name(name, value);
     Ok(())
 }
 
@@ -538,16 +538,19 @@ fn trim_optional_whitespace_in_place(value: &mut Vec<u8>) {
 
 /// The name of one decoded field line, if [`message::field_name`] accepts it.
 ///
-/// An owned name becomes the stored name, shrunk to its length, which can reallocate. A
-/// static-table name is copied, which is a few bytes.
-pub(super) fn owned_field_name(name: Cow<'static, [u8]>) -> Option<Box<str>> {
+/// An owned name becomes [`FieldName::Owned`], shrunk to its length. A static-table name stays
+/// [`FieldName::Static`] with zero heap allocation.
+pub(super) fn owned_field_name(name: Cow<'static, [u8]>) -> Option<FieldName> {
     match name {
-        Cow::Borrowed(name) => message::field_name(name).map(Box::from),
+        Cow::Borrowed(name) => message::field_name(name).map(FieldName::Static),
         Cow::Owned(name) => {
             message::field_name(&name)?;
             // A token is ASCII, so this cannot fail once `field_name` has accepted the bytes. The
             // error arm is still a refusal rather than a panic.
-            String::from_utf8(name).ok().map(String::into_boxed_str)
+            String::from_utf8(name)
+                .ok()
+                .map(String::into_boxed_str)
+                .map(FieldName::Owned)
         }
     }
 }
@@ -555,11 +558,12 @@ pub(super) fn owned_field_name(name: Cow<'static, [u8]>) -> Option<Box<str>> {
 /// The value of one decoded field line with RFC 9110 §5.5's whitespace excluded, if
 /// [`FieldValue::parse`] accepts what is left.
 ///
-/// An owned value is trimmed in place and converted to a boxed slice via
-/// [`FieldValue::from_vec`]. A static-table value is copied, which is a few bytes.
+/// An owned value is trimmed in place and converted to a boxed slice via [`FieldValue::from_vec`].
+/// A static-table value stays borrowed through [`FieldValue::parse_static`] with zero heap
+/// allocation.
 pub(super) fn owned_field_value(value: Cow<'static, [u8]>) -> Option<FieldValue> {
     match value {
-        Cow::Borrowed(value) => FieldValue::parse(trim_optional_whitespace(value)),
+        Cow::Borrowed(value) => FieldValue::parse_static(trim_optional_whitespace(value)),
         Cow::Owned(mut value) => {
             trim_optional_whitespace_in_place(&mut value);
             FieldValue::from_vec(value)

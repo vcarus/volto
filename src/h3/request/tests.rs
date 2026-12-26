@@ -345,18 +345,35 @@ fn a_literal_field_keeps_the_buffers_it_was_decoded_into() {
     );
 }
 
-/// An owned name is refused on the same grounds as a borrowed one.
+/// An owned name is refused on the same grounds as a borrowed one, and a borrowed static-table
+/// field keeps its static name and value pointers without allocating on the heap.
 #[test]
 fn an_owned_name_is_checked_like_a_borrowed_one() {
     for name in [&b"accept"[..], b"Accept", b"", b"a b", b"x:y", b"\xff"] {
-        let expected = message::field_name(name).map(Box::<str>::from);
+        let expected = message::field_name(name);
         assert_eq!(
-            owned_field_name(Cow::Owned(name.to_vec())),
+            owned_field_name(Cow::Owned(name.to_vec())).as_deref(),
             expected,
             "{name:?}"
         );
-        assert_eq!(owned_field_name(Cow::Borrowed(name)), expected, "{name:?}");
+        assert_eq!(
+            owned_field_name(Cow::Borrowed(name)).as_deref(),
+            expected,
+            "{name:?}"
+        );
     }
+
+    let static_name: &'static [u8] = b"accept-encoding";
+    let static_value: &'static [u8] = b"gzip, deflate, br";
+    let mut section = connect();
+    section.push(Field {
+        name: Cow::Borrowed(static_name),
+        value: Cow::Borrowed(static_value),
+    });
+    let request = build_request(section).expect("accepted");
+    let (stored_name, stored_value) = request.fields.iter().next().expect("one field");
+    assert_eq!(stored_name.as_ptr(), static_name.as_ptr());
+    assert_eq!(stored_value.as_bytes().as_ptr(), static_value.as_ptr());
 }
 
 /// The one exception §4.2 makes for TE.

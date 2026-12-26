@@ -201,6 +201,11 @@ impl FieldValue {
         is_field_value(value).then(|| Self(ValueBytes::Owned(Box::from(value))))
     }
 
+    /// [`Self::parse`] for a static byte slice, without allocating on the heap.
+    pub(super) fn parse_static(value: &'static [u8]) -> Option<Self> {
+        is_field_value(value).then_some(Self(ValueBytes::Static(value)))
+    }
+
     /// [`Self::parse`] for a value that is already an owned buffer.
     ///
     /// The same octets are accepted and refused. Exact-capacity buffers become `Box<[u8]>` in
@@ -268,18 +273,44 @@ impl fmt::Debug for FieldValue {
     }
 }
 
+/// Backing storage of a field name inside [`Fields`]: a static string from the QPACK static table
+/// or constant response list (zero heap allocation), or an owned string decoded from a literal.
+#[derive(Debug, Clone)]
+pub(super) enum FieldName {
+    Static(&'static str),
+    Owned(Box<str>),
+}
+
+impl FieldName {
+    /// The field name as a string slice.
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Static(name) => name,
+            Self::Owned(name) => name,
+        }
+    }
+}
+
+impl std::ops::Deref for FieldName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 /// Backing storage of [`Fields`]: either a static slice of constant response fields (zero heap
 /// allocation) or an owned list grown by decoding or [`Fields::append`].
 #[derive(Debug, Clone)]
 enum FieldsRepr {
     Static(&'static [(&'static str, FieldValue)]),
-    Owned(Vec<(Box<str>, FieldValue)>),
+    Owned(Vec<(FieldName, FieldValue)>),
 }
 
 /// Iterator over the `(name, value)` pairs of a [`Fields`] list.
 enum FieldsIter<'a> {
     Static(std::slice::Iter<'a, (&'static str, FieldValue)>),
-    Owned(std::slice::Iter<'a, (Box<str>, FieldValue)>),
+    Owned(std::slice::Iter<'a, (FieldName, FieldValue)>),
 }
 
 impl<'a> Iterator for FieldsIter<'a> {
@@ -288,7 +319,7 @@ impl<'a> Iterator for FieldsIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Static(iter) => iter.next().map(|(name, value)| (*name, value)),
-            Self::Owned(iter) => iter.next().map(|(name, value)| (&**name, value)),
+            Self::Owned(iter) => iter.next().map(|(name, value)| (name.as_str(), value)),
         }
     }
 
@@ -344,18 +375,12 @@ impl Fields {
         Self(FieldsRepr::Static(fields))
     }
 
-    /// Adds a field, keeping every value a repeated name already had.
-    ///
-    /// The name must be a lowercase token, since it goes on the wire as it is given and RFC 9114
-    /// §4.2 makes an uppercase one malformed. Asserted in debug builds, and for the reason
-    /// [`FieldValue::from_static`] gives: every name this server appends is a literal in this tree
-    /// or one [`field_name`] has already accepted, so a violation is a bug rather than something a
-    /// peer can provoke. A release build does not panic over it.
-    pub fn append(&mut self, name: impl Into<Box<str>>, value: FieldValue) {
-        let name = name.into();
+    /// Adds a field with an already-classified [`FieldName`], keeping static names off the heap.
+    pub(super) fn append_name(&mut self, name: FieldName, value: FieldValue) {
         debug_assert!(
             field_name(name.as_bytes()).is_some(),
-            "{name:?} is not a field name"
+            "{:?} is not a field name",
+            name.as_str()
         );
         let owned = match &mut self.0 {
             FieldsRepr::Owned(vec) => vec,
@@ -364,7 +389,7 @@ impl Fields {
                 // avoid 1 -> 2 -> 4 reallocations when promoting from the empty static slice.
                 let mut vec = Vec::with_capacity((slice.len() + 1).max(4));
                 for (static_name, static_value) in *slice {
-                    vec.push((Box::from(*static_name), static_value.clone()));
+                    vec.push((FieldName::Static(static_name), static_value.clone()));
                 }
                 self.0 = FieldsRepr::Owned(vec);
                 match &mut self.0 {
@@ -374,6 +399,17 @@ impl Fields {
             }
         };
         owned.push((name, value));
+    }
+
+    /// Adds a field, keeping every value a repeated name already had.
+    ///
+    /// The name must be a lowercase token, since it goes on the wire as it is given and RFC 9114
+    /// §4.2 makes an uppercase one malformed. Asserted in debug builds, and for the reason
+    /// [`FieldValue::from_static`] gives: every name this server appends is a literal in this tree
+    /// or one [`field_name`] has already accepted, so a violation is a bug rather than something a
+    /// peer can provoke. A release build does not panic over it.
+    pub fn append(&mut self, name: impl Into<Box<str>>, value: FieldValue) {
+        self.append_name(FieldName::Owned(name.into()), value);
     }
 
     /// The first value of `name`, or `None` if there is none.
@@ -422,7 +458,7 @@ impl<N: Into<Box<str>>> FromIterator<(N, FieldValue)> for Fields {
         Self(FieldsRepr::Owned(
             fields
                 .into_iter()
-                .map(|(name, value)| (name.into(), value))
+                .map(|(name, value)| (FieldName::Owned(name.into()), value))
                 .collect(),
         ))
     }
@@ -828,6 +864,28 @@ mod tests {
             pairs,
             vec![("capsule-protocol", &b"?1"[..]), ("x-extra", &b"ok"[..])]
         );
+        assert!(matches!(
+            &fields.0,
+            FieldsRepr::Owned(entries)
+                if matches!(entries[0].0, FieldName::Static("capsule-protocol"))
+                    && matches!(entries[1].0, FieldName::Owned(_))
+        ));
+    }
+
+    #[test]
+    fn parse_static_and_append_name_keep_static_entries_off_the_heap() {
+        let valid = FieldValue::parse_static(b"gzip, deflate, br").expect("valid static value");
+        assert!(matches!(valid.0, ValueBytes::Static(b"gzip, deflate, br")));
+        assert_eq!(FieldValue::parse_static(b"bad\r\nvalue"), None);
+
+        let mut fields = Fields::new();
+        fields.append_name(FieldName::Static("accept-encoding"), valid);
+        assert!(matches!(
+            &fields.0,
+            FieldsRepr::Owned(entries)
+                if matches!(entries[0].0, FieldName::Static("accept-encoding"))
+                    && matches!(entries[0].1.0, ValueBytes::Static(b"gzip, deflate, br"))
+        ));
     }
 }
 
