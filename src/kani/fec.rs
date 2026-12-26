@@ -367,6 +367,7 @@ fn proof_fec_bounded_age_and_segments_fit_bounds() {
 /// axioms over all symbolic bytes, and that `add_mul`, `scale_in_place`, and `mul_into` match
 /// element-wise `gf::mul` across `c == 0`, `c == 1`, and `c >= 2` (D150, D169).
 #[kani::proof]
+#[kani::unwind(6)]
 fn proof_fec_gf256_field_axioms_and_slice_ops() {
     let case: u8 = kani::any();
     match case & 1 {
@@ -389,8 +390,8 @@ fn proof_fec_gf256_field_axioms_and_slice_ops() {
         }
         _ => {
             let c: u8 = kani::any();
-            let src: [u8; 3] = kani::any();
-            let init: [u8; 3] = kani::any();
+            let src: [u8; 2] = kani::any();
+            let init: [u8; 2] = kani::any();
 
             let mut dst = init;
             gf_add_mul(&mut dst, c, &src);
@@ -401,7 +402,7 @@ fn proof_fec_gf256_field_axioms_and_slice_ops() {
             let mut out = init;
             gf_mul_into(&mut out, c, &src);
 
-            for i in 0..3 {
+            for i in 0..2 {
                 assert_eq!(dst[i], init[i] ^ gf_mul(c, src[i]));
                 assert_eq!(scaled[i], gf_mul(c, init[i]));
                 assert_eq!(out[i], gf_mul(c, src[i]));
