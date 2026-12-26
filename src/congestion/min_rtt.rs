@@ -297,9 +297,12 @@ impl<T: Stamp> Arrivals<T> {
         let round_trip = srtt.max(self.lowest.unwrap_or_default());
         self.silence = self
             .interval
-            .map(|interval| round_trip + interval)
+            .map(|interval| round_trip.saturating_add(interval))
             .filter(|&limit| gap > limit);
-        self.interval = Some(self.interval.map_or(gap, |i| (i * 7 + gap) / 8));
+        self.interval = Some(
+            self.interval
+                .map_or(gap, |i| i.saturating_mul(7).saturating_add(gap) / 8),
+        );
         self.latest = Some(now);
         self.lowest = Some(rtt);
     }

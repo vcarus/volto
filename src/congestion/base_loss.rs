@@ -425,7 +425,10 @@ impl BaseLoss {
         let Some(ended) = reading.ended else {
             return Closed::No;
         };
-        if now < ended + srtt * CLOSE_RTTS {
+        if ended
+            .checked_add(srtt.saturating_mul(CLOSE_RTTS))
+            .is_none_or(|due| now < due)
+        {
             return Closed::No;
         }
         self.reading = None;

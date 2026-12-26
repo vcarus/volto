@@ -97,6 +97,8 @@ use gain::WINDOW_PACKETS;
 #[cfg(any(test, kani))]
 pub(crate) use gain::{CWND_GAIN_PERMILLE, GAIN_FLOOR_PERMILLE};
 pub(crate) use guard::Guarded;
+#[cfg(kani)]
+pub(crate) use guard::{FAILED_WINDOW, guarded_window};
 use min_rtt::Probe;
 #[cfg(kani)]
 pub(crate) use min_rtt::{Arrivals, LowSamples};
@@ -397,7 +399,7 @@ impl Bbr {
         let rtt = now.saturating_duration_since(sent);
         self.flight = self
             .flight
-            .saturating_add(u128::from(bytes) * rtt.as_micros());
+            .saturating_add(u128::from(bytes).saturating_mul(rtt.as_micros()));
         self.acked = self.acked.saturating_add(bytes);
         self.startup.on_ack(bytes);
         if let Some(limit) = &mut self.slow_start {

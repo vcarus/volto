@@ -70,9 +70,22 @@ use crate::quicapi::congestion::{Controller, RttEstimator};
 
 /// What a failed controller answers quinn's readings of the window: two packets of 1200 bytes, the
 /// `minimum_window` quinn-proto 0.11.19 gives its own NewReno and Cubic (`2 * BASE_DATAGRAM_SIZE`).
-const FAILED_WINDOW: u64 = 2 * 1200;
+pub(crate) const FAILED_WINDOW: u64 = 2 * 1200;
 
 const _: () = assert!(FAILED_WINDOW > 0, "quinn's pacer divides by the window");
+
+/// Pure window override for [`Guarded::window`]: `Some(u64::MAX)` once the connection is closing
+/// (taking precedence over `failed` so `CONNECTION_CLOSE` never stalls behind in-flight stream
+/// data), `Some(FAILED_WINDOW)` after a controller panic, and `None` while healthy (D169).
+pub(crate) const fn guarded_window(closing: bool, failed: bool) -> Option<u64> {
+    if closing {
+        Some(u64::MAX)
+    } else if failed {
+        Some(FAILED_WINDOW)
+    } else {
+        None
+    }
+}
 
 /// The controller quinn holds under `bbr`: [`Bbr`] behind the boundary of the
 /// [module documentation](self).
@@ -189,11 +202,8 @@ impl Controller for Guarded {
 
     /// `AssertUnwindSafe`: a panic here fails the controller, so the state is never read again.
     fn window(&self) -> u64 {
-        if self.watch.closing() {
-            return u64::MAX;
-        }
-        if self.failed() {
-            return FAILED_WINDOW;
+        if let Some(override_window) = guarded_window(self.watch.closing(), self.failed()) {
+            return override_window;
         }
         catch_unwind(AssertUnwindSafe(|| self.bbr.window())).unwrap_or_else(|_| {
             self.fail();

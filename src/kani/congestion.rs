@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use crate::congestion::{
-    Arrivals, CWND_GAIN_PERMILLE, DeliveryRate, GAIN_FLOOR_PERMILLE, Gain, INITIAL_WINDOW,
-    LowSamples, MIN_WINDOW_PACKETS, Startup, cap_for, share_ppm, step_recovery_window,
+    Arrivals, CWND_GAIN_PERMILLE, DeliveryRate, FAILED_WINDOW, GAIN_FLOOR_PERMILLE, Gain,
+    INITIAL_WINDOW, LowSamples, MIN_WINDOW_PACKETS, Startup, cap_for, guarded_window, share_ppm,
+    step_recovery_window,
 };
 
 /// Proves that `congestion::cap_for` never panics or overflows, always respects the floor bounds
@@ -447,4 +448,47 @@ fn proof_congestion_recovery_window_floor_and_exit() {
         assert!(window >= in_flight.saturating_add(acked));
         assert_eq!(refresh_last_loss, !had_recovery || lost > 0);
     }
+}
+
+/// Proves that `guarded_window` always releases `u64::MAX` once closing (taking precedence over
+/// `failed`), returns a positive `FAILED_WINDOW` when failed and not closing, and returns `None`
+/// while healthy, and that `Arrivals::<u32>::on_ack` never panics or overflows across extreme
+/// `Duration` corners up to `Duration::MAX` (D169).
+#[kani::proof]
+fn proof_guarded_window_release_and_arrivals_saturation() {
+    let closing: bool = kani::any();
+    let failed: bool = kani::any();
+    let window = guarded_window(closing, failed);
+    if closing {
+        assert_eq!(window, Some(u64::MAX));
+    } else if failed {
+        assert_eq!(window, Some(FAILED_WINDOW));
+        assert!(FAILED_WINDOW > 0);
+    } else {
+        assert_eq!(window, None);
+    }
+
+    let corners = [
+        Duration::ZERO,
+        Duration::from_secs(1),
+        Duration::MAX / 7,
+        Duration::MAX,
+    ];
+    let s1: usize = kani::any();
+    let r1: usize = kani::any();
+    let s2: usize = kani::any();
+    let r2: usize = kani::any();
+    let s3: usize = kani::any();
+    let r3: usize = kani::any();
+    kani::assume(s1 < 4 && r1 < 4 && s2 < 4 && r2 < 4 && s3 < 4 && r3 < 4);
+
+    let t1: u32 = kani::any();
+    let t2: u32 = kani::any();
+    let t3: u32 = kani::any();
+
+    let mut arrivals = Arrivals::<u32>::default();
+    arrivals.on_ack(t1, corners[s1], corners[r1]);
+    arrivals.on_ack(t2, corners[s2], corners[r2]);
+    arrivals.on_ack(t3, corners[s3], corners[r3]);
+    let _ = arrivals.silent(corners[r3]);
 }
