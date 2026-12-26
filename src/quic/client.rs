@@ -43,7 +43,7 @@ pub(crate) fn client_endpoint(
     initial_rtt: Duration,
     proxy_overhead: u16,
 ) -> Result<ClientEndpoint> {
-    client_endpoint_with_clocks(
+    client_endpoint_with_options(ClientEndpointOptions {
         server,
         tls,
         datapath,
@@ -51,8 +51,8 @@ pub(crate) fn client_endpoint(
         fec,
         initial_rtt,
         proxy_overhead,
-        SystemClocks::shared(),
-    )
+        clocks: SystemClocks::shared(),
+    })
 }
 
 /// [`client_endpoint`], whose sockets read `clocks` ([`ClientEndpoint::received`]).
@@ -66,46 +66,60 @@ pub(crate) fn client_endpoint_reading(
     initial_rtt: Duration,
     clocks: Arc<dyn Clocks>,
 ) -> Result<ClientEndpoint> {
-    client_endpoint_with_clocks(
+    client_endpoint_with_options(ClientEndpointOptions {
         server,
         tls,
         datapath,
         obfuscation,
         fec,
         initial_rtt,
-        0,
+        proxy_overhead: 0,
         clocks,
-    )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn client_endpoint_with_clocks(
+/// Internal parameter bundle for building a [`ClientEndpoint`].
+struct ClientEndpointOptions<'a> {
     server: Option<SocketAddr>,
-    mut tls: quicapi::ClientConfig,
+    tls: quicapi::ClientConfig,
     datapath: Datapath,
-    obfuscation: Option<&crate::config::ObfuscationKey>,
+    obfuscation: Option<&'a crate::config::ObfuscationKey>,
     fec: bool,
     initial_rtt: Duration,
     proxy_overhead: u16,
     clocks: Arc<dyn Clocks>,
-) -> Result<ClientEndpoint> {
+}
+
+fn client_endpoint_with_options(options: ClientEndpointOptions<'_>) -> Result<ClientEndpoint> {
+    let ClientEndpointOptions {
+        server,
+        mut tls,
+        datapath,
+        obfuscation,
+        fec,
+        initial_rtt,
+        proxy_overhead,
+        clocks,
+    } = options;
     let bound = Binding {
         ipv6: server.is_some_and(|server| server.is_ipv6()),
         interface: None,
     };
     let keys = obfuscation.map(|key| Arc::new(obfuscation::Keys::new(key)));
+    // FEC requires obfuscation; resolve the effective flag once so every MTU calculation agrees.
+    let fec = keys.is_some() && fec;
+    let upper_bound = transport::client_limits(fec, proxy_overhead).mtu_upper_bound();
     // The bound a framed datagram keeps within: the client's packet upper bound plus the trailer,
     // so `Flows::largest_source` equals the client's packet upper bound even when the 1200-byte
     // QUIC floor clamps `mtu_upper_bound`.
-    let largest = usize::from(transport::client_limits(fec, proxy_overhead).mtu_upper_bound())
-        + if fec { super::fec::TRAILER_LEN } else { 0 };
+    let largest = usize::from(upper_bound) + if fec { super::fec::TRAILER_LEN } else { 0 };
     let flows = keys
         .as_ref()
         .filter(|_| fec)
         .map(|keys| Flows::new(keys.clone(), largest));
     let sockets = ClientSockets::new(keys, flows, clocks)?;
-    let fec = sockets.flows.is_some();
-    let config = endpoint_config(sockets.keys.as_deref(), fec, proxy_overhead)?;
+    let max_udp_payload = (fec || proxy_overhead > 0).then_some(upper_bound);
+    let config = endpoint_config(sockets.keys.as_deref(), max_udp_payload)?;
     let socket = sockets.open(bound)?;
     let mut endpoint =
         quicapi::Endpoint::new_with_abstract_socket(config, None, socket, sockets.runtime.clone())
@@ -123,9 +137,7 @@ fn client_endpoint_with_clocks(
         initial_rtt,
         fec,
         proxy_overhead,
-        initial_mtu_ceiling: transport::client_limits(fec, proxy_overhead)
-            .mtu_upper_bound()
-            .min(transport::MAX_RANDOMIZED_INITIAL_MTU),
+        initial_mtu_ceiling: upper_bound.min(transport::MAX_RANDOMIZED_INITIAL_MTU),
     });
     endpoint.set_default_client_config(tls);
     let under = Under { endpoint, sockets };
@@ -149,25 +161,23 @@ fn client_endpoint_with_clocks(
 }
 
 /// The endpoint configuration of [`client_endpoint`]: quinn's default without `keys`, the one
-/// `obfuscation::Keys::client_endpoint_config` gives with them. With `fec` or `proxy_overhead`
-/// above 0 its `max_udp_payload_size` is the client's own upper bound, lowered below 1436 by those
-/// layers' bytes. That value is the transport parameter that caps the server's packets from the
-/// handshake on (RFC 9000 section 18.2), so the server's are as small as the client's, and neither
-/// direction exceeds the outer path ceiling. quinn sizes the endpoint's receive buffers from the
-/// same value; the FEC and SOCKS5 layers read into buffers of their own (`fec::Protected`,
-/// `client::proxy`).
+/// `obfuscation::Keys::client_endpoint_config` gives with them. When `max_udp_payload` is `Some`,
+/// its `max_udp_payload_size` is lowered below 1436 by the FEC and SOCKS5 layers' bytes. That
+/// value is the transport parameter that caps the server's packets from the handshake on (RFC 9000
+/// section 18.2), so the server's are as small as the client's, and neither direction exceeds the
+/// outer path ceiling. quinn sizes the endpoint's receive buffers from the same value; the FEC and
+/// SOCKS5 layers read into buffers of their own (`fec::Protected`, `client::proxy`).
 fn endpoint_config(
     keys: Option<&obfuscation::Keys>,
-    fec: bool,
-    proxy_overhead: u16,
+    max_udp_payload: Option<u16>,
 ) -> Result<quicapi::EndpointConfig> {
     let mut config = keys.map_or_else(
         quicapi::EndpointConfig::default,
         obfuscation::Keys::client_endpoint_config,
     );
-    if fec || proxy_overhead > 0 {
+    if let Some(upper_bound) = max_udp_payload {
         config
-            .max_udp_payload_size(transport::client_limits(fec, proxy_overhead).mtu_upper_bound())
+            .max_udp_payload_size(upper_bound)
             .context("the client's largest UDP payload")?;
     }
     Ok(config)
@@ -317,14 +327,14 @@ impl ClientEndpoint {
             randomized.initial_mtu_ceiling,
         );
         let mut config = randomized.base_tls.clone();
-        if let Ok(transport) = transport::client_transport_config_with_initial_mtu(
-            randomized.initial_rtt,
-            randomized.fec,
-            randomized.proxy_overhead,
-            initial_mtu,
-        ) {
-            config.transport_config(Arc::new(transport));
-        }
+        config.transport_config(Arc::new(
+            transport::client_transport_config_with_initial_mtu(
+                randomized.initial_rtt,
+                randomized.fec,
+                randomized.proxy_overhead,
+                initial_mtu,
+            ),
+        ));
         self.under.endpoint.connect_with(config, addr, server_name)
     }
 
@@ -688,15 +698,74 @@ mod tests {
             (None, false, 80, 1356),
             (Some(&keys), true, 80, 1342),
         ] {
+            let max_udp_payload = (fec || overhead > 0)
+                .then(|| transport::client_limits(fec, overhead).mtu_upper_bound());
             let config = format!(
                 "{:?}",
-                endpoint_config(keys, fec, overhead).expect("the configuration")
+                endpoint_config(keys, max_udp_payload).expect("the configuration")
             );
             assert!(
                 config.contains(&format!("max_udp_payload_size: {advertised},")),
                 "{config}"
             );
         }
+    }
+
+    /// Masked `ClientEndpoint::connect` unconditionally installs a per-attempt transport config
+    /// with a randomized `initial_mtu` within `MIN_INITIAL_MTU..=initial_mtu_ceiling`.
+    #[tokio::test]
+    async fn masked_connect_randomizes_initial_mtu_within_ceiling() {
+        use std::collections::HashSet;
+
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent peer");
+        let addr = silent.local_addr().expect("silent peer address");
+        let (_, client_tls) =
+            crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+        let b64 = crate::base64::encode(&[9; crate::config::OBFUSCATION_KEY_LEN]);
+        let key: crate::config::ObfuscationKey =
+            serde::Deserialize::deserialize(serde::de::value::StrDeserializer::<
+                serde::de::value::Error,
+            >::new(&b64))
+            .expect("obfuscation key");
+        let endpoint = client_endpoint(
+            Some(addr),
+            client_tls,
+            Datapath::Socket,
+            Some(&key),
+            false,
+            Duration::from_millis(150),
+            0,
+        )
+        .expect("masked client endpoint");
+        let ceiling = endpoint
+            .randomized
+            .as_ref()
+            .expect("masked endpoint randomizes initial_mtu")
+            .initial_mtu_ceiling;
+        assert_eq!(ceiling, transport::MAX_RANDOMIZED_INITIAL_MTU);
+
+        let mut seen_lengths = HashSet::new();
+        let mut buf = [0u8; 2048];
+        for _ in 0..16 {
+            let attempt = endpoint.connect(addr, "localhost").expect("connect");
+            let (len, _) = tokio::time::timeout(Duration::from_secs(2), silent.recv_from(&mut buf))
+                .await
+                .expect("initial datagram arrives")
+                .expect("receive initial datagram");
+            assert!(
+                (usize::from(crate::config::MIN_INITIAL_MTU)..=usize::from(ceiling)).contains(&len),
+                "initial datagram length {len} outside {}..={ceiling}",
+                crate::config::MIN_INITIAL_MTU
+            );
+            seen_lengths.insert(len);
+            drop(attempt);
+        }
+        assert!(
+            seen_lengths.len() > 1,
+            "expected varied initial_mtu across 16 masked attempts, got {seen_lengths:?}"
+        );
     }
 }
 

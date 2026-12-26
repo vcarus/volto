@@ -137,37 +137,43 @@ pub(super) fn client_transport_config(
     fec: bool,
     proxy_overhead: u16,
 ) -> Result<quicapi::TransportConfig> {
-    client_transport_config_with_initial_mtu(
+    Ok(client_transport_config_with_initial_mtu(
         initial_rtt,
         fec,
         proxy_overhead,
         crate::config::MIN_INITIAL_MTU,
-    )
+    ))
 }
 
 /// [`client_transport_config`] with a per-attempt `initial_mtu`, clamped to
 /// `MIN_INITIAL_MTU..=limits.mtu_upper_bound()` while leaving `mtu_upper_bound` untouched so 1-RTT
 /// data packets run full DPLPMTUD with zero padding.
+///
+/// Infallible because `client_limits` inherits the default 60 s `max_idle_timeout` and
+/// [`CLIENT_IDLE_TIMEOUT`] is a 30 s compile-time constant, both well within QUIC's `VarInt`
+/// range.
 pub(super) fn client_transport_config_with_initial_mtu(
     initial_rtt: std::time::Duration,
     fec: bool,
     proxy_overhead: u16,
     initial_mtu: u16,
-) -> Result<quicapi::TransportConfig> {
+) -> quicapi::TransportConfig {
     let mut limits = client_limits(fec, proxy_overhead);
     limits.initial_mtu =
         initial_mtu.clamp(crate::config::MIN_INITIAL_MTU, limits.mtu_upper_bound());
-    let mut transport = transport_config(&limits)?;
+    let mut transport =
+        transport_config(&limits).expect("client_limits uses default max_idle_timeout");
     transport.initial_rtt(initial_rtt);
     transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
     transport.receive_window(CLIENT_CONNECTION_RECEIVE_WINDOW);
     transport.stream_receive_window(CLIENT_STREAM_RECEIVE_WINDOW);
     transport.max_idle_timeout(Some(
-        IdleTimeout::try_from(CLIENT_IDLE_TIMEOUT).context("the client idle timeout")?,
+        IdleTimeout::try_from(CLIENT_IDLE_TIMEOUT)
+            .expect("CLIENT_IDLE_TIMEOUT fits in QUIC VarInt"),
     ));
     // `client::link` drives jittered 8..=12 s keep-alives instead of quinn's fixed 10 s timer.
     transport.keep_alive_interval(None);
-    Ok(transport)
+    transport
 }
 
 /// The limits the client's transport is built from: the server's defaults, except that with `fec`
