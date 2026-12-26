@@ -235,11 +235,11 @@ pub(crate) async fn handle(
     // The one idle timeout every peer-dependent write in this server gets; see the GOAWAY arm
     // below.
     let goaway_within = idle;
-    let silence = idle * SILENCE_FACTOR;
+    let silence = idle.saturating_mul(SILENCE_FACTOR);
     // Armed here and never again: the clock the peer is racing runs from the moment it could first
     // have sent a request. Pinned once per connection so unauthenticated stream accepts reuse a
     // single timer registration instead of allocating a fresh `Timeout` on every loop pass.
-    let deadline = tokio::time::Instant::now() + silence;
+    let deadline = saturating_add_instant(tokio::time::Instant::now(), silence);
     let silence_sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(silence_sleep);
 
@@ -494,5 +494,35 @@ async fn next_request(
     }
 }
 
+/// Adds `delta` to `now`, clamping by halving `delta` on overflow so `overflow-checks = true`
+/// never panics and a saturated deadline stays far in the future instead of firing at `now`.
+fn saturating_add_instant(now: tokio::time::Instant, mut delta: Duration) -> tokio::time::Instant {
+    if let Some(target) = now.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = now.checked_add(delta) {
+            return target;
+        }
+    }
+    now
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod deadline_tests {
+    use std::time::Duration;
+
+    use super::{SILENCE_FACTOR, saturating_add_instant};
+
+    #[test]
+    fn silence_deadline_saturates_extreme_durations_without_panicking() {
+        let now = tokio::time::Instant::now();
+        let silence = Duration::MAX.saturating_mul(SILENCE_FACTOR);
+        assert_eq!(silence, Duration::MAX);
+        assert!(saturating_add_instant(now, silence) > now);
+    }
+}

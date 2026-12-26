@@ -198,7 +198,8 @@ impl Connection {
     ) -> Result<Self, ConnectionError> {
         // The peer's SETTINGS are due from here on: its handshake was over before this endpoint's
         // was.
-        let settings_wait_until = tokio::time::Instant::now() + PEER_SETTINGS_WAIT;
+        let settings_wait_until =
+            saturating_add_instant(tokio::time::Instant::now(), PEER_SETTINGS_WAIT);
 
         let core = Established::start(
             quic,
@@ -429,5 +430,37 @@ mod kani_proofs {
     }
 }
 
+/// Adds `delta` to `now`, clamping by halving `delta` on overflow so `overflow-checks = true`
+/// never panics and a saturated deadline stays far in the future instead of firing at `now`.
+fn saturating_add_instant(now: tokio::time::Instant, mut delta: Duration) -> tokio::time::Instant {
+    if let Some(target) = now.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = now.checked_add(delta) {
+            return target;
+        }
+    }
+    now
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod deadline_tests {
+    use std::time::Duration;
+
+    use super::{PEER_SETTINGS_WAIT, saturating_add_instant};
+
+    #[test]
+    fn settings_wait_deadline_saturates_duration_max_without_panicking() {
+        let now = tokio::time::Instant::now();
+        assert!(saturating_add_instant(now, Duration::MAX) > now);
+        assert_eq!(
+            saturating_add_instant(now, PEER_SETTINGS_WAIT),
+            now.checked_add(PEER_SETTINGS_WAIT).unwrap()
+        );
+    }
+}

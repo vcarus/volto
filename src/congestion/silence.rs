@@ -239,7 +239,7 @@ impl WaitRng {
     }
 
     fn next_wait(&mut self) -> Duration {
-        let max = INTERVAL + SPREAD;
+        let max = INTERVAL.saturating_add(SPREAD);
         let Some(state) = &mut self.0 else {
             return max;
         };
@@ -369,7 +369,7 @@ impl Watch {
     #[cfg(test)]
     pub(crate) fn due(&self) -> Option<Instant> {
         let due = self.due.load(Ordering::Relaxed);
-        (due != u64::MAX).then(|| self.base + Duration::from_micros(due))
+        (due != u64::MAX).then(|| saturating_add_std_instant(self.base, Duration::from_micros(due)))
     }
 
     /// Current `(tickets, taken)` atomic counters, for formal model checks (D169).
@@ -469,9 +469,10 @@ pub(crate) async fn run(
         if watch.failed() {
             return Ended::Failed(Failure(watch));
         }
-        sleep
-            .as_mut()
-            .reset(tokio::time::Instant::now() + rng.next_wait());
+        sleep.as_mut().reset(saturating_add_instant(
+            tokio::time::Instant::now(),
+            rng.next_wait(),
+        ));
         tokio::select! {
             () = &mut sleep => {}
             () = watch.failure.notified() => return Ended::Failed(Failure(watch)),
@@ -649,8 +650,52 @@ impl Silence {
 /// Whether `in_flight` as the controller counts it fills `window`; see "Whether the window is
 /// full".
 fn is_full(in_flight: u64, window: u64, mtu: u64) -> bool {
-    in_flight.saturating_add(FULL_SLACK * mtu) >= window
+    in_flight.saturating_add(FULL_SLACK.saturating_mul(mtu)) >= window
+}
+
+/// Adds `delta` to `now`, clamping by halving `delta` on overflow so `overflow-checks = true`
+/// never panics and a saturated deadline stays far in the future instead of firing at `now`.
+fn saturating_add_instant(now: tokio::time::Instant, mut delta: Duration) -> tokio::time::Instant {
+    if let Some(target) = now.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = now.checked_add(delta) {
+            return target;
+        }
+    }
+    now
+}
+
+/// `std::time::Instant` counterpart to [`saturating_add_instant`] for test observers.
+#[cfg(test)]
+fn saturating_add_std_instant(now: Instant, mut delta: Duration) -> Instant {
+    if let Some(target) = now.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = now.checked_add(delta) {
+            return target;
+        }
+    }
+    now
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod deadline_tests {
+    use std::time::Duration;
+
+    use super::{is_full, saturating_add_instant};
+
+    #[test]
+    fn silence_arithmetic_handles_extreme_inputs_without_panicking() {
+        let now = tokio::time::Instant::now();
+        assert!(saturating_add_instant(now, Duration::MAX) > now);
+        assert!(is_full(0, u64::MAX, u64::MAX));
+    }
+}

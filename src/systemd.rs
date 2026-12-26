@@ -411,7 +411,7 @@ impl Notifier {
     /// passed. Every other error is returned at once.
     #[cfg(unix)]
     async fn send_ready(&self, patience: Duration) -> std::io::Result<()> {
-        let deadline = tokio::time::Instant::now() + patience;
+        let deadline = saturating_add_instant(tokio::time::Instant::now(), patience);
         let sleep = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(sleep);
         loop {
@@ -421,7 +421,10 @@ impl Notifier {
                     if now >= deadline {
                         return Err(error);
                     }
-                    sleep.as_mut().reset(now + READY_RETRY.min(deadline - now));
+                    let remaining = deadline.saturating_duration_since(now);
+                    sleep
+                        .as_mut()
+                        .reset(saturating_add_instant(now, READY_RETRY.min(remaining)));
                     sleep.as_mut().await;
                 }
                 sent => return sent,
@@ -540,5 +543,39 @@ fn open(address: &Address) -> std::io::Result<std::os::unix::net::UnixDatagram> 
     Ok(socket)
 }
 
+/// Adds `delta` to `now`, clamping by halving `delta` on overflow so `overflow-checks = true`
+/// never panics and a saturated deadline stays far in the future instead of firing at `now`.
+#[cfg(unix)]
+fn saturating_add_instant(now: tokio::time::Instant, mut delta: Duration) -> tokio::time::Instant {
+    if let Some(target) = now.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = now.checked_add(delta) {
+            return target;
+        }
+    }
+    now
+}
+
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod deadline_tests {
+    use std::time::Duration;
+
+    use super::saturating_add_instant;
+
+    #[test]
+    fn saturating_add_instant_clamps_duration_max_in_future() {
+        let now = tokio::time::Instant::now();
+        let clamped = saturating_add_instant(now, Duration::MAX);
+        assert!(clamped > now);
+        assert_eq!(
+            saturating_add_instant(now, Duration::from_secs(5)),
+            now.checked_add(Duration::from_secs(5)).unwrap()
+        );
+    }
+}

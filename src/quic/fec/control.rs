@@ -385,7 +385,7 @@ impl<'a> Control<'a> {
                         let now = Instant::now();
                         let period = state.tick_period(reading.repairs, reading.newest, now);
                         if period != tick.period() {
-                            tick = ticks(now + period, period);
+                            tick = ticks(saturating_add_instant(now, period), period);
                         }
                         if let Some(repairs) = state.report_to_send(reading.repairs) {
                             if let Err(ended) =
@@ -453,7 +453,10 @@ impl<'a> Control<'a> {
                 Message::Framing(framing) => match state.on_framing(framing) {
                     FramingAction::ResumeAndReady => {
                         flow.resume_receiving();
-                        *tick = ticks(Instant::now() + SETTLING_PERIOD, SETTLING_PERIOD);
+                        *tick = ticks(
+                            saturating_add_instant(Instant::now(), SETTLING_PERIOD),
+                            SETTLING_PERIOD,
+                        );
                         // The count stays what the rule last asked until the reset window answers
                         // again. A fixed count here outvoted the rule and stayed in the client's
                         // table as the next flow's first ask (D166 addendum 2026-12-24).
@@ -553,5 +556,39 @@ fn apply(end: End, flow: &Flow, repairs: u8, ceiling: Option<Ceiling>) {
     flow.set_repairs(repairs);
 }
 
+/// Adds `delta` to `now`, clamping by halving `delta` on overflow so `overflow-checks = true`
+/// never panics and a saturated deadline stays far in the future instead of firing at `now`.
+fn saturating_add_instant(now: Instant, mut delta: Duration) -> Instant {
+    if let Some(target) = now.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = now.checked_add(delta) {
+            return target;
+        }
+    }
+    now
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod deadline_tests {
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::{SETTLING_PERIOD, saturating_add_instant};
+
+    #[test]
+    fn fec_control_deadline_saturates_duration_max_without_panicking() {
+        let now = Instant::now();
+        assert!(saturating_add_instant(now, Duration::MAX) > now);
+        assert_eq!(
+            saturating_add_instant(now, SETTLING_PERIOD),
+            now.checked_add(SETTLING_PERIOD).unwrap()
+        );
+    }
+}
