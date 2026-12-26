@@ -4,43 +4,15 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use volto::client::VERSION;
-use volto::client::config::{Config, Diagnostics};
-use volto::logfmt::{RustLogStatus, format_ech_entries, or_unlimited, to_stderr, to_stdout, uname};
+use volto::client::config::Diagnostics;
+use volto::logfmt::{RustLogStatus, format_ech_entries, or_unlimited, to_stdout, uname};
 use volto::tls::EchConfigEntry;
-
-/// Prints the result of `--check-config` and any startup warnings.
-pub(super) fn report_config_check(path: &Path, config: &Config, rust_log_ignored: Option<&str>) {
-    to_stderr(|err| {
-        for warning in &config.warnings {
-            writeln!(err, "warning: {warning}")?;
-        }
-        if let Some(reason) = rust_log_ignored {
-            writeln!(
-                err,
-                "warning: RUST_LOG would be ignored at startup and log.level used: {reason}"
-            )?;
-        }
-        Ok(())
-    });
-
-    to_stdout(|out| {
-        writeln!(
-            out,
-            "{}: loads and validates on bauta {VERSION}",
-            path.display()
-        )
-    });
-}
 
 /// Prints the redacted support bundle `--diagnostics` promises.
 ///
 /// Nothing is bound, connected, or spawned, and nothing goes through `tracing`. Secrets
 /// (`auth.password` and `server.obfuscation_key`) are never present in [`Diagnostics`].
-pub(super) fn report_diagnostics(
-    path: &Path,
-    diagnostics: &Diagnostics,
-    rust_log: RustLogStatus<'_>,
-) {
+pub(super) fn report_diagnostics(path: &Path, diagnostics: &Diagnostics, rust_log: RustLogStatus) {
     to_stdout(|out| write_diagnostics(out, path, diagnostics, rust_log));
 }
 
@@ -49,7 +21,7 @@ fn write_diagnostics(
     out: &mut dyn Write,
     path: &Path,
     diagnostics: &Diagnostics,
-    rust_log: RustLogStatus<'_>,
+    rust_log: RustLogStatus,
 ) -> io::Result<()> {
     writeln!(out, "bauta {VERSION} diagnostics")?;
     writeln!(out)?;

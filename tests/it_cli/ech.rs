@@ -122,7 +122,33 @@ fn the_ech_subcommands_write_a_key_and_print_its_list_again() {
 
     let printed = run(&["ech-config", key_arg]);
     assert_eq!(printed.status.code(), Some(0), "{}", stderr_of(&printed));
-    assert_eq!(stdout_of(&printed).trim(), list);
+    assert_eq!(stdout_of(&printed), format!("{list}\n"));
+    assert!(
+        stderr_of(&printed).is_empty(),
+        "plain ech-config writes nothing to stderr: {:?}",
+        stderr_of(&printed)
+    );
+
+    let detailed = run(&["ech-config", "--details", key_arg]);
+    assert_eq!(detailed.status.code(), Some(0), "{}", stderr_of(&detailed));
+    assert_eq!(
+        stdout_of(&detailed),
+        stdout_of(&printed),
+        "--details must keep stdout pure base64"
+    );
+    let details_err = stderr_of(&detailed);
+    for expected in [
+        "ech_config:",
+        "config_id=5",
+        "kem=0x0020",
+        "public_name=public.example",
+        "max_name_length=0",
+    ] {
+        assert!(
+            details_err.contains(expected),
+            "missing {expected} in stderr: {details_err:?}"
+        );
+    }
 
     let again = keygen(&key);
     assert_eq!(again.status.code(), Some(1));

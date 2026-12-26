@@ -15,9 +15,9 @@ use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
 use volto::client::config::{Config, Loaded, StartupStamp};
 use volto::client::{Client, VERSION};
-use volto::logfmt::RustLogStatus;
+use volto::logfmt::{RustLogStatus, report_config_check};
 
-use crate::diagnostics::{report_config_check, report_diagnostics};
+use crate::diagnostics::report_diagnostics;
 use crate::signals::{quiet_stop, termination, watch_for_reload};
 
 /// Command line arguments.
@@ -54,16 +54,22 @@ fn main() -> Result<()> {
             std::env::var_os("RUST_LOG").as_deref(),
             &loaded.config.log_level,
         )?;
-        report_config_check(&cli.config, &loaded.config, chosen.ignored.as_deref());
+        report_config_check(
+            &cli.config,
+            "bauta",
+            VERSION,
+            &loaded.config.warnings,
+            chosen.ignored.as_deref(),
+        );
         return Ok(());
     }
 
     if cli.diagnostics {
-        let rust_log_env = std::env::var_os("RUST_LOG");
-        let chosen =
-            volto::subscriber::chosen_filter(rust_log_env.as_deref(), &loaded.config.log_level);
-        let rust_log = RustLogStatus::classify(rust_log_env.is_some(), &chosen);
-        report_diagnostics(&cli.config, &loaded.diagnostics, rust_log);
+        report_diagnostics(
+            &cli.config,
+            &loaded.diagnostics,
+            RustLogStatus::from_env(&loaded.config.log_level),
+        );
         return Ok(());
     }
 

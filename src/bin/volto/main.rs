@@ -17,12 +17,12 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use tracing::{Level, error, info};
 use volto::config::Config;
-use volto::logfmt::RustLogStatus;
+use volto::logfmt::{RustLogStatus, report_config_check};
 use volto::quic::{Server, Stopped};
 use volto::subscriber::{chosen_filter, init_tracing};
 use volto::systemd::write_to_stderr;
 
-use crate::diagnostics::{report_config_check, report_diagnostics, to_stderr, to_stdout};
+use crate::diagnostics::{report_diagnostics, to_stderr, to_stdout};
 use crate::signals::watch_for_signals;
 #[cfg(unix)]
 use crate::signals::{Signals, watch_for_reload, watch_for_status};
@@ -106,6 +106,9 @@ enum Command {
         /// The key file, as `server.ech_key` names it.
         #[arg(value_name = "FILE")]
         file: PathBuf,
+        /// Also write the decoded config_id, KEM, public name, and maximum_name_length to stderr.
+        #[arg(long)]
+        details: bool,
     },
     /// Generate a self-signed ML-DSA certificate and its private key, and print the certificate's
     /// SHA-256 fingerprint.
@@ -299,7 +302,13 @@ fn start(cli: &Cli) -> Result<()> {
         // a start failure all the same. It is judged by the function startup installs the filter
         // with, so the refusal is the one startup prints.
         let chosen = chosen_filter(std::env::var_os("RUST_LOG").as_deref(), &config.log.level)?;
-        report_config_check(&path, &config, chosen.ignored.as_deref());
+        report_config_check(
+            &path,
+            "volto",
+            env!("CARGO_PKG_VERSION"),
+            &config.warnings(),
+            chosen.ignored.as_deref(),
+        );
         return Ok(());
     }
 
@@ -308,10 +317,7 @@ fn start(cli: &Cli) -> Result<()> {
     // exits 0 even when `RUST_LOG` would be refused at startup, reporting the refusal under `[log]`
     // and `[warnings]` instead.
     if cli.diagnostics {
-        let rust_log_env = std::env::var_os("RUST_LOG");
-        let chosen = chosen_filter(rust_log_env.as_deref(), &config.log.level);
-        let rust_log = RustLogStatus::classify(rust_log_env.is_some(), &chosen);
-        report_diagnostics(&path, &config, rust_log);
+        report_diagnostics(&path, &config, RustLogStatus::from_env(&config.log.level));
         return Ok(());
     }
 
@@ -382,8 +388,13 @@ fn run_command(command: &Command) -> Result<()> {
             });
             to_stdout(|stdout| writeln!(stdout, "{}", key.config_list_base64()));
         }
-        Command::EchConfig { file } => {
+        Command::EchConfig { file, details } => {
             let key = volto::tls::EchKey::load(file)?;
+            if *details {
+                let entries = volto::tls::summarize_ech_config_list(&key.config_list())?;
+                let summary = volto::logfmt::format_ech_entries(&entries);
+                to_stderr(|err| writeln!(err, "ech_config: {summary}"));
+            }
             to_stdout(|stdout| writeln!(stdout, "{}", key.config_list_base64()));
         }
         Command::MlDsaKeygen {

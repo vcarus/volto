@@ -12,53 +12,6 @@ use volto::tls::{
     summarize_ech_config_list,
 };
 
-/// Says that the file loaded, and repeats what starting on it would warn about.
-///
-/// Reached only when [`Config::load`] has already succeeded. The failure is the `?` in `start`,
-/// which prints the error the service would print at startup on the same file, the answer
-/// `script/deploy.sh` relies on (D93, D94).
-///
-/// What it therefore covers is exactly what `Config::load` covers: the TOML itself, every table's
-/// refusal of a key it does not know, and every range and cross-field rule in `Config::validate`,
-/// the certificate and key existing as files and the leaf certificate, when the file reads as PEM,
-/// being one the server's TLS takes included. What it does not cover is left to startup: whether
-/// the port is free, a certificate file that does not read as PEM, whether the private key parses
-/// and matches the certificate, and whether `RLIMIT_NOFILE` (a property of the unit, not of the
-/// file) leaves room for the configured quotas. `docs/configuration.md` says so to the operator.
-///
-/// One thing outside the file is judged: `RUST_LOG`, when it is set in this process's environment,
-/// by the rule startup holds it to. A value that would stop the start fails the check with
-/// startup's message (the `?` in `start`); one that startup would ignore in favour of `log.level`
-/// is `rust_log_ignored`, reported here as a warning. `script/deploy.sh` runs the check with the
-/// service unit's own `RUST_LOG` for that reason.
-///
-/// The warnings go to stderr and leave the status alone. They are the ones the service logs at
-/// startup on the same file, and none of them describes a configuration that fails to start, so
-/// making them fatal here would refuse to deploy a host that runs perfectly well.
-pub(super) fn report_config_check(path: &Path, config: &Config, rust_log_ignored: Option<&str>) {
-    to_stderr(|err| {
-        for warning in config.warnings() {
-            writeln!(err, "warning: {warning}")?;
-        }
-        if let Some(reason) = rust_log_ignored {
-            writeln!(
-                err,
-                "warning: RUST_LOG would be ignored at startup and log.level used: {reason}"
-            )?;
-        }
-        Ok(())
-    });
-
-    to_stdout(|out| {
-        writeln!(
-            out,
-            "{}: loads and validates on volto {}",
-            path.display(),
-            env!("CARGO_PKG_VERSION")
-        )
-    });
-}
-
 /// Prints the support bundle `--diagnostics` promises.
 ///
 /// The version, the file as this binary parsed it, static TLS identity and ECH preflight
@@ -77,7 +30,7 @@ pub(super) fn report_config_check(path: &Path, config: &Config, rust_log_ignored
 /// Passwords and obfuscation keys are redacted because `Config` is printed through its `Debug`
 /// (`impl Debug for config::User` renders the password as `<redacted>` and `ObfuscationKey`
 /// renders as `ObfuscationKey(<redacted>)`), and private key bytes are never printed.
-pub(super) fn report_diagnostics(path: &Path, config: &Config, rust_log: RustLogStatus<'_>) {
+pub(super) fn report_diagnostics(path: &Path, config: &Config, rust_log: RustLogStatus) {
     to_stdout(|out| write_diagnostics(out, path, config, rust_log));
 }
 
@@ -86,7 +39,7 @@ fn write_diagnostics(
     out: &mut dyn Write,
     path: &Path,
     config: &Config,
-    rust_log: RustLogStatus<'_>,
+    rust_log: RustLogStatus,
 ) -> io::Result<()> {
     writeln!(out, "volto {} diagnostics", env!("CARGO_PKG_VERSION"))?;
     writeln!(out)?;

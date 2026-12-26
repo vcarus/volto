@@ -376,31 +376,81 @@ pub fn uname() -> String {
     )
 }
 
+/// Writes the `--check-config` warnings to `err`.
+fn write_config_check_warnings(
+    err: &mut dyn std::io::Write,
+    warnings: &[String],
+    rust_log_ignored: Option<&str>,
+) -> std::io::Result<()> {
+    for warning in warnings {
+        writeln!(err, "warning: {warning}")?;
+    }
+    if let Some(reason) = rust_log_ignored {
+        writeln!(
+            err,
+            "warning: RUST_LOG would be ignored at startup and log.level used: {reason}"
+        )?;
+    }
+    Ok(())
+}
+
+/// Formats the `--check-config` confirmation line for `binary` at `version`.
+fn format_config_check_ok(path: &std::path::Path, binary: &str, version: &str) -> String {
+    format!(
+        "{}: loads and validates on {binary} {version}",
+        path.display()
+    )
+}
+
+/// Prints the `--check-config` warnings to stderr and confirmation line to stdout.
+///
+/// Shared by `volto` and `bauta` so both binaries emit identical warning prefixes and status
+/// wording.
+#[doc(hidden)]
+pub fn report_config_check(
+    path: &std::path::Path,
+    binary: &str,
+    version: &str,
+    warnings: &[String],
+    rust_log_ignored: Option<&str>,
+) {
+    to_stderr(|err| write_config_check_warnings(err, warnings, rust_log_ignored));
+    to_stdout(|out| writeln!(out, "{}", format_config_check_ok(path, binary, version)));
+}
+
 /// How `RUST_LOG` interacts with `log.level` in the diagnostics process's environment.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RustLogStatus<'a> {
+pub enum RustLogStatus {
     /// `RUST_LOG` is not set.
     Unset,
     /// `RUST_LOG` is set and valid, so it overrides `log.level`.
     Overrides,
     /// `RUST_LOG` is set but ignored at startup in favour of `log.level`.
-    Ignored(&'a str),
+    Ignored(String),
     /// `RUST_LOG` is set to a value that would refuse startup.
     Invalid(String),
 }
 
-impl<'a> RustLogStatus<'a> {
+impl RustLogStatus {
+    /// Reads `RUST_LOG` from the process environment and classifies how it interacts with
+    /// `config_level`.
+    pub fn from_env(config_level: &str) -> Self {
+        let rust_log_env = std::env::var_os("RUST_LOG");
+        let chosen = crate::subscriber::chosen_filter(rust_log_env.as_deref(), config_level);
+        Self::classify(rust_log_env.is_some(), &chosen)
+    }
+
     /// Classifies `RUST_LOG` from whether the environment variable is present and the outcome of
     /// [`crate::subscriber::chosen_filter`].
     pub fn classify(
         env_present: bool,
-        chosen: &'a anyhow::Result<crate::subscriber::ChosenFilter>,
+        chosen: &anyhow::Result<crate::subscriber::ChosenFilter>,
     ) -> Self {
         match (env_present, chosen) {
             (false, _) => Self::Unset,
             (true, Ok(chosen)) => match chosen.ignored.as_deref() {
-                Some(reason) => Self::Ignored(reason),
+                Some(reason) => Self::Ignored(reason.to_owned()),
                 None => Self::Overrides,
             },
             (true, Err(error)) => Self::Invalid(format!("{error:#}")),

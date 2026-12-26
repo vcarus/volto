@@ -275,3 +275,40 @@ fn rust_log_status_classifies_and_formats_all_four_states() {
             .is_some_and(|w| w.starts_with("RUST_LOG would refuse startup:"))
     );
 }
+
+/// The shared `--check-config` helpers format warnings and confirmation lines identically for
+/// `volto` and `bauta`.
+#[test]
+fn config_check_helpers_format_warnings_and_confirmation() {
+    use std::path::Path;
+
+    let mut err = Vec::new();
+    super::write_config_check_warnings(
+        &mut err,
+        &[
+            String::from("first warning"),
+            String::from("second warning"),
+        ],
+        Some("bad directive"),
+    )
+    .expect("write warnings");
+    assert_eq!(
+        String::from_utf8(err).expect("utf-8"),
+        "warning: first warning\n\
+         warning: second warning\n\
+         warning: RUST_LOG would be ignored at startup and log.level used: bad directive\n"
+    );
+
+    let mut clean_err = Vec::new();
+    super::write_config_check_warnings(&mut clean_err, &[], None).expect("write clean");
+    assert!(clean_err.is_empty());
+
+    assert_eq!(
+        super::format_config_check_ok(Path::new("/etc/volto/config.toml"), "volto", "2.9.2"),
+        "/etc/volto/config.toml: loads and validates on volto 2.9.2"
+    );
+    assert_eq!(
+        super::format_config_check_ok(Path::new("/etc/bauta.toml"), "bauta", "0.5.0"),
+        "/etc/bauta.toml: loads and validates on bauta 0.5.0"
+    );
+}
