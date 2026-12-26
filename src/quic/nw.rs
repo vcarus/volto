@@ -106,7 +106,7 @@ use std::{
     net::SocketAddr,
     sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "macos")]
@@ -315,8 +315,22 @@ impl Supervisor {
         mut inbox: mpsc::UnboundedReceiver<(FlowId, Report)>,
         mut retargets: mpsc::UnboundedReceiver<Retarget>,
     ) {
+        // Reuse one pinned `Sleep` across iterations so flow reports and retargets do not register
+        // a new timer-wheel entry when `next_tick()` is unchanged or `None`.
+        let sleep = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(sleep);
+        let mut armed_tick: Option<Instant> = None;
+
         let mut fallen = 'flows: loop {
             let tick = self.decide.next_tick();
+            match tick {
+                Some(due) if armed_tick != Some(due) => {
+                    sleep.as_mut().reset(due.into());
+                    armed_tick = Some(due);
+                }
+                None => armed_tick = None,
+                Some(_) => {}
+            }
             let actions = tokio::select! {
                 Some((id, report)) = inbox.recv() => {
                     if self.decide.path_event(id, &report) {
@@ -328,7 +342,12 @@ impl Supervisor {
                     let _ = answer.send(self.retarget(target));
                     continue;
                 }
-                () = sleep_until(tick) => self.decide.tick(Instant::now()),
+                () = &mut sleep, if tick.is_some() => {
+                    // Clear before `tick()` so a later identical `Instant` (e.g. under a paused
+                    // clock) always re-arms the elapsed `Sleep`.
+                    armed_tick = None;
+                    self.decide.tick(Instant::now())
+                }
             };
             for action in actions {
                 if let Some(fallen) = self.act(action) {
@@ -485,15 +504,6 @@ impl Fallen {
             self.fallen_back.store(true, Ordering::Relaxed);
         }
         Ok(())
-    }
-}
-
-/// Sleeps until `tick`, or for ever when there is none.
-#[cfg(target_os = "macos")]
-async fn sleep_until(tick: Option<Instant>) {
-    match tick {
-        Some(tick) => tokio::time::sleep_until(tick.into()).await,
-        None => std::future::pending().await,
     }
 }
 
