@@ -349,3 +349,43 @@ fn memory_stays_bounded_over_a_million_random_inputs() {
         );
     }
 }
+
+#[test]
+fn repair_with_skips_fill_when_redundant_or_out_of_window_and_fills_once_when_missing() {
+    let sent: [&[u8]; 3] = [b"alpha", b"beta", b"gamma"];
+    let symbol = repair_of(10, &sent, 0);
+    let mut decoder = Decoder::default();
+
+    // All sources present: redundant repair must not invoke `fill`.
+    for (offset, datagram) in sent.iter().enumerate() {
+        let seq = 10 + u32::try_from(offset).expect("small");
+        assert!(decoder.source(seq, datagram).next().is_none());
+    }
+    let mut calls = 0;
+    let recovered = owned(decoder.repair_with(10, 3, 0, symbol.len(), |dst| {
+        calls += 1;
+        dst.copy_from_slice(&symbol);
+    }));
+    assert!(recovered.is_empty());
+    assert_eq!(calls, 0, "redundant repair must skip fill");
+
+    // Advance the ring past seq 10 so the window is no longer covered: must not invoke `fill`.
+    assert!(decoder.source(10 + 200, b"later").next().is_none());
+    let recovered = owned(decoder.repair_with(10, 3, 0, symbol.len(), |dst| {
+        calls += 1;
+        dst.copy_from_slice(&symbol);
+    }));
+    assert!(recovered.is_empty());
+    assert_eq!(calls, 0, "out-of-window repair must skip fill");
+
+    // Missing source in window: `fill` runs exactly once and recovers the absent datagram.
+    let mut decoder = Decoder::default();
+    assert!(decoder.source(10, sent[0]).next().is_none());
+    assert!(decoder.source(12, sent[2]).next().is_none());
+    let recovered = owned(decoder.repair_with(10, 3, 0, symbol.len(), |dst| {
+        calls += 1;
+        dst.copy_from_slice(&symbol);
+    }));
+    assert_eq!(calls, 1, "useful repair must invoke fill once");
+    assert_eq!(recovered, [(11, sent[1].to_vec())]);
+}

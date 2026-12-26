@@ -158,27 +158,50 @@ impl Decoder {
         index: u8,
         symbol: &[u8],
     ) -> impl Iterator<Item = (u32, &[u8])> {
+        self.repair_with(first, size, index, symbol.len(), |dst| {
+            dst.copy_from_slice(symbol);
+        })
+    }
+
+    /// Takes repair `index` of the encoding window of `size` sources from `first` with a symbol of
+    /// `symbol_len` bytes, invoking `fill` once directly into the equation buffer only when the
+    /// window is in range and has at least one missing source.
+    pub(crate) fn repair_with(
+        &mut self,
+        first: u32,
+        size: u8,
+        index: u8,
+        symbol_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> impl Iterator<Item = (u32, &[u8])> {
         self.recovered.clear();
         let size = usize::from(size);
         if first <= SEQ_MASK
             && (1..=MAX_WINDOW).contains(&size)
             && usize::from(index) < MAX_BURST
-            && (3..=MAX_SYMBOL).contains(&symbol.len())
+            && (3..=MAX_SYMBOL).contains(&symbol_len)
         {
             let window = || (0..size).map(|i| add(first, u32::try_from(i).expect("below 64")));
             let last = add(first, u32::try_from(size - 1).expect("below 64"));
             self.advance(last);
             if self.covers(first) && window().any(|seq| self.get(seq).is_none()) {
-                self.equation(window(), key(last, index), symbol);
+                self.equation(window(), key(last, index), symbol_len, fill);
             }
             self.solve();
         }
         self.recovered()
     }
 
-    /// Adds the equation of a repair over `window` under `key`, with the known sources taken out,
-    /// unless it reduces to nothing against the held ones.
-    fn equation(&mut self, window: impl ExactSizeIterator<Item = u32>, key: u16, symbol: &[u8]) {
+    /// Adds the equation of a repair over `window` under `key`, filling its `symbol_len`-byte
+    /// buffer in place and taking the known sources out, unless it reduces to nothing against the
+    /// held ones.
+    fn equation(
+        &mut self,
+        window: impl ExactSizeIterator<Item = u32>,
+        key: u16,
+        symbol_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) {
         let mut drawn = [0; MAX_WINDOW];
         let drawn = &mut drawn[..window.len()];
         coefficients(key, drawn);
@@ -186,8 +209,9 @@ impl Decoder {
         let equation = &mut self.equations[e];
         equation.coefficients = [0; RING];
         equation.symbol.clear();
-        equation.symbol.reserve_exact(symbol.len());
-        equation.symbol.extend_from_slice(symbol);
+        equation.symbol.reserve_exact(symbol_len);
+        equation.symbol.resize(symbol_len, 0);
+        fill(&mut equation.symbol);
         for (seq, &c) in window.zip(drawn.iter()) {
             match get(&self.slots, seq) {
                 Some(source) => equation.add_symbol(c, source),

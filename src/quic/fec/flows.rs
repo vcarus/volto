@@ -790,15 +790,22 @@ impl Receiver {
             return;
         };
         self.counts.repairs_received += 1;
-        let mut symbol = [0; MAX_DATAGRAM + 2];
-        let Some(symbol) = symbol.get_mut(..2 + body.len()) else {
+        let Some(symbol_len) = body
+            .len()
+            .checked_add(2)
+            .filter(|&len| len <= MAX_DATAGRAM + 2)
+        else {
             return;
         };
-        let (head, rest) = symbol.split_at_mut(2);
-        head.copy_from_slice(&length);
-        rest.copy_from_slice(body);
-        mask_body(direction, fields, rest);
-        for (_, datagram) in self.decoder.repair(fields.seq, size, index, symbol) {
+        for (_, datagram) in
+            self.decoder
+                .repair_with(fields.seq, size, index, symbol_len, |symbol| {
+                    let (head, rest) = symbol.split_at_mut(2);
+                    head.copy_from_slice(&length);
+                    rest.copy_from_slice(body);
+                    mask_body(direction, fields, rest);
+                })
+        {
             self.counts.recovered += 1;
             recovered(datagram);
         }
