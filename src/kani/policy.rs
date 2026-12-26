@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use crate::auth::{Denied, basic_token};
-use crate::h3api::SettingsSeen;
+use crate::h3api::SettingsInlineSeen;
 use crate::policy::{Policy, is_dns_blackhole, routed_form, v4_mask, v6_mask};
 use crate::tunnel::admit::own_address_probes_array;
 
@@ -343,15 +343,18 @@ fn proof_auth_basic_token_and_h3_settings_inline_seen() {
         Err(_) => unreachable!("basic_token only produces Denied::Malformed"),
     }
 
-    // 2. `h3::settings::Seen` inline duplicate detection across 4 symbolic `u64` setting IDs.
+    // 2. `h3::settings::InlineSeen` duplicate detection across 4 symbolic `u64` setting IDs.
     let ids: [u64; 4] = kani::any();
-    let mut seen = SettingsSeen::new();
+    let mut seen = SettingsInlineSeen::new();
 
-    assert!(seen.insert(ids[0]));
-    assert_eq!(seen.insert(ids[1]), ids[1] != ids[0]);
-    assert_eq!(seen.insert(ids[2]), ids[2] != ids[0] && ids[2] != ids[1]);
+    assert_eq!(seen.try_insert(ids[0]), Some(true));
+    assert_eq!(seen.try_insert(ids[1]), Some(ids[1] != ids[0]));
     assert_eq!(
-        seen.insert(ids[3]),
-        ids[3] != ids[0] && ids[3] != ids[1] && ids[3] != ids[2]
+        seen.try_insert(ids[2]),
+        Some(ids[2] != ids[0] && ids[2] != ids[1])
+    );
+    assert_eq!(
+        seen.try_insert(ids[3]),
+        Some(ids[3] != ids[0] && ids[3] != ids[1] && ids[3] != ids[2])
     );
 }

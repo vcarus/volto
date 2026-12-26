@@ -63,7 +63,7 @@ pub(crate) use crate::h3::message::CONNECTION_SPECIFIC_FIELDS;
 pub use crate::h3::message::{FieldValue, Fields, Method, Request, Status};
 pub use crate::h3::settings::Extensions;
 #[cfg(kani)]
-pub(crate) use crate::h3::settings::Seen as SettingsSeen;
+pub(crate) use crate::h3::settings::InlineSeen as SettingsInlineSeen;
 pub use crate::h3::stream::{Reader, Resolver, RespondError, Stream, Writer};
 pub use crate::h3::{MAX_FIELD_SECTION_SIZE, varint};
 

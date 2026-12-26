@@ -99,8 +99,48 @@ pub struct Settings {
 /// 64 KiB frames stay O(n) worst-case.
 const SEEN_INLINE_CAP: usize = 16;
 
+/// Checks and inserts `id` into an inline `[u64; SEEN_INLINE_CAP]` buffer, returning `Some(false)`
+/// on duplicate, `Some(true)` on inline insertion, and `None` when full so [`Seen`] spills to
+/// `HashSet`. Kept separate from [`Seen::Overflow`] so Kani proofs over the common inline path
+/// never pull `std::collections::HashSet` (`RandomState` thread-local keys) into CBMC reachability
+/// (D169).
+fn insert_inline(ids: &mut [u64; SEEN_INLINE_CAP], len: &mut usize, id: u64) -> Option<bool> {
+    if ids[..*len].contains(&id) {
+        return Some(false);
+    }
+    if *len < SEEN_INLINE_CAP {
+        ids[*len] = id;
+        *len += 1;
+        return Some(true);
+    }
+    None
+}
+
+/// Stack-only wrapper over [`insert_inline`] exposed to Kani through `h3api` (D78, D169).
+#[cfg(kani)]
+pub(crate) struct InlineSeen {
+    ids: [u64; SEEN_INLINE_CAP],
+    len: usize,
+}
+
+#[cfg(kani)]
+impl InlineSeen {
+    /// Starts empty with zero identifiers recorded.
+    pub(crate) const fn new() -> Self {
+        Self {
+            ids: [0; SEEN_INLINE_CAP],
+            len: 0,
+        }
+    }
+
+    /// Delegates directly to [`insert_inline`] without referencing `HashSet`.
+    pub(crate) fn try_insert(&mut self, id: u64) -> Option<bool> {
+        insert_inline(&mut self.ids, &mut self.len, id)
+    }
+}
+
 /// Duplicate-identifier set used by [`parse_settings`].
-pub(crate) enum Seen {
+enum Seen {
     Inline {
         ids: [u64; SEEN_INLINE_CAP],
         len: usize,
@@ -110,7 +150,7 @@ pub(crate) enum Seen {
 
 impl Seen {
     /// Starts inline with no identifiers recorded.
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self::Inline {
             ids: [0; SEEN_INLINE_CAP],
             len: 0,
@@ -118,16 +158,11 @@ impl Seen {
     }
 
     /// Records `id` and returns `false` if it was already present.
-    pub(crate) fn insert(&mut self, id: u64) -> bool {
+    fn insert(&mut self, id: u64) -> bool {
         match self {
             Self::Inline { ids, len } => {
-                if ids[..*len].contains(&id) {
-                    return false;
-                }
-                if *len < SEEN_INLINE_CAP {
-                    ids[*len] = id;
-                    *len += 1;
-                    return true;
+                if let Some(added) = insert_inline(ids, len, id) {
+                    return added;
                 }
                 let mut set = HashSet::with_capacity(SEEN_INLINE_CAP * 2);
                 set.extend(ids.iter().copied());

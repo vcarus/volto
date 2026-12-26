@@ -388,6 +388,7 @@ fn gf256_poly_mul(mut a: u8, mut b: u8) -> u8 {
     step!();
     step!();
     step!();
+    let _ = (a, b);
     product
 }
 
