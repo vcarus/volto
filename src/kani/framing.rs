@@ -14,6 +14,9 @@ use crate::datagram::{
     UDP_PAYLOAD_PREFIX_MAX, put_udp_payload_prefix, quarter_stream_id, udp_payload_prefix_len,
 };
 use crate::hello;
+use crate::tunnel::udp::budget::{
+    CONNECTION_UNANSWERED_MULTIPLIER, DatagramRoom, QUEUED_DATAGRAM_COST, Unanswered,
+};
 use crate::varint::{
     TypeLength, VARINT_MAX, VARINT_MAX_LEN, peek_varint, put_varint, take_from, varint_len,
     varint_len_of_first,
@@ -415,4 +418,91 @@ fn proof_parse_port_canonical_rfc3986() {
             }
         }
     }
+}
+
+/// Proves over arbitrary symbolic `per_session: u32`, `refund: u32`, and `DatagramRoom`
+/// `(space, len)` values up to `u32::MAX` / `usize::MAX` that `Unanswered` and `DatagramRoom`
+/// never overflow or underflow: `per_session == 0` always permits `charge` without mutating state,
+/// `per_session > 0` caps charges at `total = per_session.saturating_mul(8)` and saturates refunds
+/// at `total`, and `DatagramRoom::claim(len)` succeeds iff `len <= room` while lowering the bound
+/// by `len.saturating_add(QUEUED_DATAGRAM_COST)` (D84, D169).
+#[kani::proof]
+#[kani::unwind(12)]
+fn proof_udp_budget_unanswered_and_datagram_room_bounds() {
+    // 1. Unanswered: arbitrary `per_session` across full `u32` domain (`0..=u32::MAX`).
+    let per_session: u32 = kani::any();
+    let refund_amount: u32 = kani::any();
+    let budget = Unanswered::new(per_session);
+    let expected_total = per_session.saturating_mul(CONNECTION_UNANSWERED_MULTIPLIER);
+    assert_eq!(budget.per_session(), per_session);
+    assert_eq!(budget.total(), expected_total);
+    assert_eq!(budget.remaining(), expected_total);
+
+    if per_session == 0 {
+        assert!(budget.charge());
+        assert_eq!(budget.remaining(), 0);
+        budget.refund(refund_amount);
+        assert_eq!(budget.remaining(), 0);
+    } else {
+        // Any non-zero `per_session` has `total >= CONNECTION_UNANSWERED_MULTIPLIER >= 8`.
+        assert!(budget.charge());
+        assert_eq!(budget.remaining(), expected_total - 1);
+        assert!(budget.charge());
+        assert_eq!(budget.remaining(), expected_total - 2);
+
+        let before = budget.remaining();
+        budget.refund(refund_amount);
+        assert_eq!(
+            budget.remaining(),
+            before.saturating_add(refund_amount).min(expected_total)
+        );
+        assert!(budget.remaining() <= expected_total);
+    }
+
+    // 2. Unanswered exhaustion: `per_session == 1` permits exactly 8 charges before failing.
+    let small = Unanswered::new(1);
+    let mut i = 0u32;
+    while i < CONNECTION_UNANSWERED_MULTIPLIER {
+        assert!(small.charge());
+        i += 1;
+    }
+    assert_eq!(small.remaining(), 0);
+    assert!(!small.charge());
+    assert_eq!(small.remaining(), 0);
+    small.refund(refund_amount);
+    assert_eq!(
+        small.remaining(),
+        refund_amount.min(CONNECTION_UNANSWERED_MULTIPLIER)
+    );
+
+    // 3. DatagramRoom: arbitrary `space`, `seed_len`, `claim_len`, and `reset_space` across full
+    // `usize` domain.
+    let room = DatagramRoom::default();
+    assert_eq!(room.get(), 0);
+
+    let initial_space: usize = kani::any();
+    let seed_len: usize = kani::any();
+    room.reset(initial_space, seed_len);
+    let seeded = initial_space.saturating_sub(seed_len.saturating_add(QUEUED_DATAGRAM_COST));
+    assert_eq!(room.get(), seeded);
+
+    let claim_len: usize = kani::any();
+    let claimed = room.claim(claim_len);
+    assert_eq!(claimed, claim_len <= seeded);
+    if claimed {
+        assert_eq!(
+            room.get(),
+            seeded.saturating_sub(claim_len.saturating_add(QUEUED_DATAGRAM_COST))
+        );
+    } else {
+        assert_eq!(room.get(), seeded);
+    }
+
+    let next_space: usize = kani::any();
+    let next_len: usize = kani::any();
+    room.reset(next_space, next_len);
+    assert_eq!(
+        room.get(),
+        next_space.saturating_sub(next_len.saturating_add(QUEUED_DATAGRAM_COST))
+    );
 }

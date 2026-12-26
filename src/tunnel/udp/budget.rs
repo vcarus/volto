@@ -146,14 +146,14 @@ impl Unanswered {
             });
     }
 
-    /// The remaining connection-wide unanswered-packet allowance, for tests.
-    #[cfg(test)]
+    /// The remaining connection-wide unanswered-packet allowance, for tests and Kani proofs.
+    #[cfg(any(test, kani))]
     pub(crate) fn remaining(&self) -> u32 {
         self.remaining.load(Ordering::Relaxed)
     }
 
-    /// The initial connection-wide unanswered-packet ceiling, for tests.
-    #[cfg(test)]
+    /// The initial connection-wide unanswered-packet ceiling, for tests and Kani proofs.
+    #[cfg(any(test, kani))]
     pub(crate) fn total(&self) -> u32 {
         self.total
     }
@@ -212,8 +212,8 @@ impl DatagramRoom {
         );
     }
 
-    /// The current lower bound, for tests.
-    #[cfg(test)]
+    /// The current lower bound, for tests and Kani proofs.
+    #[cfg(any(test, kani))]
     pub(crate) fn get(&self) -> usize {
         self.0.load(Ordering::Relaxed)
     }
