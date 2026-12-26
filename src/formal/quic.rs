@@ -1,4 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::io::IoSliceMut;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use super::peer;
