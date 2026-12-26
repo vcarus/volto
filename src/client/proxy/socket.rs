@@ -1,5 +1,6 @@
 //! `AsyncUdpSocket` wrapper that prepends and strips SOCKS5 UDP relay headers (RFC 1928 section 6).
 
+use std::cell::RefCell;
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
@@ -11,22 +12,58 @@ use super::super::socks5::{MAX_UDP_HEADER, udp_header_ref};
 use crate::quicapi::udp::{BATCH_SIZE, RecvMeta, Transmit};
 use crate::quicapi::{AsyncUdpSocket, UdpPoller};
 
-/// Reusable scratch buffer for outgoing SOCKS5-encapsulated datagrams; lock is held only to take
-/// and return the `Vec`, never across `try_send`.
-#[derive(Default)]
-struct Spare(Mutex<Vec<u8>>);
+/// Maximum scratch buffer capacity retained per thread after a SOCKS5-framed `try_send`. Larger
+/// buffers (e.g. from unusually large GSO batches) are dropped after the call so idle worker
+/// threads do not pin unbounded memory.
+pub(super) const MAX_RETAINED_PROXY_SEND_BUF: usize = 256 * 1024;
 
-impl Spare {
-    fn take(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
-    }
+thread_local! {
+    /// Per-thread scratch buffer reused across [`Socks5Socket::try_send`] calls so concurrent
+    /// worker threads do not contend on a shared mutex.
+    static PROXY_SEND_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
-    fn put(&self, buf: Vec<u8>) {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if buf.capacity() > kept.capacity() {
-            *kept = buf;
+/// Takes this thread's reusable send scratch buffer without holding the `RefCell` borrow across
+/// `inner.try_send`, preventing re-entrancy panics.
+fn take_send_buf() -> Vec<u8> {
+    PROXY_SEND_BUF.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            std::mem::take(&mut *slot)
+        } else {
+            Vec::new()
         }
+    })
+}
+
+/// Returns `buf` to this thread's send scratch slot if it fits within
+/// [`MAX_RETAINED_PROXY_SEND_BUF`] and beats any buffer installed while it was checked out.
+fn put_send_buf(mut buf: Vec<u8>) {
+    if buf.capacity() > MAX_RETAINED_PROXY_SEND_BUF {
+        return;
     }
+    buf.clear();
+    PROXY_SEND_BUF.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && buf.capacity() > slot.capacity()
+        {
+            *slot = buf;
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn send_buf_stats() -> (usize, usize) {
+    PROXY_SEND_BUF.with(|cell| {
+        let slot = cell.borrow();
+        (slot.len(), slot.capacity())
+    })
+}
+
+#[cfg(test)]
+pub(super) fn clear_send_buf() {
+    PROXY_SEND_BUF.with(|cell| {
+        *cell.borrow_mut() = Vec::new();
+    });
 }
 
 /// Reusable receive scratch sized for the caller's payload buffer plus [`MAX_UDP_HEADER`], so a
@@ -51,7 +88,6 @@ pub(super) struct Socks5Socket {
     relay_addr: SocketAddr,
     quinn_peer: SocketAddr,
     header: Arc<[u8]>,
-    spare: Spare,
     recv: Mutex<RecvScratch>,
 }
 
@@ -73,7 +109,6 @@ impl Socks5Socket {
             relay_addr,
             quinn_peer,
             header,
-            spare: Spare::default(),
             recv: Mutex::default(),
         }
     }
@@ -94,7 +129,7 @@ impl AsyncUdpSocket for Socks5Socket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let mut buf = self.spare.take();
+        let mut buf = take_send_buf();
         buf.clear();
         let segment_size = if transmit.contents.is_empty() {
             buf.extend_from_slice(&self.header);
@@ -105,12 +140,19 @@ impl AsyncUdpSocket for Socks5Socket {
                 .unwrap_or(transmit.contents.len())
                 .max(1);
             let count = transmit.contents.len().div_ceil(seg);
-            buf.reserve(transmit.contents.len() + count * self.header.len());
+            buf.reserve(
+                transmit
+                    .contents
+                    .len()
+                    .saturating_add(count.saturating_mul(self.header.len())),
+            );
             for chunk in transmit.contents.chunks(seg) {
                 buf.extend_from_slice(&self.header);
                 buf.extend_from_slice(chunk);
             }
-            transmit.segment_size.map(|size| size + self.header.len())
+            transmit
+                .segment_size
+                .map(|size| size.saturating_add(self.header.len()))
         };
         let sent = self.inner.try_send(&Transmit {
             destination: self.relay_addr,
@@ -119,7 +161,7 @@ impl AsyncUdpSocket for Socks5Socket {
             segment_size,
             src_ip: None,
         });
-        self.spare.put(buf);
+        put_send_buf(buf);
         sent
     }
 
@@ -134,18 +176,19 @@ impl AsyncUdpSocket for Socks5Socket {
             return Poll::Ready(Ok(0));
         }
         let caller_slot = bufs[..room].iter().map(|buf| buf.len()).max().unwrap_or(0);
-        let slot = (caller_slot + MAX_UDP_HEADER).max(1);
+        let slot = caller_slot.saturating_add(MAX_UDP_HEADER).max(1);
         let mut scratch = self.recv.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             let RecvScratch {
                 buffers,
                 metas: raw_metas,
             } = &mut *scratch;
-            if buffers.len() < slot * room {
-                buffers.resize(slot * BATCH_SIZE, 0);
+            let needed = slot.saturating_mul(room);
+            if buffers.len() < needed {
+                buffers.resize(slot.saturating_mul(BATCH_SIZE), 0);
             }
             let count = {
-                let mut chunks = buffers[..slot * room].chunks_mut(slot);
+                let mut chunks = buffers[..needed].chunks_mut(slot);
                 let mut slices: [IoSliceMut<'_>; BATCH_SIZE] = std::array::from_fn(|idx| {
                     if idx < room {
                         IoSliceMut::new(chunks.next().unwrap_or_default())

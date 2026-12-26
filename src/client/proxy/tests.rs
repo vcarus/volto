@@ -386,3 +386,244 @@ async fn concurrent_heal_behind_control_closed_does_not_repeat_retry_cycle() {
     );
     server.abort();
 }
+
+/// Captured `try_send` invocation on a mock socket.
+#[derive(Debug)]
+struct SentTransmit {
+    destination: SocketAddr,
+    contents: Vec<u8>,
+    segment_size: Option<usize>,
+}
+
+/// Mock `AsyncUdpSocket` that records outbound transmits and optionally triggers one re-entrant
+/// `Socks5Socket::try_send` on the first send.
+#[derive(Debug)]
+struct RecordingSocket {
+    local: SocketAddr,
+    sent: Mutex<Vec<SentTransmit>>,
+    reentrant: Mutex<Option<(Arc<Socks5Socket>, Vec<u8>)>>,
+}
+
+impl RecordingSocket {
+    fn new(local: SocketAddr) -> Self {
+        Self {
+            local,
+            sent: Mutex::new(Vec::new()),
+            reentrant: Mutex::new(None),
+        }
+    }
+}
+
+impl AsyncUdpSocket for RecordingSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        unimplemented!("not polled")
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        let nested = self.reentrant.lock().expect("lock").take();
+        if let Some((sock, payload)) = nested {
+            sock.try_send(&Transmit {
+                destination: sock.local_addr().expect("local"),
+                ecn: None,
+                contents: &payload,
+                segment_size: None,
+                src_ip: None,
+            })?;
+        }
+        self.sent.lock().expect("lock").push(SentTransmit {
+            destination: transmit.destination,
+            contents: transmit.contents.to_vec(),
+            segment_size: transmit.segment_size,
+        });
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        _: &mut Context,
+        _: &mut [IoSliceMut<'_>],
+        _: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        1
+    }
+}
+
+fn test_socks5_header() -> Vec<u8> {
+    let target = Address {
+        host: Host::Ip(Ipv4Addr::LOCALHOST.into()),
+        port: 443,
+    };
+    let mut header = Vec::new();
+    put_udp_header(&mut header, &target);
+    header
+}
+
+/// Multi-segment GSO `try_send` prepends the SOCKS5 UDP header to every segment, adjusts
+/// `segment_size`, and leaves the thread-local scratch cleared and reusable.
+#[test]
+fn socks5_socket_frames_gso_segments_and_reuses_thread_local_scratch() {
+    socket::clear_send_buf();
+    let relay: SocketAddr = "127.0.0.1:42000".parse().expect("relay");
+    let peer: SocketAddr = "127.0.0.1:1089".parse().expect("peer");
+    let header = test_socks5_header();
+    let raw = Arc::new(RecordingSocket::new(
+        "127.0.0.1:42001".parse().expect("local"),
+    ));
+    let sock = Socks5Socket::new(raw.clone(), relay, peer, header.clone().into());
+
+    let mut payload = Vec::with_capacity(2500);
+    payload.extend_from_slice(&[0x11u8; 1000]);
+    payload.extend_from_slice(&[0x22u8; 1000]);
+    payload.extend_from_slice(&[0x33u8; 500]);
+
+    sock.try_send(&Transmit {
+        destination: peer,
+        ecn: None,
+        contents: &payload,
+        segment_size: Some(1000),
+        src_ip: None,
+    })
+    .expect("gso send");
+
+    let (len, cap) = socket::send_buf_stats();
+    assert_eq!(len, 0, "retained thread-local scratch must be cleared");
+    assert!(
+        cap >= payload.len() + 3 * header.len() && cap <= socket::MAX_RETAINED_PROXY_SEND_BUF,
+        "retained capacity {cap} out of expected range"
+    );
+
+    let sent = raw.sent.lock().expect("lock");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].destination, relay);
+    assert_eq!(sent[0].segment_size, Some(1000 + header.len()));
+    let expected = [
+        header.as_slice(),
+        &[0x11u8; 1000],
+        header.as_slice(),
+        &[0x22u8; 1000],
+        header.as_slice(),
+        &[0x33u8; 500],
+    ]
+    .concat();
+    assert_eq!(sent[0].contents, expected);
+
+    // A second smaller send reuses the retained buffer without growing capacity.
+    drop(sent);
+    sock.try_send(&Transmit {
+        destination: peer,
+        ecn: None,
+        contents: &[0x44u8; 64],
+        segment_size: None,
+        src_ip: None,
+    })
+    .expect("second send");
+    let (len2, cap2) = socket::send_buf_stats();
+    assert_eq!(len2, 0);
+    assert_eq!(cap2, cap);
+}
+
+/// A `try_send` whose framed size exceeds [`socket::MAX_RETAINED_PROXY_SEND_BUF`] succeeds and
+/// drops the oversized buffer instead of pinning it in thread-local storage.
+#[test]
+fn socks5_socket_drops_oversized_send_scratch_above_cap() {
+    socket::clear_send_buf();
+    let relay: SocketAddr = "127.0.0.1:42010".parse().expect("relay");
+    let peer: SocketAddr = "127.0.0.1:1089".parse().expect("peer");
+    let header = test_socks5_header();
+    let raw = Arc::new(RecordingSocket::new(
+        "127.0.0.1:42011".parse().expect("local"),
+    ));
+    let sock = Socks5Socket::new(raw.clone(), relay, peer, header.clone().into());
+
+    // Seed the thread-local buffer with a normal send first.
+    sock.try_send(&Transmit {
+        destination: peer,
+        ecn: None,
+        contents: &[0x55u8; 128],
+        segment_size: None,
+        src_ip: None,
+    })
+    .expect("seed send");
+    assert!(socket::send_buf_stats().1 > 0);
+
+    // Send a batch larger than the 256 KiB retention cap.
+    let big = vec![0x77u8; socket::MAX_RETAINED_PROXY_SEND_BUF + 1024];
+    sock.try_send(&Transmit {
+        destination: peer,
+        ecn: None,
+        contents: &big,
+        segment_size: None,
+        src_ip: None,
+    })
+    .expect("oversized send");
+
+    let (len, cap) = socket::send_buf_stats();
+    assert_eq!(len, 0);
+    assert_eq!(
+        cap, 0,
+        "oversized send buffer must be dropped instead of retained"
+    );
+
+    let sent = raw.sent.lock().expect("lock");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].contents.len(), header.len() + big.len());
+}
+
+/// Re-entering `Socks5Socket::try_send` from inside `inner.try_send` on the same thread never
+/// panics on `RefCell` borrow conflicts, keeps both framed datagrams intact, and retains the
+/// larger scratch buffer within the retention cap.
+#[test]
+fn socks5_socket_try_send_reentrant_call_does_not_panic_and_keeps_larger_scratch() {
+    socket::clear_send_buf();
+    let relay: SocketAddr = "127.0.0.1:42020".parse().expect("relay");
+    let peer: SocketAddr = "127.0.0.1:1089".parse().expect("peer");
+    let header = test_socks5_header();
+    let raw = Arc::new(RecordingSocket::new(
+        "127.0.0.1:42021".parse().expect("local"),
+    ));
+    let sock = Arc::new(Socks5Socket::new(
+        raw.clone(),
+        relay,
+        peer,
+        header.clone().into(),
+    ));
+
+    let nested_payload = vec![0xbbu8; 4096];
+    let outer_payload = vec![0xaau8; 128];
+    *raw.reentrant.lock().expect("lock") = Some((Arc::clone(&sock), nested_payload.clone()));
+
+    sock.try_send(&Transmit {
+        destination: peer,
+        ecn: None,
+        contents: &outer_payload,
+        segment_size: None,
+        src_ip: None,
+    })
+    .expect("re-entrant outer send");
+
+    let sent = raw.sent.lock().expect("lock");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[0].contents,
+        [header.as_slice(), nested_payload.as_slice()].concat()
+    );
+    assert_eq!(
+        sent[1].contents,
+        [header.as_slice(), outer_payload.as_slice()].concat()
+    );
+
+    let (len, cap) = socket::send_buf_stats();
+    assert_eq!(len, 0);
+    assert!(
+        cap >= header.len() + nested_payload.len() && cap <= socket::MAX_RETAINED_PROXY_SEND_BUF,
+        "expected larger nested scratch buffer to stay retained, got {cap}"
+    );
+}
