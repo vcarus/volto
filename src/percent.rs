@@ -102,6 +102,92 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use std::fmt::{self, Write as _};
+
+    use super::{encode_template_host, hex_value, is_unreserved};
+
+    /// Zero-heap stack `fmt::Write` sink for proving `TemplateHost::fmt` without allocating.
+    struct StackSink {
+        buf: [u8; 12],
+        len: usize,
+    }
+
+    impl fmt::Write for StackSink {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let bytes = s.as_bytes();
+            if self.len + bytes.len() > self.buf.len() {
+                return Err(fmt::Error);
+            }
+            let mut i = 0;
+            while i < bytes.len() {
+                self.buf[self.len + i] = bytes[i];
+                i += 1;
+            }
+            self.len += bytes.len();
+            Ok(())
+        }
+    }
+
+    /// Proves with zero heap allocation over all symbolic `0..=3`-byte ASCII slices (`< 8` bytes)
+    /// that `encode_template_host` emits at most `3 * input.len()` bytes consisting strictly of
+    /// RFC 3986 §2.3 unreserved characters and uppercase `%XX` escapes for reserved bytes, and
+    /// that decoding those tokens recovers the exact original input bytes (D169).
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn proof_percent_template_host_encoding_and_hex_roundtrip() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 3);
+        kani::assume(raw[0] <= 0x7f && raw[1] <= 0x7f && raw[2] <= 0x7f);
+
+        let input = std::str::from_utf8(&raw[..len]).expect("ASCII slice is valid UTF-8");
+        let mut sink = StackSink {
+            buf: [0u8; 12],
+            len: 0,
+        };
+        write!(&mut sink, "{}", encode_template_host(input)).expect("fits 12-byte stack sink");
+
+        assert!(sink.len <= 3 * len);
+
+        let mut decoded = [0u8; 4];
+        let mut decoded_len = 0usize;
+        let mut i = 0usize;
+        while i < sink.len {
+            let b = sink.buf[i];
+            if b == b'%' {
+                assert!(i + 2 < sink.len);
+                let hi_byte = sink.buf[i + 1];
+                let lo_byte = sink.buf[i + 2];
+                assert!(matches!(hi_byte, b'0'..=b'9' | b'A'..=b'F'));
+                assert!(matches!(lo_byte, b'0'..=b'9' | b'A'..=b'F'));
+                let hi = hex_value(hi_byte).expect("valid uppercase hex");
+                let lo = hex_value(lo_byte).expect("valid uppercase hex");
+                let orig = (hi << 4) | lo;
+                assert!(!is_unreserved(orig));
+                assert!(decoded_len < decoded.len());
+                decoded[decoded_len] = orig;
+                decoded_len += 1;
+                i += 3;
+            } else {
+                assert!(is_unreserved(b));
+                assert!(decoded_len < decoded.len());
+                decoded[decoded_len] = b;
+                decoded_len += 1;
+                i += 1;
+            }
+        }
+
+        assert_eq!(decoded_len, len);
+        let mut k = 0usize;
+        while k < len {
+            assert_eq!(decoded[k], raw[k]);
+            k += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;

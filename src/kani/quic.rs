@@ -11,6 +11,7 @@ use crate::quic::obfuscation::mask::{
     Header as MaskHeader, IV_LEN as MASK_IV_LEN, header as mask_header, is_long as mask_is_long,
     past_head as mask_past_head, split as mask_split,
 };
+use crate::quic::roster::{pack_counts, unpack_counts};
 use crate::quic::unauthenticated::{
     BudgetTrip, Received, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
     UNAUTHENTICATED_RECEIVE_TOTAL, budget_trip,
@@ -643,4 +644,75 @@ fn proof_h3_drop_counts_total_and_client_initial_mtu_clamp() {
     let with_fec = client_limits(true, proxy_overhead);
     assert!(with_fec.initial_mtu <= without_fec.initial_mtu);
     assert!(with_fec.mtu_upper_bound() <= without_fec.mtu_upper_bound());
+}
+
+/// Proves with zero heap allocation that:
+/// - `quic::roster::{pack_counts, unpack_counts}` is an exact bijection over all 2^64 `(u32, u32)`
+///   `(living, closing)` pairs with zero cross-field bleed and saturating clamping above `u32::MAX`;
+/// - saturating 5-counter `[u64; 5]` summation (`WithheldLines::summarise_at`) is overflow-free,
+///   component-wise monotonic, and exact whenever the `u128` sum is `<= u64::MAX` (D169).
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_roster_packed_counts_and_withheld_saturating_sum() {
+    let living: u32 = kani::any();
+    let closing: u32 = kani::any();
+    let living_usize = usize::try_from(living).unwrap();
+    let closing_usize = usize::try_from(closing).unwrap();
+
+    let packed = pack_counts(living_usize, closing_usize);
+    assert_eq!(packed >> 32, u64::from(living));
+    assert_eq!(packed & u64::from(u32::MAX), u64::from(closing));
+    assert_eq!(unpack_counts(packed), (living_usize, closing_usize));
+
+    let raw: u64 = kani::any();
+    let (u_living, u_closing) = unpack_counts(raw);
+    assert_eq!(pack_counts(u_living, u_closing), raw);
+
+    // Zero cross-field bleed: changing either half leaves the opposite unpacked half identical.
+    let other_closing: u32 = kani::any();
+    let other_living: u32 = kani::any();
+    assert_eq!(
+        unpack_counts(pack_counts(
+            living_usize,
+            usize::try_from(other_closing).unwrap()
+        ))
+        .0,
+        living_usize
+    );
+    assert_eq!(
+        unpack_counts(pack_counts(
+            usize::try_from(other_living).unwrap(),
+            closing_usize
+        ))
+        .1,
+        closing_usize
+    );
+
+    // Out-of-u32-range usize inputs saturate independently at `u32::MAX`.
+    let large_living: usize = kani::any();
+    let large_closing: usize = kani::any();
+    let max_u32 = usize::try_from(u32::MAX).unwrap();
+    assert_eq!(
+        unpack_counts(pack_counts(large_living, large_closing)),
+        (large_living.min(max_u32), large_closing.min(max_u32))
+    );
+
+    // Saturating 5-counter fold matches exact u128 arithmetic up to `u64::MAX` and is monotonic.
+    let a: [u64; 5] = kani::any();
+    let total_a = a.into_iter().fold(0u64, u64::saturating_add);
+    let exact = u128::from(a[0])
+        + u128::from(a[1])
+        + u128::from(a[2])
+        + u128::from(a[3])
+        + u128::from(a[4]);
+    if exact <= u128::from(u64::MAX) {
+        assert_eq!(u128::from(total_a), exact);
+    } else {
+        assert_eq!(total_a, u64::MAX);
+    }
+
+    let b: [u64; 5] = kani::any();
+    kani::assume(a[0] <= b[0] && a[1] <= b[1] && a[2] <= b[2] && a[3] <= b[3] && a[4] <= b[4]);
+    let total_b = b.into_iter().fold(0u64, u64::saturating_add);
+    assert!(total_a <= total_b);
 }

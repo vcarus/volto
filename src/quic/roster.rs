@@ -50,14 +50,14 @@ impl Slots {
 /// Packs `(living, closing)` slot counts into one `u64` (`living` in the high 32 bits, `closing`
 /// in the low 32 bits), saturating each half at `u32::MAX` so [`Roster::counts`] reads both halves
 /// tear-free without locking `Slots`.
-fn pack_counts(living: usize, closing: usize) -> u64 {
+pub(crate) fn pack_counts(living: usize, closing: usize) -> u64 {
     let living = u32::try_from(living).unwrap_or(u32::MAX);
     let closing = u32::try_from(closing).unwrap_or(u32::MAX);
     (u64::from(living) << 32) | u64::from(closing)
 }
 
 /// Unpacks `(living, closing)` slot counts written by [`pack_counts`].
-fn unpack_counts(raw: u64) -> (usize, usize) {
+pub(crate) fn unpack_counts(raw: u64) -> (usize, usize) {
     let living = usize::try_from(raw >> 32).unwrap_or(usize::MAX);
     let closing = usize::try_from(raw & u64::from(u32::MAX)).unwrap_or(usize::MAX);
     (living, closing)
