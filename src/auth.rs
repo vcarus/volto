@@ -224,13 +224,12 @@ impl Authenticator {
 
         // RFC 7617 §2: `user-id ":" password`, split at the *first* colon since a password may
         // contain colons of its own.
-        let colon = decoded
-            .iter()
-            .position(|byte| *byte == b':')
-            .ok_or(Denied::Malformed(
-                "credentials have no user-id/password colon",
-            ))?;
-        let (username, password) = (&decoded[..colon], &decoded[colon + 1..]);
+        let (username, password) =
+            decoded
+                .split_once(|&byte| byte == b':')
+                .ok_or(Denied::Malformed(
+                    "credentials have no user-id/password colon",
+                ))?;
 
         self.verify(username, password)
             .ok_or_else(|| Denied::Rejected {

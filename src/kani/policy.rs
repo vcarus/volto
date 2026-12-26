@@ -11,6 +11,7 @@ use crate::policy::{Policy, routed_form, v4_mask, v6_mask};
 /// - `v4_mask` (`0..=32`) and `v6_mask` (`0..=128`) never panic or overflow and produce the exact
 ///   leading-ones network mask (D14, D169).
 #[kani::proof]
+#[kani::unwind(52)]
 fn proof_policy_routed_form_and_never_allowed_bounds() {
     // 1. Idempotence of `routed_form` over arbitrary IPv4 and IPv6 addresses.
     let raw_v4 = IpAddr::V4(Ipv4Addr::from_bits(kani::any::<u32>()));

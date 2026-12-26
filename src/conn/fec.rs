@@ -61,12 +61,12 @@ impl Fec {
             tunnel::refuse(&mut stream, Status::SERVICE_UNAVAILABLE).await;
             return;
         };
-        let mut fields = h3api::Fields::new();
-        fields.append("capsule-protocol", FieldValue::from_static("?1"));
+        static CAPSULE_FIELDS: [(&str, FieldValue); 1] =
+            [("capsule-protocol", FieldValue::from_static("?1"))];
         if !tunnel::respond(
             &mut stream,
             Status::OK,
-            fields,
+            h3api::Fields::from_static(&CAPSULE_FIELDS),
             "failed to send 200 for a fec flow",
             "gave up on a 200 the peer would not take for a fec flow",
         )

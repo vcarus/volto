@@ -595,7 +595,7 @@ fn model_check_fec_unprotected_epoch_transition() {
 }
 
 // ---------------------------------------------------------------------------
-// 10. FEC Decoder ring wraparound and reduced row-echelon pivot invariants (D150, D169)
+// 11. FEC Decoder ring wraparound and reduced row-echelon pivot invariants (D150, D169)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -970,6 +970,8 @@ fn sigusr1_logs_live_server_status_and_keeps_serving() {
         "closing_slots=0",
         "unauthenticated_charge=0",
         "fec_flows=0",
+        "fec_active_senders=0",
+        "fec_active_receivers=0",
         "refused_gate_other=1",
     ] {
         assert!(
