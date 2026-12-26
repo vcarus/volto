@@ -278,7 +278,7 @@ sudo chgrp volto /etc/volto/ech.pem
 sudo chmod 0640 /etc/volto/ech.pem
 ```
 
-`ech-keygen` prints the base64 ECHConfigList (`volto ech-config /etc/volto/ech.pem` prints it again later, and `volto ech-config --details /etc/volto/ech.pem` also writes decoded `config_id`, `public_name`, `maximum_name_length`, and KEM/KDF/AEAD cipher suites to stderr). Set `ech_key = "/etc/volto/ech.pem"` under `[server]` and run `systemctl reload volto`; the reload log reports `ech=true`, `ech_config_id` and `ech_public_name`.
+`ech-keygen` prints the base64 ECHConfigList (`volto ech-config /etc/volto/ech.pem` prints it again later, and `volto ech-config --details /etc/volto/ech.pem` also writes decoded `config_id`, `kem`, `public_name`, and `max_name_length` to stderr). Set `ech_key = "/etc/volto/ech.pem"` under `[server]` and run `systemctl reload volto`; the reload log reports `ech=true`, `ech_config_id` and `ech_public_name`.
 
 Choose an unremarkable `public_name` unrelated to the server, keep it **out** of `[security].expected_sni` (which checks only the decrypted inner SNI; see [Encrypted Client Hello](configuration.md#encrypted-client-hello)), and treat the ECHConfigList as a secret credential. In Surge, add `ech-config=AEX+DQBB…` to the `masque` policy line; in sing-box, populate `tls.ech.config` ([sing-box](#sing-box)).
 
