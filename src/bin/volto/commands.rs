@@ -1,7 +1,7 @@
 //! Offline key-management subcommands for `volto` (`ech-keygen`, `ech-config`, and
 //! `ml-dsa-keygen`), which read or write key files without starting the server.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail, ensure};
 use clap::Subcommand;
@@ -99,6 +99,14 @@ pub(super) fn run_command(command: &Command) -> Result<()> {
             replaces,
             max_name_length,
         } => {
+            if let Some(replaces_path) = replaces.as_deref() {
+                ensure!(
+                    !same_key_path(out, replaces_path),
+                    "--out and --replaces name the same file ({}); give --out a new path \
+                     distinct from --replaces so dual-key ECH rotation preserves the retiring key",
+                    out.display()
+                );
+            }
             let replaced = replaces
                 .as_deref()
                 .map(|path| volto::tls::EchKey::load_as("--replaces", path))
@@ -175,4 +183,162 @@ pub(super) fn run_command(command: &Command) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Returns true when `a` and `b` refer to the same key file path or inode, so `ech-keygen`
+/// refuses `--out == --replaces` before reading key material or generating X25519 keys (D115).
+fn same_key_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if std::path::absolute(a)
+        .ok()
+        .zip(std::path::absolute(b).ok())
+        .is_some_and(|(abs_a, abs_b)| abs_a == abs_b)
+    {
+        return true;
+    }
+    if std::fs::canonicalize(a)
+        .ok()
+        .zip(std::fs::canonicalize(b).ok())
+        .is_some_and(|(canon_a, canon_b)| canon_a == canon_b)
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if std::fs::metadata(a)
+            .ok()
+            .zip(std::fs::metadata(b).ok())
+            .is_some_and(|(meta_a, meta_b)| {
+                meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{Command, run_command, same_key_path};
+
+    /// Temporary directory removed on drop so CLI unit tests leave no scratch files behind.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "volto-cmd-test-{label}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp test directory");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ech_keygen_rejects_identical_out_and_replaces_before_reading() {
+        let dir = TempDir::new("identical");
+        let missing = dir.path().join("missing-ech.key");
+        let err = run_command(&Command::EchKeygen {
+            public_name: Some("public.example".into()),
+            out: missing.clone(),
+            config_id: Some(7),
+            replaces: Some(missing),
+            max_name_length: None,
+        })
+        .expect_err("identical --out and --replaces must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--out and --replaces name the same file"),
+            "{msg}"
+        );
+        assert!(msg.contains("dual-key ECH rotation"), "{msg}");
+    }
+
+    #[test]
+    fn ech_keygen_rejects_dot_relative_symlink_and_hardlink_collisions() {
+        let dir = TempDir::new("aliases");
+        let existing = dir.path().join("ech.key");
+        fs::write(&existing, b"not a valid pem").expect("write placeholder file");
+
+        let dot_relative = dir.path().join(".").join("ech.key");
+        assert!(same_key_path(&dot_relative, &existing));
+        let err = run_command(&Command::EchKeygen {
+            public_name: Some("public.example".into()),
+            out: dot_relative,
+            config_id: Some(9),
+            replaces: Some(existing.clone()),
+            max_name_length: None,
+        })
+        .expect_err("./ech.key vs ech.key must fail before reading invalid PEM");
+        assert!(
+            err.to_string()
+                .contains("--out and --replaces name the same file"),
+            "{err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let symlink = dir.path().join("ech-link.key");
+            std::os::unix::fs::symlink(&existing, &symlink).expect("create symlink");
+            assert!(same_key_path(&symlink, &existing));
+
+            let hardlink = dir.path().join("ech-hard.key");
+            fs::hard_link(&existing, &hardlink).expect("create hardlink");
+            assert!(same_key_path(&hardlink, &existing));
+        }
+    }
+
+    #[test]
+    fn ech_keygen_succeeds_with_distinct_out_and_replaces() {
+        let dir = TempDir::new("distinct");
+        let first = dir.path().join("ech-old.key");
+        let second = dir.path().join("ech-new.key");
+        assert!(!same_key_path(&second, &first));
+
+        run_command(&Command::EchKeygen {
+            public_name: Some("public.example".into()),
+            out: first.clone(),
+            config_id: Some(11),
+            replaces: None,
+            max_name_length: Some(32),
+        })
+        .expect("generate initial ECH key");
+
+        run_command(&Command::EchKeygen {
+            public_name: None,
+            out: second.clone(),
+            config_id: Some(12),
+            replaces: Some(first.clone()),
+            max_name_length: None,
+        })
+        .expect("rotate to distinct --out path");
+
+        assert!(first.exists());
+        assert!(second.exists());
+        assert_ne!(
+            fs::read(&first).expect("read first key"),
+            fs::read(&second).expect("read second key")
+        );
+    }
 }
