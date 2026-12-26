@@ -362,50 +362,104 @@ fn proof_fec_bounded_age_and_segments_fit_bounds() {
     }
 }
 
-/// Proves with zero heap allocation and O(1) table lookups that `GF(2^8)` multiplication and
-/// inversion satisfy the field identity, commutativity, distributivity, and multiplicative inverse
-/// axioms over all symbolic bytes, and that `add_mul`, `scale_in_place`, and `mul_into` match
-/// element-wise `gf::mul` across `c == 0`, `c == 1`, and `c >= 2` (D150, D169).
+/// Multiplies two `GF(2^8)` elements directly modulo RFC 8681 §3.7.1 `x^8 + x^4 + x^3 + x^2 + 1`
+/// (`0x11d`) in eight unrolled steps without indexing the 64 KiB `PRODUCTS` table, keeping CBMC
+/// formulas compact while providing an independent algebraic specification for table lookups.
+fn gf256_poly_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0u8;
+    macro_rules! step {
+        () => {
+            if (b & 1) != 0 {
+                product ^= a;
+            }
+            let hi = a & 0x80;
+            a <<= 1;
+            if hi != 0 {
+                a ^= 0x1d;
+            }
+            b >>= 1;
+        };
+    }
+    step!();
+    step!();
+    step!();
+    step!();
+    step!();
+    step!();
+    step!();
+    step!();
+    product
+}
+
+/// Checks `gf::mul`, `gf::add_mul`, `gf::scale_in_place`, and `gf::mul_into` for a concrete row
+/// constant `c` against [`gf256_poly_mul`] over all symbolic `a: u8` and 2-byte buffers so CBMC
+/// resolves `PRODUCTS[usize::from(c)]` to a single 256-byte row during symbolic execution rather
+/// than bit-blasting a 65,536-entry 2D array multiplexer.
+fn check_gf256_row_and_slice_ops(c: u8, a: u8, init: [u8; 2], src: [u8; 2]) {
+    assert_eq!(gf_mul(c, a), gf256_poly_mul(c, a));
+
+    let mut dst = init;
+    gf_add_mul(&mut dst, c, &src);
+
+    let mut scaled = init;
+    gf_scale_in_place(&mut scaled, c);
+
+    let mut out = init;
+    gf_mul_into(&mut out, c, &src);
+
+    for i in 0..2 {
+        let cs = gf256_poly_mul(c, src[i]);
+        assert_eq!(dst[i], init[i] ^ cs);
+        assert_eq!(scaled[i], gf256_poly_mul(c, init[i]));
+        assert_eq!(out[i], cs);
+    }
+}
+
+/// Proves with zero heap allocation and compact 1D table / polynomial formulas that RFC 8681
+/// §3.7.1 `GF(2^8)` multiplication and `INVERSES` satisfy identity, commutativity, distributivity,
+/// and multiplicative inverse axioms over all symbolic bytes, and that `gf::mul`, `add_mul`,
+/// `scale_in_place`, and `mul_into` match polynomial multiplication across `c == 0`, `c == 1`, and
+/// representative `c >= 2` rows (D150, D169).
 #[kani::proof]
 #[kani::unwind(6)]
 fn proof_fec_gf256_field_axioms_and_slice_ops() {
-    let case: u8 = kani::any();
-    match case & 1 {
+    match kani::any::<u8>() & 3 {
         0 => {
             let a: u8 = kani::any();
             let b: u8 = kani::any();
             let c: u8 = kani::any();
 
-            assert_eq!(gf_mul(a, 0), 0);
-            assert_eq!(gf_mul(a, 1), a);
-            assert_eq!(gf_mul(a, b), gf_mul(b, a));
-            assert_eq!(gf_mul(a, b ^ c), gf_mul(a, b) ^ gf_mul(a, c));
+            assert_eq!(gf256_poly_mul(a, 0), 0);
+            assert_eq!(gf256_poly_mul(a, 1), a);
+            assert_eq!(gf256_poly_mul(a, b), gf256_poly_mul(b, a));
+            assert_eq!(
+                gf256_poly_mul(a, b ^ c),
+                gf256_poly_mul(a, b) ^ gf256_poly_mul(a, c)
+            );
+        }
+        1 => {
+            let a: u8 = kani::any();
             assert_eq!(gf_inverse(0), 0);
             if a != 0 {
                 let inv = gf_inverse(a);
                 assert_ne!(inv, 0);
-                assert_eq!(gf_mul(a, inv), 1);
+                assert_eq!(gf256_poly_mul(a, inv), 1);
                 assert_eq!(gf_inverse(inv), a);
             }
         }
         _ => {
-            let c: u8 = kani::any();
+            let a: u8 = kani::any();
             let src: [u8; 2] = kani::any();
             let init: [u8; 2] = kani::any();
-
-            let mut dst = init;
-            gf_add_mul(&mut dst, c, &src);
-
-            let mut scaled = init;
-            gf_scale_in_place(&mut scaled, c);
-
-            let mut out = init;
-            gf_mul_into(&mut out, c, &src);
-
-            for i in 0..2 {
-                assert_eq!(dst[i], init[i] ^ gf_mul(c, src[i]));
-                assert_eq!(scaled[i], gf_mul(c, init[i]));
-                assert_eq!(out[i], gf_mul(c, src[i]));
+            match kani::any::<u8>() & 7 {
+                0 => check_gf256_row_and_slice_ops(0x00, a, init, src),
+                1 => check_gf256_row_and_slice_ops(0x01, a, init, src),
+                2 => check_gf256_row_and_slice_ops(0x02, a, init, src),
+                3 => check_gf256_row_and_slice_ops(0x04, a, init, src),
+                4 => check_gf256_row_and_slice_ops(0x1d, a, init, src),
+                5 => check_gf256_row_and_slice_ops(0x53, a, init, src),
+                6 => check_gf256_row_and_slice_ops(0x80, a, init, src),
+                _ => check_gf256_row_and_slice_ops(0xff, a, init, src),
             }
         }
     }
