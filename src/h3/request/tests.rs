@@ -527,3 +527,136 @@ fn streaming_decode_preserves_qpack_and_size_error_precedence() {
     assert_eq!(err.code(), Code::H3_EXCESSIVE_LOAD);
     assert!(err.is_field_section_too_large());
 }
+
+/// The single-pass 256-byte LUT validator matches the two-pass reference predicates on every byte
+/// `0..=255`, every `%XY` pair, and malformed percent-encoding boundary shapes.
+#[test]
+fn uri_lut_single_pass_matches_reference_predicates() {
+    fn ref_is_pchar(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@".contains(&byte)
+    }
+
+    fn ref_pct_complete(component: &[u8]) -> bool {
+        component.split(|byte| *byte == b'%').skip(1).all(|after| {
+            after
+                .get(..2)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+        })
+    }
+
+    fn ref_authority(bytes: &[u8]) -> bool {
+        bytes
+            .iter()
+            .all(|byte| ref_is_pchar(*byte) || matches!(byte, b'[' | b']'))
+            && ref_pct_complete(bytes)
+    }
+
+    fn ref_path(bytes: &[u8]) -> bool {
+        bytes
+            .iter()
+            .all(|byte| ref_is_pchar(*byte) || *byte == b'/')
+            && ref_pct_complete(bytes)
+    }
+
+    fn ref_query(bytes: &[u8]) -> bool {
+        bytes
+            .iter()
+            .all(|byte| ref_is_pchar(*byte) || matches!(byte, b'/' | b'?'))
+            && ref_pct_complete(bytes)
+    }
+
+    // Exhaustive check across all 256 single-byte values for each component and parser entry point.
+    for byte in 0u8..=255 {
+        let single = [byte];
+        assert_eq!(
+            is_valid_uri_component(&single, URI_AUTHORITY),
+            ref_authority(&single),
+            "authority LUT mismatch for byte 0x{byte:02x}"
+        );
+        assert_eq!(
+            uri_authority(&single).is_ok(),
+            ref_authority(&single),
+            "uri_authority mismatch for byte 0x{byte:02x}"
+        );
+        assert_eq!(
+            is_valid_uri_component(&single, URI_PATH),
+            ref_path(&single),
+            "path LUT mismatch for byte 0x{byte:02x}"
+        );
+        assert_eq!(
+            is_valid_uri_component(&single, URI_QUERY),
+            ref_query(&single),
+            "query LUT mismatch for byte 0x{byte:02x}"
+        );
+
+        let path_sample = [b'/', byte];
+        let expected_path = if byte == b'?' {
+            // `/?` splits into path `/` and empty query ``, both valid.
+            true
+        } else {
+            ref_path(&path_sample)
+        };
+        assert_eq!(
+            split_target(&path_sample, true).is_ok(),
+            expected_path,
+            "split_target path mismatch for byte 0x{byte:02x}"
+        );
+
+        let query_sample = [b'/', b'?', byte];
+        assert_eq!(
+            split_target(&query_sample, true).is_ok(),
+            ref_query(&[byte]),
+            "split_target query mismatch for byte 0x{byte:02x}"
+        );
+    }
+
+    // Exhaustive check across all 65,536 `%XY` pairs.
+    for x in 0u8..=255 {
+        for y in 0u8..=255 {
+            let pct = [b'%', x, y];
+            let expected = x.is_ascii_hexdigit() && y.is_ascii_hexdigit();
+            assert_eq!(is_valid_uri_component(&pct, URI_AUTHORITY), expected);
+            assert_eq!(is_valid_uri_component(&pct, URI_PATH), expected);
+            assert_eq!(is_valid_uri_component(&pct, URI_QUERY), expected);
+        }
+    }
+
+    // Boundary shapes: trailing `%`/`%A`, chained/nested `%`, brackets, `/`, `?`, `#`, controls,
+    // and non-ASCII bytes.
+    let cases: &[&[u8]] = &[
+        b"",
+        b"%",
+        b"%A",
+        b"%41",
+        b"%41%",
+        b"%41%4",
+        b"%41%42",
+        b"%%41",
+        b"%4%",
+        b"%41 ",
+        b"[::1]:443",
+        b"/a/b?c=1&d=%2F",
+        b"/a#frag",
+        b"\x00",
+        b"\x7f",
+        b"\x80",
+        b"\xff",
+    ];
+    for &case in cases {
+        assert_eq!(
+            is_valid_uri_component(case, URI_AUTHORITY),
+            ref_authority(case),
+            "authority mismatch for {case:?}"
+        );
+        assert_eq!(
+            is_valid_uri_component(case, URI_PATH),
+            ref_path(case),
+            "path mismatch for {case:?}"
+        );
+        assert_eq!(
+            is_valid_uri_component(case, URI_QUERY),
+            ref_query(case),
+            "query mismatch for {case:?}"
+        );
+    }
+}

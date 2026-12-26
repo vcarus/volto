@@ -318,11 +318,7 @@ pub(super) fn uri_authority(authority: &[u8]) -> Result<&str, Violation> {
         return Err(malformed("an empty :authority"));
     }
 
-    if !authority
-        .iter()
-        .all(|byte| is_pchar(*byte) || matches!(byte, b'[' | b']'))
-        || !percent_encoding_is_complete(authority)
-    {
+    if !is_valid_uri_component(authority, URI_AUTHORITY) {
         return Err(invalid());
     }
 
@@ -353,17 +349,10 @@ fn split_target(target: &[u8], extended: bool) -> Result<(&str, Option<&str>), V
         .split_once(|&byte| byte == b'?')
         .map_or((target, None), |(path, query)| (path, Some(query)));
 
-    if !path.iter().all(|byte| is_pchar(*byte) || *byte == b'/')
-        || !percent_encoding_is_complete(path)
-    {
+    if !is_valid_uri_component(path, URI_PATH) {
         return Err(malformed("a :path with a character no path may contain"));
     }
-    if !query.is_none_or(|query| {
-        query
-            .iter()
-            .all(|byte| is_pchar(*byte) || matches!(byte, b'/' | b'?'))
-            && percent_encoding_is_complete(query)
-    }) {
+    if !query.is_none_or(|query| is_valid_uri_component(query, URI_QUERY)) {
         return Err(malformed("a :path with a character no query may contain"));
     }
 
@@ -399,22 +388,102 @@ fn owned_ascii(
     }
 }
 
-/// Whether `byte` is an RFC 3986 §3.3 `pchar`, or the "%" one begins with.
-///
-/// `unreserved / pct-encoded / sub-delims / ":" / "@"`. The two hex digits after a "%" are
-/// [`percent_encoding_is_complete`]'s to check.
-fn is_pchar(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@".contains(&byte)
-}
+/// Bitflag for RFC 3986 §3.3 `pchar` excluding `%` (`unreserved / sub-delims / ":" / "@"`).
+const URI_PCHAR: u8 = 1 << 0;
+/// Bitflag for RFC 3986 §2.3 `HEXDIG` (`0-9`, `A-F`, `a-f`).
+const URI_HEXDIG: u8 = 1 << 1;
+/// Bitflag for IP-literal brackets (`[` and `]`), permitted in `:authority` (RFC 3986 §3.2).
+const URI_BRACKET: u8 = 1 << 2;
+/// Bitflag for `/`, permitted in `:path` and query (RFC 3986 §3.3, §3.4).
+const URI_SLASH: u8 = 1 << 3;
+/// Bitflag for `?`, permitted in query (RFC 3986 §3.4).
+const URI_QUESTION: u8 = 1 << 4;
 
-/// Whether every "%" in `component` begins a `pct-encoded`, which RFC 3986 §2.1 writes as
-/// `"%" HEXDIG HEXDIG`.
-fn percent_encoding_is_complete(component: &[u8]) -> bool {
-    component.split(|byte| *byte == b'%').skip(1).all(|after| {
-        after
-            .get(..2)
-            .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
-    })
+/// Allowed non-`%` byte mask for `:authority` (RFC 3986 §3.2).
+const URI_AUTHORITY: u8 = URI_PCHAR | URI_BRACKET;
+/// Allowed non-`%` byte mask for `:path` (RFC 3986 §3.3).
+const URI_PATH: u8 = URI_PCHAR | URI_SLASH;
+/// Allowed non-`%` byte mask for query (RFC 3986 §3.4).
+const URI_QUERY: u8 = URI_PCHAR | URI_SLASH | URI_QUESTION;
+
+/// Compile-time 256-byte character class table for single-pass RFC 3986 target validation.
+///
+/// `%` intentionally carries no flags so [`is_valid_uri_component`] always routes it to the inline
+/// `pct-encoded` check (`%` HEXDIG HEXDIG).
+const URI_BYTE_FLAGS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    let mut byte = 0u8;
+    loop {
+        let mut flags = 0u8;
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+            )
+        {
+            flags |= URI_PCHAR;
+        }
+        if byte.is_ascii_hexdigit() {
+            flags |= URI_HEXDIG;
+        }
+        if matches!(byte, b'[' | b']') {
+            flags |= URI_BRACKET;
+        }
+        if byte == b'/' {
+            flags |= URI_SLASH;
+        }
+        if byte == b'?' {
+            flags |= URI_QUESTION;
+        }
+        table[b] = flags;
+        if byte == u8::MAX {
+            break;
+        }
+        b += 1;
+        byte += 1;
+    }
+    table
+};
+
+/// Validates every byte of `bytes` against `allowed` in [`URI_BYTE_FLAGS`] while checking inline
+/// that every `%` introduces a complete RFC 3986 §2.1 `pct-encoded` (`%` HEXDIG HEXDIG).
+fn is_valid_uri_component(bytes: &[u8], allowed: u8) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if URI_BYTE_FLAGS[usize::from(byte)] & allowed != 0 {
+            i += 1;
+        } else if byte == b'%' {
+            if i + 2 >= bytes.len()
+                || URI_BYTE_FLAGS[usize::from(bytes[i + 1])] & URI_HEXDIG == 0
+                || URI_BYTE_FLAGS[usize::from(bytes[i + 2])] & URI_HEXDIG == 0
+            {
+                return false;
+            }
+            // Both `HEXDIG` bytes are ASCII alphanumerics (a subset of `URI_PCHAR`), so advancing
+            // by 3 cannot skip a disallowed byte.
+            i += 3;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// Adds one regular field, applying RFC 9114 §4.2's rules on the way.
