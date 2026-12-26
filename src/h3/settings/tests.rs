@@ -350,3 +350,86 @@ fn arbitrary_bytes_never_panic_the_settings_parser() {
         let _ = parse_settings(Role::Server, &payload);
     });
 }
+
+/// Reference oracle for `parse_settings` backed directly by a `HashSet`, used to verify that
+/// `Seen`'s inline-to-overflow promotion and every RFC 9114 §7.2.4 / RFC 9297 §2.1.1 / RFC 8441 /
+/// D139 rule match across arbitrary pair sequences.
+fn reference_parse_settings(pairs: &[(u64, u64)]) -> Result<Settings, Code> {
+    let mut settings = Settings::default();
+    let mut seen = HashSet::new();
+    for &(id, value) in pairs {
+        if RESERVED_HTTP2_SETTINGS.contains(&id) {
+            return Err(Code::H3_SETTINGS_ERROR);
+        }
+        if !seen.insert(id) {
+            return Err(Code::H3_SETTINGS_ERROR);
+        }
+        match id {
+            SETTING_H3_DATAGRAM => match value {
+                0 => settings.datagrams = false,
+                1 => settings.datagrams = true,
+                _ => return Err(Code::H3_SETTINGS_ERROR),
+            },
+            SETTING_ENABLE_CONNECT_PROTOCOL => settings.connect_protocol = value,
+            SETTING_VOLTO_FEC => settings.fec = value == 1,
+            SETTING_VOLTO_SESSION => settings.session = value == 1,
+            _ => {}
+        }
+    }
+    Ok(settings)
+}
+
+/// Structured SETTINGS payloads spanning known, reserved, grease, unknown, and duplicate
+/// identifiers across both sides of `SEEN_INLINE_CAP` must agree with the `HashSet` reference
+/// oracle for both roles.
+#[test]
+fn structured_settings_match_hashset_oracle_across_seen_overflow() {
+    use proptest::prelude::*;
+
+    let id_strategy = prop_oneof![
+        3 => prop::sample::select(vec![
+            SETTING_H3_DATAGRAM,
+            SETTING_ENABLE_CONNECT_PROTOCOL,
+            SETTING_VOLTO_FEC,
+            SETTING_VOLTO_SESSION,
+            SETTING_QPACK_MAX_TABLE_CAPACITY,
+            SETTING_QPACK_BLOCKED_STREAMS,
+            SETTING_MAX_FIELD_SECTION_SIZE,
+        ]),
+        1 => prop::sample::select(vec![0x00u64, 0x02, 0x03, 0x04, 0x05]),
+        2 => (0u64..128).prop_map(|n| 0x1f * n + 0x21),
+        4 => 0x1000u64..0x1028,
+        2 => 0u64..=crate::varint::VARINT_MAX,
+    ];
+    let value_strategy = prop_oneof![
+        3 => prop::sample::select(vec![0u64, 1, 2, crate::varint::VARINT_MAX]),
+        1 => 0u64..=crate::varint::VARINT_MAX,
+    ];
+    let role_strategy = prop::sample::select(vec![Role::Server, Role::Client]);
+    let pairs_strategy = prop::collection::vec((id_strategy, value_strategy.clone()), 0..=39);
+    let dup_strategy = prop::option::of((any::<usize>(), any::<usize>(), value_strategy));
+
+    proptest!(|(role in role_strategy, mut pairs in pairs_strategy, dup in dup_strategy)| {
+        if let Some((src_idx, dst_idx, dup_value)) = dup
+            && !pairs.is_empty()
+        {
+            let dup_id = pairs[src_idx % pairs.len()].0;
+            let insert_at = dst_idx % (pairs.len() + 1);
+            pairs.insert(insert_at, (dup_id, dup_value));
+        }
+
+        let payload = settings(&pairs);
+        let actual = parse_settings(role, &payload);
+        let expected = reference_parse_settings(&pairs);
+        match (actual, expected) {
+            (Ok(got), Ok(want)) => prop_assert_eq!(got, want),
+            (Err(violation), Err(want_code)) => {
+                prop_assert_eq!(violation.code(), want_code);
+                prop_assert!(violation.is_connection_error());
+            }
+            (got, want) => {
+                prop_assert!(false, "role={role:?} mismatch: got {got:?}, expected {want:?}");
+            }
+        }
+    });
+}
