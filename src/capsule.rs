@@ -167,9 +167,10 @@ enum Mode {
 /// A capsule that lies whole inside one chunk is cut out of that chunk, so its payload is a slice
 /// of the chunk and no byte is copied. Only a capsule split across chunks is copied, into the
 /// decoder's own storage: a header into a fixed array of 16 bytes, or a DATAGRAM value of at most
-/// [`MAX_DATAGRAM_CAPSULE_VALUE`] bytes into a buffer allocated once at the declared length. When
-/// `next_capsule` returns `Ok(None)` the decoder no longer refers to any chunk it was given, so
-/// what it holds between chunks is that storage alone.
+/// [`MAX_DATAGRAM_CAPSULE_VALUE`] bytes into a buffer that grows geometrically with the bytes
+/// received and never past the declared length. When `next_capsule` returns `Ok(None)` the decoder
+/// no longer refers to any chunk it was given, so what it holds between chunks is that storage
+/// alone.
 #[derive(Debug)]
 pub struct CapsuleDecoder {
     /// The undecoded rest of the last chunk pushed.
@@ -387,8 +388,9 @@ impl CapsuleDecoder {
     /// Takes a value of `length` bytes once all of it is here.
     ///
     /// A value inside the chunk is cut out of it. A value the chunk ends inside is collected in
-    /// `partial`, which is allocated at the declared length when its first byte arrives and handed
-    /// over whole when its last does.
+    /// `partial`, which grows geometrically as bytes arrive up to `length` so a split capsule
+    /// declaring a large length cannot pin that allocation on its first byte, and is handed over
+    /// whole when its last byte arrives.
     fn take_value(&mut self, length: usize) -> Option<Bytes> {
         if self.partial.is_empty() && self.chunk.len() >= length {
             return Some(self.chunk.split_to(length));
@@ -396,10 +398,12 @@ impl CapsuleDecoder {
         if self.chunk.is_empty() {
             return None;
         }
-        if self.partial.is_empty() {
-            self.partial = BytesMut::with_capacity(length);
-        }
         let take = (length - self.partial.len()).min(self.chunk.len());
+        let needed = self.partial.len() + take;
+        if needed > self.partial.capacity() {
+            let grown = needed.max(self.partial.len().saturating_mul(2)).min(length);
+            self.partial.reserve(grown - self.partial.len());
+        }
         self.partial.extend_from_slice(&self.chunk[..take]);
         self.chunk.advance(take);
         if self.partial.len() < length {

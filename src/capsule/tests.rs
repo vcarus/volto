@@ -493,3 +493,43 @@ fn a_keeping_decoder_returns_its_types_and_skips_the_rest() {
         assert!(decoder.at_capsule_boundary(), "split at {split}");
     }
 }
+
+/// A split DATAGRAM capsule declaring the maximum 65,535-byte value grows `partial` geometrically
+/// rather than allocating 65,535 bytes on its first payload byte, then yields the full capsule and
+/// resets `partial` cleanly.
+#[test]
+fn split_datagram_capsule_grows_partial_buffer_geometrically() {
+    let declared = usize::try_from(MAX_DATAGRAM_CAPSULE_VALUE).expect("fits in usize");
+    assert_eq!(declared, 65_535);
+
+    let mut first = BytesMut::new();
+    varint::put_varint(&mut first, CAPSULE_TYPE_DATAGRAM);
+    varint::put_varint(&mut first, MAX_DATAGRAM_CAPSULE_VALUE);
+    assert_eq!(first.len(), 5, "1-byte type plus 4-byte length varint");
+    first.put_u8(0x00); // Context ID 0 as the sole first payload byte.
+
+    let mut decoder = CapsuleDecoder::new();
+    decoder.push(first.freeze());
+    assert_eq!(decoder.next_capsule().unwrap(), None);
+    assert_eq!(decoder.partial.len(), 1);
+    assert!(
+        decoder.partial.capacity() < 64,
+        "partial capacity {} must stay below 64 after 1 payload byte",
+        decoder.partial.capacity()
+    );
+
+    let rest = vec![0xab; declared - 1];
+    decoder.push(Bytes::from(rest.clone()));
+    let Some(Capsule::Datagram {
+        context_id,
+        payload,
+    }) = decoder.next_capsule().unwrap()
+    else {
+        panic!("expected complete DATAGRAM capsule");
+    };
+    assert_eq!(context_id, 0);
+    assert_eq!(payload.len(), declared - 1);
+    assert_eq!(&payload[..], &rest[..]);
+    assert_eq!(decoder.partial.capacity(), 0);
+    assert!(decoder.at_capsule_boundary());
+}
