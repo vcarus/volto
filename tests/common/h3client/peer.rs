@@ -30,6 +30,9 @@ pub(super) struct Peer {
     /// and stored in a `JoinHandle` nobody awaits: the message would be printed and the test would
     /// still pass. [`Peer::check`] says where it is raised again.
     fault: Mutex<Option<String>>,
+    /// Fast-path flag published under `fault`'s lock once the first fault is recorded, avoiding
+    /// mutex acquisition on passing [`Peer::check`] and [`Peer::check_at`] calls.
+    has_fault: AtomicBool,
     /// Whether the server's first control stream has been seen.
     ///
     /// RFC 9114 §6.2.1 allows exactly one control stream per connection, so a second one is a
@@ -51,6 +54,7 @@ impl Default for Peer {
             max_field_section_size: AtomicU64::new(volto::h3::MAX_FIELD_SECTION_SIZE),
             goaway: AtomicU64::new(NO_GOAWAY),
             fault: Mutex::new(None),
+            has_fault: AtomicBool::new(false),
             control_seen: AtomicBool::new(false),
             encoder_seen: AtomicBool::new(false),
             decoder_seen: AtomicBool::new(false),
@@ -75,6 +79,7 @@ impl Peer {
             let mut fault = self.fault.lock().expect("fault lock");
             if fault.is_none() {
                 *fault = Some(rule.clone());
+                self.has_fault.store(true, Ordering::Release);
             }
         }
         panic!("{rule}");
@@ -96,6 +101,9 @@ impl Peer {
     /// been read to their end.
     #[track_caller]
     pub fn check(&self) {
+        if !self.has_fault.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(rule) = self.fault.lock().expect("fault lock").as_deref() {
             panic!("{rule}");
         }
@@ -104,6 +112,9 @@ impl Peer {
     /// [`Self::check`] for a caller inside a future, which names the test that awaited it. See
     /// [`H3Client::closed_by_server`].
     pub(super) fn check_at(&self, caller: &Location<'_>) {
+        if !self.has_fault.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(rule) = self.fault.lock().expect("fault lock").as_deref() {
             panic!("{rule}; judged at {caller}");
         }
