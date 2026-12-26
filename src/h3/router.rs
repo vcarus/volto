@@ -346,7 +346,10 @@ impl Router {
         if let Some(drops) = sampler.record() {
             report(drops);
         }
-        self.drops.of(kind).fetch_add(1, Ordering::Relaxed);
+        let _ = self
+            .drops
+            .of(kind)
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
     }
 
     /// Counts one datagram the hold refused or let go.

@@ -1221,3 +1221,26 @@ async fn deferred_session_drops_regular_fields_before_awaiting_settings() {
         Next::Refuse(None, _, Status::PROXY_AUTHENTICATION_REQUIRED, _)
     ));
 }
+
+#[tokio::test]
+async fn take_slot_saturates_tunnels_counter_at_u64_max() {
+    let (_client, _connection, context) = connected().await;
+    context
+        .tunnels
+        .store(u64::MAX - 1, std::sync::atomic::Ordering::Relaxed);
+
+    let first = request::take_slot(&context, 0).expect("first tunnel slot");
+    assert_eq!(
+        context.tunnels.load(std::sync::atomic::Ordering::Relaxed),
+        u64::MAX
+    );
+    drop(first);
+
+    let second = request::take_slot(&context, 4).expect("second tunnel slot");
+    assert_eq!(
+        context.tunnels.load(std::sync::atomic::Ordering::Relaxed),
+        u64::MAX,
+        "Context::tunnels must saturate at u64::MAX without wrapping"
+    );
+    drop(second);
+}

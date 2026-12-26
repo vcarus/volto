@@ -666,7 +666,7 @@ fn close_on_auth_limit(context: &Context, authenticated: bool, stream: &h3api::S
 ///
 /// Taken before any socket is opened, so the limit bounds file descriptors rather than trailing
 /// them.
-fn take_slot(context: &Context, stream_id: u64) -> Option<tunnel::Slot> {
+pub(super) fn take_slot(context: &Context, stream_id: u64) -> Option<tunnel::Slot> {
     let Some(slot) = context.quota.acquire() else {
         // Sampled (`crate::logfmt::Sampler`): a connection at its limit answers every further
         // request this way, one HEADERS frame apiece.
@@ -693,7 +693,9 @@ fn take_slot(context: &Context, stream_id: u64) -> Option<tunnel::Slot> {
 
     // Counted where the slot is taken rather than where the request arrived, so the connection's
     // closing line reports tunnels this connection actually got, not requests it made (D72).
-    context.tunnels.fetch_add(1, Ordering::Relaxed);
+    let _ = context
+        .tunnels
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
     Some(slot)
 }
 

@@ -1509,3 +1509,26 @@ fn drop_counts_total_saturates_at_u64_max() {
     };
     assert_eq!(counts.total(), u64::MAX);
 }
+
+#[test]
+fn count_drop_saturates_each_kind_at_u64_max() {
+    let router = Router::default();
+    for kind in [
+        DropKind::Early,
+        DropKind::Unclaimed,
+        DropKind::Ended,
+        DropKind::QueueFull,
+        DropKind::UnknownContext,
+        DropKind::Malformed,
+    ] {
+        router.drops.of(kind).store(u64::MAX - 1, Ordering::Relaxed);
+        router.count_drop(kind, |_| {});
+        assert_eq!(router.drops.of(kind).load(Ordering::Relaxed), u64::MAX);
+        router.count_drop(kind, |_| {});
+        assert_eq!(
+            router.drops.of(kind).load(Ordering::Relaxed),
+            u64::MAX,
+            "{kind:?} must saturate at u64::MAX without wrapping"
+        );
+    }
+}
