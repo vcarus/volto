@@ -3150,3 +3150,149 @@ fn bounded_age_clamps_and_never_overflows_duration_max() {
     assert_eq!(bounded_age(Duration::MAX / 2), *AGES.end());
     assert_eq!(bounded_age(Duration::MAX), *AGES.end());
 }
+
+/// `poll_recv` bypasses the `receiving` mutex when no flow is receiving and `queue` is empty,
+/// while still draining recovered datagrams queued before the last receiving flow unregistered
+/// (`has_queued`: `false -> true -> false`).
+#[tokio::test(start_paused = true)]
+async fn poll_recv_bypasses_receiving_mutex_when_idle_and_drains_queued_after_unregister() {
+    let server = End::new(SERVER, 1);
+    let client = End::new(CLIENT, 1);
+    let mut rng = Rng::new(91);
+
+    // Idle path: holding `receiving` on the current thread proves `poll_recv` does not lock it.
+    assert!(!server.flows.any_receiving());
+    assert!(!server.layer.has_queued.load(Ordering::Acquire));
+    let plain_before = datagram(&mut rng, 1, 120);
+    server
+        .wire
+        .arrive(OTHER, plain_before.clone(), plain_before.len());
+    {
+        let _held = server
+            .layer
+            .receiving
+            .lock()
+            .expect("receiving mutex uncontested");
+        assert_unchanged(&server, &plain_before, 1);
+    }
+
+    // Active flow: lose two sources, deliver two repairs so one 1-slot `poll_recv` recovers both
+    // sources, delivers the first, and leaves the second in `queue` (`has_queued == true`).
+    let on_server = server.flows.assign().expect("server flow");
+    let on_client = client
+        .flows
+        .join(on_server.number(), on_server.salt())
+        .expect("client flow");
+    on_server.set_peer(CLIENT);
+    on_client.set_peer(SERVER);
+    on_client.set_repairs(32);
+
+    let first = datagram(&mut rng, 2, 180);
+    let second = datagram(&mut rng, 3, 180);
+    client.one(SERVER, &first);
+    client.one(SERVER, &second);
+    // Close the 2-source burst by advancing past `BURST_TIME`, producing repairs on `client.wire`.
+    pass(Duration::from_millis(20)).await;
+
+    let mut sent_datagrams: Vec<Vec<u8>> = client
+        .wire
+        .take()
+        .into_iter()
+        .flat_map(|s| s.datagrams().map(ToOwned::to_owned).collect::<Vec<_>>())
+        .collect();
+    // Drop the two sources and deliver the repairs one by one.
+    assert!(sent_datagrams.len() >= 4, "2 sources + at least 2 repairs");
+    let repairs = sent_datagrams.split_off(2);
+    for repair in &repairs[..2] {
+        server.wire.arrive(CLIENT, repair.clone(), repair.len());
+    }
+
+    let mut storage = vec![0u8; 1 << 16];
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut recovered = Vec::new();
+    // Poll 1: first repair alone recovers nothing (len 0 entry).
+    // Poll 2: second repair recovers both sources; slot 0 takes the first, queue holds the second.
+    for _ in 0..2 {
+        let mut bufs = [IoSliceMut::new(&mut storage)];
+        let mut metas = [RecvMeta::default()];
+        let Poll::Ready(Ok(1)) = server.layer.poll_recv(&mut cx, &mut bufs, &mut metas) else {
+            panic!("expected one entry from repair poll");
+        };
+        if metas[0].len > 0 {
+            recovered.push(bufs[0][..metas[0].len].to_vec());
+        }
+    }
+    assert_eq!(recovered.len(), 1);
+    assert!(
+        server.layer.has_queued.load(Ordering::Acquire),
+        "second recovered datagram must keep has_queued true"
+    );
+
+    // Unregister the last receiving flow while one recovered datagram is still queued.
+    drop(on_server);
+    settle().await;
+    assert!(!server.flows.any_receiving());
+    assert!(server.layer.has_queued.load(Ordering::Acquire));
+
+    // Next `poll_recv` must still enter `receiving`, drain the queued datagram, and clear the flag.
+    let mut bufs = [IoSliceMut::new(&mut storage)];
+    let mut metas = [RecvMeta::default()];
+    let Poll::Ready(Ok(1)) = server.layer.poll_recv(&mut cx, &mut bufs, &mut metas) else {
+        panic!("expected queued recovered datagram");
+    };
+    recovered.push(bufs[0][..metas[0].len].to_vec());
+    assert!(!server.layer.has_queued.load(Ordering::Acquire));
+    assert!(recovered.contains(&first) && recovered.contains(&second));
+
+    // Once drained, `poll_recv` bypasses `receiving` again.
+    let plain_after = datagram(&mut rng, 4, 140);
+    server
+        .wire
+        .arrive(OTHER, plain_after.clone(), plain_after.len());
+    let _held = server
+        .layer
+        .receiving
+        .lock()
+        .expect("receiving mutex uncontested");
+    assert_unchanged(&server, &plain_after, 1);
+}
+
+/// Multi-segment GSO `try_send` pre-reserves exact framed capacity so all segments are framed in
+/// one allocation without reallocation inside the flow sender lock.
+#[tokio::test]
+async fn multi_segment_gso_try_send_frames_all_segments_in_single_reservation() {
+    let (server, _client, on_server, _on_client) = pair(4, 0);
+    let mut rng = Rng::new(92);
+    let segment = 200;
+    let segments = 4;
+    let datagrams: Vec<Vec<u8>> = (0..segments)
+        .map(|i| datagram(&mut rng, i + 1, segment))
+        .collect();
+    let contents = datagrams.concat();
+    let transmit = Transmit {
+        destination: CLIENT,
+        ecn: None,
+        contents: &contents,
+        segment_size: Some(segment),
+        src_ip: None,
+    };
+
+    let mut buf = Vec::new();
+    let result = server.layer.try_send(&transmit, |_| {}, &mut buf);
+    assert!(matches!(result, Some(Ok(()))));
+
+    let expected_len = contents.len() + segments * TRAILER_LEN;
+    assert_eq!(buf.len(), expected_len);
+    assert_eq!(
+        buf.capacity(),
+        expected_len,
+        "fresh scratch buffer must allocate exact framed GSO capacity in one reservation"
+    );
+
+    let sent = server.wire.take();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].segment_size, Some(segment + TRAILER_LEN));
+    let (seqs, repairs) = opened(&on_server, &sent);
+    assert_eq!(seqs, vec![0, 1, 2, 3]);
+    assert!(repairs.is_empty());
+}

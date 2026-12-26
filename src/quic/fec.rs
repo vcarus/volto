@@ -212,6 +212,7 @@ mod sender;
 mod trailer;
 
 use std::io::{self, IoSliceMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -299,6 +300,22 @@ pub(crate) struct Protected {
     flows: Flows,
     /// Taken by the receive path alone, which quinn polls from one task.
     receiving: Mutex<Receiving>,
+    /// Mirror of `!receiving.queue.is_empty()` so idle receives skip `receiving.lock()` without
+    /// stranding recovered datagrams queued before the last flow stopped receiving.
+    has_queued: AtomicBool,
+}
+
+/// Keeps [`Protected::has_queued`] synchronized with `!queue.is_empty()` across every exit path
+/// of [`Protected::poll_recv`], including `Poll::Pending` and I/O errors.
+struct QueueFlagGuard<'a> {
+    flag: &'a AtomicBool,
+    queue: &'a mut Queue,
+}
+
+impl Drop for QueueFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(!self.queue.is_empty(), Ordering::Release);
+    }
 }
 
 /// One of the buffers the inner socket reads into while a flow is registered: the largest datagram
@@ -327,6 +344,7 @@ impl Protected {
             inner,
             flows,
             receiving: Mutex::default(),
+            has_queued: AtomicBool::new(false),
         }
     }
 
@@ -365,6 +383,13 @@ impl Protected {
             return None;
         }
         buf.clear();
+        let segments = transmit.contents.len().div_ceil(segment);
+        buf.reserve(
+            transmit
+                .contents
+                .len()
+                .saturating_add(segments.saturating_mul(TRAILER_LEN)),
+        );
         for (n, datagram) in (0..).zip(transmit.contents.chunks(segment)) {
             let start = buf.len();
             buf.extend_from_slice(datagram);
@@ -409,6 +434,11 @@ impl Protected {
         bufs: &mut [IoSliceMut<'_>],
         metas: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        // Check `any_receiving` before `has_queued` so recovered datagrams queued before the last
+        // receiving flow unregistered are never bypassed.
+        if !self.flows.any_receiving() && !self.has_queued.load(Ordering::Acquire) {
+            return self.inner.poll_recv(cx, bufs, metas);
+        }
         // The queue goes first and alone: quinn calls again after every `Ready`, and the inner
         // socket is polled only once the queue is empty, which bounds what can join it.
         let mut receiving = self
@@ -416,13 +446,18 @@ impl Protected {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let Receiving { buffers, queue } = &mut *receiving;
-        if !queue.is_empty() {
-            let delivered = queue.deliver(bufs, metas, 0);
+        let queue_guard = QueueFlagGuard {
+            flag: &self.has_queued,
+            queue,
+        };
+        if !queue_guard.queue.is_empty() {
+            let delivered = queue_guard.queue.deliver(bufs, metas, 0);
             if delivered > 0 {
                 return Poll::Ready(Ok(delivered));
             }
         }
         if !self.flows.any_receiving() {
+            drop(queue_guard);
             drop(receiving);
             return self.inner.poll_recv(cx, bufs, metas);
         }
@@ -440,12 +475,12 @@ impl Protected {
             .min(slots);
             receive_batch(
                 &self.flows,
-                queue,
+                queue_guard.queue,
                 &bufs[..count],
                 &mut metas[..count],
                 |_, _, _| {},
             );
-            return Poll::Ready(Ok(queue.deliver(
+            return Poll::Ready(Ok(queue_guard.queue.deliver(
                 &mut bufs[..slots],
                 &mut metas[..slots],
                 count,
@@ -465,12 +500,12 @@ impl Protected {
             std::task::ready!(self.inner.poll_recv(cx, owned, &mut metas[..slots]))?.min(slots);
         receive_batch(
             &self.flows,
-            queue,
+            queue_guard.queue,
             &owned[..count],
             &mut metas[..count],
             |i, meta, framed| hand_up(meta, &owned[i], &mut bufs[i], framed),
         );
-        Poll::Ready(Ok(queue.deliver(
+        Poll::Ready(Ok(queue_guard.queue.deliver(
             &mut bufs[..slots],
             &mut metas[..slots],
             count,
