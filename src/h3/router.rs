@@ -181,14 +181,18 @@ impl Router {
             Entry::Vacant(slot) => slot.insert(sink),
         };
         routes.claimed(quarter_stream_id);
-        let (expired, released) = if routes.has_early() {
-            (routes.expire(now()), routes.release(quarter_stream_id))
+        // Only materialize the 464-byte `Expired` collector when early datagrams actually exist.
+        let released = if routes.has_early() {
+            let expired = routes.expire(now());
+            let released = routes.release(quarter_stream_id);
+            drop(routes);
+            self.count_expired(expired);
+            released
         } else {
-            (Expired::empty(), 0)
+            drop(routes);
+            0
         };
-        drop(routes);
 
-        self.count_expired(expired);
         Some((
             DatagramReceiver {
                 router: Arc::clone(self),
@@ -247,17 +251,27 @@ impl Router {
 
         // One lock for the lookup and, on a miss, the hold. `try_send` is inside it too: it never
         // waits, and sending inside the guard saves a sender clone (two refcount bumps) on every
-        // datagram routed.
-        let (routed, expired) = {
+        // datagram routed. Returning on a session hit keeps the 464-byte `Expired` collector off
+        // the steady-state datagram path.
+        let routed = {
             let mut routes = self.lock();
             match routes.sessions.get(&quarter_stream_id) {
                 Some(inbound) => {
-                    let routed = if enqueue(inbound, decoded.payload) {
-                        Routed::Queued
-                    } else {
-                        Routed::QueueFull
-                    };
-                    (routed, Expired::empty())
+                    let queued = enqueue(inbound, decoded.payload);
+                    drop(routes);
+                    if !queued {
+                        // Never block the router on one slow session: dropping a UDP packet is
+                        // legitimate, stalling every other session is not.
+                        self.count_drop(DropKind::QueueFull, |drops| {
+                            debug!(
+                                quarter_stream_id,
+                                drops,
+                                "dropping datagrams a session's full queue cannot take; further \
+                                 ones are logged as the count doubles"
+                            )
+                        });
+                    }
+                    return;
                 }
                 None if routes.may_hold(quarter_stream_id) => {
                     //= https://www.rfc-editor.org/rfc/rfc9297#section-2.1
@@ -272,18 +286,21 @@ impl Router {
                     // current.
                     let now = now();
                     let expired = routes.expire(now);
-                    (
-                        routes.hold(quarter_stream_id, &decoded.payload, now),
-                        expired,
-                    )
+                    let routed = routes.hold(quarter_stream_id, &decoded.payload, now);
+                    drop(routes);
+                    self.count_expired(expired);
+                    routed
                 }
-                None => (routes.unroutable(quarter_stream_id), Expired::empty()),
+                None => {
+                    let routed = routes.unroutable(quarter_stream_id);
+                    drop(routes);
+                    routed
+                }
             }
         };
 
-        self.count_expired(expired);
         match routed {
-            Routed::Queued | Routed::Held => {}
+            Routed::Held => {}
             Routed::HoldFull => self.count_early(quarter_stream_id),
             Routed::Unclaimed => self.count_drop(DropKind::Unclaimed, |drops| {
                 debug!(
@@ -299,16 +316,6 @@ impl Router {
                     drops,
                     "dropping datagrams for sessions that have ended; further ones are logged as \
                      the count doubles"
-                )
-            }),
-            // Never block the router on one slow session: dropping a UDP packet is legitimate,
-            // stalling every other session is not.
-            Routed::QueueFull => self.count_drop(DropKind::QueueFull, |drops| {
-                debug!(
-                    quarter_stream_id,
-                    drops,
-                    "dropping datagrams a session's full queue cannot take; further ones \
-                     are logged as the count doubles"
                 )
             }),
         }
@@ -516,7 +523,7 @@ pub(super) fn route_datagram(router: &Router, datagram: Bytes) -> Result<(), Vio
 
 mod routes;
 pub use routes::{EARLY_DATAGRAM_HOLD, EARLY_DATAGRAMS};
-use routes::{Early, Expired, Routed, Routes};
+use routes::{Early, Routed, Routes};
 
 mod window;
 

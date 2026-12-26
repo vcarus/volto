@@ -10,13 +10,9 @@ use tokio::time::Instant;
 use super::INBOUND_QUEUE_DEPTH;
 use super::window::ClaimedWindow;
 
-/// What [`super::Router::deliver`] did with one datagram of Context ID 0.
+/// What [`super::Router::deliver`] did with an unrouted datagram of Context ID 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Routed {
-    /// It is on its session's queue.
-    Queued,
-    /// Its session's queue was full.
-    QueueFull,
     /// It is in the hold, waiting for its session to claim it.
     Held,
     /// Its session could still claim it, but the hold was full: dropped.
