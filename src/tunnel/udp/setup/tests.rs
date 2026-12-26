@@ -62,6 +62,7 @@ async fn udp_goes_on_to_the_other_family_only_when_every_preferred_address_fails
             Ok(address) => address,
             Err(failure) => panic!("no socket was opened: {}", failure.error),
         };
+        assert_eq!(walk.reached, Some(reached));
         if has_ipv4_route {
             assert_eq!(reached, at("192.0.2.1"));
             assert_eq!(lab.asked(), vec![(Some(Family::Ipv4), ms(0))]);
@@ -394,5 +395,43 @@ async fn udp_does_not_start_other_family_after_resolution_deadline() {
         lab.asked(),
         vec![(Some(Family::Ipv4), ms(0))],
         "unstarted IPv6 lookup must not be spawned past the deadline"
+    );
+}
+
+/// `establish` logs `Walk::reached` instead of calling `socket.peer_addr()`, so a session
+/// establishes cleanly even when a test dialler returns an unconnected socket.
+#[tokio::test]
+async fn udp_establish_succeeds_without_peer_addr() {
+    let (client, server) = crate::quic::tests::default_loopback_pair().await;
+    let (mut send, _recv) = client.open_bi().await.expect("open a request stream");
+    send.write_all(&[0x00, 0x00])
+        .await
+        .expect("write an empty DATA frame");
+    let (server_send, server_recv) = server.accept_bi().await.expect("accept the stream");
+    let mut stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
+    let ctx = crate::tunnel::lab::test_context(
+        server,
+        true,
+        "[security]\nallow_private_networks = true\n",
+    );
+    let mut request = connect_udp_request();
+    request.path = Some("/.well-known/masque/udp/127.0.0.1/53/".into());
+    let (host, port) = target(&request, stream.id()).expect("a well-formed request");
+    let dialled = std::cell::Cell::new(None);
+
+    let session = establish(host, port, &mut stream, &ctx, |address| {
+        dialled.set(Some(address));
+        async move { UdpSocket::bind("127.0.0.1:0").await }
+    })
+    .await;
+
+    let (socket, _inbound) = session.expect("session established");
+    assert!(
+        socket.peer_addr().is_err(),
+        "test dialler returned an unconnected socket"
+    );
+    assert_eq!(
+        dialled.get(),
+        Some(std::net::SocketAddr::from(([127, 0, 0, 1], 53)))
     );
 }

@@ -164,6 +164,8 @@ where
     let connect = walked.saturating_sub(walk.waited);
     let allowed = walk.addresses;
     let attempts = walk.attempts;
+    // `Walk::reached` is always `Some` on `Ok`; reusing it avoids a per-tunnel `getpeername(2)`.
+    let target = walk.reached;
     let tcp = match walk.result {
         Ok(tcp) => Reached(Some(tcp)),
         Err(failure) => {
@@ -201,8 +203,6 @@ where
     if let Err(error) = tcp.stream().set_nodelay(true) {
         debug!(stream_id, %error, "failed to set TCP_NODELAY on the target socket");
     }
-
-    let target = tcp.stream().peer_addr().ok();
 
     // In RFC 9114 §4.4's order, a 200 that did not land, by failure, by lapse or by the task being
     // ended during the write, leaves a target connection that will carry nothing. Every one of

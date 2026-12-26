@@ -123,6 +123,8 @@ where
     // The wait for the other family is lookup time, as on the TCP path.
     let resolve = resolve.saturating_add(walk.waited);
     let allowed = walk.addresses;
+    // `Walk::reached` is always `Some` on `Ok`; reusing it avoids a per-tunnel `getpeername(2)`.
+    let target = walk.reached;
     let socket = match walk.result {
         Ok(socket) => socket,
         Err(failure) => {
@@ -159,7 +161,6 @@ where
         "gave up on a 200 for connect-udp the peer would not take",
     )
     .await;
-    let target = socket.peer_addr().ok();
     if !sent {
         // As on the TCP side: the established line's times at debug, for a session whose 200 the
         // client did not take.
