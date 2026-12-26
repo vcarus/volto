@@ -739,3 +739,80 @@ fn proof_tunnel_tcp_split_authority_bounds_and_no_userinfo() {
     assert!(parse_host(OVER_255_HOST).is_err());
     assert!(parse_host(BRACKETED_OVER_255_HOST).is_err());
 }
+
+/// Proves over all symbolic `0..=4`-byte ASCII slices (`< 8` bytes so `from_utf8` stays scalar
+/// without `usize` SWAR alignment, zero heap allocation, and zero `memcmp`) that
+/// `names::host_name` rejects empty strings, lone dots, leading dots, empty labels (`..`),
+/// leading/trailing hyphens, and all-numeric final labels, while every accepted `DnsName` is a
+/// non-empty zero-copy prefix of `text` matching `names::root_relative(text)` length, without a
+/// trailing dot, containing only DNS host-name ASCII bytes (D106, D169).
+#[kani::proof]
+#[kani::unwind(16)]
+fn proof_names_host_name_syntax_and_root_relative_bounds() {
+    let raw: [u8; 4] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+
+    let mut i = 0;
+    let mut has_double_dot = false;
+    while i < len {
+        kani::assume(raw[i] < 0x80);
+        if i + 1 < len && raw[i] == b'.' && raw[i + 1] == b'.' {
+            has_double_dot = true;
+        }
+        i += 1;
+    }
+
+    let text = std::str::from_utf8(&raw[..len]).expect("ASCII is valid UTF-8");
+    let rel = root_relative(text);
+    let rel_bytes = rel.as_bytes();
+    let parsed = crate::names::host_name(text);
+
+    let trailing_hyphen = (len > 0 && raw[len - 1] == b'-')
+        || (len >= 2 && raw[len - 2] == b'-' && raw[len - 1] == b'.');
+    if len == 0 || raw[0] == b'.' || raw[0] == b'-' || has_double_dot || trailing_hyphen {
+        assert!(parsed.is_none());
+    }
+
+    // Check whether the final non-empty label of `rel` is all ASCII digits `0..=9`.
+    if !rel_bytes.is_empty() {
+        let mut last_start = 0usize;
+        let mut j = 0usize;
+        while j < rel_bytes.len() {
+            if rel_bytes[j] == b'.' {
+                last_start = j + 1;
+            }
+            j += 1;
+        }
+        if last_start < rel_bytes.len() {
+            let mut all_digits = true;
+            let mut k = last_start;
+            while k < rel_bytes.len() {
+                if !rel_bytes[k].is_ascii_digit() {
+                    all_digits = false;
+                }
+                k += 1;
+            }
+            if all_digits {
+                assert!(parsed.is_none());
+            }
+        }
+    }
+
+    if let Some(dns) = parsed {
+        let s: &str = dns.as_ref();
+        let bytes = s.as_bytes();
+        assert!(!bytes.is_empty());
+        assert_eq!(bytes.len(), rel_bytes.len());
+        assert_eq!(bytes.as_ptr(), text.as_ptr());
+        assert!(bytes[bytes.len() - 1] != b'.');
+        let mut k = 0usize;
+        while k < bytes.len() {
+            assert!(matches!(
+                bytes[k],
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.'
+            ));
+            k += 1;
+        }
+    }
+}
