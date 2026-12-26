@@ -1,8 +1,11 @@
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use bytes::{BufMut, BytesMut};
 
-use super::window::CLAIMED_WINDOW;
+use super::routes::Hold;
+use super::window::{CLAIMED_WINDOW, ClaimedWindow};
 use super::*;
 
 impl Routes {
@@ -1206,6 +1209,291 @@ fn model_check_router_datagram_conservation() {
     assert!(
         visited.len() >= 200 && transitions >= 1000,
         "unexpectedly small Router state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+/// Exhaustively model-checks [`Routes`] early-hold capacity, non-eviction of unexpired entries
+/// (D114), FIFO release on `claim`, `Done` transition on session release (`ClaimedWindow`), and
+/// clean drain on `close` over 2 Quarter Stream IDs, hold capacity 2, and discrete ticks `0..=2`
+/// (D169).
+#[test]
+fn model_check_router_early_hold_bounds_and_fifo_release() {
+    use std::collections::BTreeSet;
+
+    const HOLD_CAP: usize = 2;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum SessionState {
+        Unclaimed,
+        Claimed,
+        Done,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct State {
+        sessions: [SessionState; 2],
+        highest_claimed: Option<u64>,
+        /// Canonical held `(qsid, arrived_tick)` entries in FIFO order.
+        hold: Vec<(u64, u8)>,
+        closed: bool,
+        tick: u8,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Deliver(u64),
+        Expire,
+        Claim(u64),
+        Release(u64),
+        Tick,
+        Close,
+    }
+
+    let start = Instant::now();
+    // Two ticks cross `EARLY_DATAGRAM_HOLD`, so tick 0 entries expire at tick 2 while tick 1
+    // entries remain fresh, exercising mixed stale + fresh queues in a single hold.
+    let step = EARLY_DATAGRAM_HOLD / 2 + Duration::from_millis(1);
+
+    let replay = |trace: &[Op]| -> State {
+        let mut routes = Routes::with_hold_cap(HOLD_CAP);
+        let mut receivers: [Option<mpsc::Receiver<Bytes>>; 2] = [None, None];
+        let mut sessions = [SessionState::Unclaimed; 2];
+        let mut highest_claimed: Option<u64> = None;
+        let mut oracle_hold: VecDeque<(u64, u8, u8)> = VecDeque::new();
+        let mut closed = false;
+        let mut tick = 0u8;
+        let mut next_seq = 0u8;
+
+        for &op in trace {
+            let now = start + step * u32::from(tick);
+            match op {
+                Op::Deliver(qsid) => {
+                    let seq = next_seq;
+                    next_seq = next_seq.wrapping_add(1);
+                    let payload = Bytes::copy_from_slice(&[seq]);
+                    let idx = usize::try_from(qsid).unwrap();
+
+                    match routes.sessions.get(&qsid) {
+                        Some(tx) => {
+                            assert_eq!(sessions[idx], SessionState::Claimed);
+                            assert!(enqueue(tx, payload));
+                            let got = receivers[idx]
+                                .as_mut()
+                                .expect("claimed receiver")
+                                .try_recv()
+                                .expect("queued payload");
+                            assert_eq!(got.as_ref(), &[seq]);
+                        }
+                        None if routes.may_hold(qsid) => {
+                            assert!(!closed);
+                            assert_eq!(sessions[idx], SessionState::Unclaimed);
+                            assert!(highest_claimed.is_none_or(|h| qsid > h));
+
+                            // Expire stale front entries first, matching oracle exactly.
+                            let expired: Vec<(u64, u8)> = routes
+                                .expire(now)
+                                .map(|e| (e.quarter_stream_id, e.payload[0]))
+                                .collect();
+                            let mut expected_expired = Vec::new();
+                            while oracle_hold
+                                .front()
+                                .is_some_and(|&(_, arrived, _)| tick.saturating_sub(arrived) >= 2)
+                            {
+                                let (eq, _, eseq) = oracle_hold.pop_front().unwrap();
+                                expected_expired.push((eq, eseq));
+                            }
+                            assert_eq!(expired, expected_expired);
+
+                            let routed = routes.hold(qsid, &payload, now);
+                            if oracle_hold.len() >= HOLD_CAP {
+                                // Property (b): unexpired entries are never evicted when full.
+                                assert_eq!(routed, Routed::HoldFull);
+                            } else {
+                                assert_eq!(routed, Routed::Held);
+                                oracle_hold.push_back((qsid, tick, seq));
+                            }
+                        }
+                        None => {
+                            // Property (d): closed, Done, or overtaken Unclaimed never re-enter
+                            // hold.
+                            let routed = routes.unroutable(qsid);
+                            if closed || sessions[idx] == SessionState::Done {
+                                assert_eq!(routed, Routed::Ended);
+                            } else {
+                                assert_eq!(sessions[idx], SessionState::Unclaimed);
+                                assert!(highest_claimed.is_some_and(|h| qsid <= h));
+                                assert_eq!(routed, Routed::Unclaimed);
+                            }
+                        }
+                    }
+                }
+                Op::Expire => {
+                    let expired: Vec<(u64, u8)> = routes
+                        .expire(now)
+                        .map(|e| (e.quarter_stream_id, e.payload[0]))
+                        .collect();
+                    let mut expected_expired = Vec::new();
+                    if !closed {
+                        while oracle_hold
+                            .front()
+                            .is_some_and(|&(_, arrived, _)| tick.saturating_sub(arrived) >= 2)
+                        {
+                            let (eq, _, eseq) = oracle_hold.pop_front().unwrap();
+                            expected_expired.push((eq, eseq));
+                        }
+                    }
+                    assert_eq!(expired, expected_expired);
+                }
+                Op::Claim(qsid) => {
+                    let idx = usize::try_from(qsid).unwrap();
+                    assert_eq!(sessions[idx], SessionState::Unclaimed);
+
+                    let (tx, mut rx) = mpsc::channel(INBOUND_QUEUE_DEPTH);
+                    assert!(routes.sessions.insert(qsid, tx).is_none());
+                    routes.claimed(qsid);
+                    if !closed {
+                        highest_claimed = Some(highest_claimed.map_or(qsid, |h| h.max(qsid)));
+                    }
+
+                    // Property (c): expire stale entries first, then drain matching unexpired
+                    // entries in exact FIFO arrival order.
+                    let expired: Vec<(u64, u8)> = routes
+                        .expire(now)
+                        .map(|e| (e.quarter_stream_id, e.payload[0]))
+                        .collect();
+                    let mut expected_expired = Vec::new();
+                    if !closed {
+                        while oracle_hold
+                            .front()
+                            .is_some_and(|&(_, arrived, _)| tick.saturating_sub(arrived) >= 2)
+                        {
+                            let (eq, _, eseq) = oracle_hold.pop_front().unwrap();
+                            expected_expired.push((eq, eseq));
+                        }
+                    }
+                    assert_eq!(expired, expected_expired);
+
+                    let released = routes.release(qsid);
+                    let mut expected_released = Vec::new();
+                    oracle_hold.retain(|&(hq, _, hseq)| {
+                        if hq == qsid {
+                            expected_released.push(hseq);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    assert_eq!(released, expected_released.len());
+
+                    let mut actual_released = Vec::new();
+                    while let Ok(payload) = rx.try_recv() {
+                        actual_released.push(payload[0]);
+                    }
+                    assert_eq!(actual_released, expected_released);
+
+                    receivers[idx] = Some(rx);
+                    sessions[idx] = SessionState::Claimed;
+                }
+                Op::Release(qsid) => {
+                    let idx = usize::try_from(qsid).unwrap();
+                    assert_eq!(sessions[idx], SessionState::Claimed);
+                    assert!(routes.sessions.remove(&qsid).is_some());
+                    receivers[idx] = None;
+                    sessions[idx] = SessionState::Done;
+                }
+                Op::Tick => {
+                    assert!(tick < 2);
+                    tick += 1;
+                }
+                Op::Close => {
+                    // Property (e): close drains all remaining held entries cleanly in FIFO order.
+                    let drained: Vec<(u64, u8)> = routes
+                        .close()
+                        .into_iter()
+                        .map(|e| (e.quarter_stream_id, e.payload[0]))
+                        .collect();
+                    let expected: Vec<(u64, u8)> =
+                        oracle_hold.drain(..).map(|(q, _, seq)| (q, seq)).collect();
+                    assert_eq!(drained, expected);
+                    assert!(matches!(routes.hold, Hold::Closed));
+                    closed = true;
+                    highest_claimed = None;
+                }
+            }
+
+            // Property (a): total held entries never exceed HOLD_CAP and match oracle order and
+            // payloads exactly.
+            assert!(routes.early_len() <= HOLD_CAP);
+            match &routes.hold {
+                Hold::Open { early, .. } => {
+                    assert!(!closed);
+                    let actual: Vec<(u64, u8)> = early
+                        .iter()
+                        .map(|e| (e.quarter_stream_id, e.payload[0]))
+                        .collect();
+                    let expected: Vec<(u64, u8)> =
+                        oracle_hold.iter().map(|&(q, _, seq)| (q, seq)).collect();
+                    assert_eq!(actual, expected);
+                }
+                Hold::Closed => {
+                    assert!(closed);
+                    assert!(oracle_hold.is_empty());
+                }
+            }
+        }
+
+        State {
+            sessions,
+            highest_claimed,
+            hold: oracle_hold.iter().map(|&(q, t, _)| (q, t)).collect(),
+            closed,
+            tick,
+        }
+    };
+
+    let init = replay(&[]);
+    let mut visited: BTreeSet<State> = BTreeSet::new();
+    let mut queue: VecDeque<(State, Vec<Op>)> = VecDeque::new();
+    visited.insert(init.clone());
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    while let Some((state, trace)) = queue.pop_front() {
+        let mut ops = Vec::with_capacity(8);
+        for qsid in 0u64..2 {
+            ops.push(Op::Deliver(qsid));
+            let idx = usize::try_from(qsid).unwrap();
+            match state.sessions[idx] {
+                SessionState::Unclaimed => ops.push(Op::Claim(qsid)),
+                SessionState::Claimed => ops.push(Op::Release(qsid)),
+                SessionState::Done => {}
+            }
+        }
+        if !state.hold.is_empty() {
+            ops.push(Op::Expire);
+        }
+        if state.tick < 2 {
+            ops.push(Op::Tick);
+        }
+        if !state.closed {
+            ops.push(Op::Close);
+        }
+
+        for op in ops {
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            let next_state = replay(&next_trace);
+            transitions += 1;
+            if visited.insert(next_state.clone()) {
+                queue.push_back((next_state, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= 150 && transitions >= 800,
+        "unexpectedly small Routes early-hold state graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }
