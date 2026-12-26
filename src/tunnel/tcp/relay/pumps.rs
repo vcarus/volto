@@ -87,19 +87,20 @@ pub(super) async fn client_to_target(
             Ok(Some(data)) => {
                 // The awaited piece, then whatever the same read from quinn already took and the
                 // decoder can hand out without waiting (`Reader::try_recv_data`), so that one
-                // `writev` carries what one read took. Nothing here waits or reports an ending: the
-                // client's FIN, a reset and a protocol violation found while gathering all come
-                // from the next `recv_data` above, after this write has finished.
-                gather(data, &mut reader, &mut batch);
+                // `writev` carries what one read took while a lone piece skips `batch` allocation.
+                // Nothing here waits or reports an ending: the client's FIN, a reset and a
+                // protocol violation found while gathering all come from the next `recv_data`
+                // above, after this write has finished.
+                let single = gather(data, &mut reader, &mut batch);
 
                 // "The write's `select!`" above says why each arm is here and why the watcher arms
                 // go last. The write is under the same signal as the read, because it is the half
-                // that can park indefinitely. Abandoning `write_batch` part-way is acceptable here
-                // and only here. The client's own RESET_STREAM needs a branch of its own.
+                // that can park indefinitely. Abandoning the write part-way is acceptable here and
+                // only here. The client's own RESET_STREAM needs a branch of its own.
                 let written = tokio::select! {
                     biased;
                     reason = torn_down(&mut teardown_rx) => break reason,
-                    written = write_batch(tcp_write.half(), &mut batch, carried) => written,
+                    written = write_upload(tcp_write.half(), single, &mut batch, carried) => written,
                     error = reader.reset_by_peer() => {
                         client_aborted(&error, state);
                         return;
@@ -214,22 +215,99 @@ pub(super) const WRITE_BATCH_PIECES: usize = 2 * h3api::READ_AHEAD_CHUNKS;
 /// still exceed it on its own; a write always carries at least the piece it was started for.
 const WRITE_BATCH_BYTES: usize = RELAY_BLOCK_SIZE;
 
-/// Fills `batch` with `first` and whatever more of the client's body `reader` can hand out without
-/// waiting, up to [`WRITE_BATCH_PIECES`] and [`WRITE_BATCH_BYTES`].
+/// Gathers `first` and whatever more of the client's body `try_next` can hand out without waiting,
+/// up to [`WRITE_BATCH_PIECES`] and [`WRITE_BATCH_BYTES`].
 ///
-/// What is not taken stays in the reader, in order, for the next `Reader::recv_data`.
-fn gather(first: Bytes, reader: &mut Reader, batch: &mut Vec<Bytes>) {
+/// Returns `Some(first)` without touching `batch` when `first` already meets [`WRITE_BATCH_BYTES`]
+/// or no second non-empty piece is immediately queued, so single-chunk and interactive TCP uploads
+/// never allocate `batch`'s heap storage. Otherwise populates `batch` with `first` followed by the
+/// queued pieces using `saturating_add` and returns `None`.
+fn gather_from(
+    first: Bytes,
+    mut try_next: impl FnMut() -> Option<Bytes>,
+    batch: &mut Vec<Bytes>,
+) -> Option<Bytes> {
     debug_assert!(batch.is_empty(), "the previous write left pieces behind");
     let mut bytes = first.len();
+    if bytes >= WRITE_BATCH_BYTES {
+        return Some(first);
+    }
+    let second = loop {
+        let Some(piece) = try_next() else {
+            return Some(first);
+        };
+        if !piece.is_empty() {
+            break piece;
+        }
+    };
+    bytes = bytes.saturating_add(second.len());
     batch.push(first);
+    batch.push(second);
 
     while batch.len() < WRITE_BATCH_PIECES && bytes < WRITE_BATCH_BYTES {
-        let Some(piece) = reader.try_recv_data() else {
+        let Some(piece) = try_next() else {
             break;
         };
-        bytes += piece.len();
+        if piece.is_empty() {
+            continue;
+        }
+        bytes = bytes.saturating_add(piece.len());
         batch.push(piece);
     }
+    None
+}
+
+/// Fills `batch` with `first` and whatever more of the client's body `reader` can hand out without
+/// waiting, or returns `Some(first)` without allocating `batch` on the single-chunk fast path.
+///
+/// What is not taken stays in the reader, in order, for the next `Reader::recv_data`.
+fn gather(first: Bytes, reader: &mut Reader, batch: &mut Vec<Bytes>) -> Option<Bytes> {
+    gather_from(first, || reader.try_recv_data(), batch)
+}
+
+/// Writes either a single unbatched piece or a multi-piece `batch` to the target, adding every
+/// accepted byte to `sent` immediately.
+async fn write_upload(
+    tcp: &mut OwnedWriteHalf,
+    single: Option<Bytes>,
+    batch: &mut Vec<Bytes>,
+    sent: &AtomicU64,
+) -> io::Result<()> {
+    match single {
+        Some(piece) => write_single(tcp, piece, sent).await,
+        None => write_batch(tcp, batch, sent).await,
+    }
+}
+
+/// Writes every byte of a single `piece` to the target without touching a batch vector, adding
+/// each non-zero syscall write to `sent` immediately so an abandoned write counts only accepted
+/// bytes.
+async fn write_single(
+    tcp: &mut OwnedWriteHalf,
+    mut piece: Bytes,
+    sent: &AtomicU64,
+) -> io::Result<()> {
+    #[cfg(test)]
+    tests::faults::write()?;
+    std::future::poll_fn(|cx| {
+        while !piece.is_empty() {
+            let written = match Pin::new(&mut *tcp).poll_write(cx, &piece) {
+                Poll::Ready(Ok(n)) => n,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            };
+            if written == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            sent.fetch_add(
+                u64::try_from(written).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            piece.advance(written);
+        }
+        Poll::Ready(Ok(()))
+    })
+    .await
 }
 
 /// Writes every byte of `batch` to the target, in order, and leaves it empty.
@@ -573,4 +651,147 @@ pub(crate) fn ready_for_read(buf: &mut BytesMut) {
         buf.reserve(RELAY_BLOCK_SIZE);
     }
     buf.resize(h3api::DATA_HEADER_ROOM, 0);
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use std::collections::VecDeque;
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn tcp_pair() -> (OwnedWriteHalf, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (_, write) = client.expect("connect").into_split();
+        let (peer, _) = server.expect("accept");
+        (write, peer)
+    }
+
+    /// A lone upload chunk or one already at `WRITE_BATCH_BYTES` bypasses `Vec<Bytes>` allocation
+    /// completely and writes directly through `write_upload`.
+    #[tokio::test]
+    async fn single_chunk_upload_bypasses_batch_allocation() {
+        let mut batch = Vec::new();
+        let single = gather_from(Bytes::from_static(b"hello"), || None, &mut batch);
+        assert_eq!(single, Some(Bytes::from_static(b"hello")));
+        assert!(batch.is_empty());
+        assert_eq!(batch.capacity(), 0);
+
+        // A chunk already at or above `WRITE_BATCH_BYTES` does not even poll `try_next`.
+        let large = Bytes::from(vec![0x5a; WRITE_BATCH_BYTES]);
+        let single_large = gather_from(
+            large.clone(),
+            || panic!("try_next must not be called once WRITE_BATCH_BYTES is met"),
+            &mut batch,
+        );
+        assert_eq!(single_large, Some(large.clone()));
+        assert_eq!(batch.capacity(), 0);
+
+        let (mut write, mut peer) = tcp_pair().await;
+        let carried = AtomicU64::new(0);
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; WRITE_BATCH_BYTES];
+            peer.read_exact(&mut got).await.expect("read_exact");
+            got
+        });
+        write_upload(&mut write, single_large, &mut batch, &carried)
+            .await
+            .expect("write_upload");
+        assert_eq!(
+            carried.load(Ordering::Relaxed),
+            u64::try_from(WRITE_BATCH_BYTES).expect("fits")
+        );
+        assert_eq!(batch.capacity(), 0);
+        assert_eq!(reader.await.expect("join"), large);
+    }
+
+    /// When a second non-empty piece is queued, `gather_from` coalesces pieces up to
+    /// `WRITE_BATCH_BYTES` / `WRITE_BATCH_PIECES` and `write_upload` delivers them in order.
+    #[tokio::test]
+    async fn multi_chunk_upload_coalesces_into_batch_and_writes_in_order() {
+        let mut queue = VecDeque::from([
+            Bytes::from_static(b"two-"),
+            Bytes::from_static(b"three-"),
+            Bytes::from(vec![b'x'; WRITE_BATCH_BYTES]),
+            Bytes::from_static(b"left-for-next"),
+        ]);
+        let mut batch = Vec::new();
+        let single = gather_from(
+            Bytes::from_static(b"one-"),
+            || queue.pop_front(),
+            &mut batch,
+        );
+        assert!(single.is_none());
+        assert_eq!(batch.len(), 4);
+        assert_eq!(queue.len(), 1, "pieces past WRITE_BATCH_BYTES stay queued");
+
+        let mut expected = Vec::new();
+        for piece in &batch {
+            expected.extend_from_slice(piece);
+        }
+        let expected_len = expected.len();
+
+        let (mut write, mut peer) = tcp_pair().await;
+        let carried = AtomicU64::new(0);
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; expected_len];
+            peer.read_exact(&mut got).await.expect("read_exact");
+            got
+        });
+        write_upload(&mut write, single, &mut batch, &carried)
+            .await
+            .expect("write_upload");
+        assert!(batch.is_empty());
+        assert_eq!(
+            carried.load(Ordering::Relaxed),
+            u64::try_from(expected_len).expect("fits")
+        );
+        assert_eq!(reader.await.expect("join"), expected);
+    }
+
+    /// `gather_from` stops polling immediately on `None`, preserving any deferred `Reader` error
+    /// or EOF for the next `recv_data()` call on both the single-chunk and batched paths.
+    #[test]
+    fn try_recv_data_none_preserves_deferred_error_and_eof() {
+        let mut polls = 0usize;
+        let mut batch = Vec::new();
+        let single = gather_from(
+            Bytes::from_static(b"first"),
+            || {
+                polls += 1;
+                None
+            },
+            &mut batch,
+        );
+        assert_eq!(single, Some(Bytes::from_static(b"first")));
+        assert_eq!(polls, 1);
+        assert_eq!(batch.capacity(), 0);
+
+        let mut queue = VecDeque::from([Some(Bytes::from_static(b"second")), None]);
+        let mut polls_after_none = 0usize;
+        let mut saw_none = false;
+        let single = gather_from(
+            Bytes::from_static(b"first-"),
+            || {
+                if saw_none {
+                    polls_after_none += 1;
+                }
+                let next = queue.pop_front().flatten();
+                if next.is_none() {
+                    saw_none = true;
+                }
+                next
+            },
+            &mut batch,
+        );
+        assert!(single.is_none());
+        assert_eq!(
+            batch,
+            vec![Bytes::from_static(b"first-"), Bytes::from_static(b"second")]
+        );
+        assert_eq!(polls_after_none, 0);
+    }
 }
