@@ -37,7 +37,7 @@ pub(crate) const MOST_DEPTH: u32 = 16_000_000;
 pub(crate) const MOST_RATE: u32 = 4_000_000;
 
 #[derive(Debug)]
-pub(super) struct Bucket {
+pub(crate) struct Bucket {
     depth: f64,
     rate: f64,
     /// `None` until the first drain, while the bucket is full at `depth`.
@@ -53,7 +53,7 @@ struct Active {
 
 impl Bucket {
     /// A full bucket of [`DEPTH`] filled at [`RATE`], not yet drained.
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             depth: f64::from(DEPTH),
             rate: f64::from(RATE),
@@ -64,7 +64,7 @@ impl Bucket {
     /// Makes the bucket `depth` bytes deep, filled at `rate` bytes a second from `now`. While no
     /// drain has occurred, the bucket starts full at `depth`; once active, what it holds is cut to
     /// the new depth without refilling. A depth of 0 protects no burst.
-    pub(super) fn set(&mut self, depth: u32, rate: u32, now: Instant) {
+    pub(crate) fn set(&mut self, depth: u32, rate: u32, now: Instant) {
         if let Some(active) = &mut self.active {
             fill(active, self.depth, self.rate, now);
             active.bytes = active.bytes.min(f64::from(depth));
@@ -75,7 +75,7 @@ impl Bucket {
 
     /// Drains `len` bytes sent at `now`, and returns whether the flow is over the ceiling with
     /// them.
-    pub(super) fn drain(&mut self, len: usize, now: Instant) -> bool {
+    pub(crate) fn drain(&mut self, len: usize, now: Instant) -> bool {
         let active = self.active.get_or_insert(Active {
             bytes: self.depth,
             at: now,
@@ -91,6 +91,30 @@ impl Bucket {
         }
         active.bytes = (active.bytes - len).max(0.0);
         active.over
+    }
+
+    /// Configured depth in bytes, for formal BFS verification (D169).
+    #[cfg(test)]
+    pub(crate) fn depth(&self) -> f64 {
+        self.depth
+    }
+
+    /// Configured refill rate in bytes per second, for formal BFS verification (D169).
+    #[cfg(test)]
+    pub(crate) fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Current byte level once active, or `None` before the first drain (D169).
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> Option<f64> {
+        self.active.as_ref().map(|a| a.bytes)
+    }
+
+    /// Current latched over-ceiling flag once active, or `None` before the first drain (D169).
+    #[cfg(test)]
+    pub(crate) fn is_over(&self) -> Option<bool> {
+        self.active.as_ref().map(|a| a.over)
     }
 }
 

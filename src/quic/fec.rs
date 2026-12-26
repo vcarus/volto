@@ -219,6 +219,8 @@ use std::time::Instant;
 use crate::fec::MAX_DATAGRAM;
 use crate::quicapi::AsyncUdpSocket;
 use crate::quicapi::udp::{BATCH_SIZE, RecvMeta, Transmit};
+#[cfg(test)]
+pub(crate) use ceiling::Bucket;
 pub(crate) use ceiling::{DEPTH, MOST_DEPTH, MOST_RATE, RATE};
 #[cfg(any(test, kani))]
 #[allow(unused_imports)]

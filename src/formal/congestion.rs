@@ -2,8 +2,9 @@ use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::congestion::{
-    BaseLoss, CONFIRM_INTERVALS, CWND_GAIN_PERMILLE, Closed, EMPTY_PROBES, GAIN_FLOOR_PERMILLE,
-    GAIN_MAX_WAIT, Gain, ProbeSchedule, READINGS, SENDS_PER_SILENCE, SILENCE, Silence, Startup,
+    Arrivals, BaseLoss, CONFIRM_INTERVALS, CWND_GAIN_PERMILLE, Closed, EMPTY_PROBES,
+    GAIN_FLOOR_PERMILLE, GAIN_MAX_WAIT, Gain, LowSamples, ProbeSchedule, READINGS,
+    SENDS_PER_SILENCE, SILENCE, Silence, Startup,
 };
 
 // ---------------------------------------------------------------------------
@@ -1315,4 +1316,310 @@ fn model_check_congestion_probe_schedule() {
     // All 2 (probe_due) x 2 (repeat) x 11 (None | Some(1..=10)) = 44 states are reachable.
     assert_eq!(visited.len(), 2 * 2 * (CONFIRM_INTERVALS + 1));
     assert_eq!(transitions, visited.len() * ops.len());
+}
+
+// ---------------------------------------------------------------------------
+// 13. congestion::min_rtt LowSamples confirmation & Arrivals silence BFS (D108, D169)
+// ---------------------------------------------------------------------------
+
+/// Canonical state key for `LowSamples<u32>` normalized by `(age, rtt_ns)` relative to `now`, so
+/// the reachable state graph is finite while preserving exact expiry, same-timestamp collapse,
+/// 3-distinct-timestamp confirmation, and 4th-timestamp replacement semantics.
+type LowSamplesKey = [Option<(u32, u32)>; 3];
+
+fn low_samples_key(low: &LowSamples<u32>, now: u32) -> LowSamplesKey {
+    let mut entries = [None; 3];
+    for (slot, entry) in entries.iter_mut().zip(low.slots()) {
+        *slot = entry.map(|(at, rtt)| {
+            let age = now
+                .checked_sub(at)
+                .expect("stored stamp must not exceed now");
+            let rtt_ns = u32::try_from(rtt.as_nanos()).expect("small test rtt fits u32");
+            (age, rtt_ns)
+        });
+    }
+    entries.sort_unstable();
+    entries
+}
+
+/// Canonical state key for `Arrivals<u32>` independent of absolute timestamp `now`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ArrivalsKey {
+    has_latest: bool,
+    lowest_ns: Option<u32>,
+    interval_ns: Option<u32>,
+    silence_ns: Option<u32>,
+}
+
+fn arrivals_key(a: &Arrivals<u32>) -> ArrivalsKey {
+    ArrivalsKey {
+        has_latest: a.latest().is_some(),
+        lowest_ns: a
+            .lowest()
+            .map(|d| u32::try_from(d.as_nanos()).expect("small rtt")),
+        interval_ns: a
+            .interval()
+            .map(|d| u32::try_from(d.as_nanos()).expect("small interval")),
+        silence_ns: a
+            .silence_limit()
+            .map(|d| u32::try_from(d.as_nanos()).expect("small silence")),
+    }
+}
+
+/// Exhaustively explores [`LowSamples`] and [`Arrivals`] over discrete nanosecond `u32` stamps and
+/// small RTT domains, proving same-timestamp collapse, 3-distinct-timestamp confirmation equal to
+/// the maximum of the 3 lowest unexpired samples, 4th-timestamp replacement vs ignore, lifetime
+/// expiry eviction and fallback, and [`Arrivals::silent`] exact threshold and smoothed `interval`
+/// bounds with non-vacuous witnesses (D108, D169).
+#[test]
+fn model_check_min_rtt_low_samples_and_arrivals_silence() {
+    // Part 1: LowSamples<u32> with LIFETIME = 3 ns so up to 4 distinct timestamps can be unexpired
+    // simultaneously, covering same-timestamp collapse, 3-stamp confirmation, 4th-stamp
+    // replacement, and expiry eviction.
+    const LIFETIME_NS: u32 = 3;
+    const LIFETIME: Duration = Duration::from_nanos(3);
+    const DTS: [u32; 4] = [0, 1, 2, 4];
+    const RTTS: [u32; 4] = [10, 20, 30, 40];
+
+    let init_low = LowSamples::<u32>::default();
+    let mut low_visited: BTreeSet<LowSamplesKey> = BTreeSet::new();
+    let mut low_queue: VecDeque<(LowSamples<u32>, u32)> = VecDeque::new();
+    low_visited.insert(low_samples_key(&init_low, 0));
+    low_queue.push_back((init_low, 0));
+
+    let mut saw_same_ts_collapse = false;
+    let mut saw_same_ts_ignored = false;
+    let mut saw_three_confirmed = false;
+    let mut saw_fourth_replaced = false;
+    let mut saw_fourth_ignored = false;
+    let mut saw_expiry_fallback = false;
+    let mut low_transitions = 0usize;
+
+    while let Some((state, now)) = low_queue.pop_front() {
+        let before_slots = state.slots();
+        let before_confirmed = state.confirmed();
+        for dt in DTS {
+            let next_now = now + dt;
+            for rtt_ns in RTTS {
+                let rtt = Duration::from_nanos(u64::from(rtt_ns));
+                let mut next = state;
+                next.add(next_now, rtt, Some(LIFETIME));
+
+                let after_slots = next.slots();
+                let mut kept: Vec<(u32, Duration)> = after_slots.into_iter().flatten().collect();
+
+                // Every kept slot must be unexpired and carry a unique timestamp.
+                for &(at, _) in &kept {
+                    assert!(
+                        next_now >= at && next_now - at <= LIFETIME_NS,
+                        "expired or future stamp remained in LowSamples: at={at}, now={next_now}"
+                    );
+                }
+                kept.sort_unstable_by_key(|&(at, _)| at);
+                for pair in kept.windows(2) {
+                    assert_ne!(
+                        pair[0].0, pair[1].0,
+                        "duplicate timestamp in LowSamples: {kept:?}"
+                    );
+                }
+
+                // Exact confirmation rule: Some(max_rtt) iff all 3 slots are occupied.
+                let after_confirmed = next.confirmed();
+                if kept.len() == 3 {
+                    let expected_max = kept.iter().map(|&(_, d)| d).max().unwrap();
+                    assert_eq!(after_confirmed, Some(expected_max));
+                    saw_three_confirmed = true;
+                } else {
+                    assert_eq!(after_confirmed, None);
+                }
+
+                // Compute unexpired pre-add slots to check exact branch semantics.
+                let surviving: Vec<(u32, Duration)> = before_slots
+                    .into_iter()
+                    .flatten()
+                    .filter(|&(at, _)| next_now - at <= LIFETIME_NS)
+                    .collect();
+
+                if let Some(&(_, old_rtt)) = surviving.iter().find(|&&(at, _)| at == next_now) {
+                    // Same-timestamp collapse: slot count unchanged, RTT becomes min(old, rtt).
+                    assert_eq!(kept.len(), surviving.len());
+                    let new_rtt = kept
+                        .iter()
+                        .find(|&&(at, _)| at == next_now)
+                        .expect("collapsed stamp must stay")
+                        .1;
+                    assert_eq!(new_rtt, old_rtt.min(rtt));
+                    if rtt < old_rtt {
+                        saw_same_ts_collapse = true;
+                    } else if rtt > old_rtt {
+                        saw_same_ts_ignored = true;
+                    }
+                } else if surviving.len() < 3 {
+                    // Free slot filled (either initially or after expiry eviction).
+                    assert_eq!(kept.len(), surviving.len() + 1);
+                    if before_confirmed.is_some() && after_confirmed.is_none() {
+                        saw_expiry_fallback = true;
+                    }
+                } else {
+                    // All 3 slots occupied by distinct unexpired timestamps: 4th stamp replaces
+                    // the highest slot iff `rtt < highest`.
+                    let highest = surviving.iter().map(|&(_, d)| d).max().unwrap();
+                    assert_eq!(kept.len(), 3);
+                    if rtt < highest {
+                        assert!(
+                            kept.iter().any(|&(at, d)| at == next_now && d == rtt),
+                            "4th stamp strictly below highest must enter LowSamples"
+                        );
+                        saw_fourth_replaced = true;
+                    } else {
+                        assert_eq!(after_slots, before_slots);
+                        saw_fourth_ignored = true;
+                    }
+                }
+
+                low_transitions += 1;
+                // Re-anchor timestamps to `0..=LIFETIME_NS` so `now` never overflows while keeping
+                // identical relative ages.
+                let key = low_samples_key(&next, next_now);
+                if low_visited.insert(key) {
+                    low_queue.push_back((next, next_now));
+                }
+            }
+        }
+    }
+
+    assert!(
+        saw_same_ts_collapse
+            && saw_same_ts_ignored
+            && saw_three_confirmed
+            && saw_fourth_replaced
+            && saw_fourth_ignored
+            && saw_expiry_fallback,
+        "LowSamples BFS missed a required witness"
+    );
+    assert!(
+        low_visited.len() >= 100 && low_transitions >= 1_500,
+        "unexpectedly small LowSamples state graph: visited={}, transitions={low_transitions}",
+        low_visited.len()
+    );
+
+    // Part 2: Arrivals<u32> silence detection and EWMA interval bounds.
+    const GAPS: [u32; 4] = [0, 8, 16, 64];
+    const SRTTS: [u32; 2] = [16, 32];
+    const ARRIVAL_RTTS: [u32; 3] = [8, 24, 64];
+
+    let init_arr = Arrivals::<u32>::default();
+    let mut arr_visited: BTreeSet<ArrivalsKey> = BTreeSet::new();
+    let mut arr_queue: VecDeque<Arrivals<u32>> = VecDeque::new();
+    arr_visited.insert(arrivals_key(&init_arr));
+    arr_queue.push_back(init_arr);
+
+    let mut saw_same_batch_update = false;
+    let mut saw_silence_triggered = false;
+    let mut saw_silence_cleared = false;
+    let mut saw_ewma_up = false;
+    let mut saw_ewma_down = false;
+    let mut arr_transitions = 0usize;
+
+    while let Some(state) = arr_queue.pop_front() {
+        let base_now = state.latest().unwrap_or(0);
+        let prev_lowest = state.lowest();
+        let prev_interval = state.interval();
+        let prev_silence = state.silence_limit();
+
+        for gap_ns in GAPS {
+            let next_now = base_now.wrapping_add(gap_ns);
+            // Skip wraparound edge if `base_now + gap_ns` ever wrapped (not reachable here).
+            if next_now < base_now {
+                continue;
+            }
+            let gap = Duration::from_nanos(u64::from(gap_ns));
+            for srtt_ns in SRTTS {
+                let srtt = Duration::from_nanos(u64::from(srtt_ns));
+                for rtt_ns in ARRIVAL_RTTS {
+                    let rtt = Duration::from_nanos(u64::from(rtt_ns));
+                    let mut next = state;
+                    next.on_ack(next_now, srtt, rtt);
+
+                    if state.latest().is_none() || gap_ns == 0 {
+                        // Same batch (or very first ACK): interval and silence unchanged, lowest
+                        // tracks the minimum sample of the batch.
+                        let expected_lowest = prev_lowest.map_or(rtt, |l| l.min(rtt));
+                        assert_eq!(next.lowest(), Some(expected_lowest));
+                        assert_eq!(next.interval(), prev_interval);
+                        assert_eq!(next.silence_limit(), prev_silence);
+                        if prev_lowest.is_some_and(|l| rtt < l) {
+                            saw_same_batch_update = true;
+                        }
+                    } else {
+                        // Distinct batch: check exact silence threshold and EWMA interval.
+                        let round_trip = srtt.max(prev_lowest.unwrap_or_default());
+                        let expected_silence = prev_interval
+                            .map(|i| round_trip.saturating_add(i))
+                            .filter(|&limit| gap > limit);
+                        assert_eq!(next.silence_limit(), expected_silence);
+
+                        let expected_interval = prev_interval
+                            .map_or(gap, |i| i.saturating_mul(7).saturating_add(gap) / 8);
+                        assert_eq!(next.interval(), Some(expected_interval));
+                        assert_eq!(next.lowest(), Some(rtt));
+
+                        // Smoothed interval stays bounded within the gap domain `[8, 64]` ns.
+                        assert!(
+                            expected_interval >= Duration::from_nanos(8)
+                                && expected_interval <= Duration::from_nanos(64),
+                            "smoothed interval escaped gap domain: {expected_interval:?}"
+                        );
+                        if let Some(prev_i) = prev_interval {
+                            if expected_interval > prev_i {
+                                saw_ewma_up = true;
+                            } else if expected_interval < prev_i {
+                                saw_ewma_down = true;
+                            }
+                        }
+
+                        if let Some(limit) = expected_silence {
+                            saw_silence_triggered = true;
+                            assert!(
+                                !next.silent(limit),
+                                "sample equal to silence limit must not be silent"
+                            );
+                            assert!(
+                                next.silent(limit + Duration::from_nanos(1)),
+                                "sample strictly above silence limit must be silent"
+                            );
+                            if limit > Duration::ZERO {
+                                assert!(!next.silent(limit - Duration::from_nanos(1)));
+                            }
+                        } else {
+                            assert!(!next.silent(Duration::from_secs(1)));
+                            if prev_silence.is_some() {
+                                saw_silence_cleared = true;
+                            }
+                        }
+                    }
+
+                    arr_transitions += 1;
+                    let key = arrivals_key(&next);
+                    if arr_visited.insert(key) {
+                        arr_queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        saw_same_batch_update
+            && saw_silence_triggered
+            && saw_silence_cleared
+            && saw_ewma_up
+            && saw_ewma_down,
+        "Arrivals BFS missed a required witness"
+    );
+    assert!(
+        arr_visited.len() >= 100 && arr_transitions >= 2_000,
+        "unexpectedly small Arrivals state graph: visited={}, transitions={arr_transitions}",
+        arr_visited.len()
+    );
 }

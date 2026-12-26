@@ -5,8 +5,8 @@ use super::peer;
 use crate::congestion::Silence;
 use crate::fec::{self, Decoder, Encoder, Fates, SEQ_MASK};
 use crate::quic::fec::{
-    Dormancy, Epoch, Flows, Framing, FramingAction, LoopState, PERIOD, RecvMode, ReportAction,
-    SETTLING_PERIOD, SendMode, note_ceiling_over,
+    Bucket, DEPTH, Dormancy, Epoch, Flows, Framing, FramingAction, LoopState, PERIOD, RATE,
+    RecvMode, ReportAction, SETTLING_PERIOD, SendMode, note_ceiling_over,
 };
 
 // ---------------------------------------------------------------------------
@@ -1436,5 +1436,260 @@ fn model_check_fec_encoder_burst_and_window_invariants() {
         "unexpectedly small Encoder state graph: visited={}, transitions={transitions}, closes={}",
         visited.len(),
         cov.closes_checked
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14. quic::fec::ceiling::Bucket hysteresis & reconfiguration BFS (D150, D169)
+// ---------------------------------------------------------------------------
+
+/// Discretized state of [`Bucket`] over exact power-of-two/integer byte counts and rates, where
+/// every `f64` operation in `fill()` and `drain()` is exact with zero rounding error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct BucketSpec {
+    depth: u32,
+    rate: u32,
+    /// `None` before the first drain; `Some((bytes, over))` once active.
+    active: Option<(u32, bool)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BucketOp {
+    Drain { dt_secs: u64, len: usize },
+    Set { dt_secs: u64, depth: u32, rate: u32 },
+}
+
+fn step_bucket_spec(mut s: BucketSpec, op: BucketOp) -> (BucketSpec, Option<bool>, u32) {
+    match op {
+        BucketOp::Drain { dt_secs, len } => {
+            let (prev_bytes, prev_over) = s.active.unwrap_or((s.depth, false));
+            let filled_add = u32::try_from(dt_secs).expect("small dt") * s.rate;
+            let filled = prev_bytes.saturating_add(filled_add).min(s.depth);
+            let mut over = prev_over;
+            if filled * 2 >= s.depth {
+                over = false;
+            }
+            let len_u32 = u32::try_from(len).expect("small len");
+            if filled < len_u32 {
+                over = true;
+            }
+            let next_bytes = filled.saturating_sub(len_u32);
+            s.active = Some((next_bytes, over));
+            (s, Some(over), filled)
+        }
+        BucketOp::Set {
+            dt_secs,
+            depth,
+            rate,
+        } => {
+            if let Some((prev_bytes, over)) = s.active {
+                let filled_add = u32::try_from(dt_secs).expect("small dt") * s.rate;
+                let filled = prev_bytes.saturating_add(filled_add).min(s.depth);
+                s.active = Some((filled.min(depth), over));
+            }
+            s.depth = depth;
+            s.rate = rate;
+            (s, None, 0)
+        }
+    }
+}
+
+fn replay_bucket_trace(trace: &[BucketOp], expected: &BucketSpec) {
+    let mut now = Instant::now();
+    let mut bucket = Bucket::new();
+    assert_eq!(bucket.depth(), f64::from(DEPTH));
+    assert_eq!(bucket.rate(), f64::from(RATE));
+    assert_eq!(bucket.bytes(), None);
+    assert_eq!(bucket.is_over(), None);
+
+    // Move into the small exact integer domain `(depth = 16, rate = 4)` while still inactive.
+    bucket.set(16, 4, now);
+    let mut spec = BucketSpec {
+        depth: 16,
+        rate: 4,
+        active: None,
+    };
+
+    for &op in trace {
+        let prev = spec;
+        let (next_spec, expected_over, filled) = step_bucket_spec(spec, op);
+        match op {
+            BucketOp::Drain { dt_secs, len } => {
+                now += Duration::from_secs(dt_secs);
+                let actual_over = bucket.drain(len, now);
+                assert_eq!(Some(actual_over), expected_over);
+
+                // Zero-depth bucket is always over-ceiling for any non-zero drain.
+                if prev.depth == 0 && len > 0 {
+                    assert!(actual_over, "depth == 0 must be over-ceiling on len > 0");
+                }
+                // Hysteresis: once latched, `over` cannot clear while filled bytes < depth / 2.
+                if let Some((_, true)) = prev.active
+                    && filled * 2 < prev.depth
+                {
+                    assert!(
+                        actual_over,
+                        "over-ceiling cleared before reaching half depth: filled={filled}, \
+                         depth={}",
+                        prev.depth
+                    );
+                }
+            }
+            BucketOp::Set {
+                dt_secs,
+                depth,
+                rate,
+            } => {
+                let before_bytes = bucket.bytes();
+                now += Duration::from_secs(dt_secs);
+                bucket.set(depth, rate, now);
+                // Non-refilling clamp when `dt == 0`: raising depth must not add tokens, and
+                // lowering depth must clamp bytes to `<= depth`.
+                if dt_secs == 0
+                    && let Some(prev_b) = before_bytes
+                {
+                    let after_b = bucket.bytes().expect("active bucket stays active");
+                    assert_eq!(after_b, prev_b.min(f64::from(depth)));
+                }
+            }
+        }
+
+        assert_eq!(bucket.depth(), f64::from(next_spec.depth));
+        assert_eq!(bucket.rate(), f64::from(next_spec.rate));
+        match next_spec.active {
+            None => {
+                assert_eq!(bucket.bytes(), None);
+                assert_eq!(bucket.is_over(), None);
+            }
+            Some((b, over)) => {
+                let actual_bytes = bucket.bytes().expect("bucket must be active");
+                assert!(
+                    actual_bytes >= 0.0 && actual_bytes <= bucket.depth(),
+                    "bytes out of [0, depth]: bytes={actual_bytes}, depth={}",
+                    bucket.depth()
+                );
+                assert_eq!(actual_bytes, f64::from(b));
+                assert_eq!(bucket.is_over(), Some(over));
+            }
+        }
+        spec = next_spec;
+    }
+
+    assert_eq!(&spec, expected);
+}
+
+/// Exhaustively explores [`Bucket`] over exact power-of-two/integer depths (`{0, 8, 16}`), refill
+/// rates (`{0, 2, 4}`), drain lengths (`{0, 4, 8, 12}`), time steps (`{0, 1, 2, 4}` s), and
+/// `set()` reconfigurations, proving `0.0 <= bytes <= depth` at every reachable state, exact
+/// half-depth hysteresis on `over`, non-refilling clamping on `set()`, and `depth == 0` always
+/// over-ceiling on non-zero drains (D150, D169).
+#[test]
+fn model_check_fec_ceiling_bucket_hysteresis() {
+    const DEPTHS: [u32; 3] = [0, 8, 16];
+    const RATES: [u32; 3] = [0, 2, 4];
+    const LENS: [usize; 4] = [0, 4, 8, 12];
+    const DTS: [u64; 4] = [0, 1, 2, 4];
+
+    let init = BucketSpec {
+        depth: 16,
+        rate: 4,
+        active: None,
+    };
+    let mut visited: BTreeSet<BucketSpec> = BTreeSet::new();
+    let mut queue: VecDeque<(BucketSpec, Vec<BucketOp>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut saw_latch_over = false;
+    let mut saw_hysteresis_hold = false;
+    let mut saw_hysteresis_clear = false;
+    let mut saw_set_clamp = false;
+    let mut saw_set_no_refill = false;
+    let mut saw_zero_depth_over = false;
+    let mut transitions = 0usize;
+
+    while let Some((state, trace)) = queue.pop_front() {
+        replay_bucket_trace(&trace, &state);
+
+        let mut ops = Vec::with_capacity(DTS.len() * LENS.len() + 2 * DEPTHS.len() * RATES.len());
+        for dt_secs in DTS {
+            for len in LENS {
+                ops.push(BucketOp::Drain { dt_secs, len });
+            }
+        }
+        for dt_secs in [0u64, 1] {
+            for depth in DEPTHS {
+                for rate in RATES {
+                    if depth != state.depth || rate != state.rate {
+                        ops.push(BucketOp::Set {
+                            dt_secs,
+                            depth,
+                            rate,
+                        });
+                    }
+                }
+            }
+        }
+
+        for op in ops {
+            let (next, over_out, filled) = step_bucket_spec(state, op);
+            transitions += 1;
+
+            match op {
+                BucketOp::Drain { len, .. } => {
+                    let prev_over = state.active.is_some_and(|(_, o)| o);
+                    let next_over = over_out.unwrap();
+                    if !prev_over && next_over {
+                        saw_latch_over = true;
+                    }
+                    if prev_over
+                        && next_over
+                        && filled >= u32::try_from(len).unwrap()
+                        && filled * 2 < state.depth
+                    {
+                        saw_hysteresis_hold = true;
+                    }
+                    if prev_over && !next_over {
+                        saw_hysteresis_clear = true;
+                    }
+                    if state.depth == 0 && len > 0 && next_over {
+                        saw_zero_depth_over = true;
+                    }
+                }
+                BucketOp::Set { dt_secs, depth, .. } => {
+                    if dt_secs == 0
+                        && let Some((prev_b, _)) = state.active
+                    {
+                        if depth < prev_b {
+                            saw_set_clamp = true;
+                        }
+                        if depth > state.depth && prev_b < state.depth {
+                            saw_set_no_refill = true;
+                        }
+                    }
+                }
+            }
+
+            if visited.insert(next) {
+                let mut next_trace = trace.clone();
+                next_trace.push(op);
+                queue.push_back((next, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        saw_latch_over
+            && saw_hysteresis_hold
+            && saw_hysteresis_clear
+            && saw_set_clamp
+            && saw_set_no_refill
+            && saw_zero_depth_over,
+        "Bucket BFS missed a required witness"
+    );
+    assert!(
+        visited.len() >= 90 && transitions >= 3_000,
+        "unexpectedly small Bucket state graph: visited={}, transitions={transitions}",
+        visited.len()
     );
 }

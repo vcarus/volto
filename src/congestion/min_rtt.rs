@@ -258,6 +258,12 @@ impl<T: Stamp> LowSamples<T> {
         }
         Some(highest)
     }
+
+    /// The raw confirmation slots, for formal BFS verification (D169).
+    #[cfg(test)]
+    pub(crate) fn slots(&self) -> [Option<(T, Duration)>; MIN_RTT_CONFIRMATIONS] {
+        self.0
+    }
 }
 
 /// When ACK batches arrived, for the rule on a sample after a silence (the module documentation).
@@ -313,16 +319,28 @@ impl<T: Stamp> Arrivals<T> {
         self.silence.is_some_and(|limit| rtt > limit)
     }
 
-    /// The lowest RTT sample recorded in the latest batch, for Kani proofs (D169).
-    #[cfg(kani)]
+    /// The lowest RTT sample recorded in the latest batch, for formal and Kani proofs (D169).
+    #[cfg(any(test, kani))]
     pub(crate) fn lowest(&self) -> Option<Duration> {
         self.lowest
     }
 
-    /// The smoothed inter-batch interval, for Kani proofs (D169).
-    #[cfg(kani)]
+    /// The smoothed inter-batch interval, for formal and Kani proofs (D169).
+    #[cfg(any(test, kani))]
     pub(crate) fn interval(&self) -> Option<Duration> {
         self.interval
+    }
+
+    /// The active silence threshold when the latest batch ended a silence, for BFS proofs (D169).
+    #[cfg(test)]
+    pub(crate) fn silence_limit(&self) -> Option<Duration> {
+        self.silence
+    }
+
+    /// The arrival stamp of the latest batch, for BFS proofs (D169).
+    #[cfg(test)]
+    pub(crate) fn latest(&self) -> Option<T> {
+        self.latest
     }
 }
 

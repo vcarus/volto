@@ -100,9 +100,9 @@ pub(crate) use guard::Guarded;
 #[cfg(kani)]
 pub(crate) use guard::{FAILED_WINDOW, guarded_window};
 use min_rtt::Probe;
-#[cfg(kani)]
+#[cfg(any(test, kani))]
 pub(crate) use min_rtt::{Arrivals, LowSamples};
-#[cfg(not(kani))]
+#[cfg(not(any(test, kani)))]
 use min_rtt::{Arrivals, LowSamples};
 #[cfg(not(test))]
 use probes::ProbeSchedule;
