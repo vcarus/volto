@@ -366,3 +366,23 @@ fn five_failed_flows_fall_back_and_only_a_datagram_resets_the_count() {
     }
     assert!(!fell_back(&actions), "each flow carried a datagram");
 }
+
+/// Extreme failure counts and retry durations saturate cleanly instead of panicking under
+/// `overflow-checks = true`.
+#[test]
+fn failure_count_and_backoff_saturate_without_overflow() {
+    let (mut decide, now) = working();
+    decide.failed_in_row = u32::MAX;
+    decide.retry = Duration::MAX;
+
+    let actions = decide.report(FIRST_FLOW, Report::Event(Event::Failed(None)), now);
+    assert_eq!(decide.failed_in_row, u32::MAX);
+    assert_eq!(decide.retry, RETRY_MAX);
+    assert!(decide.retry_at.is_some_and(|at| at > now));
+    assert!(
+        actions.contains(&Action::FallBack { failed: u32::MAX }),
+        "{actions:?}"
+    );
+    assert_eq!(saturating_deadline(now, SILENT), now + SILENT);
+    assert!(saturating_deadline(now, Duration::MAX) > now);
+}

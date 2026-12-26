@@ -83,12 +83,29 @@ struct Flow {
     saw_trouble: bool,
 }
 
+/// Adds `delta` to `base`, clamping cleanly when `base + delta` overflows `Instant`'s range.
+///
+/// Halving `delta` until `checked_add` succeeds keeps opening-silence and retry deadlines
+/// monotonic and far in the future without panicking under `overflow-checks = true`.
+fn saturating_deadline(base: Instant, mut delta: Duration) -> Instant {
+    if let Some(target) = base.checked_add(delta) {
+        return target;
+    }
+    while !delta.is_zero() {
+        delta /= 2;
+        if let Some(target) = base.checked_add(delta) {
+            return target;
+        }
+    }
+    base
+}
+
 impl Flow {
     fn new(id: FlowId, now: Instant) -> Self {
         Self {
             id,
             phase: FlowPhase::Opening {
-                silent_until: now + SILENT,
+                silent_until: saturating_deadline(now, SILENT),
             },
             viable: true,
             better: false,
@@ -388,12 +405,12 @@ impl Decide {
     /// Counts one failed flow. After a flow that received a datagram the next flow is opened at
     /// once, and after one that received none only after the retry wait.
     fn count_failure(&mut self, carried: bool, now: Instant) {
-        self.failed_in_row += 1;
+        self.failed_in_row = self.failed_in_row.saturating_add(1);
         if carried {
             self.retry_at = None;
         } else {
-            self.retry_at = Some(now + self.retry);
-            self.retry = (self.retry * 2).min(RETRY_MAX);
+            self.retry_at = Some(saturating_deadline(now, self.retry));
+            self.retry = self.retry.saturating_mul(2).min(RETRY_MAX);
         }
     }
 }
