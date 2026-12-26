@@ -206,19 +206,18 @@ mod tests {
         #[derive(Clone, Copy)]
         struct RawCallbacks {
             ctx: *mut c_void,
-            recv: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize)>,
-            recv_end: Option<unsafe extern "C" fn(*mut c_void)>,
-            event: Option<
-                unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, *const ffi::Path) -> c_int,
-            >,
-            drain: Option<unsafe extern "C" fn(*mut c_void, *mut ffi::Shim)>,
-            sent: Option<unsafe extern "C" fn(*mut c_void, usize, c_int, c_int) -> c_int>,
-            release: Option<unsafe extern "C" fn(*mut c_void)>,
+            recv: Option<extern "C" fn(*mut c_void, *const u8, usize)>,
+            recv_end: Option<extern "C" fn(*mut c_void)>,
+            event:
+                Option<extern "C" fn(*mut c_void, c_int, c_int, c_int, *const ffi::Path) -> c_int>,
+            drain: Option<extern "C" fn(*mut c_void, *mut ffi::Shim)>,
+            sent: Option<extern "C" fn(*mut c_void, usize, c_int, c_int) -> c_int>,
+            release: Option<extern "C" fn(*mut c_void)>,
         }
 
-        unsafe extern "C" fn noop_recv(_: *mut c_void, _: *const u8, _: usize) {}
-        unsafe extern "C" fn noop_recv_end(_: *mut c_void) {}
-        unsafe extern "C" fn noop_event(
+        extern "C" fn noop_recv(_: *mut c_void, _: *const u8, _: usize) {}
+        extern "C" fn noop_recv_end(_: *mut c_void) {}
+        extern "C" fn noop_event(
             _: *mut c_void,
             _: c_int,
             _: c_int,
@@ -227,11 +226,11 @@ mod tests {
         ) -> c_int {
             0
         }
-        unsafe extern "C" fn noop_drain(_: *mut c_void, _: *mut ffi::Shim) {}
-        unsafe extern "C" fn noop_sent(_: *mut c_void, _: usize, _: c_int, _: c_int) -> c_int {
+        extern "C" fn noop_drain(_: *mut c_void, _: *mut ffi::Shim) {}
+        extern "C" fn noop_sent(_: *mut c_void, _: usize, _: c_int, _: c_int) -> c_int {
             0
         }
-        unsafe extern "C" fn noop_release(_: *mut c_void) {}
+        extern "C" fn noop_release(_: *mut c_void) {}
 
         let ip = c"127.0.0.1";
         // SAFETY: `nwshim_open` validates `cb` before dereferencing it.
