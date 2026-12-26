@@ -372,32 +372,6 @@ pub enum Refusal {
     OtherName(Vec<u8>),
 }
 
-/// The verdict on a flight whose CRYPTO stream starts with `contiguous`: `None` while the
-/// ClientHello is not whole, `Ok` to admit it.
-///
-/// D115's rule table, in the order a ClientHello answers it:
-///
-/// 1. An ECH extension that opens under the key its config_id names is admitted, unless the replay
-///    record holds its `enc` from another address. The outer name is not consulted: the name a
-///    client asks for is the inner one, and the TLS layer judges that one against `expected_sni`.
-/// 2. An ECH extension that names neither key's config_id, that the named key does not open, or
-///    that is not a well-formed outer one, is dropped, whether or not `require_ech` is on. Our own
-///    rule and a deviation from RFC 9849 §7.1, which has the server go on with the outer
-///    ClientHello: "Otherwise, if all candidate ECHConfig values fail to decrypt the extension,
-///    the client-facing server MUST ignore the extension and proceed with the connection using
-///    ClientHelloOuter". Going on would send this server's ECHConfigList as `retry_configs` to a
-///    peer without the key (D115).
-/// 3. No ECH extension is dropped under `require_ech`, and otherwise judged by its name by
-///    [`by_name`], the stateless gate's rule, with an empty list admitting every name.
-///
-/// A whole ClientHello whose extension block libssl would refuse to parse is dropped before any of
-/// that, because this gate cannot then say whether it carries an ECH extension, and libssl, which
-/// would read it differently or not at all, is the parser the rule protects. A ClientHello with no
-/// extension block is dropped there too: libssl reads it as one without extensions, and it cannot
-/// complete a QUIC handshake, since it carries no transport parameters. Only the block's framing is
-/// checked: a ClientHello libssl refuses for another reason (a session ID over 32 bytes, an odd
-/// cipher suite list, a duplicated extension, bytes after the message) is judged like any other,
-/// and libssl refuses it.
 /// Verdict on a flight's ClientHello before mutating [`Replay`].
 pub(super) enum FlightOutcome<'a> {
     /// The ClientHello is not whole yet.
@@ -451,6 +425,32 @@ pub(super) fn judge_flight_without_replay<'a>(
     }
 }
 
+/// The verdict on a flight whose CRYPTO stream starts with `contiguous`: `None` while the
+/// ClientHello is not whole, `Ok` to admit it.
+///
+/// D115's rule table, in the order a ClientHello answers it:
+///
+/// 1. An ECH extension that opens under the key its config_id names is admitted, unless the replay
+///    record holds its `enc` from another address. The outer name is not consulted: the name a
+///    client asks for is the inner one, and the TLS layer judges that one against `expected_sni`.
+/// 2. An ECH extension that names neither key's config_id, that the named key does not open, or
+///    that is not a well-formed outer one, is dropped, whether or not `require_ech` is on. Our own
+///    rule and a deviation from RFC 9849 §7.1, which has the server go on with the outer
+///    ClientHello: "Otherwise, if all candidate ECHConfig values fail to decrypt the extension,
+///    the client-facing server MUST ignore the extension and proceed with the connection using
+///    ClientHelloOuter". Going on would send this server's ECHConfigList as `retry_configs` to a
+///    peer without the key (D115).
+/// 3. No ECH extension is dropped under `require_ech`, and otherwise judged by its name by
+///    [`by_name`], the stateless gate's rule, with an empty list admitting every name.
+///
+/// A whole ClientHello whose extension block libssl would refuse to parse is dropped before any of
+/// that, because this gate cannot then say whether it carries an ECH extension, and libssl, which
+/// would read it differently or not at all, is the parser the rule protects. A ClientHello with no
+/// extension block is dropped there too: libssl reads it as one without extensions, and it cannot
+/// complete a QUIC handshake, since it carries no transport parameters. Only the block's framing is
+/// checked: a ClientHello libssl refuses for another reason (a session ID over 32 bytes, an odd
+/// cipher suite list, a duplicated extension, bytes after the message) is judged like any other,
+/// and libssl refuses it.
 pub(super) fn judge_flight(
     contiguous: &[u8],
     policy: &Policy,
