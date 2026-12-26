@@ -79,7 +79,7 @@ fn take_varint_slice(slice: &mut &[u8]) -> Option<u64> {
 
 impl Message {
     /// Maximum wire length of any encoded [`Message`] capsule (4-byte type + 1-byte length + up to
-    /// 17 bytes of varint fields, bounded safely at 48 bytes).
+    /// 19 bytes of varint fields, bounded safely at 48 bytes).
     pub(crate) const MAX_CAPSULE_LEN: usize = 48;
 
     /// Encodes the capsule (type, length, and varint fields) straight into `out` without heap
