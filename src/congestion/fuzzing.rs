@@ -7,6 +7,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::gain::CWND_GAIN_PERMILLE;
 use super::{Bbr, INITIAL_WINDOW, MIN_WINDOW_PACKETS};
 use crate::quicapi::congestion::Controller;
 
@@ -87,6 +88,65 @@ impl Driven {
             self.bbr.window
         );
         read
+    }
+
+    /// The window currently stored in `Bbr`, read without consuming any open silence ticket.
+    pub fn stored_window(&self) -> u64 {
+        self.bbr.window
+    }
+
+    /// Asserts close-line [`Record`](super::Record) telemetry invariants without panicking.
+    ///
+    /// # Panics
+    ///
+    /// On inconsistent duration nesting, out-of-range base-loss or gain means, or unexpected
+    /// `Some`/`None` presence on zero-count fields.
+    pub fn check_record(&self) {
+        let record = self.bbr.record();
+        assert!(
+            record.floor <= record.window_limited,
+            "floor duration {:?} exceeded window_limited {:?}",
+            record.floor,
+            record.window_limited
+        );
+        assert!(
+            record.floor_lossless <= record.floor,
+            "floor_lossless {:?} exceeded floor {:?}",
+            record.floor_lossless,
+            record.floor
+        );
+        assert!(
+            record.base_loss_peak <= 1_000_000,
+            "base_loss_peak {} exceeded 1_000_000 ppm",
+            record.base_loss_peak
+        );
+
+        let highest = record.base_loss_highest();
+        assert_eq!(highest.is_some(), !record.window_limited.is_zero());
+        if let Some(peak) = highest {
+            assert_eq!(peak, record.base_loss_peak);
+            assert!(peak <= 1_000_000);
+        }
+        if let Some(mean) = record.base_loss_mean() {
+            assert!(
+                mean <= record.base_loss_peak && mean <= 1_000_000,
+                "base_loss_mean {mean} exceeded peak {}",
+                record.base_loss_peak
+            );
+        }
+        if let Some(gain_mean) = record.gain_mean() {
+            assert!(
+                gain_mean <= CWND_GAIN_PERMILLE,
+                "gain_mean {gain_mean} exceeded CWND_GAIN_PERMILLE ({CWND_GAIN_PERMILLE})"
+            );
+        }
+
+        let flight = record.flight_permille();
+        let turnover = record.turnover_permille();
+        if record.flight.0 == 0 {
+            assert_eq!(flight, None);
+            assert_eq!(turnover, None);
+        }
     }
 
     /// `Controller::metrics`, which reads the window too.

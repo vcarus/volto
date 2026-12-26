@@ -145,6 +145,18 @@ fuzz_target!(|data: &[u8]| {
             }
             7 => {
                 let copy = current.copy();
+                assert_eq!(
+                    copy.stored_window(),
+                    current.stored_window(),
+                    "cloned controller must preserve stored_window"
+                );
+                let copy_m = copy.metrics();
+                assert!(copy_m == copy.stored_window() || copy_m == u64::MAX);
+                assert_eq!(
+                    copy.metrics(),
+                    current.metrics(),
+                    "cloned controller must match metrics after any open ticket is consumed"
+                );
                 kept = Some(std::mem::replace(&mut current, copy));
             }
             8 => {
@@ -156,9 +168,30 @@ fuzz_target!(|data: &[u8]| {
                 current.note_unprotected_transition();
             }
             _ => {
-                current.look(now);
+                if current.look(now) {
+                    let first = current.window();
+                    if kept.is_none() {
+                        assert_eq!(
+                            first,
+                            u64::MAX,
+                            "silence ticket on an unshared watch must grant u64::MAX once"
+                        );
+                    } else {
+                        assert!(first == u64::MAX || first == current.stored_window());
+                    }
+                    assert_eq!(
+                        current.window(),
+                        current.stored_window(),
+                        "silence ticket must be single-shot"
+                    );
+                }
             }
         }
         current.check();
+        current.check_record();
+    }
+    current.check_record();
+    if let Some(other) = &kept {
+        other.check_record();
     }
 });
