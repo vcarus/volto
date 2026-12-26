@@ -112,6 +112,10 @@ mod kani;
 #[doc(hidden)]
 pub use fec::Decoder as FecDecoder;
 
+/// The sender of `fec`, for the fuzz target `fec`.
+#[doc(hidden)]
+pub use fec::FecEncoder;
+
 /// The `bbr` congestion controller without quinn, for the fuzz target `controller`.
 #[doc(hidden)]
 pub use congestion::Driven as DrivenController;

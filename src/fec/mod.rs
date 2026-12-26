@@ -36,6 +36,52 @@ pub(crate) use encoder::QUIET;
 #[cfg(kani)]
 pub(crate) use encoder::close_counts;
 pub(crate) use encoder::{Encoder, Window};
+
+/// Public fuzz-target wrapper around `Encoder` for end-to-end GF(2^8) round-trip differential
+/// fuzzing against [`Decoder`].
+#[derive(Default)]
+pub struct FecEncoder(Encoder);
+
+impl FecEncoder {
+    /// Opens a burst that plans `repairs` repairs (`1..=MAX_BURST`) when full.
+    pub fn open(&mut self, repairs: u8) {
+        self.0.open(repairs);
+    }
+
+    /// Whether the open burst already holds `MAX_BURST` sources.
+    pub fn is_full(&self) -> bool {
+        self.0.is_full()
+    }
+
+    /// Pushes source `seq` with `datagram` (`1..=MAX_DATAGRAM` bytes) at `now`.
+    pub fn push(&mut self, seq: u32, datagram: &[u8], now: std::time::Instant) {
+        self.0.push(seq, datagram, now);
+    }
+
+    /// Closes the open burst at `now` with window `age` and collects its repair tuples
+    /// `(first, size, index, symbol)`, optionally including quiet-window repairs.
+    pub fn close_and_collect(
+        &mut self,
+        now: std::time::Instant,
+        age: std::time::Duration,
+        include_quiet: bool,
+    ) -> Vec<(u32, u8, u8, Vec<u8>)> {
+        let (close, quiet) = self.0.close(now, age);
+        let mut out: Vec<(u32, u8, u8, Vec<u8>)> = self
+            .0
+            .repairs(&close)
+            .map(|r| (r.first, r.size, r.index, r.symbol.to_vec()))
+            .collect();
+        if include_quiet && let Some(quiet) = quiet {
+            out.extend(
+                self.0
+                    .repairs(&quiet)
+                    .map(|r| (r.first, r.size, r.index, r.symbol.to_vec())),
+            );
+        }
+        out
+    }
+}
 #[cfg(kani)]
 pub(crate) use gf::{
     add_mul as gf_add_mul, inverse as gf_inverse, mul as gf_mul, mul_into as gf_mul_into,

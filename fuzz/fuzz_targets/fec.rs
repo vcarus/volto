@@ -21,17 +21,25 @@
 //! sources when `buf_len < SLOT`, with left-to-right `Queue::deliver` backfill into empty batch
 //! slots (repairs and dropped framed sources) and dropping any recovered datagram longer than the
 //! caller buffer.
+//!
+//! When bit 7 of byte 0 is set, the target runs a second Encoder-to-Decoder GF(2^8) round-trip
+//! differential mode (`FecEncoder` -> fuzzed burst/quiet repair generation -> fuzzed drop masks ->
+//! `FecDecoder`), keeping bit-7-clear seeds unchanged for the receive-layer wire parser.
 
 #![no_main]
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
-use volto::FecDecoder;
 use volto::quic::FecReceiving;
+use volto::{FecDecoder, FecEncoder};
 
 /// The size of the 25-bit sequence space.
 const SPACE: u32 = 1 << 25;
+
+/// Mask of the 25-bit sequence space (`(1 << 25) - 1`).
+const SEQ_MASK: u32 = SPACE - 1;
 
 /// Offsets 0 to 65535 from here cross the wrap of the sequence number in the middle.
 const BASE: u32 = SPACE - (1 << 15);
@@ -101,6 +109,10 @@ fuzz_target!(|data: &[u8]| {
     let Some((&config, mut input)) = data.split_first() else {
         return;
     };
+    if config & 0x80 != 0 {
+        fuzz_encoder_decoder_roundtrip(config, input);
+        return;
+    }
     let buf_len = BUF_LENS[usize::from(config) % BUF_LENS.len()];
     let batch_size = 1 + usize::from(config >> 4) % 4;
 
@@ -224,4 +236,143 @@ fn bytes<'a>(input: &mut &'a [u8]) -> &'a [u8] {
     let (taken, rest) = input.split_at(len);
     *input = rest;
     taken
+}
+
+fn u32(input: &mut &[u8]) -> u32 {
+    u32::from_be_bytes([byte(input), byte(input), byte(input), byte(input)])
+}
+
+/// Differential round-trip oracle: feeds `1..=24` fuzzed source payloads (`1..=128` bytes each)
+/// across 1 or 2 bursts (optionally straddling 25-bit `SEQ_MASK` wraparound) into `FecEncoder`,
+/// drops a fuzzer-chosen subset of source and repair packets, feeds surviving packets into
+/// `FecDecoder`, and verifies byte-exact recovery with zero invented or duplicate sequences.
+fn fuzz_encoder_decoder_roundtrip(config: u8, mut input: &[u8]) {
+    let near_wrap = config & 0x01 != 0;
+    let multi_burst = config & 0x02 != 0;
+    let include_quiet = config & 0x04 != 0;
+
+    let raw_seq = u32(&mut input);
+    let start_seq = if near_wrap {
+        SPACE.wrapping_sub(12).wrapping_add(raw_seq % 24) & SEQ_MASK
+    } else {
+        raw_seq & SEQ_MASK
+    };
+
+    let source_count = 1 + usize::from(byte(&mut input)) % 24;
+    let planned_first = 1 + byte(&mut input) % 32;
+    let planned_second = 1 + byte(&mut input) % 32;
+    let age = Duration::from_millis(u64::from(byte(&mut input)));
+    let source_drop_mask = u32(&mut input);
+    let repair_drop_mask = u32(&mut input);
+    let split_byte = byte(&mut input);
+
+    let mut payloads: Vec<(u32, Vec<u8>)> = Vec::with_capacity(source_count);
+    let mut originals: HashMap<u32, Vec<u8>> = HashMap::with_capacity(source_count);
+    for i in 0..source_count {
+        let len = 1 + usize::from(byte(&mut input)) % 128;
+        let mut payload = Vec::with_capacity(len);
+        let avail = input.len().min(len);
+        payload.extend_from_slice(&input[..avail]);
+        input = &input[avail..];
+        while payload.len() < len {
+            let fill =
+                u8::try_from(i).expect("<= 24") ^ u8::try_from(payload.len()).expect("<= 128");
+            payload.push(fill);
+        }
+        let seq = start_seq.wrapping_add(u32::try_from(i).expect("<= 24")) & SEQ_MASK;
+        originals.insert(seq, payload.clone());
+        payloads.push((seq, payload));
+    }
+
+    let split_at = if multi_burst && source_count >= 2 {
+        1 + usize::from(split_byte) % (source_count - 1)
+    } else {
+        source_count
+    };
+
+    let mut encoder = FecEncoder::default();
+    let mut now = Instant::now();
+    let mut all_repairs: Vec<(u32, u8, u8, Vec<u8>)> = Vec::new();
+
+    // First (or sole) burst.
+    encoder.open(planned_first);
+    for (seq, payload) in &payloads[..split_at] {
+        now += Duration::from_millis(1);
+        encoder.push(*seq, payload, now);
+    }
+    all_repairs.extend(encoder.close_and_collect(now, age, include_quiet));
+
+    // Optional second burst covering a sliding window over the first burst.
+    if split_at < source_count {
+        encoder.open(planned_second);
+        for (seq, payload) in &payloads[split_at..] {
+            now += Duration::from_millis(1);
+            encoder.push(*seq, payload, now);
+        }
+        all_repairs.extend(encoder.close_and_collect(now, age, include_quiet));
+    }
+
+    let mut decoder = FecDecoder::default();
+    let mut accounted: HashSet<u32> = HashSet::with_capacity(source_count);
+    let mut dropped_sources = 0usize;
+    let mut dropped_repairs = 0usize;
+
+    let check_recovered = |recovered: Vec<(u32, Vec<u8>)>,
+                           originals: &HashMap<u32, Vec<u8>>,
+                           accounted: &mut HashSet<u32>| {
+        for (seq, payload) in recovered {
+            let expected = originals
+                .get(&seq)
+                .expect("decoder must never invent an unencoded sequence number");
+            assert_eq!(
+                &payload, expected,
+                "recovered payload for seq {seq} must match encoded source byte-for-byte"
+            );
+            assert!(
+                accounted.insert(seq),
+                "seq {seq} must never be recovered twice or after direct delivery"
+            );
+        }
+    };
+
+    for (i, (seq, payload)) in payloads.iter().enumerate() {
+        if (source_drop_mask >> i) & 1 != 0 {
+            dropped_sources += 1;
+            continue;
+        }
+        assert!(accounted.insert(*seq), "duplicate source seq {seq}");
+        let recovered: Vec<(u32, Vec<u8>)> = decoder
+            .source(*seq, payload)
+            .map(|(s, d)| (s, d.to_vec()))
+            .collect();
+        check_recovered(recovered, &originals, &mut accounted);
+    }
+
+    for (i, (first, size, index, symbol)) in all_repairs.iter().enumerate() {
+        let bit = i % 32;
+        if (repair_drop_mask >> bit) & 1 != 0 {
+            dropped_repairs += 1;
+            continue;
+        }
+        let recovered: Vec<(u32, Vec<u8>)> = decoder
+            .repair(*first, *size, *index, symbol)
+            .map(|(s, d)| (s, d.to_vec()))
+            .collect();
+        check_recovered(recovered, &originals, &mut accounted);
+    }
+
+    // In an isolated single-window burst with 0 drops, or 1 drop with all repairs surviving, every
+    // encoded source must be accounted for (either delivered directly or recovered).
+    let single_window = split_at == source_count;
+    if single_window
+        && (dropped_sources == 0
+            || (dropped_sources == 1 && !all_repairs.is_empty() && dropped_repairs == 0))
+    {
+        assert_eq!(
+            accounted.len(),
+            source_count,
+            "single-window burst with {dropped_sources} drop(s) and {} surviving repairs must account for all {source_count} sources",
+            all_repairs.len()
+        );
+    }
 }
