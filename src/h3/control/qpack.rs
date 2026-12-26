@@ -8,7 +8,7 @@ use super::{critical_stream_closed, duplicate};
 
 /// Which of the peer's two QPACK streams (RFC 9204 §4.2) is being read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum QpackStream {
+pub(crate) enum QpackStream {
     /// The peer's encoder stream, carrying encoder instructions (RFC 9204 §4.3).
     Encoder,
     /// The peer's decoder stream, carrying decoder instructions (RFC 9204 §4.4).
@@ -25,7 +25,7 @@ impl QpackStream {
     }
 
     /// The error code RFC 9204 §6 assigns to a fault on this stream.
-    fn code(self) -> Code {
+    pub(crate) fn code(self) -> Code {
         match self {
             Self::Encoder => Code::QPACK_ENCODER_STREAM_ERROR,
             Self::Decoder => Code::QPACK_DECODER_STREAM_ERROR,
@@ -60,7 +60,7 @@ const MAX_INTEGER_SHIFT: u32 = 56;
 /// and the step that advances it is a function of one byte and this state. That also lets the tests
 /// drive it without a live [`quinn::RecvStream`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) enum QpackProgress {
+pub(crate) enum QpackProgress {
     /// The next byte is the first byte of an instruction.
     #[default]
     Instruction,
@@ -77,7 +77,7 @@ impl QpackProgress {
     /// both the continuation-length ceiling (`shift <= 56`) and the exact RFC 9204 §4.1.1 62-bit
     /// ceiling (`value <= VARINT_MAX`) are enforced, or the first byte of a new instruction, which
     /// [`qpack_instruction`] judges.
-    pub(super) fn take(&mut self, kind: QpackStream, byte: u8) -> Result<(), Violation> {
+    pub(crate) fn take(&mut self, kind: QpackStream, byte: u8) -> Result<(), Violation> {
         match *self {
             Self::Integer { value, shift } => {
                 if shift > MAX_INTEGER_SHIFT {
@@ -114,6 +114,16 @@ impl QpackProgress {
             }
         }
         Ok(())
+    }
+
+    /// Returns `(value, shift)` while accumulating a prefixed integer continuation, or `None` when
+    /// positioned at the next instruction boundary.
+    #[cfg(kani)]
+    pub(crate) const fn integer_state(self) -> Option<(u64, u32)> {
+        match self {
+            Self::Instruction => None,
+            Self::Integer { value, shift } => Some((value, shift)),
+        }
     }
 }
 
@@ -170,7 +180,7 @@ pub(super) async fn serve_qpack(handle: &Handle, mut recv: quicapi::RecvStream, 
 /// follow; `Ok(false)` that it is acceptable and complete; `Err` that it is a connection error. The
 /// first byte is always enough: every refused instruction is refused by its opcode alone, and for
 /// the two that are allowed the prefix bits settle the only question there is.
-pub(super) fn qpack_instruction(kind: QpackStream, first: u8) -> Result<bool, Violation> {
+pub(crate) fn qpack_instruction(kind: QpackStream, first: u8) -> Result<bool, Violation> {
     let refuse = |what: &'static str| Err(Violation::connection(kind.code(), what));
 
     match kind {

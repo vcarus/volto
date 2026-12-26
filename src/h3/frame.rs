@@ -50,7 +50,11 @@ mod recv;
 mod seal;
 
 use budget::Charge;
-use placement::{RESERVED_HTTP2_TYPES, misplaced};
+use placement::RESERVED_HTTP2_TYPES;
+#[cfg(not(test))]
+use placement::misplaced;
+#[cfg(test)]
+pub(crate) use placement::misplaced;
 
 pub use budget::BufferBudget;
 pub(super) use placement::NON_DATA_FRAME_ON_A_TUNNEL;

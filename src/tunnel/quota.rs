@@ -161,4 +161,12 @@ impl Quota {
 }
 
 #[cfg(test)]
+impl Slot {
+    /// Constructs a [`Quota`] for model-checking tests outside `tunnel::quota`.
+    pub(crate) fn new_quota_for_tests(limit: u32) -> Quota {
+        Quota::new(limit)
+    }
+}
+
+#[cfg(test)]
 mod tests;

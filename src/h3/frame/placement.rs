@@ -76,7 +76,7 @@ fn unexpected(detail: &'static str) -> Violation {
 /// MAX_PUSH_ID would get its payload error where §6.2.1 has already decided the frame, and an
 /// unknown first frame declaring 2^62-1 bytes would be skipped for as long as the peer kept
 /// sending.
-pub(super) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> Option<Violation> {
+pub(crate) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> Option<Violation> {
     match stream {
         // Nothing: the permissive kind, built for a client's response stream. The server reads its
         // peer's control stream as [`StreamKind::ServerControl`] instead.

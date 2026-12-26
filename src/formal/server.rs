@@ -912,3 +912,476 @@ fn model_check_auth_failures_bucket_isolation_and_sticky_cap() {
         visited.len()
     );
 }
+
+// ---------------------------------------------------------------------------
+// 7. Quota GOAWAY drain invariants (D128, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct QuotaSpec {
+    slots: u8,
+    pending: u8,
+    waiter: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum QuotaOp {
+    Enter,
+    Acquire,
+    DropSlot,
+    DropPending,
+    PollWaiter,
+    CancelWaiter,
+}
+
+fn step_quota_spec(mut s: QuotaSpec, op: QuotaOp, limit: u8) -> QuotaSpec {
+    match op {
+        QuotaOp::Enter => {
+            if s.pending < 2 {
+                s.pending += 1;
+            }
+        }
+        QuotaOp::Acquire => {
+            if s.slots < limit {
+                s.slots += 1;
+            }
+        }
+        QuotaOp::DropSlot => {
+            if s.slots > 0 {
+                s.slots -= 1;
+            }
+        }
+        QuotaOp::DropPending => {
+            if s.pending > 0 {
+                s.pending -= 1;
+            }
+        }
+        QuotaOp::PollWaiter => {
+            s.waiter = s.slots > 0 || s.pending > 0;
+        }
+        QuotaOp::CancelWaiter => {
+            s.waiter = false;
+        }
+    }
+    s
+}
+
+fn replay_quota_trace(limit: u8, trace: &[QuotaOp], expected: &QuotaSpec) {
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll, Waker};
+
+    let quota = crate::tunnel::Slot::new_quota_for_tests(u32::from(limit));
+    let mut slots = Vec::new();
+    let mut pendings = Vec::new();
+    let mut waiter: Option<Pin<Box<dyn std::future::Future<Output = ()> + '_>>> = None;
+    let mut cx = TaskContext::from_waker(Waker::noop());
+
+    for &op in trace {
+        match op {
+            QuotaOp::Enter => {
+                if pendings.len() < 2 {
+                    pendings.push(quota.enter());
+                }
+            }
+            QuotaOp::Acquire => {
+                let before = slots.len();
+                let acquired = quota.acquire();
+                assert_eq!(
+                    acquired.is_some(),
+                    before < usize::from(limit),
+                    "acquire() must succeed iff active_slots < limit"
+                );
+                if let Some(slot) = acquired {
+                    slots.push(slot);
+                }
+            }
+            QuotaOp::DropSlot => {
+                let _ = slots.pop();
+            }
+            QuotaOp::DropPending => {
+                let _ = pendings.pop();
+            }
+            QuotaOp::PollWaiter => {
+                let busy = !slots.is_empty() || !pendings.is_empty();
+                let fut = waiter.get_or_insert_with(|| Box::pin(quota.wait_until_idle()));
+                let polled = fut.as_mut().poll(&mut cx);
+                if busy {
+                    assert!(
+                        matches!(polled, Poll::Pending),
+                        "wait_until_idle() must stay Pending while busy"
+                    );
+                } else {
+                    assert!(
+                        matches!(polled, Poll::Ready(())),
+                        "wait_until_idle() must resolve immediately once idle with zero lost wakeups"
+                    );
+                    waiter = None;
+                }
+            }
+            QuotaOp::CancelWaiter => {
+                waiter = None;
+            }
+        }
+
+        let live = quota.live();
+        assert_eq!(
+            usize::try_from(live).unwrap(),
+            slots.len(),
+            "live() must equal active_slots"
+        );
+        assert!(live <= u32::from(limit), "live() must never exceed limit");
+        assert_eq!(
+            quota.is_busy(),
+            !slots.is_empty() || !pendings.is_empty(),
+            "is_busy() must match active_slots > 0 || active_pending > 0"
+        );
+    }
+
+    assert_eq!(slots.len(), usize::from(expected.slots));
+    assert_eq!(pendings.len(), usize::from(expected.pending));
+    assert_eq!(waiter.is_some(), expected.waiter);
+    // Drop waiter before quota goes out of scope.
+    drop(waiter);
+}
+
+/// Exhaustively explores `Quota` (`limit in [0, 1, 2]`, `pending <= 2`) across all reachable
+/// interleavings of `enter`, `acquire`, `drop(Slot)`, `drop(Pending)`, and `wait_until_idle`
+/// register/poll/cancel cycles using `Waker::noop()`, proving `live() == active_slots <= limit`,
+/// `is_busy() == (active_slots > 0 || active_pending > 0)`, `acquire()` admission exactness, and
+/// zero lost wakeups on every transition into `(0, 0)` (D128, D169).
+#[test]
+fn model_check_quota_goaway_drain_invariants() {
+    let ops = [
+        QuotaOp::Enter,
+        QuotaOp::Acquire,
+        QuotaOp::DropSlot,
+        QuotaOp::DropPending,
+        QuotaOp::PollWaiter,
+        QuotaOp::CancelWaiter,
+    ];
+
+    let mut total_visited = 0usize;
+    let mut total_transitions = 0usize;
+    for limit in [0u8, 1, 2] {
+        let init = QuotaSpec {
+            slots: 0,
+            pending: 0,
+            waiter: false,
+        };
+        let mut visited: BTreeSet<QuotaSpec> = BTreeSet::new();
+        let mut queue: VecDeque<(QuotaSpec, Vec<QuotaOp>)> = VecDeque::new();
+        visited.insert(init);
+        queue.push_back((init, Vec::new()));
+
+        while let Some((state, trace)) = queue.pop_front() {
+            replay_quota_trace(limit, &trace, &state);
+            for op in ops {
+                let next = step_quota_spec(state, op, limit);
+                let mut next_trace = trace.clone();
+                next_trace.push(op);
+                total_transitions += 1;
+                if visited.insert(next) {
+                    queue.push_back((next, next_trace));
+                } else {
+                    replay_quota_trace(limit, &next_trace, &next);
+                }
+            }
+        }
+        total_visited += visited.len();
+    }
+
+    assert!(
+        total_visited >= 30 && total_transitions >= 180,
+        "unexpectedly small Quota graph: visited={total_visited}, transitions={total_transitions}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. HTTP/3 frame placement matrix and control-stream BFS rules (D75, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ControlSpec {
+    settings_seen: bool,
+    goaway: Option<u64>,
+    max_push_id: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ControlOp {
+    Settings(u64),
+    Goaway(u64),
+    MaxPushId(u64),
+    CancelPush(u64),
+    Grease,
+}
+
+fn control_op_item(op: ControlOp) -> crate::h3::frame::Item {
+    use crate::h3::frame::{Frame, Item};
+    use crate::h3::settings::Settings;
+
+    match op {
+        ControlOp::Settings(connect_protocol) => Item::Frame(Frame::Settings(Settings {
+            connect_protocol,
+            ..Settings::default()
+        })),
+        ControlOp::Goaway(id) => Item::Frame(Frame::Goaway(id)),
+        ControlOp::MaxPushId(id) => Item::Frame(Frame::MaxPushId(id)),
+        ControlOp::CancelPush(id) => Item::Frame(Frame::CancelPush(id)),
+        ControlOp::Grease => Item::Skipped { kind: 0x21 },
+    }
+}
+
+fn step_control_spec(
+    mut s: ControlSpec,
+    op: ControlOp,
+    client: bool,
+) -> Result<ControlSpec, crate::h3::error::Code> {
+    use crate::h3::error::Code;
+
+    if !s.settings_seen {
+        return match op {
+            ControlOp::Settings(connect_protocol) => {
+                if client && connect_protocol > 1 {
+                    Err(Code::H3_SETTINGS_ERROR)
+                } else {
+                    s.settings_seen = true;
+                    Ok(s)
+                }
+            }
+            _ => Err(Code::H3_MISSING_SETTINGS),
+        };
+    }
+
+    match op {
+        ControlOp::Settings(_) => Err(Code::H3_FRAME_UNEXPECTED),
+        ControlOp::Grease => Ok(s),
+        ControlOp::Goaway(id) => {
+            if client && id % 4 != 0 {
+                return Err(Code::H3_ID_ERROR);
+            }
+            if s.goaway.is_some_and(|prev| id > prev) {
+                return Err(Code::H3_ID_ERROR);
+            }
+            s.goaway = Some(id);
+            Ok(s)
+        }
+        ControlOp::CancelPush(_) => Err(Code::H3_ID_ERROR),
+        ControlOp::MaxPushId(id) => {
+            if client {
+                return Err(Code::H3_FRAME_UNEXPECTED);
+            }
+            if s.max_push_id.is_some_and(|prev| id < prev) {
+                return Err(Code::H3_ID_ERROR);
+            }
+            s.max_push_id = Some(id);
+            Ok(s)
+        }
+    }
+}
+
+fn replay_control_prefix(
+    client: bool,
+    trace: &[ControlOp],
+) -> (crate::h3::ControlRules, ControlSpec) {
+    let mut rules = crate::h3::ControlRules::new(client);
+    let mut spec = ControlSpec {
+        settings_seen: false,
+        goaway: None,
+        max_push_id: None,
+    };
+    for &op in trace {
+        let seen_before = spec.settings_seen;
+        let next = step_control_spec(spec, op, client).expect("prefix trace must be valid");
+        let res = rules.control(control_op_item(op), seen_before);
+        assert!(res.is_ok(), "unexpected error on valid prefix: {res:?}");
+        spec = next;
+        assert_eq!(rules.goaway(), spec.goaway);
+        assert_eq!(rules.max_push_id(), spec.max_push_id);
+    }
+    (rules, spec)
+}
+
+/// Exhaustively verifies all `(StreamKind, settings_seen, frame_type)` combinations in
+/// `h3::frame::misplaced` against exact RFC 9114 error codes, and runs a bounded BFS over
+/// `h3::ControlRules` for both server and client roles across `SETTINGS`, `GOAWAY`, `MAX_PUSH_ID`,
+/// `CANCEL_PUSH`, and grease frames (D75, D169).
+#[test]
+fn model_check_h3_placement_and_control_rules() {
+    use crate::h3::error::Code;
+    use crate::h3::frame::{
+        CANCEL_PUSH, DATA, GOAWAY, HEADERS, MAX_PUSH_ID, PUSH_PROMISE, SETTINGS, StreamKind,
+        misplaced,
+    };
+
+    // 1. Exhaustive RFC 9114 placement matrix across 6 StreamKinds x 2 settings_seen x 10 types.
+    let streams = [
+        StreamKind::Control,
+        StreamKind::ServerControl,
+        StreamKind::Request,
+        StreamKind::Tunnel,
+        StreamKind::ClientControl,
+        StreamKind::Response,
+    ];
+    let frame_types = [
+        DATA,
+        HEADERS,
+        CANCEL_PUSH,
+        SETTINGS,
+        PUSH_PROMISE,
+        GOAWAY,
+        MAX_PUSH_ID,
+        0x21,
+        0x40,
+        0x1f * 7 + 0x21,
+    ];
+
+    for stream in streams {
+        for settings_seen in [false, true] {
+            for kind in frame_types {
+                let expected = match stream {
+                    StreamKind::Control => None,
+                    StreamKind::ServerControl => {
+                        if !settings_seen && kind != SETTINGS {
+                            Some(Code::H3_MISSING_SETTINGS)
+                        } else if matches!(kind, DATA | HEADERS | PUSH_PROMISE)
+                            || (kind == SETTINGS && settings_seen)
+                        {
+                            Some(Code::H3_FRAME_UNEXPECTED)
+                        } else {
+                            None
+                        }
+                    }
+                    StreamKind::ClientControl => {
+                        if !settings_seen && kind != SETTINGS {
+                            Some(Code::H3_MISSING_SETTINGS)
+                        } else if matches!(kind, DATA | HEADERS | PUSH_PROMISE | MAX_PUSH_ID)
+                            || (kind == SETTINGS && settings_seen)
+                        {
+                            Some(Code::H3_FRAME_UNEXPECTED)
+                        } else {
+                            None
+                        }
+                    }
+                    StreamKind::Request => {
+                        if matches!(
+                            kind,
+                            SETTINGS | CANCEL_PUSH | MAX_PUSH_ID | PUSH_PROMISE | GOAWAY | DATA
+                        ) {
+                            Some(Code::H3_FRAME_UNEXPECTED)
+                        } else {
+                            None
+                        }
+                    }
+                    StreamKind::Response => {
+                        if kind == PUSH_PROMISE {
+                            Some(Code::H3_ID_ERROR)
+                        } else if matches!(
+                            kind,
+                            SETTINGS | CANCEL_PUSH | MAX_PUSH_ID | GOAWAY | DATA
+                        ) {
+                            Some(Code::H3_FRAME_UNEXPECTED)
+                        } else {
+                            None
+                        }
+                    }
+                    StreamKind::Tunnel => {
+                        if matches!(
+                            kind,
+                            HEADERS | SETTINGS | GOAWAY | CANCEL_PUSH | MAX_PUSH_ID | PUSH_PROMISE
+                        ) {
+                            Some(Code::H3_FRAME_UNEXPECTED)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let got = misplaced(stream, settings_seen, kind).map(|v| v.code());
+                assert_eq!(
+                    got, expected,
+                    "placement mismatch for ({stream:?}, settings_seen={settings_seen}, kind={kind:#x})"
+                );
+            }
+        }
+    }
+
+    // 2. Bounded BFS over ControlRules for both Server and Client roles.
+    let ops = [
+        ControlOp::Settings(0),
+        ControlOp::Settings(1),
+        ControlOp::Settings(2),
+        ControlOp::Goaway(0),
+        ControlOp::Goaway(1),
+        ControlOp::Goaway(4),
+        ControlOp::Goaway(8),
+        ControlOp::MaxPushId(0),
+        ControlOp::MaxPushId(1),
+        ControlOp::MaxPushId(4),
+        ControlOp::CancelPush(0),
+        ControlOp::Grease,
+    ];
+
+    let mut total_visited = 0usize;
+    let mut total_transitions = 0usize;
+    for client in [false, true] {
+        let init = ControlSpec {
+            settings_seen: false,
+            goaway: None,
+            max_push_id: None,
+        };
+        let mut visited: BTreeSet<ControlSpec> = BTreeSet::new();
+        let mut queue: VecDeque<(ControlSpec, Vec<ControlOp>)> = VecDeque::new();
+        visited.insert(init);
+        queue.push_back((init, Vec::new()));
+
+        while let Some((state, trace)) = queue.pop_front() {
+            for op in ops {
+                let (mut rules, spec) = replay_control_prefix(client, &trace);
+                assert_eq!(spec, state);
+                let expected = step_control_spec(state, op, client);
+                let got = rules.control(control_op_item(op), state.settings_seen);
+                total_transitions += 1;
+                match (expected, got) {
+                    (Ok(next), Ok(())) => {
+                        assert_eq!(rules.goaway(), next.goaway);
+                        assert_eq!(rules.max_push_id(), next.max_push_id);
+                        if let (Some(prev), Some(curr)) = (state.goaway, next.goaway) {
+                            assert!(curr <= prev, "GOAWAY must be monotonically non-increasing");
+                        }
+                        if let (Some(prev), Some(curr)) = (state.max_push_id, next.max_push_id) {
+                            assert!(
+                                curr >= prev,
+                                "MAX_PUSH_ID must be monotonically non-decreasing"
+                            );
+                        }
+                        if visited.insert(next) {
+                            let mut next_trace = trace.clone();
+                            next_trace.push(op);
+                            queue.push_back((next, next_trace));
+                        }
+                    }
+                    (Err(expected_code), Err(violation)) => {
+                        assert_eq!(
+                            violation.code(),
+                            expected_code,
+                            "wrong error code for client={client} state={state:?} op={op:?}"
+                        );
+                    }
+                    (expected, got) => {
+                        panic!(
+                            "verdict mismatch for client={client} state={state:?} op={op:?}: \
+                             expected {expected:?}, got {got:?}"
+                        );
+                    }
+                }
+            }
+        }
+        total_visited += visited.len();
+    }
+
+    assert_eq!(
+        total_visited, 26,
+        "expected 21 server states + 5 client states"
+    );
+    assert_eq!(total_transitions, 26 * ops.len());
+}
