@@ -9,13 +9,16 @@ mod diagnostics;
 mod signals;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
+use tracing::Level;
 use volto::client::config::{Config, Loaded, StartupStamp};
 use volto::client::{Client, VERSION};
 use volto::logfmt::{RustLogStatus, report_config_check};
+use volto::systemd::write_to_stderr;
 
 use crate::diagnostics::report_diagnostics;
 use crate::signals::{quiet_stop, termination, watch_for_reload};
@@ -41,12 +44,30 @@ struct Cli {
     diagnostics: bool,
 }
 
-fn main() -> Result<()> {
+/// Runs [`start`] and writes fatal startup errors through [`write_to_stderr`] so journald logs
+/// them at `err` priority when `JOURNAL_STREAM` is set (D124, D139).
+fn main() -> ExitCode {
     volto::systemd::install_panic_hook(
         std::env::var_os(volto::systemd::JOURNAL_STREAM).as_deref(),
         std::env::var_os("RUST_BACKTRACE").as_deref(),
     );
     let cli = Cli::parse();
+    match start(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            write_to_stderr(&failure_report(&error), &Level::ERROR);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Formats a fatal startup error without its trailing newline for [`write_to_stderr`].
+fn failure_report(error: &anyhow::Error) -> String {
+    format!("Error: {error:#}")
+}
+
+/// Everything `main` does after parsing the command line, returning any error to [`main`].
+fn start(cli: Cli) -> Result<()> {
     let loaded = Loaded::load(&cli.config)?;
 
     if cli.check_config {
@@ -104,5 +125,35 @@ async fn run(config_path: PathBuf, config: Config, startup: StartupStamp) -> Res
                 "the QUIC endpoint stopped without a shutdown, so no connection can be served"
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use volto::systemd::with_priority;
+
+    /// Startup failures format the full cause chain with `Error: ` and carry `<3>` on every line
+    /// when `JOURNAL_STREAM` is set, matching `volto` (D124, D139).
+    #[test]
+    fn startup_failure_is_prefixed_on_every_line_in_the_journal() {
+        let chained = anyhow::anyhow!("the root cause").context("failed to start");
+        let report = failure_report(&chained);
+        assert_eq!(report, "Error: failed to start: the root cause");
+        assert_eq!(
+            with_priority(&report, &Level::ERROR, false),
+            "Error: failed to start: the root cause\n"
+        );
+        assert_eq!(
+            with_priority(&report, &Level::ERROR, true),
+            "<3>Error: failed to start: the root cause\n"
+        );
+
+        let multiline = anyhow::anyhow!("first line\nsecond line");
+        let multi_report = failure_report(&multiline);
+        assert_eq!(
+            with_priority(&multi_report, &Level::ERROR, true),
+            "<3>Error: first line\n<3>second line\n"
+        );
     }
 }
