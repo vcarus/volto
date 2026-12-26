@@ -24,15 +24,15 @@ thread_local! {
 }
 
 /// Takes this thread's reusable send scratch buffer without holding the `RefCell` borrow across
-/// `inner.try_send`, preventing re-entrancy panics.
+/// `inner.try_send`, preventing re-entrancy panics and thread-local teardown `AccessError`s.
 fn take_send_buf() -> Vec<u8> {
-    PROXY_SEND_BUF.with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut() {
-            std::mem::take(&mut *slot)
-        } else {
-            Vec::new()
-        }
-    })
+    PROXY_SEND_BUF
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
 }
 
 /// Returns `buf` to this thread's send scratch slot if it fits within
@@ -42,13 +42,28 @@ fn put_send_buf(mut buf: Vec<u8>) {
         return;
     }
     buf.clear();
-    PROXY_SEND_BUF.with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut()
-            && buf.capacity() > slot.capacity()
-        {
-            *slot = buf;
-        }
+    let _ = PROXY_SEND_BUF.try_with(|cell| {
+        let replaced = cell.try_borrow_mut().ok().and_then(|mut slot| {
+            (buf.capacity() > slot.capacity()).then(|| std::mem::replace(&mut *slot, buf))
+        });
+        drop(replaced);
     });
+}
+
+/// RAII guard that checks out [`PROXY_SEND_BUF`] via [`take_send_buf`] and restores or drops it
+/// via [`put_send_buf`] on normal return or unwind.
+struct SendBufGuard(Vec<u8>);
+
+impl SendBufGuard {
+    fn take() -> Self {
+        Self(take_send_buf())
+    }
+}
+
+impl Drop for SendBufGuard {
+    fn drop(&mut self) {
+        put_send_buf(std::mem::take(&mut self.0));
+    }
 }
 
 #[cfg(test)]
@@ -129,7 +144,8 @@ impl AsyncUdpSocket for Socks5Socket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let mut buf = take_send_buf();
+        let mut guard = SendBufGuard::take();
+        let buf = &mut guard.0;
         buf.clear();
         let segment_size = if transmit.contents.is_empty() {
             buf.extend_from_slice(&self.header);
@@ -154,15 +170,13 @@ impl AsyncUdpSocket for Socks5Socket {
                 .segment_size
                 .map(|size| size.saturating_add(self.header.len()))
         };
-        let sent = self.inner.try_send(&Transmit {
+        self.inner.try_send(&Transmit {
             destination: self.relay_addr,
             ecn: transmit.ecn,
-            contents: &buf,
+            contents: buf,
             segment_size,
             src_ip: None,
-        });
-        put_send_buf(buf);
-        sent
+        })
     }
 
     fn poll_recv(
@@ -248,5 +262,89 @@ impl AsyncUdpSocket for Socks5Socket {
 
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct DummyPoller;
+
+    impl UdpPoller for DummyPoller {
+        fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Debug)]
+    struct PanickingSocket;
+
+    impl AsyncUdpSocket for PanickingSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(DummyPoller)
+        }
+
+        fn try_send(&self, _transmit: &Transmit) -> io::Result<()> {
+            panic!("injected inner try_send panic");
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context,
+            _bufs: &mut [IoSliceMut<'_>],
+            _metas: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().expect("loopback addr"))
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            1
+        }
+
+        fn max_receive_segments(&self) -> usize {
+            1
+        }
+    }
+
+    #[test]
+    fn try_send_restores_scratch_buffer_across_unwind() {
+        clear_send_buf();
+        assert_eq!(send_buf_stats(), (0, 0));
+
+        let relay_addr: SocketAddr = "127.0.0.1:1080".parse().expect("relay addr");
+        let quinn_peer: SocketAddr = "127.0.0.1:443".parse().expect("peer addr");
+        let header: Arc<[u8]> = Arc::from([0u8, 0, 0, 1, 127, 0, 0, 1, 1, 0xbb]);
+        let socket = Socks5Socket::new(
+            Arc::new(PanickingSocket),
+            relay_addr,
+            quinn_peer,
+            header.clone(),
+        );
+        let payload = vec![0xab; 1200];
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = socket.try_send(&Transmit {
+                destination: quinn_peer,
+                ecn: None,
+                contents: &payload,
+                segment_size: None,
+                src_ip: None,
+            });
+        }));
+        assert!(unwound.is_err(), "inner try_send panic must unwind");
+
+        let (len, cap) = send_buf_stats();
+        assert_eq!(len, 0, "returned scratch buffer must be cleared");
+        assert!(
+            cap >= payload.len() + header.len(),
+            "SendBufGuard must restore scratch buffer capacity across unwind (cap={cap})"
+        );
+        clear_send_buf();
     }
 }
