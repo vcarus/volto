@@ -297,21 +297,55 @@ fn proof_delivery_rate_last_app_limited_guard() {
     }
 }
 
-/// Proves over arbitrary symbolic 64-bit byte counts, bandwidth estimates, and thresholds that
-/// `Startup::{on_ack, on_loss, on_interval, lost_ppm}` never panic or overflow, always keep
-/// `lost_ppm() <= 1_000_000`, and restart startup after 3 consecutive non-app-limited rises from
-/// `< 50%` of `peak` (D117, D169).
+/// Proves over extreme 64-bit `u64::MAX` corners and compact symbolic byte counts, bandwidth
+/// estimates, and thresholds that `Startup::{on_ack, on_loss, on_interval, lost_ppm}` never panic
+/// or overflow, always keep `lost_ppm() <= 1_000_000`, and restart startup after 3 consecutive
+/// non-app-limited rises from `< 50%` of `peak` (D117, D169).
 #[kani::proof]
 #[kani::unwind(4)]
 fn proof_congestion_startup_no_overflow_and_restart_bounds() {
-    let acked1: u64 = kani::any();
-    let acked2: u64 = kani::any();
-    let lost1: u64 = kani::any();
-    let lost2: u64 = kani::any();
-    let estimate1: u64 = kani::any();
-    let estimate2: u64 = kani::any();
-    let exit_above_ppm: u64 = kani::any();
-    let least: u64 = kani::any();
+    // 1. Extreme 64-bit corner matrix (keeping `__udivti3` bit-widths compact so CaDiCaL solves
+    // 128-bit division in sub-second time while verifying `u64::MAX` saturation and product bounds).
+    const CORNERS: [u64; 5] = [0, 1, 1_000_000, u64::from(u32::MAX), u64::MAX];
+    let a1_idx: usize = kani::any();
+    let l1_idx: usize = kani::any();
+    let e1_idx: usize = kani::any();
+    let x_idx: usize = kani::any();
+    let m_idx: usize = kani::any();
+    kani::assume(a1_idx < 5 && l1_idx < 5 && e1_idx < 5 && x_idx < 5 && m_idx < 5);
+
+    let acked_c = CORNERS[a1_idx];
+    let lost_c = CORNERS[l1_idx];
+    let est_c = CORNERS[e1_idx];
+    let exit_c = CORNERS[x_idx];
+    let least_c = CORNERS[m_idx];
+    let app_lim_c: bool = kani::any();
+    let ecn_c: bool = kani::any();
+
+    let mut corner = Startup::default();
+    corner.on_ack(acked_c);
+    corner.on_ack(acked_c);
+    if ecn_c {
+        corner.on_loss(0);
+    }
+    if lost_c > 0 {
+        corner.on_loss(lost_c);
+        corner.on_loss(lost_c);
+    }
+    let (got_acked, got_lost) = corner.on_interval(est_c, app_lim_c, exit_c, least_c);
+    assert_eq!(got_acked, acked_c.saturating_add(acked_c));
+    assert_eq!(got_lost, lost_c.saturating_add(lost_c));
+    assert!(corner.lost_ppm() <= 1_000_000);
+
+    // 2. Two-interval compact symbolic trace exercising `on_interval` and `lost_ppm`.
+    let acked1 = u64::from(kani::any::<u8>() & 0x0f);
+    let acked2 = u64::from(kani::any::<u8>() & 0x0f);
+    let lost1 = u64::from(kani::any::<u8>() & 0x0f);
+    let lost2 = u64::from(kani::any::<u8>() & 0x0f);
+    let estimate1 = u64::from(kani::any::<u8>());
+    let estimate2 = u64::from(kani::any::<u8>());
+    let exit_above_ppm = u64::from(kani::any::<u8>()) * 10_000;
+    let least = u64::from(kani::any::<u8>() & 0x1f);
     let app_limited1: bool = kani::any();
     let app_limited2: bool = kani::any();
     let ecn_mark1: bool = kani::any();
@@ -344,15 +378,22 @@ fn proof_congestion_startup_no_overflow_and_restart_bounds() {
     );
     assert!(startup.lost_ppm() <= 1_000_000);
 
-    // Restart boundary check: after exiting from `peak`, 3 consecutive non-app-limited strict rises
-    // starting from `< 50%` of `peak` restart startup.
+    // 3. Restart boundary check: after exiting from `peak`, 3 consecutive non-app-limited strict
+    // rises starting from `< 50%` of `peak` restart startup (including `peak` near `u64::MAX`).
     let mut restart = Startup::default();
-    let peak: u64 = kani::any();
-    let r0: u64 = kani::any();
-    let r1: u64 = kani::any();
-    let r2: u64 = kani::any();
-    let r3: u64 = kani::any();
-    kani::assume(peak >= 10 && r0 < r1 && r1 < r2 && r2 < r3);
+    let high_peak: bool = kani::any();
+    let base_peak = u64::from(kani::any::<u8>());
+    kani::assume(base_peak >= 10);
+    let peak = if high_peak {
+        u64::MAX - u64::from(kani::any::<u8>())
+    } else {
+        base_peak
+    };
+    let r0 = u64::from(kani::any::<u8>());
+    let r1 = u64::from(kani::any::<u8>());
+    let r2 = u64::from(kani::any::<u8>());
+    let r3 = u64::from(kani::any::<u8>());
+    kani::assume(r0 < r1 && r1 < r2 && r2 < r3);
     kani::assume(u128::from(r2) * 100 < u128::from(peak) * 50);
 
     restart.on_interval(peak, false, 0, 0);

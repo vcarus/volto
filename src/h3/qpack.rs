@@ -469,7 +469,7 @@ fn truncated() -> Violation {
 /// short form is taken only while `value` is below the mask, a continuation byte is masked to seven
 /// bits, and the last one is written only once `remaining` is below 0x80.
 #[allow(clippy::as_conversions)]
-fn put_int(out: &mut BytesMut, prefix_bits: u32, flags: u8, value: u64) {
+fn put_int(out: &mut impl BufMut, prefix_bits: u32, flags: u8, value: u64) {
     let mask = u64::from((1u16 << prefix_bits) - 1);
     let flags = ((u16::from(flags) << prefix_bits) & 0xff) as u8;
 
@@ -501,13 +501,12 @@ mod tests;
 
 #[cfg(kani)]
 mod kani_proofs {
-    use bytes::BytesMut;
-
     use super::{Reader, put_int};
 
     /// Proves over all QPACK prefix widths (`3, 4, 6, 7, 8`) that (a) `put_int` followed by
-    /// `Reader::take_int` round-trips every `u64` value and its flag bits, and (b)
-    /// `Reader::take_int` on any bounded 12-byte buffer is total and never panics or overflows.
+    /// `Reader::take_int` round-trips every `u64` value and its flag bits on a stack slice, and
+    /// (b) `Reader::take_int` on any bounded 12-byte buffer is total and never panics or
+    /// overflows.
     #[kani::proof]
     #[kani::unwind(13)]
     fn proof_qpack_prefixed_int_roundtrip_and_totality() {
@@ -524,11 +523,15 @@ mod kani_proofs {
             raw_flags & ((1u8 << (8 - prefix_bits)) - 1)
         };
 
-        let mut encoded = BytesMut::with_capacity(12);
-        put_int(&mut encoded, prefix_bits, expected_flags, value);
-        assert!((1..=11).contains(&encoded.len()));
+        let mut buf = [0u8; 12];
+        let encoded_len = {
+            let mut cursor = &mut buf[..];
+            put_int(&mut cursor, prefix_bits, expected_flags, value);
+            12 - cursor.len()
+        };
+        assert!((1..=11).contains(&encoded_len));
 
-        let mut reader = Reader::new(&encoded);
+        let mut reader = Reader::new(&buf[..encoded_len]);
         let decoded = reader.take_int(prefix_bits);
         assert_eq!(decoded, Ok((expected_flags, value)));
         assert!(reader.buf.is_empty());
