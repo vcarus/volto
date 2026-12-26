@@ -334,7 +334,8 @@ pub(super) async fn target_to_client(
     // Two receivers, for the reason `client_to_target` gives.
     let mut teardown_rx = state.subscribe();
     let mut half_close_rx = state.subscribe();
-    let mut buf = BytesMut::with_capacity(RELAY_BUF_SIZE);
+    let mut buf = BytesMut::new();
+    let mut allocated = false;
 
     // Built once and kept: [`Writer::stopped`] says why that is sound, and what quinn keeps per
     // stream for it until the connection closes.
@@ -347,6 +348,29 @@ pub(super) async fn target_to_client(
     // arrive on the response direction (`stopped` and a failed send), which return without closing
     // it, because the client has ended it.
     let reason = loop {
+        // Defer the initial 16 KiB buffer allocation until the target is readable so idle or
+        // aborted tunnels never allocate it. Tracked by `allocated` rather than `buf.capacity() ==
+        // 0`, because a full 16 KiB read followed by `split()` also leaves capacity 0 and must
+        // escalate through `ready_for_read` to `RELAY_BLOCK_SIZE` (64 KiB).
+        if !allocated {
+            tokio::select! {
+                biased;
+                reason = torn_down(&mut teardown_rx) => break reason,
+                _ = tcp_read.readable() => {
+                    buf = BytesMut::with_capacity(RELAY_BUF_SIZE);
+                    allocated = true;
+                }
+                error = &mut stopped => {
+                    match h3api::peer_reset_code(&error) {
+                        Some(code) => debug!(code, "client stopped reading the tunnel"),
+                        None => debug!(%error, "the response direction ended under the tunnel"),
+                    }
+                    client_left(tcp_read.as_ref(), state);
+                    return;
+                }
+            }
+        }
+
         ready_for_read(&mut buf);
 
         let read = tokio::select! {

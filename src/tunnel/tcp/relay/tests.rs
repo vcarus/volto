@@ -526,3 +526,57 @@ fn consecutive_reads_come_out_of_one_block() {
              {blocks} blocks, over the {ceiling} that carrying {CARRIED} bytes of each allows"
     );
 }
+
+/// An idle `target_to_client` pump whose target never sends bytes completes cleanly on both client
+/// STOP_SENDING and an external teardown without stalling.
+#[tokio::test]
+async fn an_idle_target_to_client_pump_ends_cleanly_without_target_bytes() {
+    // Client stops reading before the target ever becomes readable.
+    let ((writer, _reader, quic), proxied, mut target, (_client, _send, mut recv)) =
+        tunnel_and_target(&[0x00, 0x00]).await;
+    let (tcp_read, _tcp_write) = proxied.into_split();
+    let state = watch::Sender::new(State::Running);
+    let carried = AtomicU64::new(0);
+    recv.stop(0u32.into()).expect("stop reading");
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        super::target_to_client(
+            writer,
+            tcp_read,
+            &state,
+            Duration::from_secs(60),
+            &quic,
+            &carried,
+        ),
+    )
+    .await
+    .expect("target_to_client exits on client stop");
+    assert_eq!(*state.borrow(), State::TornDown(Teardown::ClientAbort));
+    assert_eq!(carried.load(Ordering::Relaxed), 0);
+    drop(_tcp_write);
+    the_target_reads_a_reset(&mut target).await;
+
+    // External teardown raised before the target ever becomes readable.
+    let ((writer, _reader, quic), proxied, _target, _client) =
+        tunnel_and_target(&[0x00, 0x00]).await;
+    let (tcp_read, _tcp_write) = proxied.into_split();
+    let state = watch::Sender::new(State::Running);
+    let carried = AtomicU64::new(0);
+    state.send_replace(State::TornDown(Teardown::TargetError));
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        super::target_to_client(
+            writer,
+            tcp_read,
+            &state,
+            Duration::from_secs(60),
+            &quic,
+            &carried,
+        ),
+    )
+    .await
+    .expect("target_to_client exits on teardown");
+    assert_eq!(carried.load(Ordering::Relaxed), 0);
+}
