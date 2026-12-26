@@ -24,15 +24,36 @@ pub(crate) fn decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if input.is_empty() || !input.len().is_multiple_of(4) {
         return None;
     }
+    let quanta = input.len() / 4;
+    let mut out = Zeroizing::new(vec![0u8; quanta * 3]);
+    let len = decode_into(input, &mut out[..])?;
+    out.truncate(len);
+    Some(out)
+}
+
+/// Decodes standard base64 (RFC 4648 §4) into `out` without heap allocation, returning the number
+/// of decoded bytes written. `out` must hold at least `(input.len() / 4) * 3` bytes; callers
+/// decoding secrets must wrap `out` in [`Zeroizing`] before calling so early `None` returns still
+/// clear partial output.
+pub(crate) fn decode_into(input: &[u8], out: &mut [u8]) -> Option<usize> {
+    if input.is_empty() || !input.len().is_multiple_of(4) {
+        return None;
+    }
 
     let quanta = input.len() / 4;
-    let mut out = Zeroizing::new(Vec::with_capacity(quanta * 3));
+    if out.len() < quanta.checked_mul(3)? {
+        return None;
+    }
 
+    let mut written = 0usize;
     // The length check above is what makes the remainder half of `as_chunks` empty, so nothing is
     // dropped by looking only at the quanta.
     for (index, quantum) in input.as_chunks::<4>().0.iter().enumerate() {
         let padding = if index + 1 == quanta {
-            quantum.iter().filter(|byte| **byte == b'=').count()
+            (usize::from(quantum[0] == b'='))
+                + (usize::from(quantum[1] == b'='))
+                + (usize::from(quantum[2] == b'='))
+                + (usize::from(quantum[3] == b'='))
         } else {
             0
         };
@@ -43,19 +64,23 @@ pub(crate) fn decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
 
         let significant = 4 - padding;
         let mut bits: u32 = 0;
-        for byte in &quantum[..significant] {
+        let mut i = 0;
+        while i < significant {
             // Catches '=' inside a quantum as well as any non-alphabet byte, whitespace and
             // newlines included.
-            bits = (bits << 6) | u32::from(sextet(*byte)?);
+            bits = (bits << 6) | u32::from(sextet(quantum[i])?);
+            i += 1;
         }
 
         // Left-align the significant bits into a full 24-bit group.
         bits <<= 6 * padding;
         let group = bits.to_be_bytes();
-        out.extend_from_slice(&group[1..4 - padding]);
+        let take = 3 - padding;
+        out[written..written + take].copy_from_slice(&group[1..1 + take]);
+        written += take;
     }
 
-    Some(out)
+    Some(written)
 }
 
 /// The 6-bit value of one base64 alphabet character.
@@ -70,27 +95,44 @@ fn sextet(byte: u8) -> Option<u8> {
     }
 }
 
+/// Encodes `bytes` as standard base64 with padding (RFC 4648 §4) into `out` without heap
+/// allocation, returning the number of ASCII bytes written (`bytes.len().div_ceil(3) * 4`).
+///
+/// # Panics
+///
+/// Panics if `out.len() < bytes.len().div_ceil(3) * 4`.
+pub(crate) fn encode_into(bytes: &[u8], out: &mut [u8]) -> usize {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let needed = bytes.len().div_ceil(3) * 4;
+    assert!(out.len() >= needed, "base64 output buffer too small");
+    let mut pos = 0usize;
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out[pos] = ALPHABET[usize::from(b0 >> 2)];
+        out[pos + 1] = ALPHABET[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
+        out[pos + 2] = if chunk.len() >= 2 {
+            ALPHABET[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))]
+        } else {
+            b'='
+        };
+        out[pos + 3] = if chunk.len() == 3 {
+            ALPHABET[usize::from(b2 & 0x3f)]
+        } else {
+            b'='
+        };
+        pos += 4;
+    }
+    pos
+}
+
 /// Standard base64 with padding (RFC 4648 §4).
 pub(crate) fn encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                let index = usize::try_from((n >> (18 - 6 * i)) & 0x3f).unwrap_or(0);
-                out.push(char::from(ALPHABET[index]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
+    let mut out = vec![0u8; bytes.len().div_ceil(3) * 4];
+    let len = encode_into(bytes, &mut out);
+    debug_assert_eq!(len, out.len());
+    String::from_utf8(out).expect("base64 alphabet is ASCII")
 }
 
 #[cfg(test)]

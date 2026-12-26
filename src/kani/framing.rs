@@ -320,65 +320,44 @@ fn proof_capsule_header_and_decoder_bounds() {
 }
 
 /// Proves over all symbolic 1..=4-byte raw inputs (spanning 1 and 2 Base64 quanta) and 4/8-byte
-/// wire inputs that `base64::encode` produces exact `len.div_ceil(3) * 4` wire bytes and
-/// round-trips through `base64::decode`, and that `base64::decode` is total, rejects empty,
-/// non-multiple-of-4, and interior-`=` inputs, and canonically re-encodes every accepted quantum
-/// (D13, D169). Concrete slice lengths keep `String`/`Vec` capacities constant-folded in CBMC.
+/// wire inputs that `base64::encode_into` produces exact `len.div_ceil(3) * 4` wire bytes and
+/// round-trips through `base64::decode_into`, and that `base64::decode_into` is total, rejects
+/// empty, undersized-output, non-multiple-of-4, and interior-`=` inputs, and canonically
+/// re-encodes every accepted quantum (D13, D169). Stack buffers eliminate heap/zeroize SAT blowup.
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(6)]
 fn proof_base64_roundtrip_and_strict_framing() {
-    // 1. Empty and non-multiple-of-4 framing rejection.
-    assert!(base64::encode(&[]).is_empty());
-    assert!(base64::decode(&[]).is_none());
-    let odd: [u8; 5] = kani::any();
-    assert!(base64::decode(&odd[..1]).is_none());
-    assert!(base64::decode(&odd[..2]).is_none());
-    assert!(base64::decode(&odd[..3]).is_none());
-    assert!(base64::decode(&odd[..5]).is_none());
+    let mut enc = [0u8; 8];
+    let mut dec = [0u8; 6];
 
-    // 2. Concrete-length raw `1..=4`-byte encode -> decode roundtrip (1 and 2 quanta).
+    // 1. Empty, undersized output buffer, and non-multiple-of-4 framing rejection.
+    assert_eq!(base64::encode_into(&[], &mut enc), 0);
+    assert!(base64::decode_into(&[], &mut dec).is_none());
+    let odd: [u8; 5] = kani::any();
+    assert!(base64::decode_into(&odd[..1], &mut dec).is_none());
+    assert!(base64::decode_into(&odd[..2], &mut dec).is_none());
+    assert!(base64::decode_into(&odd[..3], &mut dec).is_none());
+    assert!(base64::decode_into(&odd[..5], &mut dec).is_none());
+    assert!(base64::decode_into(&[b'A'; 4], &mut dec[..2]).is_none());
+
+    // 2. Raw `1..=4`-byte encode -> decode roundtrip across 1 and 2 quanta.
     let raw: [u8; 4] = kani::any();
-    let case: u8 = kani::any();
-    kani::assume(case < 4);
-    match case {
-        0 => {
-            let enc = base64::encode(&raw[..1]);
-            assert_eq!(enc.len(), 4);
-            let dec = base64::decode(enc.as_bytes()).expect("1-byte encode must decode");
-            assert_eq!(&dec[..], &raw[..1]);
-        }
-        1 => {
-            let enc = base64::encode(&raw[..2]);
-            assert_eq!(enc.len(), 4);
-            let dec = base64::decode(enc.as_bytes()).expect("2-byte encode must decode");
-            assert_eq!(&dec[..], &raw[..2]);
-        }
-        2 => {
-            let enc = base64::encode(&raw[..3]);
-            assert_eq!(enc.len(), 4);
-            let dec = base64::decode(enc.as_bytes()).expect("3-byte encode must decode");
-            assert_eq!(&dec[..], &raw[..3]);
-        }
-        _ => {
-            let enc = base64::encode(&raw[..4]);
-            assert_eq!(enc.len(), 8);
-            let dec = base64::decode(enc.as_bytes()).expect("4-byte encode must decode");
-            assert_eq!(&dec[..], &raw[..4]);
-        }
-    }
+    let len: usize = kani::any();
+    kani::assume((1..=4).contains(&len));
+    let enc_len = base64::encode_into(&raw[..len], &mut enc);
+    assert_eq!(enc_len, len.div_ceil(3) * 4);
+    let dec_len = base64::decode_into(&enc[..enc_len], &mut dec).expect("encoded bytes decode");
+    assert_eq!(dec_len, len);
+    assert_eq!(&dec[..dec_len], &raw[..len]);
 
     // 3. Single-quantum wire totality, canonical re-encoding, and 2-quantum interior-`=` rejection.
     let wire4: [u8; 4] = kani::any();
-    if let Some(decoded) = base64::decode(&wire4) {
-        let reencoded = match decoded.len() {
-            1 => base64::encode(&decoded[..1]),
-            2 => base64::encode(&decoded[..2]),
-            3 => base64::encode(&decoded[..3]),
-            _ => unreachable!("one 4-byte quantum decodes to 1..=3 bytes"),
-        };
-        assert_eq!(reencoded.len(), 4);
+    if let Some(dlen) = base64::decode_into(&wire4, &mut dec[..3]) {
+        assert!((1..=3).contains(&dlen));
+        let mut reenc = [0u8; 4];
+        assert_eq!(base64::encode_into(&dec[..dlen], &mut reenc), 4);
         if wire4[3] != b'=' {
-            assert_eq!(reencoded.as_bytes(), &wire4);
+            assert_eq!(reenc, wire4);
         }
     }
 
@@ -386,7 +365,7 @@ fn proof_base64_roundtrip_and_strict_framing() {
     let pad_pos: usize = kani::any();
     kani::assume(pad_pos < 6);
     wire8[pad_pos] = b'=';
-    assert!(base64::decode(&wire8).is_none());
+    assert!(base64::decode_into(&wire8, &mut dec).is_none());
 }
 
 /// Proves over all symbolic `0..=6`-byte ASCII slices that `crate::tunnel::parse_port` is total,
