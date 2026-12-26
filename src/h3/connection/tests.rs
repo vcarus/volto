@@ -36,6 +36,35 @@ fn the_goaway_identifier_stays_inside_a_varint() {
     assert_eq!(next_request_id(Some(max - REQUEST_STREAM_STEP)), max);
 }
 
+/// Stack-encoded GOAWAY frames match `frame::GOAWAY` + `varint_len(id)` + `id` across all four
+/// QUIC varint widths (1, 2, 4, and 8 bytes).
+#[test]
+fn goaway_encodes_on_the_stack_for_every_varint_width() {
+    let cases = [
+        (0_u64, 1_usize),
+        (63, 1),
+        (64, 2),
+        (16_383, 2),
+        (16_384, 4),
+        ((1 << 30) - 1, 4),
+        (1 << 30, 8),
+        (crate::varint::VARINT_MAX, 8),
+    ];
+
+    for (id, expected_id_len) in cases {
+        let (buf, len) = encode_goaway(id);
+        assert_eq!(len, 2 + expected_id_len, "id = {id}");
+
+        let mut expected = BytesMut::new();
+        frame::put_header(&mut expected, frame::GOAWAY, len_u64(varint_len(id)));
+        put_varint(&mut expected, id);
+
+        assert_eq!(&buf[..len], &expected[..], "id = {id}");
+        assert_eq!(u64::from(buf[0]), frame::GOAWAY, "id = {id}");
+        assert_eq!(usize::from(buf[1]), expected_id_len, "id = {id}");
+    }
+}
+
 /// The usual case, and the one that must cost nothing: the frame was read before the request asked.
 #[tokio::test(start_paused = true)]
 async fn settings_that_were_read_are_not_waited_for() {

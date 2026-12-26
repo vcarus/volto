@@ -50,7 +50,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::BytesMut;
+use bytes::BufMut;
 use tracing::debug;
 
 use crate::quicapi;
@@ -311,13 +311,17 @@ impl Connection {
         let identifier = self.going_away.map_or(next, |sent| sent.min(next));
         self.going_away = Some(identifier);
 
-        let mut goaway = BytesMut::with_capacity(2 * VARINT_MAX_LEN + varint_len(identifier));
-        frame::put_header(&mut goaway, frame::GOAWAY, len_u64(varint_len(identifier)));
-        put_varint(&mut goaway, identifier);
+        let (goaway, len) = encode_goaway(identifier);
 
         // Written before the answer is judged, so the borrow of `self.core.control` is over by the
         // time `self.core.handle` is asked what a failure means.
-        let written = self.core.control.lock().await.write_all(&goaway).await;
+        let written = self
+            .core
+            .control
+            .lock()
+            .await
+            .write_all(&goaway[..len])
+            .await;
         written.map_err(|error| self.core.handle.critical_write(error))
     }
 
@@ -354,6 +358,22 @@ impl Connection {
     pub(crate) fn close_internal(&self, reason: &'static str) -> ConnectionError {
         self.core.handle.close_for(Code::H3_INTERNAL_ERROR, reason)
     }
+}
+
+/// Maximum encoded wire length of a GOAWAY frame: 1-byte type (`0x07`), 1-byte payload length
+/// (`1..=8`), and an at-most 8-byte varint identifier.
+const GOAWAY_MAX_LEN: usize = 2 + VARINT_MAX_LEN;
+const _: () = assert!(frame::GOAWAY < 64 && VARINT_MAX_LEN < 64);
+
+/// Encodes a GOAWAY frame (RFC 9114 §7.2.6) for `identifier` on the stack with zero heap
+/// allocation, returning the buffer and the encoded byte length.
+fn encode_goaway(identifier: u64) -> ([u8; GOAWAY_MAX_LEN], usize) {
+    let mut buf = [0u8; GOAWAY_MAX_LEN];
+    let mut cursor = &mut buf[..];
+    frame::put_header(&mut cursor, frame::GOAWAY, len_u64(varint_len(identifier)));
+    put_varint(&mut cursor, identifier);
+    let len = GOAWAY_MAX_LEN - cursor.remaining_mut();
+    (buf, len)
 }
 
 /// The stream id four past `last_accepted`, or zero if nothing was accepted.
