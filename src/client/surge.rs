@@ -49,11 +49,13 @@ pub(super) struct Route {
 /// error.
 #[cfg(target_os = "macos")]
 pub(super) async fn route(cli: &Path, name: &str) -> Result<Route> {
-    let lookup = spawn(cli, &["dns", "lookup", name])?;
-    let summary = spawn(cli, &["dump", "summary"])?;
+    let lookup_args = ["dns", "lookup", name];
+    let summary_args = ["dump", "summary"];
+    let lookup = spawn(cli, &lookup_args)?;
+    let summary = spawn(cli, &summary_args)?;
 
-    let lookup = finish(cli, lookup);
-    let summary = finish(cli, summary);
+    let lookup = finish(cli, &lookup_args, lookup);
+    let summary = finish(cli, &summary_args, summary);
     tokio::pin!(lookup, summary);
 
     let (lookup, summary) = tokio::select! {
@@ -87,39 +89,49 @@ pub(super) async fn route(_cli: &Path, _name: &str) -> Result<Route> {
     anyhow::bail!("Surge route lookup is supported on macOS only")
 }
 
+/// Formats `cli` and `args` for error messages only on failure, avoiding heap allocations on the
+/// healthy path.
+#[cfg(any(target_os = "macos", test))]
+fn format_command(cli: &Path, args: &[&str]) -> String {
+    format!("{} {}", cli.display(), args.join(" "))
+}
+
 /// Starts `cli` with `args` and piped output.
 ///
 /// `kill_on_drop` terminates the child if the caller drops the future on a sibling failure or when
 /// the attempt's deadline passes.
 #[cfg(target_os = "macos")]
-fn spawn(cli: &Path, args: &[&str]) -> Result<(String, tokio::process::Child)> {
-    let command = format!("{} {}", cli.display(), args.join(" "));
-    let child = tokio::process::Command::new(cli)
+fn spawn(cli: &Path, args: &[&str]) -> Result<tokio::process::Child> {
+    tokio::process::Command::new(cli)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("cannot run surge.cli = {}", cli.display()))?;
-    Ok((command, child))
+        .with_context(|| format!("cannot run surge.cli = {}", cli.display()))
 }
 
 /// Waits for a spawned `cli` child to exit and returns its UTF-8 stdout.
 #[cfg(target_os = "macos")]
-async fn finish(cli: &Path, (command, child): (String, tokio::process::Child)) -> Result<String> {
+async fn finish(cli: &Path, args: &[&str], child: tokio::process::Child) -> Result<String> {
     let output = child
         .wait_with_output()
         .await
         .with_context(|| format!("cannot run surge.cli = {}", cli.display()))?;
     ensure!(
         output.status.success(),
-        "`{command}` failed ({}): {}",
+        "`{}` failed ({}): {}",
+        format_command(cli, args),
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    String::from_utf8(output.stdout)
-        .with_context(|| format!("`{command}` printed text that is not UTF-8"))
+    String::from_utf8(output.stdout).with_context(|| {
+        format!(
+            "`{}` printed text that is not UTF-8",
+            format_command(cli, args)
+        )
+    })
 }
 
 /// The address `bauta` connects to, from what `dns lookup` printed, or `None` when Surge listed no
@@ -423,5 +435,39 @@ esac"#,
         let error = format!("{:#}", outcome.err().expect("route fails"));
         assert!(error.contains("dns lookup example.com` failed"), "{error}");
         assert!(error.contains("Error: lookup failed"), "{error}");
+    }
+
+    #[test]
+    fn format_command_joins_cli_and_args() {
+        assert_eq!(
+            format_command(
+                Path::new("/usr/local/bin/surge-cli"),
+                &["dns", "lookup", "example.com"]
+            ),
+            "/usr/local/bin/surge-cli dns lookup example.com"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn non_utf8_stdout_reports_formatted_command() {
+        let dir = ScriptDir::new("non-utf8");
+        let cli = dir.write_cli(
+            r#"case "$*" in
+  "dns lookup example.com") printf '\377\376\n' ;;
+  "dump summary") printf 'Network Configuration:\n  Primary IPv4 interface: en0\n' ;;
+  *) exit 1 ;;
+esac"#,
+        );
+
+        let error = format!(
+            "{:#}",
+            route(&cli, "example.com").await.err().expect("route fails")
+        );
+        let expected = format!(
+            "`{} dns lookup example.com` printed text that is not UTF-8",
+            cli.display()
+        );
+        assert!(error.contains(&expected), "{error}");
     }
 }
