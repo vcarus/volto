@@ -81,5 +81,5 @@ jobs:
       - name: Verify all Kani proof harnesses
         run: |
           set -euo pipefail
-          cargo kani --lib | tee "$RUNNER_TEMP/kani.log"
+          cargo kani --jobs 4 --output-format terse --lib | tee "$RUNNER_TEMP/kani.log"
           grep -q 'Complete - 41 successfully verified harnesses, 0 failures, 41 total' "$RUNNER_TEMP/kani.log"

@@ -109,7 +109,6 @@ fn proof_policy_routed_form_and_never_allowed_bounds() {
 /// includes the carried IPv4 probe whenever `routed_form` yields a non-loopback IPv4 address
 /// (D14, D169).
 #[kani::proof]
-#[kani::unwind(12)]
 fn proof_own_address_probes_invariants() {
     let is_v6: bool = kani::any();
     let port: u16 = kani::any();
@@ -127,23 +126,22 @@ fn proof_own_address_probes_invariants() {
     };
 
     let probes = own_address_probes_array(addr);
-    if probes[0].is_none() {
-        assert!(probes[1].is_none());
-    }
-    let len = usize::from(probes[0].is_some()) + usize::from(probes[1].is_some());
-    assert!(len <= 2);
-
-    for slot in probes.iter().take(len) {
-        let probe = slot.expect("packed prefix slot must be Some");
+    let check_probe = |probe: SocketAddr| {
         assert_eq!(probe.port(), 0);
         assert!(!probe.ip().is_loopback());
         if let SocketAddr::V6(v6) = probe {
             assert!(is_v6);
             assert_eq!(v6.scope_id(), scope_id);
         }
-    }
-    if len == 2 {
-        assert_ne!(probes[0], probes[1]);
+    };
+    match (probes[0], probes[1]) {
+        (None, second) => assert!(second.is_none()),
+        (Some(p0), None) => check_probe(p0),
+        (Some(p0), Some(p1)) => {
+            check_probe(p0);
+            check_probe(p1);
+            assert_ne!(p0, p1);
+        }
     }
     if let IpAddr::V4(carried_v4) = routed_form(addr.ip())
         && !carried_v4.is_loopback()
@@ -163,174 +161,144 @@ fn proof_own_address_probes_invariants() {
 #[kani::unwind(52)]
 fn proof_default_deny_private_and_blackhole() {
     let policy = Policy::deny_private_for_kani();
+    // Nondeterministic case selection universally quantifies over every branch and all symbolic
+    // inputs without coupling 11 independent `PRIVATE_PREFIXES` scans into one SAT cross-product.
+    let case: u8 = kani::any();
+    kani::assume(case < 12);
 
-    // 1. Symbolic private IPv4 address (loopback, RFC 1918, link-local, CGNAT).
-    let v4 = Ipv4Addr::from_bits(kani::any());
-    let [a, b, c, d] = v4.octets();
-    let is_cgnat = a == 100 && (b & 0xc0) == 64;
-    kani::assume(v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat);
+    if case < 8 {
+        let v4 = Ipv4Addr::from_bits(kani::any());
+        let [a, b, c, d] = v4.octets();
+        let is_cgnat = a == 100 && (b & 0xc0) == 64;
+        kani::assume(v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat);
 
-    assert!(!policy.allows_address(IpAddr::V4(v4)));
-
-    // (a) IPv4-mapped `::ffff:a.b.c.d`
-    assert!(!policy.allows_address(IpAddr::V6(v4.to_ipv6_mapped())));
-
-    // (b) Well-known NAT64 `64:ff9b::a.b.c.d`
-    let nat64 = Ipv6Addr::from([0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d]);
-    assert!(!policy.allows_address(IpAddr::V6(nat64)));
-
-    // (c) Local-use NAT64 `64:ff9b:1::/48` with arbitrary trailing 80 bits
-    let tail_local_nat64: [u8; 10] = kani::any();
-    let local_nat64 = Ipv6Addr::from([
-        0x00,
-        0x64,
-        0xff,
-        0x9b,
-        0x00,
-        0x01,
-        tail_local_nat64[0],
-        tail_local_nat64[1],
-        tail_local_nat64[2],
-        tail_local_nat64[3],
-        tail_local_nat64[4],
-        tail_local_nat64[5],
-        tail_local_nat64[6],
-        tail_local_nat64[7],
-        tail_local_nat64[8],
-        tail_local_nat64[9],
-    ]);
-    assert!(!policy.allows_address(IpAddr::V6(local_nat64)));
-
-    // (d) 6to4 `2002:aabb:ccdd::...`
-    let tail_6to4: [u8; 10] = kani::any();
-    let six_to_four = Ipv6Addr::from([
-        0x20,
-        0x02,
-        a,
-        b,
-        c,
-        d,
-        tail_6to4[0],
-        tail_6to4[1],
-        tail_6to4[2],
-        tail_6to4[3],
-        tail_6to4[4],
-        tail_6to4[5],
-        tail_6to4[6],
-        tail_6to4[7],
-        tail_6to4[8],
-        tail_6to4[9],
-    ]);
-    assert!(!policy.allows_address(IpAddr::V6(six_to_four)));
-
-    // (e) Teredo `2001:0000:...:(!a)(!b)(!c)(!d)`
-    let mid_teredo: [u8; 8] = kani::any();
-    let teredo = Ipv6Addr::from([
-        0x20,
-        0x01,
-        0x00,
-        0x00,
-        mid_teredo[0],
-        mid_teredo[1],
-        mid_teredo[2],
-        mid_teredo[3],
-        mid_teredo[4],
-        mid_teredo[5],
-        mid_teredo[6],
-        mid_teredo[7],
-        a ^ 0xff,
-        b ^ 0xff,
-        c ^ 0xff,
-        d ^ 0xff,
-    ]);
-    assert!(!policy.allows_address(IpAddr::V6(teredo)));
-
-    // (f) IPv4-translated `::ffff:0:a.b.c.d`
-    let translated = Ipv6Addr::from([0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, a, b, c, d]);
-    assert!(!policy.allows_address(IpAddr::V6(translated)));
-
-    // (g) IPv4-compatible `::a.b.c.d`
-    let compatible = Ipv6Addr::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d]);
-    assert!(!policy.allows_address(IpAddr::V6(compatible)));
-
-    // 2. Native IPv6 loopback `::1`, ULA `fc00::/7`, and link-local `fe80::/10`.
-    assert!(!policy.allows_address(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-
-    let ula_tail: [u8; 15] = kani::any();
-    let ula_first = 0xfc | (kani::any::<u8>() & 0x01);
-    let ula = Ipv6Addr::from([
-        ula_first,
-        ula_tail[0],
-        ula_tail[1],
-        ula_tail[2],
-        ula_tail[3],
-        ula_tail[4],
-        ula_tail[5],
-        ula_tail[6],
-        ula_tail[7],
-        ula_tail[8],
-        ula_tail[9],
-        ula_tail[10],
-        ula_tail[11],
-        ula_tail[12],
-        ula_tail[13],
-        ula_tail[14],
-    ]);
-    assert!(!policy.allows_address(IpAddr::V6(ula)));
-
-    let ll_tail: [u8; 14] = kani::any();
-    let ll_second = 0x80 | (kani::any::<u8>() & 0x3f);
-    let link_local = Ipv6Addr::from([
-        0xfe,
-        ll_second,
-        ll_tail[0],
-        ll_tail[1],
-        ll_tail[2],
-        ll_tail[3],
-        ll_tail[4],
-        ll_tail[5],
-        ll_tail[6],
-        ll_tail[7],
-        ll_tail[8],
-        ll_tail[9],
-        ll_tail[10],
-        ll_tail[11],
-        ll_tail[12],
-        ll_tail[13],
-    ]);
-    assert!(!policy.allows_address(IpAddr::V6(link_local)));
-
-    // 3. `is_dns_blackhole` over 0-, 1-, and 2-element stack slices.
-    assert!(!is_dns_blackhole(&[]));
-    let sa0 = if kani::any::<bool>() {
-        SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::from_bits(kani::any()),
-            kani::any(),
-            0,
-            0,
-        ))
+        let target = match case {
+            0 => IpAddr::V4(v4),
+            1 => IpAddr::V6(v4.to_ipv6_mapped()),
+            2 => IpAddr::V6(Ipv6Addr::from([
+                0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d,
+            ])),
+            3 => {
+                let tail: [u8; 10] = kani::any();
+                IpAddr::V6(Ipv6Addr::from([
+                    0x00, 0x64, 0xff, 0x9b, 0x00, 0x01, tail[0], tail[1], tail[2], tail[3],
+                    tail[4], tail[5], tail[6], tail[7], tail[8], tail[9],
+                ]))
+            }
+            4 => {
+                let tail: [u8; 10] = kani::any();
+                IpAddr::V6(Ipv6Addr::from([
+                    0x20, 0x02, a, b, c, d, tail[0], tail[1], tail[2], tail[3], tail[4], tail[5],
+                    tail[6], tail[7], tail[8], tail[9],
+                ]))
+            }
+            5 => {
+                let mid: [u8; 8] = kani::any();
+                IpAddr::V6(Ipv6Addr::from([
+                    0x20,
+                    0x01,
+                    0x00,
+                    0x00,
+                    mid[0],
+                    mid[1],
+                    mid[2],
+                    mid[3],
+                    mid[4],
+                    mid[5],
+                    mid[6],
+                    mid[7],
+                    a ^ 0xff,
+                    b ^ 0xff,
+                    c ^ 0xff,
+                    d ^ 0xff,
+                ]))
+            }
+            6 => IpAddr::V6(Ipv6Addr::from([
+                0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, a, b, c, d,
+            ])),
+            _ => IpAddr::V6(Ipv6Addr::from([
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d,
+            ])),
+        };
+        assert!(!policy.allows_address(target));
+    } else if case == 8 {
+        assert!(!policy.allows_address(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    } else if case == 9 {
+        let ula_tail: [u8; 15] = kani::any();
+        let ula_first = 0xfc | (kani::any::<u8>() & 0x01);
+        let ula = Ipv6Addr::from([
+            ula_first,
+            ula_tail[0],
+            ula_tail[1],
+            ula_tail[2],
+            ula_tail[3],
+            ula_tail[4],
+            ula_tail[5],
+            ula_tail[6],
+            ula_tail[7],
+            ula_tail[8],
+            ula_tail[9],
+            ula_tail[10],
+            ula_tail[11],
+            ula_tail[12],
+            ula_tail[13],
+            ula_tail[14],
+        ]);
+        assert!(!policy.allows_address(IpAddr::V6(ula)));
+    } else if case == 10 {
+        let ll_tail: [u8; 14] = kani::any();
+        let ll_second = 0x80 | (kani::any::<u8>() & 0x3f);
+        let link_local = Ipv6Addr::from([
+            0xfe,
+            ll_second,
+            ll_tail[0],
+            ll_tail[1],
+            ll_tail[2],
+            ll_tail[3],
+            ll_tail[4],
+            ll_tail[5],
+            ll_tail[6],
+            ll_tail[7],
+            ll_tail[8],
+            ll_tail[9],
+            ll_tail[10],
+            ll_tail[11],
+            ll_tail[12],
+            ll_tail[13],
+        ]);
+        assert!(!policy.allows_address(IpAddr::V6(link_local)));
     } else {
-        SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::from_bits(kani::any()),
-            kani::any(),
-        ))
-    };
-    let sa1 = if kani::any::<bool>() {
-        SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::from_bits(kani::any()),
-            kani::any(),
-            0,
-            0,
-        ))
-    } else {
-        SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::from_bits(kani::any()),
-            kani::any(),
-        ))
-    };
-    let buf = [sa0, sa1];
-    let u0 = routed_form(sa0.ip()).is_unspecified();
-    let u1 = routed_form(sa1.ip()).is_unspecified();
-    assert_eq!(is_dns_blackhole(&buf[..1]), u0);
-    assert_eq!(is_dns_blackhole(&buf[..2]), u0 && u1);
+        assert!(!is_dns_blackhole(&[]));
+        let sa0 = if kani::any::<bool>() {
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from_bits(kani::any()),
+                kani::any(),
+                0,
+                0,
+            ))
+        } else {
+            SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from_bits(kani::any()),
+                kani::any(),
+            ))
+        };
+        let sa1 = if kani::any::<bool>() {
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from_bits(kani::any()),
+                kani::any(),
+                0,
+                0,
+            ))
+        } else {
+            SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from_bits(kani::any()),
+                kani::any(),
+            ))
+        };
+        let buf = [sa0, sa1];
+        let u0 = routed_form(sa0.ip()).is_unspecified();
+        let u1 = routed_form(sa1.ip()).is_unspecified();
+        assert_eq!(is_dns_blackhole(&buf[..1]), u0);
+        assert_eq!(is_dns_blackhole(&buf[..2]), u0 && u1);
+    }
 }

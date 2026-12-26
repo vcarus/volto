@@ -136,16 +136,14 @@ pub(crate) fn own_address_probes_array(
 
     let mut probes = [None; 2];
     let mut len = 0;
-    for probe in [
-        Some(written),
-        carried.map(|v4| SocketAddr::new(v4.into(), 0)),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !probe.ip().is_loopback() && !probes[..len].contains(&Some(probe)) {
-            probes[len] = Some(probe);
-            len += 1;
+    if !written.ip().is_loopback() {
+        probes[0] = Some(written);
+        len = 1;
+    }
+    if let Some(v4) = carried {
+        let second = SocketAddr::new(v4.into(), 0);
+        if !second.ip().is_loopback() && probes[0] != Some(second) {
+            probes[len] = Some(second);
         }
     }
     probes

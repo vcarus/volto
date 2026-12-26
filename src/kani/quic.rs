@@ -319,9 +319,11 @@ fn proof_fd_budget_no_overflow() {
 }
 
 /// Proves over all symbolic 32-byte datagram slices (`len <= 32`) and 16-byte IVs with zero heap
-/// allocation or symbolic division that `obfuscation::mask::{split, is_long, past_head, header}`
-/// are panic-free and match their exact wire specifications (D142, D169).
+/// allocation, zero dynamic slice `memcmp` loops, and zero symbolic division that
+/// `obfuscation::mask::{split, is_long, past_head, header}` are panic-free and match their exact
+/// wire specifications (D142, D169).
 #[kani::proof]
+#[kani::unwind(4)]
 fn proof_obfuscation_mask_header_and_split_in_bounds() {
     let raw: [u8; 32] = kani::any();
     let len: usize = kani::any();
@@ -338,19 +340,25 @@ fn proof_obfuscation_mask_header_and_split_in_bounds() {
     );
 
     // 3. `split` returns None iff len <= IV_LEN; otherwise partitions body and 16-byte tail.
+    // Probe one symbolic index rather than calling slice `PartialEq` (`memcmp`) over a symbolic
+    // offset, keeping CBMC completely loop-free.
     let mut buf = raw;
     match mask_split(&mut buf[..len]) {
         None => assert!(len <= MASK_IV_LEN),
         Some((body, tail)) => {
             assert!(len > MASK_IV_LEN);
             assert_eq!(body.len(), len - MASK_IV_LEN);
-            assert_eq!(&tail[..], &raw[len - MASK_IV_LEN..len]);
+            let idx: usize = kani::any();
+            kani::assume(idx < MASK_IV_LEN);
+            assert_eq!(tail[idx], raw[len - MASK_IV_LEN + idx]);
         }
     }
 
     // 4. `header` extracts Some(8-byte cid) iff Short with len >= 9 or LongV1 with version == 1,
     // dcid_len == 8, and len >= 14.
     let got = mask_header(&raw[..len]);
+    let cid_idx: usize = kani::any();
+    kani::assume(cid_idx < 8);
     if len == 0 {
         assert!(got.is_none());
     } else if (raw[0] & 0x80) == 0 {
@@ -359,7 +367,7 @@ fn proof_obfuscation_mask_header_and_split_in_bounds() {
         if len >= 9 {
             let cid = cid.expect("short header >= 9 bytes has 8-byte cid");
             assert_eq!(cid.len(), 8);
-            assert_eq!(&cid[..], &raw[1..9]);
+            assert_eq!(cid[cid_idx], raw[1 + cid_idx]);
         } else {
             assert!(cid.is_none());
         }
@@ -373,7 +381,7 @@ fn proof_obfuscation_mask_header_and_split_in_bounds() {
             if len >= 14 && raw[5] == 8 {
                 let cid = cid.expect("v1 long header with dcid_len == 8 and len >= 14");
                 assert_eq!(cid.len(), 8);
-                assert_eq!(&cid[..], &raw[6..14]);
+                assert_eq!(cid[cid_idx], raw[6 + cid_idx]);
             } else {
                 assert!(cid.is_none());
             }
