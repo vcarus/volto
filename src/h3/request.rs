@@ -419,10 +419,10 @@ fn percent_encoding_is_complete(component: &[u8]) -> bool {
 
 /// Adds one regular field, applying RFC 9114 §4.2's rules on the way.
 ///
-/// Takes the decoded name and value by value. A literal that `qpack::decode` allocated becomes the
-/// stored name or value without a copy of its own; `owned_field_name` shrinks spare capacity via
-/// `String::into_boxed_str`, while `FieldValue::from_vec` keeps the buffer as-is. A static-table
-/// entry, a few bytes, is copied.
+/// Takes the decoded name and value by value. A literal that `qpack::decode_each` allocated becomes
+/// the stored name or value without a copy when it has no spare capacity, and shrinks into a boxed
+/// slice otherwise (`String::into_boxed_str` and `FieldValue::from_vec`). A static-table entry, a
+/// few bytes, is copied.
 ///
 /// # Field value whitespace
 ///
@@ -555,8 +555,8 @@ pub(super) fn owned_field_name(name: Cow<'static, [u8]>) -> Option<Box<str>> {
 /// The value of one decoded field line with RFC 9110 §5.5's whitespace excluded, if
 /// [`FieldValue::parse`] accepts what is left.
 ///
-/// An owned value is trimmed in place and becomes the stored value without shrinking, as
-/// [`FieldValue::from_vec`] says. A static-table value is copied, which is a few bytes.
+/// An owned value is trimmed in place and converted to a boxed slice via
+/// [`FieldValue::from_vec`]. A static-table value is copied, which is a few bytes.
 pub(super) fn owned_field_value(value: Cow<'static, [u8]>) -> Option<FieldValue> {
     match value {
         Cow::Borrowed(value) => FieldValue::parse(trim_optional_whitespace(value)),

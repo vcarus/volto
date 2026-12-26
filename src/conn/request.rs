@@ -28,8 +28,9 @@ use crate::tunnel::{self, Context, Pending, ProxyError, Route, udp};
 /// A peer that has not authenticated may hold [`crate::quic::INITIAL_BIDI_STREAMS`] of these tasks
 /// on each connection, each one waiting for its headers or for its refusal to be taken, for up to
 /// one idle timeout. So the task's future holds inline only what the wait for the headers needs,
-/// and the rest is boxed. A tunnel is in [`serve_tcp`] or [`serve_udp`] and a flow in [`flow`], allocated only for a
-/// request that passed [`authenticate`] and that the route and the tunnel quota accepted. A
+/// and the rest is boxed. A tunnel is in [`serve_tcp`] or [`serve_udp`] and a flow in [`flow`],
+/// allocated only for a request that passed [`authenticate`] and that the route and the tunnel
+/// quota accepted. A
 /// refusal's write is in [`refuse`], allocated only while a refusal is written, whether it came
 /// before the credentials check or after it. With all of it inline the future was 6,064 bytes in
 /// a release build. `the_request_task_stays_small` holds the size now.

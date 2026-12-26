@@ -83,8 +83,8 @@ pub const MAX_PUSH_ID: u64 = 0x0d;
 
 /// The frame types this server parses, and so has to buffer whole.
 ///
-/// The one place the three decisions that turn on it are written: what `begin` puts in
-/// [`State::Buffering`], which types `misplaced` refuses once a stream has become a tunnel (RFC
+/// The one place the three decisions that turn on it are written: what `classify_header` puts in
+/// [`Start::Buffered`], which types `misplaced` refuses once a stream has become a tunnel (RFC
 /// 9114 §4.4's "any other known frame type"), and what `parse` does with the payload once it is
 /// whole. DATA is not here because it is never buffered, and a type this enum does not name is one
 /// §9 has this server skip rather than judge.
@@ -631,11 +631,12 @@ fn begin(
 
 /// Parses a buffered frame payload read on `stream`.
 ///
-/// Exhaustive over [`BufferedKind`] and so total: only `begin` can put a frame in
-/// [`State::Buffering`], and it can only put one of these there.
+/// Exhaustive over [`BufferedKind`] and so total: only `classify_header` classifies a frame as
+/// [`Start::Buffered`], and it can only name one of these.
 ///
 /// SETTINGS is parsed as the client half's if `stream` is [`StreamKind::ClientControl`], and as the
-/// server's otherwise. `begin` refuses SETTINGS on every stream that is not a control stream.
+/// server's otherwise. `classify_header` refuses SETTINGS on every stream that is not a control
+/// stream.
 fn parse(stream: StreamKind, kind: BufferedKind, payload: Bytes) -> Result<Frame, Violation> {
     match kind {
         BufferedKind::Headers => Ok(Frame::Headers(payload)),
