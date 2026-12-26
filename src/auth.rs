@@ -343,17 +343,24 @@ pub(crate) fn credential_values(fields: &Fields) -> usize {
 /// A value with no space in it is a scheme with no token or a token with no scheme. The field codec
 /// trims the whitespace around a value, so `Basic ` arrives as `Basic` and is the first of the two.
 pub(crate) fn basic_token(value: &str) -> Result<&str, Denied> {
-    let (scheme, token) = value.split_once(' ').ok_or(Denied::Malformed(
-        "credentials are not an auth scheme followed by a token",
-    ))?;
+    let bytes = value.as_bytes();
+    let Some(space) = bytes.iter().position(|&b| b == b' ') else {
+        return Err(Denied::Malformed(
+            "credentials are not an auth scheme followed by a token",
+        ));
+    };
 
-    if !scheme.eq_ignore_ascii_case("basic") {
+    if space != 5 || !bytes[..5].eq_ignore_ascii_case(b"basic") {
         return Err(Denied::Malformed("auth scheme is not Basic"));
     }
 
     // A single space is the norm, but the grammar allows more whitespace between the scheme and the
     // token.
-    Ok(token.trim_start_matches(' '))
+    let mut start = 6;
+    while start < bytes.len() && bytes[start] == b' ' {
+        start += 1;
+    }
+    Ok(&value[start..])
 }
 
 #[cfg(test)]

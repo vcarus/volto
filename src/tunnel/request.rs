@@ -204,13 +204,13 @@ pub(crate) const MAX_HOST_LEN: usize = 255;
 /// The refusal is a reason for the debug line; each route answers it with the 400 it gives every
 /// other malformed target.
 pub(crate) fn parse_host(host: &str) -> Result<&str, &'static str> {
-    let (literal, bracketed) = match host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-    {
-        Some(inside) => (inside, true),
-        None => (host, false),
-    };
+    let bytes = host.as_bytes();
+    let (literal, bracketed) =
+        if bytes.len() >= 2 && bytes[0] == b'[' && bytes[bytes.len() - 1] == b']' {
+            (&host[1..bytes.len() - 1], true)
+        } else {
+            (host, false)
+        };
     if literal.is_empty() {
         return Err("empty host");
     }
@@ -218,7 +218,7 @@ pub(crate) fn parse_host(host: &str) -> Result<&str, &'static str> {
         return Err("host is longer than any name or address");
     }
 
-    if bracketed || literal.contains(':') {
+    if bracketed || literal.as_bytes().contains(&b':') {
         return match literal.parse::<std::net::Ipv6Addr>() {
             Ok(_) => Ok(literal),
             Err(_) if bracketed => Err("IP literal is not an IPv6 address"),
@@ -226,7 +226,7 @@ pub(crate) fn parse_host(host: &str) -> Result<&str, &'static str> {
         };
     }
 
-    if literal.contains(['[', ']']) {
+    if literal.as_bytes().iter().any(|&b| b == b'[' || b == b']') {
         return Err("stray bracket in host");
     }
     let reg_name = |byte: u8| {

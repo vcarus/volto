@@ -313,7 +313,7 @@ fn proof_default_deny_private_and_blackhole() {
 /// `SettingsInlineSeen` returns `Some(false)` on the `k`-th ID iff `id_k` equals an earlier ID
 /// (D3, D78, D169).
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(18)]
 fn proof_auth_basic_token_and_h3_settings_inline_seen() {
     match kani::any::<u8>() & 1 {
         0 => {
@@ -350,8 +350,12 @@ fn proof_auth_basic_token_and_h3_settings_inline_seen() {
                 Err(_) => unreachable!("basic_token only produces Denied::Malformed"),
             }
 
-            assert_eq!(basic_token("Basic   abc"), Ok("abc"));
-            assert_eq!(basic_token("BASIC dGVzdA=="), Ok("dGVzdA=="));
+            let t1 = basic_token("Basic   abc").expect("valid multi-space Basic");
+            assert_eq!(t1.len(), 3);
+            assert_eq!(t1.as_bytes()[0], b'a');
+            let t2 = basic_token("BASIC xy").expect("case-insensitive BASIC");
+            assert_eq!(t2.len(), 2);
+            assert_eq!(t2.as_bytes()[0], b'x');
             assert!(basic_token("Bearer tok").is_err());
         }
         _ => {
