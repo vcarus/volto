@@ -33,7 +33,7 @@ use super::link::{Link, rejected};
 use super::quiet::Activity;
 use super::socks5;
 use crate::h3api::{
-    ClientConnection, Code, DATA_HEADER_ROOM, PendingResponse, Status, StreamError, Writer,
+    ClientConnection, Code, DATA_HEADER_ROOM, PendingResponse, Reader, Status, StreamError, Writer,
     refused_after_goaway,
 };
 use crate::logfmt::or_dash;
@@ -551,8 +551,8 @@ async fn upload(
 }
 
 /// Waits for the response, sets `answered`, then relays the server's bytes to the local client,
-/// gathering read-ahead chunks into vectored writes, and shuts down the local write side at the
-/// stream's end. The times in `down` count from `started`.
+/// writing single chunks directly and gathering read-ahead chunks into vectored writes, and shuts
+/// down the local write side at the stream's end. The times in `down` count from `started`.
 async fn download(
     pending: PendingResponse,
     local: &mut WriteHalf<'_>,
@@ -567,22 +567,85 @@ async fn download(
         return Err(Failure::Refused(response.status));
     };
     let mut batch = Vec::new();
-    while let Some(first) = tunnel.recv_data().await.map_err(Failure::Stream)? {
-        let mut bytes = first.len();
-        batch.push(first);
-        while batch.len() < WRITE_BATCH_PIECES && bytes < WRITE_BATCH_BYTES {
-            let Some(piece) = tunnel.try_recv_data() else {
-                break;
-            };
-            bytes = bytes.saturating_add(piece.len());
-            batch.push(piece);
+    drain_tunnel(&mut tunnel, local, started, down, &mut batch).await?;
+    local.shutdown().await.map_err(Failure::Local)
+}
+
+/// Returns the next non-empty read-ahead chunk already queued on `tunnel` without blocking.
+fn next_non_empty(tunnel: &mut Reader) -> Option<Bytes> {
+    while let Some(piece) = tunnel.try_recv_data() {
+        if !piece.is_empty() {
+            return Some(piece);
         }
-        write_batch(local, &mut batch, &mut down.received)
-            .await
-            .map_err(Failure::Local)?;
+    }
+    None
+}
+
+/// Relays body chunks from `tunnel` to `local`, writing single chunks directly without allocating
+/// `batch` and gathering two or more queued chunks into vectored writes.
+async fn drain_tunnel(
+    tunnel: &mut Reader,
+    local: &mut WriteHalf<'_>,
+    started: Instant,
+    down: &mut Download<'_>,
+    batch: &mut Vec<Bytes>,
+) -> Result<(), Failure> {
+    while let Some(first) = tunnel.recv_data().await.map_err(Failure::Stream)? {
+        if first.is_empty() {
+            continue;
+        }
+        let mut bytes = first.len();
+        let second = if bytes < WRITE_BATCH_BYTES {
+            next_non_empty(tunnel)
+        } else {
+            None
+        };
+        if let Some(second) = second {
+            bytes = bytes.saturating_add(second.len());
+            batch.push(first);
+            batch.push(second);
+            while batch.len() < WRITE_BATCH_PIECES && bytes < WRITE_BATCH_BYTES {
+                let Some(piece) = next_non_empty(tunnel) else {
+                    break;
+                };
+                bytes = bytes.saturating_add(piece.len());
+                batch.push(piece);
+            }
+            write_batch(local, batch, &mut down.received)
+                .await
+                .map_err(Failure::Local)?;
+        } else {
+            // Single-chunk fast path: write directly without allocating `batch` on short or
+            // interactive tunnels where read-ahead has no second chunk queued.
+            write_single(local, &first, &mut down.received)
+                .await
+                .map_err(Failure::Local)?;
+        }
         down.first_byte.get_or_insert_with(|| started.elapsed());
     }
-    local.shutdown().await.map_err(Failure::Local)
+    Ok(())
+}
+
+/// Writes all of `chunk` to `local` using `poll_write`, counting each accepted syscall write
+/// immediately in `received` without allocating a `Vec<Bytes>` batch.
+async fn write_single(
+    local: &mut WriteHalf<'_>,
+    mut chunk: &[u8],
+    received: &mut Relayed<'_>,
+) -> io::Result<()> {
+    while !chunk.is_empty() {
+        let written =
+            std::future::poll_fn(|cx| Pin::new(&mut *local).poll_write(cx, chunk)).await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        received.add(written);
+        chunk = &chunk[written..];
+    }
+    Ok(())
 }
 
 /// Writes every piece in `batch` to `local` in order, using `poll_write` for a single piece and

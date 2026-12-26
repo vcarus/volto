@@ -315,3 +315,145 @@ fn relayed_counter_saturates_instead_of_overflowing() {
     relayed.add(10);
     assert_eq!(relayed.bytes, usize::MAX);
 }
+
+/// Single-chunk downloads write directly via `write_single` without ever allocating `batch`, while
+/// multi-chunk bursts coalesce into `batch` and deliver every byte in order.
+#[tokio::test]
+async fn download_skips_batch_allocation_for_single_chunk_and_coalesces_multi_chunk() {
+    let (link, mut accepted, serving) = served_link();
+    let mut connection = link.connection().await.expect("a connection");
+    let mut half = next_half(&mut accepted).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let addr = listener.local_addr().expect("addr");
+    let activity = Activity::new();
+
+    // Case 1: single-chunk download leaves `batch.capacity() == 0`.
+    {
+        let mut app = TcpStream::connect(addr).await.expect("connect");
+        let (mut local, _) = listener.accept().await.expect("accept");
+        let (_, mut write_half) = local.split();
+        let (_client_writer, pending) = send_connect(&mut connection, &link, "example.test:443")
+            .await
+            .expect("send connect");
+
+        let server = async {
+            let req = half.accept().await.expect("request");
+            let (_, mut stream) = req.resolve().await.expect("CONNECT");
+            stream
+                .respond_within(Status::OK, Fields::new())
+                .await
+                .expect("200 OK");
+            let (mut writer, reader) = stream.split();
+            let mut block = BytesMut::zeroed(DATA_HEADER_ROOM);
+            block.extend_from_slice(b"single-chunk-payload");
+            writer.send_data_in_place(block).await.expect("send chunk");
+            writer.finish().expect("finish");
+            reader
+        };
+        let client = async {
+            let response = pending.response().await.expect("response");
+            let mut tunnel = response.tunnel.expect("tunnel");
+            let started = Instant::now();
+            let mut down = Download {
+                answered: Some(Duration::ZERO),
+                first_byte: None,
+                received: Relayed {
+                    bytes: 0,
+                    activity: &activity,
+                },
+            };
+            let mut batch = Vec::new();
+            drain_tunnel(&mut tunnel, &mut write_half, started, &mut down, &mut batch)
+                .await
+                .map_err(|failure| Outcome(&Err(failure)).to_string())
+                .expect("drain single chunk");
+            write_half.shutdown().await.expect("shutdown");
+            (batch.capacity(), down.received.bytes, down.first_byte)
+        };
+        let reader = async {
+            let mut got = Vec::new();
+            app.read_to_end(&mut got).await.expect("read app");
+            got
+        };
+        let (_server_reader, (cap, bytes, first_byte), got) =
+            tokio::time::timeout(TIMEOUT, async { tokio::join!(server, client, reader) })
+                .await
+                .expect("single-chunk download completes");
+        assert_eq!(cap, 0, "single-chunk download must not allocate batch");
+        assert_eq!(bytes, b"single-chunk-payload".len());
+        assert!(first_byte.is_some());
+        assert_eq!(got, b"single-chunk-payload");
+    }
+
+    // Case 2: multi-chunk burst sent before draining coalesces into `batch` and preserves order.
+    {
+        let mut app = TcpStream::connect(addr).await.expect("connect");
+        let (mut local, _) = listener.accept().await.expect("accept");
+        let (_, mut write_half) = local.split();
+        let (_client_writer, pending) = send_connect(&mut connection, &link, "example.test:443")
+            .await
+            .expect("send connect");
+
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut expected = Vec::new();
+        for idx in 0u8..8 {
+            expected.extend_from_slice(&vec![idx; 1024]);
+        }
+        let server = async {
+            let req = half.accept().await.expect("request");
+            let (_, mut stream) = req.resolve().await.expect("CONNECT");
+            stream
+                .respond_within(Status::OK, Fields::new())
+                .await
+                .expect("200 OK");
+            let (mut writer, reader) = stream.split();
+            for idx in 0u8..8 {
+                let mut block = BytesMut::zeroed(DATA_HEADER_ROOM);
+                block.extend_from_slice(&vec![idx; 1024]);
+                writer.send_data_in_place(block).await.expect("send piece");
+            }
+            writer.finish().expect("finish");
+            let _ = sent_tx.send(());
+            reader
+        };
+        let client = async {
+            let response = pending.response().await.expect("response");
+            let mut tunnel = response.tunnel.expect("tunnel");
+            let _ = sent_rx.await;
+            // Give QUIC loopback one brief tick so multiple DATA frames are queued together.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let started = Instant::now();
+            let mut down = Download {
+                answered: Some(Duration::ZERO),
+                first_byte: None,
+                received: Relayed {
+                    bytes: 0,
+                    activity: &activity,
+                },
+            };
+            let mut batch = Vec::new();
+            drain_tunnel(&mut tunnel, &mut write_half, started, &mut down, &mut batch)
+                .await
+                .map_err(|failure| Outcome(&Err(failure)).to_string())
+                .expect("drain multi chunk");
+            write_half.shutdown().await.expect("shutdown");
+            (batch.len(), batch.capacity(), down.received.bytes)
+        };
+        let reader = async {
+            let mut got = Vec::new();
+            app.read_to_end(&mut got).await.expect("read app");
+            got
+        };
+        let (_server_reader, (len, cap, bytes), got) =
+            tokio::time::timeout(TIMEOUT, async { tokio::join!(server, client, reader) })
+                .await
+                .expect("multi-chunk download completes");
+        assert_eq!(len, 0, "batch must be cleared after write_batch");
+        assert!(cap >= 2, "multi-chunk burst should coalesce into batch");
+        assert_eq!(bytes, expected.len());
+        assert_eq!(got, expected);
+    }
+
+    link.close();
+    serving.abort();
+}
