@@ -43,8 +43,8 @@ pub use transport::{
     SEND_WINDOW, STREAM_RECEIVE_WINDOW,
 };
 pub(crate) use transport::{
-    CLIENT_IDLE_TIMEOUT, CLIENT_KEEP_ALIVE_MAX, CLIENT_KEEP_ALIVE_MIN, admit_configured_streams,
-    client_limits,
+    CLIENT_IDLE_TIMEOUT, CLIENT_KEEP_ALIVE_MAX, CLIENT_KEEP_ALIVE_MIN, MAX_RANDOMIZED_INITIAL_MTU,
+    admit_configured_streams, client_limits,
 };
 pub(crate) use unauthenticated::{AuthGate, MarkOutcome};
 pub use unauthenticated::{
@@ -78,9 +78,11 @@ pub struct DerivedBudgets {
     pub pre_auth_connection_receive_window_bytes: u64,
     /// Connection receive window after authentication, in bytes.
     pub authenticated_connection_receive_window_bytes: u64,
-    /// Per-stream receive window, in bytes (`MASKED_STREAM_RECEIVE_WINDOW` when
-    /// `server.obfuscation_key` is set, otherwise `STREAM_RECEIVE_WINDOW`).
+    /// Per-stream receive window for unmasked connections, in bytes ([`STREAM_RECEIVE_WINDOW`]).
     pub stream_receive_window_bytes: u64,
+    /// Per-stream receive window for connections admitted by `server.obfuscation_key`, in bytes
+    /// ([`MASKED_STREAM_RECEIVE_WINDOW`]), or `None` when `server.obfuscation_key` is unset.
+    pub masked_stream_receive_window_bytes: Option<u64>,
     /// Aggregate outbound send window per connection, in bytes.
     pub send_window_bytes: u64,
     /// Per-connection pre-authentication receive budget, in bytes.
@@ -92,11 +94,11 @@ pub struct DerivedBudgets {
 impl DerivedBudgets {
     /// Computes the server's derived operational budgets from `config`.
     pub fn from_config(config: &crate::config::Config) -> Self {
-        let stream_receive_window_bytes = if config.server.obfuscation_key.is_some() {
-            MASKED_STREAM_RECEIVE_WINDOW.into_inner()
-        } else {
-            STREAM_RECEIVE_WINDOW.into_inner()
-        };
+        let masked_stream_receive_window_bytes = config
+            .server
+            .obfuscation_key
+            .is_some()
+            .then(|| MASKED_STREAM_RECEIVE_WINDOW.into_inner());
         Self {
             fd_budget: socket::fd_budget(
                 config.limits.max_connections,
@@ -116,7 +118,8 @@ impl DerivedBudgets {
             pre_auth_connection_receive_window_bytes: INITIAL_CONNECTION_RECEIVE_WINDOW
                 .into_inner(),
             authenticated_connection_receive_window_bytes: CONNECTION_RECEIVE_WINDOW.into_inner(),
-            stream_receive_window_bytes,
+            stream_receive_window_bytes: STREAM_RECEIVE_WINDOW.into_inner(),
+            masked_stream_receive_window_bytes,
             send_window_bytes: SEND_WINDOW,
             pre_auth_connection_receive_budget_bytes: UNAUTHENTICATED_RECEIVE_BUDGET,
             pre_auth_endpoint_receive_budget_bytes: UNAUTHENTICATED_RECEIVE_TOTAL,

@@ -524,6 +524,8 @@ fn the_support_bundle_names_the_version_and_redacts_the_password() {
         "[file descriptors]",
         "[udp socket buffers]",
         "[operating system]",
+        "stream_receive_window_bytes = 2097152",
+        "masked_stream_receive_window_bytes = -",
     ] {
         assert!(
             stdout.contains(section),
@@ -879,7 +881,8 @@ fn the_support_bundle_inspects_real_tls_ech_budgets_and_rust_log() {
         "ech_previous_key = none",
         "[derived budgets]",
         "fd_budget = ",
-        "stream_receive_window_bytes = 8388608",
+        "stream_receive_window_bytes = 2097152",
+        "masked_stream_receive_window_bytes = 8388608",
     ] {
         assert!(
             stdout.contains(needle),
@@ -906,7 +909,7 @@ fn the_support_bundle_inspects_real_tls_ech_budgets_and_rust_log() {
 }
 
 /// A private key that does not match `server.cert` is reported as `key_match = mismatched` while
-/// `--diagnostics` still exits 0.
+/// `--diagnostics` still exits 0, and `--check-config` warns on stderr naming both keys.
 #[test]
 fn the_support_bundle_reports_a_mismatched_key_without_failing() {
     let dir = scratch_tree("cli", "diagnostics-mismatch", &[]);
@@ -930,5 +933,20 @@ fn the_support_bundle_reports_a_mismatched_key_without_failing() {
     assert!(
         stdout.contains("key_match = mismatched ("),
         "expected mismatched key diagnostic:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("server.cert") && stdout.contains("does not match"),
+        "expected mismatched key warning in bundle:\n{stdout}"
+    );
+
+    let checked = run(&["--check-config", "--config", config_path.to_str().unwrap()]);
+    assert!(checked.status.success(), "{}", stderr_of(&checked));
+    let stderr = stderr_of(&checked);
+    assert!(
+        stderr.contains("warning:")
+            && stderr.contains("server.cert")
+            && stderr.contains("server.key")
+            && stderr.contains("does not match"),
+        "expected mismatched key warning from --check-config:\n{stderr}"
     );
 }

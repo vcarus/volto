@@ -28,18 +28,62 @@ impl Config {
     /// written to a subscriber that has not been installed yet, which is nowhere.
     ///
     /// On Unix this calls `std::fs::metadata` on up to four configured private key paths, and it
-    /// also opens and parses each configured certificate chain to check `security.expected_sni`
-    /// coverage and certificate validity-window ordering, so it performs blocking filesystem I/O
-    /// and not only a walk over the parsed configuration. `ReloadHandle::reload` calls it before
-    /// it takes the lock on the live generation for that reason.
+    /// also opens and inspects each configured certificate/key pair and (when
+    /// `security.expected_sni` is non-empty) each configured ECH key file to check SNI coverage,
+    /// certificate validity-window ordering, private-key pairing, and ECH public-name overlap, so
+    /// it performs blocking filesystem I/O and not only a walk over the parsed configuration.
+    /// `ReloadHandle::reload` calls it before it takes the lock on the live generation for that
+    /// reason.
     ///
     /// The warnings come in groups, each from its own function, in this order.
     pub fn warnings(&self) -> Vec<String> {
+        let classical = crate::tls::inspect_classical_identity(
+            &self.server.cert,
+            &self.server.key,
+            &self.security.expected_sni,
+        )
+        .ok();
+        let ml_dsa = match (&self.server.ml_dsa_cert, &self.server.ml_dsa_key) {
+            (Some(cert), Some(key)) => crate::tls::inspect_ml_dsa_identity(cert, key).ok(),
+            _ => None,
+        };
+        let (ech_key, ech_previous_key) = if self.security.expected_sni.is_empty() {
+            (None, None)
+        } else {
+            (
+                self.server
+                    .ech_key
+                    .as_deref()
+                    .and_then(|path| crate::tls::EchKey::load(path).ok()),
+                self.server
+                    .ech_previous_key
+                    .as_deref()
+                    .and_then(|path| crate::tls::EchKey::load(path).ok()),
+            )
+        };
+        self.warnings_with_inspections(
+            classical.as_ref(),
+            ml_dsa.as_ref(),
+            ech_key.as_ref(),
+            ech_previous_key.as_ref(),
+        )
+    }
+
+    /// [`Self::warnings`] reusing preflight TLS and ECH inspections the caller already loaded, so
+    /// `--diagnostics` parses each PEM file once.
+    #[doc(hidden)]
+    pub fn warnings_with_inspections(
+        &self,
+        classical: Option<&crate::tls::IdentityInspection>,
+        ml_dsa: Option<&crate::tls::IdentityInspection>,
+        ech_key: Option<&crate::tls::EchKey>,
+        ech_previous_key: Option<&crate::tls::EchKey>,
+    ) -> Vec<String> {
         let mut warnings = Vec::new();
         self.access_warnings(&mut warnings);
         #[cfg(unix)]
         self.key_file_warnings(&mut warnings);
-        self.handshake_warnings(&mut warnings);
+        self.handshake_warnings(&mut warnings, classical, ml_dsa, ech_key, ech_previous_key);
         self.tunnel_warnings(&mut warnings);
         self.unbounded_peer_warnings(&mut warnings);
         self.path_warnings(&mut warnings);
@@ -160,7 +204,14 @@ impl Config {
     /// for the bind to refuse, loudly. The ML-DSA chain is not judged: only a client that offers
     /// ML-DSA alone gets it (D146), and `bauta` checks the leaf's fingerprint and no name, so a
     /// name that chain does not cover fails no handshake.
-    fn handshake_warnings(&self, warnings: &mut Vec<String>) {
+    fn handshake_warnings(
+        &self,
+        warnings: &mut Vec<String>,
+        classical: Option<&crate::tls::IdentityInspection>,
+        ml_dsa: Option<&crate::tls::IdentityInspection>,
+        ech_key: Option<&crate::tls::EchKey>,
+        ech_previous_key: Option<&crate::tls::EchKey>,
+    ) {
         // `h3` is the identifier a client offers for HTTP/3 unless it is configured with another,
         // and this server speaks HTTP/3 under whichever identifier the handshake picks. A list
         // without `h3` is legal (the key exists for interop debugging), and a client configured
@@ -178,17 +229,20 @@ impl Config {
             ));
         }
 
-        // Check every configured certificate chain for an inverted or zero-length validity window,
-        // and check the classical leaf against `expected_sni`; see the item doc comment.
-        for (pair, cert_path, _) in self.server.pairs() {
-            let Ok(certs) = crate::tls::load_certs(pair, cert_path) else {
+        // Reuse the single inspection of each configured certificate/key pair for SAN coverage
+        // (classical only, D146), validity-window ordering, and private-key pairing. Unreadable
+        // keys stay silent so unprivileged `--check-config` runs on `0640 root:volto` keys draw no
+        // spurious warning.
+        for (pair, cert_path, key_path) in self.server.pairs() {
+            let inspection = match pair {
+                crate::tls::Pair::Classical => classical,
+                crate::tls::Pair::MlDsa => ml_dsa,
+            };
+            let Some(info) = inspection else {
                 continue;
             };
-            let Some(leaf) = certs.first() else {
-                continue;
-            };
-            if pair == crate::tls::Pair::Classical && !self.security.expected_sni.is_empty() {
-                for name in crate::tls::names_not_covered(leaf, &self.security.expected_sni) {
+            if pair == crate::tls::Pair::Classical {
+                for name in &info.uncovered_sni {
                     warnings.push(format!(
                         "security.expected_sni names \"{name}\", which {} = {} does not \
                          cover: a client that verifies the certificate by that name fails its \
@@ -200,18 +254,51 @@ impl Config {
                     ));
                 }
             }
-            if let Ok(meta) = crate::tls::inspect_leaf(leaf)
-                && !meta.window_ordered
-            {
+            if !info.window_ordered {
                 warnings.push(format!(
                     "{} = {} has an invalid validity window: not_before ({}) is not before \
                      not_after ({}): every client that checks certificate validity will refuse \
                      the handshake.",
                     pair.cert(),
                     cert_path.display(),
-                    meta.not_before,
-                    meta.not_after
+                    info.not_before,
+                    info.not_after
                 ));
+            }
+            if let crate::tls::KeyMatch::Mismatched(reason) = &info.key_match {
+                warnings.push(format!(
+                    "{} = {} does not match {} = {} ({reason}): startup and reload will refuse \
+                     this certificate/key pair.",
+                    pair.cert(),
+                    cert_path.display(),
+                    pair.key(),
+                    key_path.display()
+                ));
+            }
+        }
+
+        if !self.security.expected_sni.is_empty() {
+            for (setting, key) in [
+                ("server.ech_key", ech_key),
+                ("server.ech_previous_key", ech_previous_key),
+            ] {
+                let Some(key) = key else {
+                    continue;
+                };
+                let public_name = crate::names::root_relative(key.public_name());
+                for entry in &self.security.expected_sni {
+                    if crate::names::root_relative(entry).eq_ignore_ascii_case(public_name) {
+                        warnings.push(format!(
+                            "security.expected_sni contains \"{entry}\", which matches the ECH \
+                             public_name \"{}\" of {setting}: placing the outer ECH cover name in \
+                             security.expected_sni admits unencrypted probes carrying the public \
+                             name when security.require_ech = false and never matches the \
+                             encrypted inner SNI when security.require_ech = true. List only the \
+                             inner proxy host names in security.expected_sni.",
+                            key.public_name()
+                        ));
+                    }
+                }
             }
         }
     }

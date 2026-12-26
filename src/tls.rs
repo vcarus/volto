@@ -254,13 +254,13 @@ fn inspect_identity(
     let certs = load_certs(pair, cert_path)?;
     let leaf = &certs[0];
     let key_der = load_key(pair, key_path).map_err(|error| format!("{error:#}"));
-    let (metadata, key_match) = awslc::inspect_leaf_and_key(
-        leaf.as_ref(),
-        key_der
-            .as_ref()
-            .map(|bytes| bytes.as_slice())
-            .map_err(Clone::clone),
-    )?;
+    let (metadata, key_match): (awslc::LeafMetadata, KeyMatch) = match &key_der {
+        Ok(bytes) => awslc::inspect_leaf_and_key(leaf.as_ref(), Ok(bytes.as_slice()))?,
+        Err(reason) => (
+            awslc::inspect_leaf_der(leaf.as_ref())?,
+            KeyMatch::Unreadable(reason.clone()),
+        ),
+    };
     let uncovered_sni = if pair == Pair::Classical && !expected_sni.is_empty() {
         names_not_covered(leaf, expected_sni)
     } else {
@@ -276,11 +276,6 @@ fn inspect_identity(
         uncovered_sni,
         key_match,
     })
-}
-
-/// Extracts static metadata from a DER-encoded leaf certificate without touching any private key.
-pub(crate) fn inspect_leaf(leaf: &CertificateDer<'_>) -> Result<awslc::LeafMetadata> {
-    awslc::inspect_leaf_der(leaf.as_ref())
 }
 
 /// Fills `out` from AWS-LC's random number generator.

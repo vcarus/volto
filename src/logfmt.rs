@@ -390,6 +390,46 @@ pub enum RustLogStatus<'a> {
     Invalid(String),
 }
 
+impl<'a> RustLogStatus<'a> {
+    /// Classifies `RUST_LOG` from whether the environment variable is present and the outcome of
+    /// [`crate::subscriber::chosen_filter`].
+    pub fn classify(
+        env_present: bool,
+        chosen: &'a anyhow::Result<crate::subscriber::ChosenFilter>,
+    ) -> Self {
+        match (env_present, chosen) {
+            (false, _) => Self::Unset,
+            (true, Ok(chosen)) => match chosen.ignored.as_deref() {
+                Some(reason) => Self::Ignored(reason),
+                None => Self::Overrides,
+            },
+            (true, Err(error)) => Self::Invalid(format!("{error:#}")),
+        }
+    }
+
+    /// Formats the `rust_log = ...` line for the `[log]` section of `--diagnostics`.
+    pub fn log_line(&self) -> Cow<'static, str> {
+        match self {
+            Self::Unset => Cow::Borrowed("rust_log = unset"),
+            Self::Overrides => Cow::Borrowed("rust_log = overrides log.level"),
+            Self::Ignored(reason) => Cow::Owned(format!("rust_log = ignored ({reason})")),
+            Self::Invalid(reason) => Cow::Owned(format!("rust_log = invalid ({reason})")),
+        }
+    }
+
+    /// Returns the `[warnings]` line for `RUST_LOG`, or `None` when `RUST_LOG` is unset or
+    /// overrides `log.level` cleanly.
+    pub fn warning_line(&self) -> Option<String> {
+        match self {
+            Self::Ignored(reason) => Some(format!(
+                "RUST_LOG would be ignored at startup and log.level used: {reason}"
+            )),
+            Self::Invalid(reason) => Some(format!("RUST_LOG would refuse startup: {reason}")),
+            Self::Unset | Self::Overrides => None,
+        }
+    }
+}
+
 /// Formats decoded `ECHConfigList` entries for CLI diagnostics output.
 #[doc(hidden)]
 pub fn format_ech_entries(entries: &[crate::tls::EchConfigEntry]) -> String {
@@ -656,5 +696,49 @@ mod tests {
             reach();
         });
         assert!(logs.contains("reached by two threads"), "log was:\n{logs}");
+    }
+
+    /// `RustLogStatus::classify`, `log_line`, and `warning_line` map all four outcomes identically
+    /// for `volto` and `bauta` `--diagnostics`.
+    #[test]
+    fn rust_log_status_classifies_and_formats_all_four_states() {
+        use std::ffi::OsStr;
+
+        use super::RustLogStatus;
+        use crate::subscriber::chosen_filter;
+
+        let unset_res = chosen_filter(None, "info");
+        let unset = RustLogStatus::classify(false, &unset_res);
+        assert_eq!(unset, RustLogStatus::Unset);
+        assert_eq!(unset.log_line(), "rust_log = unset");
+        assert_eq!(unset.warning_line(), None);
+
+        let overrides_res = chosen_filter(Some(OsStr::new("debug")), "info");
+        let overrides = RustLogStatus::classify(true, &overrides_res);
+        assert_eq!(overrides, RustLogStatus::Overrides);
+        assert_eq!(overrides.log_line(), "rust_log = overrides log.level");
+        assert_eq!(overrides.warning_line(), None);
+
+        let ignored_res = chosen_filter(Some(OsStr::new("warning")), "info");
+        let ignored = RustLogStatus::classify(true, &ignored_res);
+        assert!(matches!(ignored, RustLogStatus::Ignored(_)), "{ignored:?}");
+        assert!(ignored.log_line().starts_with("rust_log = ignored ("));
+        assert!(
+            ignored
+                .warning_line()
+                .as_deref()
+                .is_some_and(|w| w.starts_with("RUST_LOG would be ignored at startup"))
+        );
+
+        let invalid_res = chosen_filter(Some(OsStr::new("off")), "info");
+        let invalid = RustLogStatus::classify(true, &invalid_res);
+        assert!(matches!(invalid, RustLogStatus::Invalid(_)), "{invalid:?}");
+        assert!(invalid.log_line().starts_with("rust_log = invalid ("));
+        assert!(
+            invalid
+                .warning_line()
+                .as_deref()
+                .is_some_and(|w| w.starts_with("RUST_LOG would refuse startup:"))
+        );
     }
 }

@@ -746,3 +746,126 @@ fn an_inverted_or_zero_length_certificate_validity_window_warns() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A private key that does not match its leaf certificate draws a warning naming both keys, for
+/// both the classical pair and the ML-DSA pair, while an unreadable key stays silent so
+/// unprivileged `--check-config` runs on `0640 root:volto` keys draw no spurious warning.
+#[test]
+fn a_mismatched_key_pair_warns_while_an_unreadable_key_stays_silent() {
+    let classical_a = Minted::new(&["proxy.example"], &rcgen::PKCS_ECDSA_P256_SHA256);
+    let classical_b = Minted::new(&["proxy.example"], &rcgen::PKCS_ECDSA_P256_SHA256);
+
+    let mismatched_classical = parse_with_certificate(&classical_a.cert, &classical_b.key, "");
+    let warnings = mismatched_classical.warnings();
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains("server.cert") && w.contains("server.key") && w.contains("does not match")
+        }),
+        "expected classical mismatch warning, got {warnings:?}"
+    );
+
+    let ml_a = crate::tls::MlDsaIdentity::generate("proxy.example", 1).expect("ml-dsa a");
+    let ml_b = crate::tls::MlDsaIdentity::generate("proxy.example", 1).expect("ml-dsa b");
+    let ml_cert_a = classical_a.dir.join("ml-a-cert.pem");
+    let ml_key_a = classical_a.dir.join("ml-a-key.pem");
+    let ml_cert_b = classical_a.dir.join("ml-b-cert.pem");
+    let ml_key_b = classical_a.dir.join("ml-b-key.pem");
+    crate::tls::write_new_ml_dsa_files(&ml_cert_a, &ml_key_a, &ml_a).expect("write ml-dsa a");
+    crate::tls::write_new_ml_dsa_files(&ml_cert_b, &ml_key_b, &ml_b).expect("write ml-dsa b");
+
+    let mismatched_ml_dsa = parse_with_certificate(
+        &classical_a.cert,
+        &classical_a.key,
+        &format!(
+            "ml_dsa_cert = {:?}\nml_dsa_key = {:?}",
+            ml_cert_a.display().to_string(),
+            ml_key_b.display().to_string(),
+        ),
+    );
+    let warnings = mismatched_ml_dsa.warnings();
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains("server.ml_dsa_cert")
+                && w.contains("server.ml_dsa_key")
+                && w.contains("does not match")
+        }),
+        "expected ML-DSA mismatch warning, got {warnings:?}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.contains("server.cert") && w.contains("does not match")),
+        "matched classical pair must not warn: {warnings:?}"
+    );
+
+    // An unreadable private key (for example a missing file or a 0640 root:volto key checked by an
+    // unprivileged user) must not emit a mismatch warning.
+    let missing_key = classical_a.dir.join("unreadable-key.pem");
+    let unreadable = parse_with_certificate(&classical_a.cert, &missing_key, "");
+    let warnings = unreadable.warnings();
+    assert!(
+        !warnings.iter().any(|w| w.contains("does not match")),
+        "unreadable key must stay silent: {warnings:?}"
+    );
+}
+
+/// Placing an ECH key's outer `public_name` in `security.expected_sni` draws a warning regardless
+/// of ASCII letter case or a trailing root dot, for both `server.ech_key` and
+/// `server.ech_previous_key`.
+#[test]
+fn ech_public_name_in_expected_sni_warns_case_insensitively_with_root_dot() {
+    let classical = Minted::new(
+        &["proxy.example", "cover.example", "old-cover.example"],
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+    );
+    let ech_path = classical.dir.join("ech.pem");
+    let ech_prev_path = classical.dir.join("ech-prev.pem");
+    let ech = crate::tls::EchKey::generate("cover.example", 1, 0).expect("ech");
+    let ech_prev = crate::tls::EchKey::generate("old-cover.example", 2, 0).expect("ech prev");
+    crate::tls::write_new_key_file(&ech_path, &ech).expect("write ech");
+    crate::tls::write_new_key_file(&ech_prev_path, &ech_prev).expect("write ech prev");
+
+    let cfg = parse_with_certificate(
+        &classical.cert,
+        &classical.key,
+        &format!(
+            "ech_key = {:?}\nech_previous_key = {:?}\n\
+             [security]\nexpected_sni = [\"proxy.example\", \"COVER.EXAMPLE.\", \"Old-Cover.Example\"]",
+            ech_path.display().to_string(),
+            ech_prev_path.display().to_string(),
+        ),
+    );
+    let warnings = cfg.warnings();
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains("COVER.EXAMPLE.")
+                && w.contains("server.ech_key")
+                && w.contains("security.require_ech = false")
+                && w.contains("security.require_ech = true")
+        }),
+        "expected ech_key public_name warning, got {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| { w.contains("Old-Cover.Example") && w.contains("server.ech_previous_key") }),
+        "expected ech_previous_key public_name warning, got {warnings:?}"
+    );
+
+    let clean = parse_with_certificate(
+        &classical.cert,
+        &classical.key,
+        &format!(
+            "ech_key = {:?}\n[security]\nexpected_sni = [\"proxy.example\"]",
+            ech_path.display().to_string(),
+        ),
+    );
+    assert!(
+        !clean
+            .warnings()
+            .iter()
+            .any(|w| w.contains("ECH public_name")),
+        "distinct inner SNI must not warn: {:?}",
+        clean.warnings()
+    );
+}

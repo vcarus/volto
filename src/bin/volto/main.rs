@@ -310,14 +310,7 @@ fn start(cli: &Cli) -> Result<()> {
     if cli.diagnostics {
         let rust_log_env = std::env::var_os("RUST_LOG");
         let chosen = chosen_filter(rust_log_env.as_deref(), &config.log.level);
-        let rust_log = match (rust_log_env.is_some(), &chosen) {
-            (false, _) => RustLogStatus::Unset,
-            (true, Ok(chosen)) => match chosen.ignored.as_deref() {
-                Some(reason) => RustLogStatus::Ignored(reason),
-                None => RustLogStatus::Overrides,
-            },
-            (true, Err(error)) => RustLogStatus::Invalid(format!("{error:#}")),
-        };
+        let rust_log = RustLogStatus::classify(rust_log_env.is_some(), &chosen);
         report_diagnostics(&path, &config, rust_log);
         return Ok(());
     }

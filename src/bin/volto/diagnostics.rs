@@ -104,20 +104,37 @@ fn write_diagnostics(
     writeln!(out, "[security]\n{:#?}", config.security)?;
     writeln!(out)?;
     writeln!(out, "[log]\n{:#?}", config.log)?;
-    match &rust_log {
-        RustLogStatus::Unset => writeln!(out, "rust_log = unset")?,
-        RustLogStatus::Overrides => writeln!(out, "rust_log = overrides log.level")?,
-        RustLogStatus::Ignored(reason) => writeln!(out, "rust_log = ignored ({reason})")?,
-        RustLogStatus::Invalid(reason) => writeln!(out, "rust_log = invalid ({reason})")?,
-    }
+    writeln!(out, "{}", rust_log.log_line())?;
     writeln!(out)?;
 
+    // Inspect each configured certificate/key pair and ECH key once so `[tls identity]`, `[ech]`,
+    // and `[warnings]` share the parsed results without reading PEM files twice.
+    let classical = inspect_classical_identity(
+        &config.server.cert,
+        &config.server.key,
+        &config.security.expected_sni,
+    );
+    let ml_dsa = match (&config.server.ml_dsa_cert, &config.server.ml_dsa_key) {
+        (Some(cert), Some(key)) => Some(inspect_ml_dsa_identity(cert, key)),
+        _ => None,
+    };
+    let ech_key = config
+        .server
+        .ech_key
+        .as_deref()
+        .map(|path| EchKey::load_as("server.ech_key", path));
+    let ech_previous_key = config
+        .server
+        .ech_previous_key
+        .as_deref()
+        .map(|path| EchKey::load_as("server.ech_previous_key", path));
+
     writeln!(out, "[tls identity]")?;
-    write_tls_identity(out, config)?;
+    write_tls_identity(out, config, &classical, ml_dsa.as_ref())?;
     writeln!(out)?;
 
     writeln!(out, "[ech]")?;
-    write_ech_section(out, config)?;
+    write_ech_section(out, ech_key.as_ref(), ech_previous_key.as_ref())?;
     writeln!(out)?;
 
     let (soft, hard) = volto::net::fd_limits();
@@ -126,14 +143,15 @@ fn write_diagnostics(
     writeln!(out)?;
 
     writeln!(out, "[warnings]")?;
-    let warnings = config.warnings();
-    let rust_log_warning = match &rust_log {
-        RustLogStatus::Ignored(reason) => Some(format!(
-            "RUST_LOG would be ignored at startup and log.level used: {reason}"
-        )),
-        RustLogStatus::Invalid(reason) => Some(format!("RUST_LOG would refuse startup: {reason}")),
-        RustLogStatus::Unset | RustLogStatus::Overrides => None,
-    };
+    let warnings = config.warnings_with_inspections(
+        classical.as_ref().ok(),
+        ml_dsa.as_ref().and_then(|result| result.as_ref().ok()),
+        ech_key.as_ref().and_then(|result| result.as_ref().ok()),
+        ech_previous_key
+            .as_ref()
+            .and_then(|result| result.as_ref().ok()),
+    );
+    let rust_log_warning = rust_log.warning_line();
     if warnings.is_empty() && rust_log_warning.is_none() {
         writeln!(out, "none")?;
     }
@@ -165,24 +183,29 @@ fn write_diagnostics(
 }
 
 /// Prints the static TLS certificate and key preflight summary for both configured pairs.
-fn write_tls_identity(out: &mut dyn Write, config: &Config) -> io::Result<()> {
+fn write_tls_identity(
+    out: &mut dyn Write,
+    config: &Config,
+    classical: &anyhow::Result<IdentityInspection>,
+    ml_dsa: Option<&anyhow::Result<IdentityInspection>>,
+) -> io::Result<()> {
     writeln!(out, "server.cert = {}", config.server.cert.display())?;
     writeln!(out, "server.key = {}", config.server.key.display())?;
-    match inspect_classical_identity(
-        &config.server.cert,
-        &config.server.key,
-        &config.security.expected_sni,
-    ) {
-        Ok(info) => write_identity_fields(out, "", &info, Some(&config.security.expected_sni))?,
+    match classical {
+        Ok(info) => write_identity_fields(out, "", info, Some(&config.security.expected_sni))?,
         Err(error) => writeln!(out, "cert = unreadable ({error:#})")?,
     }
 
-    match (&config.server.ml_dsa_cert, &config.server.ml_dsa_key) {
-        (Some(cert), Some(key)) => {
+    match (
+        &config.server.ml_dsa_cert,
+        &config.server.ml_dsa_key,
+        ml_dsa,
+    ) {
+        (Some(cert), Some(key), Some(result)) => {
             writeln!(out, "server.ml_dsa_cert = {}", cert.display())?;
             writeln!(out, "server.ml_dsa_key = {}", key.display())?;
-            match inspect_ml_dsa_identity(cert, key) {
-                Ok(info) => write_identity_fields(out, "ml_dsa_", &info, None)?,
+            match result {
+                Ok(info) => write_identity_fields(out, "ml_dsa_", info, None)?,
                 Err(error) => writeln!(out, "ml_dsa_cert = unreadable ({error:#})")?,
             }
         }
@@ -228,36 +251,32 @@ fn write_identity_fields(
 }
 
 /// Prints decoded `ECHConfigList` metadata for configured ECH key files without exposing secrets.
-fn write_ech_section(out: &mut dyn Write, config: &Config) -> io::Result<()> {
-    write_ech_key_line(
-        out,
-        "ech_key",
-        "server.ech_key",
-        config.server.ech_key.as_deref(),
-    )?;
-    write_ech_key_line(
-        out,
-        "ech_previous_key",
-        "server.ech_previous_key",
-        config.server.ech_previous_key.as_deref(),
-    )
+fn write_ech_section(
+    out: &mut dyn Write,
+    ech_key: Option<&anyhow::Result<EchKey>>,
+    ech_previous_key: Option<&anyhow::Result<EchKey>>,
+) -> io::Result<()> {
+    write_ech_key_line(out, "ech_key", ech_key)?;
+    write_ech_key_line(out, "ech_previous_key", ech_previous_key)
 }
 
 /// Prints one decoded ECH key line, degrading gracefully when unreadable.
 fn write_ech_key_line(
     out: &mut dyn Write,
     label: &str,
-    setting: &str,
-    path: Option<&Path>,
+    loaded: Option<&anyhow::Result<EchKey>>,
 ) -> io::Result<()> {
-    let Some(path) = path else {
+    let Some(loaded) = loaded else {
         return writeln!(out, "{label} = none");
     };
-    match EchKey::load_as(setting, path)
-        .and_then(|key| summarize_ech_config_list(&key.config_list()))
-    {
+    match loaded
+        .as_ref()
+        .map_err(|error| format!("{error:#}"))
+        .and_then(|key| {
+            summarize_ech_config_list(&key.config_list()).map_err(|error| format!("{error:#}"))
+        }) {
         Ok(entries) => writeln!(out, "{label} = {}", format_ech_entries(&entries)),
-        Err(error) => writeln!(out, "{label} = unreadable ({error:#})"),
+        Err(error) => writeln!(out, "{label} = unreadable ({error})"),
     }
 }
 
@@ -312,6 +331,10 @@ fn write_derived_budgets(
         "stream_receive_window_bytes = {}",
         budgets.stream_receive_window_bytes
     )?;
+    match budgets.masked_stream_receive_window_bytes {
+        Some(bytes) => writeln!(out, "masked_stream_receive_window_bytes = {bytes}")?,
+        None => writeln!(out, "masked_stream_receive_window_bytes = -")?,
+    }
     writeln!(out, "send_window_bytes = {}", budgets.send_window_bytes)?;
     writeln!(
         out,
