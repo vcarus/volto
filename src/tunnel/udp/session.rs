@@ -151,9 +151,12 @@ impl<'a> Session<'a> {
         let stopped = self.writer.stopped();
         tokio::pin!(stopped);
 
-        // The idle timer, kept across waits: [`before_deadline`] says why.
+        // The idle timer, kept across waits: [`before_deadline`] says why. Seed `now` from
+        // `started` so the first wait reuses `Session::new`'s clock read, and reuse each
+        // `Session::touch()` timestamp on active turns while untouched turns sample fresh (D92).
         let idle = tokio::time::sleep_until(self.deadline);
         tokio::pin!(idle);
+        let mut now = Some(self.record.started);
 
         let ended = loop {
             // The deadline covers *waiting for* one of the three sources, or for the stop, and
@@ -173,7 +176,14 @@ impl<'a> Session<'a> {
                 }
             };
 
-            let Some(event) = before_deadline(self.deadline, idle.as_mut(), sources).await else {
+            let Some(event) = before_deadline(
+                now.take().unwrap_or_else(tokio::time::Instant::now),
+                self.deadline,
+                idle.as_mut(),
+                sources,
+            )
+            .await
+            else {
                 debug!(
                     stream_id,
                     timeout_secs = self.ctx.stall_budget.as_secs(),
@@ -209,7 +219,7 @@ impl<'a> Session<'a> {
                 handled += 1;
             }
             if touched {
-                self.touch();
+                now = Some(self.touch());
             }
 
             match step {
@@ -376,7 +386,8 @@ impl<'a> Session<'a> {
         Step::Aborted(ended, code)
     }
 
-    /// Pushes the idle deadline out by one timeout from now.
+    /// Pushes the idle deadline out by one timeout from now and returns the sampled timestamp so
+    /// [`Self::run`] can pass it straight into [`before_deadline`] on the next turn.
     ///
     /// Called when a payload reaches the target, when the target answers, and on the capsule path
     /// once the write that carries the answer to the client has completed, so that the write's own
@@ -388,8 +399,10 @@ impl<'a> Session<'a> {
     /// receipt, before the RFC 9298 §6.1 size check that may yet drop it, because a target
     /// answering at all is the target consenting to the conversation. A client payload the
     /// unanswered budget drops counts for nothing, because the budget exists to doubt that consent.
-    fn touch(&mut self) {
-        self.deadline = saturating_deadline(tokio::time::Instant::now(), self.ctx.stall_budget);
+    fn touch(&mut self) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        self.deadline = saturating_deadline(now, self.ctx.stall_budget);
+        now
     }
 
     /// Ends the session on a context-0 payload of `length` bytes from the client, more than a UDP

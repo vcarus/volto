@@ -31,6 +31,7 @@ async fn a_source_that_is_always_ready_does_not_step_over_the_deadline() {
     for step in 0..1000 {
         assert_eq!(
             before_deadline(
+                tokio::time::Instant::now(),
                 deadline,
                 timer_at(deadline).as_mut(),
                 std::future::ready(())
@@ -44,6 +45,7 @@ async fn a_source_that_is_always_ready_does_not_step_over_the_deadline() {
     tokio::time::advance(Duration::from_secs(3 * 60 * 60)).await;
     assert_eq!(
         before_deadline(
+            tokio::time::Instant::now(),
             deadline,
             timer_at(deadline).as_mut(),
             std::future::ready(())
@@ -66,7 +68,13 @@ async fn work_that_beats_the_deadline_is_served() {
     tokio::time::advance(budget - Duration::from_millis(1)).await;
 
     assert_eq!(
-        before_deadline(deadline, timer_at(deadline).as_mut(), std::future::ready(7)).await,
+        before_deadline(
+            tokio::time::Instant::now(),
+            deadline,
+            timer_at(deadline).as_mut(),
+            std::future::ready(7)
+        )
+        .await,
         Some(7),
         "a session was cut a millisecond early"
     );
@@ -86,6 +94,7 @@ async fn a_silent_session_ends_at_its_deadline_and_not_before() {
         tokio::time::timeout(
             budget - Duration::from_millis(1),
             before_deadline(
+                tokio::time::Instant::now(),
                 deadline,
                 timer_at(deadline).as_mut(),
                 std::future::pending::<()>()
@@ -98,6 +107,7 @@ async fn a_silent_session_ends_at_its_deadline_and_not_before() {
 
     assert_eq!(
         before_deadline(
+            tokio::time::Instant::now(),
             deadline,
             timer_at(deadline).as_mut(),
             std::future::pending::<()>()
@@ -121,7 +131,12 @@ async fn a_timer_set_for_an_earlier_deadline_does_not_end_the_wait_early() {
     assert!(
         tokio::time::timeout(
             budget - Duration::from_millis(1),
-            before_deadline(deadline, timer.as_mut(), std::future::pending::<()>()),
+            before_deadline(
+                tokio::time::Instant::now(),
+                deadline,
+                timer.as_mut(),
+                std::future::pending::<()>()
+            ),
         )
         .await
         .is_err(),
@@ -129,7 +144,13 @@ async fn a_timer_set_for_an_earlier_deadline_does_not_end_the_wait_early() {
     );
 
     assert_eq!(
-        before_deadline(deadline, timer.as_mut(), std::future::pending::<()>()).await,
+        before_deadline(
+            tokio::time::Instant::now(),
+            deadline,
+            timer.as_mut(),
+            std::future::pending::<()>()
+        )
+        .await,
         None,
         "the idle bound did not expire at the deadline"
     );
@@ -148,7 +169,7 @@ async fn work_that_arrives_after_an_early_timer_is_served() {
         7
     };
     assert_eq!(
-        before_deadline(deadline, timer.as_mut(), work).await,
+        before_deadline(now, deadline, timer.as_mut(), work).await,
         Some(7)
     );
 }
@@ -163,13 +184,33 @@ async fn a_timer_set_later_than_the_deadline_is_set_back() {
     let deadline = now + budget;
 
     assert_eq!(
-        before_deadline(deadline, timer.as_mut(), std::future::pending::<()>()).await,
+        before_deadline(now, deadline, timer.as_mut(), std::future::pending::<()>()).await,
         None
     );
     assert_eq!(
         tokio::time::Instant::now(),
         deadline,
         "the wait ended at the timer's time and not at the deadline"
+    );
+}
+
+/// `before_deadline` uses the caller-supplied `now` at entry so `Session::run` can reuse the
+/// timestamp sampled by `Session::touch` without a second clock read.
+#[tokio::test(start_paused = true)]
+async fn before_deadline_honors_caller_sampled_now() {
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(10);
+    let mut timer = timer_at(deadline);
+
+    // Caller passes a timestamp already at the deadline even though the paused clock is earlier.
+    assert_eq!(
+        before_deadline(deadline, deadline, timer.as_mut(), std::future::ready(1)).await,
+        None
+    );
+    // Caller passes a timestamp before the deadline, so ready work is served.
+    assert_eq!(
+        before_deadline(start, deadline, timer.as_mut(), std::future::ready(2)).await,
+        Some(2)
     );
 }
 

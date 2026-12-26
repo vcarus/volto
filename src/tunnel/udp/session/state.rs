@@ -194,7 +194,9 @@ pub(super) enum Event {
 /// only bound an authenticated peer's session is under, since D76's covers connections that never
 /// authenticated.
 ///
-/// So the clock is read before each wait (D92), at the cost of one `Instant::now()` per wait.
+/// So the clock is checked before each wait (D92). The caller supplies `now` so an active turn
+/// that just called [`super::Session::touch`] reuses that timestamp instead of reading the clock
+/// twice, while an untouched turn samples a fresh `Instant::now()`.
 ///
 /// # Why the timer is the caller's
 ///
@@ -211,11 +213,12 @@ pub(super) enum Event {
 ///
 /// `work` is polled before the timer, as `timeout_at` polls it.
 pub(super) async fn before_deadline<T>(
+    now: tokio::time::Instant,
     deadline: tokio::time::Instant,
     mut timer: Pin<&mut tokio::time::Sleep>,
     work: impl Future<Output = T>,
 ) -> Option<T> {
-    if tokio::time::Instant::now() >= deadline {
+    if now >= deadline {
         return None;
     }
     if timer.deadline() > deadline {
