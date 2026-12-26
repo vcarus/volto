@@ -346,9 +346,11 @@ impl Association {
 
     /// Reaps every flow task that has already finished and records its outcome.
     fn reap_finished(&mut self) {
+        let mut now = None;
         while let Some(ended) = self.flows.try_join_next() {
             if let Ok((target, id, outcome)) = ended {
-                self.table.ended(&target, id, outcome, Instant::now());
+                let now = *now.get_or_insert_with(Instant::now);
+                self.table.ended(&target, id, outcome, now);
             }
         }
     }
@@ -484,9 +486,7 @@ impl Association {
         }
         self.activity.touch();
         let now = Instant::now();
-        for reply in &batch {
-            self.table.used(&reply.target, now);
-        }
+        touch_batch_targets(&batch, |target| self.table.used(target, now));
         #[cfg(target_os = "macos")]
         let written = self.give_batch(&batch);
         #[cfg(not(target_os = "macos"))]
@@ -568,6 +568,23 @@ impl Association {
             }
         }
     }
+}
+
+/// Calls `touch` once per run of consecutive replies that share the same `Arc<Address>` pointer,
+/// skipping repeated `HashMap` lookups and atomic `Permit::touch` stores on single-flow bulk
+/// bursts while still touching every distinct target in mixed batches.
+fn touch_batch_targets(batch: &[Reply], mut touch: impl FnMut(&Address)) -> usize {
+    let mut last_target: Option<&Arc<Address>> = None;
+    let mut touched = 0;
+    for reply in batch {
+        if last_target.is_some_and(|prev| Arc::ptr_eq(prev, &reply.target)) {
+            continue;
+        }
+        touch(&reply.target);
+        last_target = Some(&reply.target);
+        touched += 1;
+    }
+    touched
 }
 
 /// Polls `flow`, catching any panic so `Association::flows` always receives `(target, id, Outcome)`

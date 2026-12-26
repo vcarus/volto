@@ -396,3 +396,131 @@ async fn association_record_counters_saturate_at_u64_max() {
     association.flows.abort_all();
     while association.flows.join_next().await.is_some() {}
 }
+
+/// `touch_batch_targets` collapses consecutive replies sharing one `Arc<Address>` into a single
+/// touch while touching every distinct target in a mixed batch.
+#[test]
+fn touch_batch_targets_deduplicates_consecutive_arc_targets() {
+    let a = Arc::new(Address {
+        host: Host::Ip(Ipv4Addr::new(127, 0, 0, 10).into()),
+        port: 443,
+    });
+    let b = Arc::new(Address {
+        host: Host::Ip(Ipv4Addr::new(127, 0, 0, 11).into()),
+        port: 443,
+    });
+    let c = Arc::new(Address {
+        host: Host::Name("example.test".into()),
+        port: 53,
+    });
+
+    // Single-flow burst of 8 replies sharing one `Arc<Address>`: touched once.
+    let single_flow: Vec<Reply> = (0..BATCH)
+        .map(|_| Reply {
+            target: a.clone(),
+            payload: Bytes::from_static(b"x"),
+        })
+        .collect();
+    let mut seen = Vec::new();
+    let count = touch_batch_targets(&single_flow, |target| seen.push(target.clone()));
+    assert_eq!(count, 1);
+    assert_eq!(seen, vec![(*a).clone()]);
+
+    // Mixed batch `[A, A, B, B, A, C]`: consecutive duplicates collapse, distinct runs stay.
+    let mixed = vec![
+        Reply {
+            target: a.clone(),
+            payload: Bytes::from_static(b"1"),
+        },
+        Reply {
+            target: a.clone(),
+            payload: Bytes::from_static(b"2"),
+        },
+        Reply {
+            target: b.clone(),
+            payload: Bytes::from_static(b"3"),
+        },
+        Reply {
+            target: b.clone(),
+            payload: Bytes::from_static(b"4"),
+        },
+        Reply {
+            target: a.clone(),
+            payload: Bytes::from_static(b"5"),
+        },
+        Reply {
+            target: c.clone(),
+            payload: Bytes::from_static(b"6"),
+        },
+    ];
+    seen.clear();
+    let count = touch_batch_targets(&mixed, |target| seen.push(target.clone()));
+    assert_eq!(count, 4);
+    assert_eq!(
+        seen,
+        vec![(*a).clone(), (*b).clone(), (*a).clone(), (*c).clone()]
+    );
+}
+
+/// `Association::give` refreshes expiry for every distinct target in a mixed batch while leaving
+/// untouched flows to expire on schedule.
+#[tokio::test(start_paused = true)]
+async fn give_refreshes_distinct_targets_in_a_mixed_batch() {
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind a client");
+    let client_addr = client.local_addr().expect("an address");
+    let (mut association, mut returned) = association(client_addr).await;
+    let t0 = Instant::now();
+
+    let target_a = Arc::new(Address {
+        host: Host::Ip(Ipv4Addr::new(127, 0, 0, 20).into()),
+        port: 53,
+    });
+    let target_b = Arc::new(Address {
+        host: Host::Ip(Ipv4Addr::new(127, 0, 0, 21).into()),
+        port: 53,
+    });
+    let target_idle = Arc::new(Address {
+        host: Host::Ip(Ipv4Addr::new(127, 0, 0, 22).into()),
+        port: 53,
+    });
+
+    for target in [&target_a, &target_b, &target_idle] {
+        let permit = association
+            .link
+            .udp_flows()
+            .free(&association.owner, t0)
+            .expect("permit");
+        let (tx, _rx) = mpsc::channel(QUEUE);
+        association.table.open(target.clone(), tx, permit, t0);
+    }
+
+    tokio::time::advance(FLOW_TIMEOUT / 2).await;
+
+    for target in [&target_a, &target_a, &target_b, &target_b] {
+        association
+            .replies
+            .try_send(Reply {
+                target: target.clone(),
+                payload: Bytes::from_static(b"ok"),
+            })
+            .expect("queue reply");
+    }
+    let first = returned.try_recv().expect("first reply");
+    association.give(first, &mut returned).await;
+
+    tokio::time::advance(FLOW_TIMEOUT / 2 + Duration::from_secs(1)).await;
+    association.table.expire(Instant::now());
+
+    assert!(association.table.is_open(socks5::AddressRef {
+        host: socks5::HostRef::Ip(Ipv4Addr::new(127, 0, 0, 20).into()),
+        port: 53,
+    }));
+    assert!(association.table.is_open(socks5::AddressRef {
+        host: socks5::HostRef::Ip(Ipv4Addr::new(127, 0, 0, 21).into()),
+        port: 53,
+    }));
+    assert!(!association.table.is_open(socks5::AddressRef {
+        host: socks5::HostRef::Ip(Ipv4Addr::new(127, 0, 0, 22).into()),
+        port: 53,
+    }));
+}
