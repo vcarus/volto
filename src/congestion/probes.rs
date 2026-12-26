@@ -498,7 +498,7 @@ mod kani_proofs {
         assert!(s.repeat == initial.repeat);
         assert!(s.confirm == initial.confirm);
 
-        // 2. `on_unprotected_handoff` establishes `(probe_due = true, repeat = true, confirm = None)`.
+        // 2. `on_unprotected_handoff` sets `(probe_due = true, repeat = true, confirm = None)`.
         let mut s = initial;
         s.on_unprotected_handoff();
         assert!(s.probe_due && s.repeat && s.confirm.is_none());
@@ -526,7 +526,7 @@ mod kani_proofs {
         assert!(s.repeat == (initial.repeat || armed));
         assert!(s.confirm == initial.confirm);
 
-        // 4. `count_confirm(true)` is an exact no-op; `count_confirm(false)` decrements `Some(k > 1)`
+        // 4. `count_confirm(true)` is a no-op; `count_confirm(false)` decrements `Some(k > 1)`
         // and fires `(confirm = None, probe_due = true)` on `Some(1)`.
         let mut s_probing = initial;
         s_probing.count_confirm(true);
