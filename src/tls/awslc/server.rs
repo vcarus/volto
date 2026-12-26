@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, ensure};
 use aws_lc_sys as sys;
+use bytes::BufMut;
+use bytes::buf::UninitSlice;
 use rustls_pki_types::CertificateDer;
 use tracing::debug;
 use zeroize::Zeroizing;
@@ -546,6 +548,103 @@ impl KeyLog {
     }
 }
 
+/// Inline stack capacity for encoded QUIC server transport parameters.
+///
+/// A server's `TransportParameters` without `preferred_address` encodes to roughly 80 to 110
+/// bytes, so 256 bytes avoids a per-handshake heap allocation on every normal server handshake
+/// while still spilling cleanly to a `Vec<u8>` if future parameters exceed the inline buffer.
+const STACK_PARAMS_CAP: usize = 256;
+
+/// Stack-first [`BufMut`] for encoding QUIC transport parameters before handing them to AWS-LC.
+struct StackParamsBuf {
+    stack: [u8; STACK_PARAMS_CAP],
+    len: usize,
+    spill: Vec<u8>,
+    spilled: bool,
+}
+
+impl StackParamsBuf {
+    const fn new() -> Self {
+        Self {
+            stack: [0u8; STACK_PARAMS_CAP],
+            len: 0,
+            spill: Vec::new(),
+            spilled: false,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        if self.spilled {
+            &self.spill
+        } else {
+            &self.stack[..self.len]
+        }
+    }
+
+    fn spill_to_heap(&mut self, extra: usize) {
+        debug_assert!(!self.spilled);
+        self.spill.reserve(self.len.saturating_add(extra));
+        self.spill.extend_from_slice(&self.stack[..self.len]);
+        self.spilled = true;
+    }
+}
+
+// SAFETY: `remaining_mut` reports at most `isize::MAX - len` bytes, `chunk_mut` always returns a
+// non-empty initialized slice (spilling to `Vec<u8>` once the 256-byte stack buffer fills) while
+// preserving all previously written bytes, and `advance_mut` advances only within the returned
+// chunk or delegates to `Vec<u8>::advance_mut`.
+unsafe impl BufMut for StackParamsBuf {
+    fn remaining_mut(&self) -> usize {
+        if self.spilled {
+            self.spill.remaining_mut()
+        } else {
+            isize::MAX.cast_unsigned() - self.len
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The caller must have initialized the next `cnt` bytes of the slice returned by
+    /// [`Self::chunk_mut`] and `cnt` must not exceed that slice's length.
+    unsafe fn advance_mut(&mut self, cnt: usize) {
+        if self.spilled {
+            // SAFETY: when `self.spilled` is true, `chunk_mut` returned `self.spill.chunk_mut()`,
+            // so the caller's initialization of `cnt` bytes satisfies `Vec::advance_mut`.
+            unsafe { self.spill.advance_mut(cnt) };
+        } else {
+            assert!(
+                cnt <= self.stack.len() - self.len,
+                "advance_mut out of bounds: {cnt} > {}",
+                self.stack.len() - self.len
+            );
+            self.len += cnt;
+        }
+    }
+
+    fn chunk_mut(&mut self) -> &mut UninitSlice {
+        if !self.spilled && self.len == self.stack.len() {
+            self.spill_to_heap(1);
+        }
+        if self.spilled {
+            self.spill.chunk_mut()
+        } else {
+            UninitSlice::new(&mut self.stack[self.len..])
+        }
+    }
+
+    fn put_slice(&mut self, src: &[u8]) {
+        if self.spilled {
+            self.spill.extend_from_slice(src);
+        } else if src.len() <= self.stack.len() - self.len {
+            self.stack[self.len..self.len + src.len()].copy_from_slice(src);
+            self.len += src.len();
+        } else {
+            self.spill_to_heap(src.len());
+            self.spill.extend_from_slice(src);
+        }
+    }
+}
+
 impl crypto::ServerConfig for ServerConfig {
     fn initial_keys(
         &self,
@@ -569,9 +668,9 @@ impl crypto::ServerConfig for ServerConfig {
         params: &TransportParameters,
     ) -> Box<dyn crypto::Session> {
         let version = Version::from_wire(version).unwrap_or(Version::V1);
-        let mut encoded = Vec::with_capacity(128);
+        let mut encoded = StackParamsBuf::new();
         params.write(&mut encoded);
-        match Session::new(self, version, &encoded) {
+        match Session::new(self, version, encoded.as_slice()) {
             Ok(session) => Box::new(session),
             // The trait has no error path. A session that failed to start fails its first
             // `read_handshake` with the reason instead.
@@ -580,5 +679,61 @@ impl crypto::ServerConfig for ServerConfig {
                 reason: format!("{error:#}"),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_params_buf_stays_on_stack_up_to_capacity() {
+        let mut stack_buf = StackParamsBuf::new();
+        let mut vec_buf = Vec::new();
+        let sample = [0xab_u8; 104];
+        stack_buf.put_slice(&sample);
+        vec_buf.put_slice(&sample);
+        assert_eq!(stack_buf.as_slice(), vec_buf.as_slice());
+        assert!(!stack_buf.spilled);
+        assert_eq!(stack_buf.spill.capacity(), 0);
+
+        // Filling the stack buffer to its exact capacity must still avoid heap allocation.
+        let mut exact = StackParamsBuf::new();
+        let payload = [0x5a_u8; STACK_PARAMS_CAP];
+        exact.put_slice(&payload);
+        assert_eq!(exact.as_slice(), &payload);
+        assert!(!exact.spilled);
+        assert_eq!(exact.spill.capacity(), 0);
+    }
+
+    #[test]
+    fn stack_params_buf_spills_seamlessly_past_capacity() {
+        // Spill via `put_slice` crossing the 256-byte boundary.
+        let mut by_slice = StackParamsBuf::new();
+        let prefix: Vec<u8> = (0..200_u8).collect();
+        let suffix: Vec<u8> = (0..120_u8).map(|b| b.wrapping_mul(3)).collect();
+        by_slice.put_slice(&prefix);
+        assert!(!by_slice.spilled);
+        by_slice.put_slice(&suffix);
+        assert!(by_slice.spilled);
+        let mut expected = prefix;
+        expected.extend_from_slice(&suffix);
+        assert_eq!(by_slice.as_slice(), expected.as_slice());
+
+        // Spill via `chunk_mut` + `advance_mut` right at the 256-byte boundary.
+        let mut by_chunks = StackParamsBuf::new();
+        for i in 0..300_u16 {
+            let byte = u8::try_from(i & 0xff).expect("masked to one byte");
+            let chunk = by_chunks.chunk_mut();
+            assert!(chunk.len() > 0);
+            chunk.write_byte(0, byte);
+            // SAFETY: one byte was just written to index 0 of `chunk`.
+            unsafe { by_chunks.advance_mut(1) };
+        }
+        assert!(by_chunks.spilled);
+        let expected_chunks: Vec<u8> = (0..300_u16)
+            .map(|i| u8::try_from(i & 0xff).expect("masked to one byte"))
+            .collect();
+        assert_eq!(by_chunks.as_slice(), expected_chunks.as_slice());
     }
 }
