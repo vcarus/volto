@@ -250,30 +250,55 @@ fn limit_column(column: &str) -> Option<Option<u64>> {
     column.parse::<u64>().ok().map(Some)
 }
 
-/// Binds a UDP socket and connects it to `target`.
+/// Creates an unbound non-blocking `SOCK_DGRAM` descriptor with `CLOEXEC` for `target`'s family.
+#[cfg(target_os = "linux")]
+fn unbound_udp_fd(target: SocketAddr) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+
+    let family = if target.is_ipv4() {
+        AddressFamily::INET
+    } else {
+        AddressFamily::INET6
+    };
+    Ok(rustix::net::socket_with(
+        family,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?)
+}
+
+/// Creates an unbound non-blocking `SOCK_DGRAM` descriptor with `CLOEXEC` for `target`'s family.
+#[cfg(not(target_os = "linux"))]
+fn unbound_udp_fd(target: SocketAddr) -> io::Result<std::os::fd::OwnedFd> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(target),
+        socket2::Type::DGRAM,
+        None,
+    )?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+/// Connects a UDP socket to `target` before registering it with Tokio's reactor.
 ///
 /// RFC 9298 §3.1: "UDP proxies can use connected UDP sockets if their operating system supports
 /// them, as that allows the UDP proxy to rely on the kernel to only send it UDP packets that match
-/// the correct 5-tuple." The kernel drops a packet from any other source from the connect on, and
-/// [`connect`] discards what the socket received between the bind and the connect. So every packet
-/// the session reads is the target's.
+/// the correct 5-tuple." Connecting an unbound descriptor lets the kernel autobind a source port
+/// inside `connect(2)` without a separate wildcard `bind(2)` or premature reactor registration on
+/// unreachable addresses, and [`connect_and_drain`] clears any packet enqueued during autobind.
 pub(crate) async fn connected_udp_socket(target: SocketAddr) -> io::Result<UdpSocket> {
-    let bind: SocketAddr = if target.is_ipv4() {
-        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-
-    let socket = UdpSocket::bind(bind).await?;
-    set_dont_fragment(&socket, target.is_ipv4());
+    let fd = unbound_udp_fd(target)?;
+    set_dont_fragment(&fd, target.is_ipv4());
 
     // ECN is left alone: an unset codepoint is Not-ECT (RFC 3168), which is what RFC 9298 §6.2 asks
     // a proxy to send.
 
-    connect(socket, target, MAX_DRAIN_READS).await
+    connect_and_drain(&fd, target, MAX_DRAIN_READS)?;
+    UdpSocket::from_std(std::net::UdpSocket::from(fd))
 }
 
-/// The most reads [`connect`] makes to empty a new socket's receive queue.
+/// The most reads [`connect_and_drain`] makes to empty a new socket's receive queue.
 ///
 /// A target socket gets `net.core.rmem_default` as its receive buffer, 212992 bytes on a stock
 /// Linux. Linux charges each queued datagram the buffer it arrived in, 964 bytes for an empty
@@ -283,20 +308,26 @@ pub(crate) async fn connected_udp_socket(target: SocketAddr) -> io::Result<UdpSo
 /// connect can reach this bound.
 const MAX_DRAIN_READS: usize = 384;
 
-/// Connects `socket` to `target` and discards every datagram it received before.
+/// Connects `socket` to `target` and discards any datagram already sitting in its receive queue.
 ///
-/// Nothing has been sent to `target` yet, so nothing discarded is the target's answer. The reads
-/// pass `MSG_DONTWAIT` straight to the kernel: they never wait, and nothing else runs on this task
-/// between the connect and the last read. tokio's `try_recv` does not fit, because it answers
-/// `WouldBlock` without a read while its reactor has not yet seen the socket readable. When each of
+/// Nothing has been sent to `target` yet, so nothing discarded is the target's answer. Even without
+/// an explicit `bind(2)`, Linux SMP's `__ip4_datagram_connect` calls `inet_autobind` (hashing `sk`
+/// into `udp_table` with `daddr = 0, dport = 0`) a few instructions before writing `inet_daddr` and
+/// `inet_dport`, during which softirq RX can enqueue a foreign skb onto `sk_backlog` while
+/// `lock_sock` is held. The `MSG_DONTWAIT` reads pass straight to the kernel without waiting and
+/// drain any such race packet in one `EAGAIN` syscall on the common empty-queue path. When each of
 /// `reads` reads finds a datagram, this fails as any other socket error does.
-async fn connect(socket: UdpSocket, target: SocketAddr, reads: usize) -> io::Result<UdpSocket> {
-    socket.connect(target).await?;
+fn connect_and_drain(
+    socket: impl std::os::fd::AsFd,
+    target: SocketAddr,
+    reads: usize,
+) -> io::Result<()> {
+    rustix::net::connect(&socket, &target)?;
     let mut byte = [0_u8; 1];
     for _ in 0..reads {
         match rustix::net::recv(&socket, &mut byte[..], rustix::net::RecvFlags::DONTWAIT) {
             Ok(_) => {}
-            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(socket),
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(()),
             Err(errno) => return Err(errno.into()),
         }
     }
@@ -312,7 +343,7 @@ async fn connect(socket: UdpSocket, target: SocketAddr, reads: usize) -> io::Res
 /// end and are widely dropped. Failure is logged rather than fatal: the tunnel still works, but it
 /// may lose oversized packets silently.
 #[cfg(target_os = "linux")]
-fn set_dont_fragment(socket: &UdpSocket, is_ipv4: bool) {
+fn set_dont_fragment(socket: impl std::os::fd::AsFd, is_ipv4: bool) {
     use rustix::net::sockopt::{Ipv4PathMtuDiscovery, Ipv6PathMtuDiscovery};
     use tracing::debug;
 
@@ -320,9 +351,9 @@ fn set_dont_fragment(socket: &UdpSocket, is_ipv4: bool) {
     // outlive it. rustix's own `cfg` on these two is `linux_kernel`, which the `cfg` on this
     // function is already inside.
     let result = if is_ipv4 {
-        rustix::net::sockopt::set_ip_mtu_discover(socket, Ipv4PathMtuDiscovery::DO)
+        rustix::net::sockopt::set_ip_mtu_discover(&socket, Ipv4PathMtuDiscovery::DO)
     } else {
-        rustix::net::sockopt::set_ipv6_mtu_discover(socket, Ipv6PathMtuDiscovery::DO)
+        rustix::net::sockopt::set_ipv6_mtu_discover(&socket, Ipv6PathMtuDiscovery::DO)
     };
 
     if let Err(errno) = result {
@@ -338,7 +369,7 @@ fn set_dont_fragment(socket: &UdpSocket, is_ipv4: bool) {
 /// Development happens on macOS, where the tunnel still works; only the DF bit is missing, which
 /// matters on the Linux production host.
 #[cfg(not(target_os = "linux"))]
-fn set_dont_fragment(_socket: &UdpSocket, _is_ipv4: bool) {}
+fn set_dont_fragment(_socket: impl std::os::fd::AsFd, _is_ipv4: bool) {}
 
 #[cfg(test)]
 mod tests;

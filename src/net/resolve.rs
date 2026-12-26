@@ -530,6 +530,26 @@ impl ConnectionResolver {
     ///
     /// No semaphore is ever closed, and a closed one is the only error `acquire_owned` has.
     async fn acquire(&self) -> LookupSlot {
+        // Uncontended fast path preserving D90's reserved-before-shared priority and
+        // per-connection-before-global order without building the `select!` state machine. If the
+        // server-wide permit is empty, the local permit drops immediately before falling through.
+        if let Ok(own) = self.reserved.clone().try_acquire_owned()
+            && let Ok(allowance) = self.reserved_allowance.clone().try_acquire_owned()
+        {
+            return LookupSlot::Reserved {
+                _slot: own,
+                _allowance: allowance,
+            };
+        }
+        if let Ok(burst) = self.burst.clone().try_acquire_owned()
+            && let Ok(shared) = self.shared.clone().try_acquire_owned()
+        {
+            return LookupSlot::Shared {
+                _burst: burst,
+                _shared: shared,
+            };
+        }
+
         let from_reserved = async {
             let own = self
                 .reserved

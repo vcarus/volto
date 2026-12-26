@@ -239,10 +239,25 @@ fn the_probe_binds_without_a_port() {
 
 #[tokio::test]
 async fn connected_socket_is_bound_to_the_target_family() {
-    let socket = connected_udp_socket("127.0.0.1:9".parse().unwrap())
-        .await
-        .expect("connect udp");
-    assert!(socket.local_addr().expect("local addr").is_ipv4());
+    for (bind, is_v4) in [("127.0.0.1:0", true), ("[::1]:0", false)] {
+        let peer = UdpSocket::bind(bind).await.expect("bind peer");
+        let target = peer.local_addr().expect("peer addr");
+        let socket = connected_udp_socket(target).await.expect("connect udp");
+        let local = socket.local_addr().expect("local addr");
+        assert_eq!(local.is_ipv4(), is_v4);
+        assert_ne!(local.port(), 0);
+        assert_eq!(socket.peer_addr().expect("peer addr"), target);
+
+        socket.send(b"ping").await.expect("send");
+        let mut buf = [0_u8; 8];
+        let (len, from) = peer.recv_from(&mut buf).await.expect("recv_from");
+        assert_eq!(&buf[..len], b"ping");
+        assert_eq!(from, local);
+
+        peer.send_to(b"pong", from).await.expect("send_to");
+        let len = socket.recv(&mut buf).await.expect("recv");
+        assert_eq!(&buf[..len], b"pong");
+    }
 }
 
 /// The target socket of either family has path MTU discovery set to "do", read back with
@@ -288,7 +303,8 @@ async fn queue_foreign(to: SocketAddr, count: usize) {
 async fn connect_holding(queued: usize, reads: usize) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
     queue_foreign(socket.local_addr().expect("address"), queued).await;
-    connect(socket, "127.0.0.1:9".parse().unwrap(), reads).await
+    connect_and_drain(&socket, "127.0.0.1:9".parse().unwrap(), reads)?;
+    Ok(socket)
 }
 
 /// A datagram from another source that reached the socket before its connect is not read as the
