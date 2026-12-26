@@ -181,3 +181,119 @@ async fn zero_limit_quota_refuses_all_slots() {
         .await
         .expect("a zero-limit quota with no pending requests is already idle");
 }
+
+/// Interleaved `Pending` and `Slot` drops signal `idle` only when the packed count reaches zero,
+/// regardless of whether the final guard dropped is a `Pending` or a `Slot`.
+#[tokio::test]
+async fn interleaved_pending_and_slot_drops_wake_only_on_zero_in_both_orders() {
+    // Order 1: `Slot` drops last (after all `Pending` guards are gone).
+    {
+        let quota = Quota::new(4);
+        let p1 = quota.enter();
+        let s1 = quota.acquire().expect("first slot");
+        let p2 = quota.enter();
+        let s2 = quota.acquire().expect("second slot");
+
+        let mut waiting = std::pin::pin!(quota.wait_until_idle());
+        assert!(crate::tunnel::poll_once(waiting.as_mut()).is_none());
+
+        drop(p1);
+        assert!(quota.is_busy());
+        assert_eq!(quota.live(), 2);
+        assert!(crate::tunnel::poll_once(waiting.as_mut()).is_none());
+
+        drop(s1);
+        assert!(quota.is_busy());
+        assert_eq!(quota.live(), 1);
+        assert!(crate::tunnel::poll_once(waiting.as_mut()).is_none());
+
+        drop(p2);
+        assert!(quota.is_busy());
+        assert_eq!(quota.live(), 1);
+        assert!(crate::tunnel::poll_once(waiting.as_mut()).is_none());
+
+        drop(s2);
+        assert!(!quota.is_busy());
+        assert_eq!(quota.live(), 0);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("final Slot drop must wake wait_until_idle");
+    }
+
+    // Order 2: `Pending` drops last (after all `Slot` guards are gone).
+    {
+        let quota = Quota::new(4);
+        let p1 = quota.enter();
+        let s1 = quota.acquire().expect("first slot");
+        let p2 = quota.enter();
+        let s2 = quota.acquire().expect("second slot");
+
+        let mut waiting = std::pin::pin!(quota.wait_until_idle());
+        assert!(crate::tunnel::poll_once(waiting.as_mut()).is_none());
+
+        drop(s1);
+        assert!(quota.is_busy());
+        assert_eq!(quota.live(), 1);
+        assert!(crate::tunnel::poll_once(waiting.as_mut()).is_none());
+
+        drop(p1);
+        assert!(quota.is_busy());
+        assert_eq!(quota.live(), 1);
+        assert!(crate::tunnel::poll_once(waiting.as_mut()).is_none());
+
+        drop(s2);
+        assert!(quota.is_busy());
+        assert_eq!(quota.live(), 0);
+        assert!(crate::tunnel::poll_once(waiting.as_mut()).is_none());
+
+        drop(p2);
+        assert!(!quota.is_busy());
+        assert_eq!(quota.live(), 0);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("final Pending drop must wake wait_until_idle");
+    }
+}
+
+/// Repeated `tokio::select!` cancel-and-repoll of `wait_until_idle` across interleaved `Pending`
+/// and `Slot` drops must not lose the final zero transition.
+#[tokio::test]
+async fn select_cancel_and_repoll_of_wait_until_idle_never_misses_zero() {
+    let quota = Arc::new(Quota::new(4));
+    let mut pending = Some(quota.enter());
+    let mut slot = Some(quota.acquire().expect("slot"));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(4);
+    let mut step = 0u8;
+
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if step < 3 {
+                tx.try_send(()).expect("channel has capacity");
+            }
+            tokio::select! {
+                biased;
+                () = quota.wait_until_idle() => break,
+                Some(()) = rx.recv() => {
+                    // Cancel `wait_until_idle` on every pass while releasing guards between polls.
+                    step += 1;
+                    match step {
+                        1 => drop(slot.take()),
+                        2 => {
+                            // Re-acquire and drop a transient slot while `pending` is still held.
+                            let transient = quota.acquire().expect("transient slot");
+                            drop(transient);
+                        }
+                        3 => drop(pending.take()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    drained.expect("wait_until_idle must resolve after select! cancel-and-repoll");
+    assert!(!quota.is_busy());
+    assert_eq!(quota.live(), 0);
+}
