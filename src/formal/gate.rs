@@ -1,9 +1,16 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::time::Instant;
 
 use super::peer;
 use crate::gate::hold::alike::{Numbers, expand};
-use crate::gate::initial::{Refused, Stream};
+use crate::gate::hold::{Arrival, Dropped, HOLD_HELLO_BYTES, HOLD_LIFETIME, HoldLimits, Memory};
+use crate::gate::initial::{Packet, Refused, Stream};
 use crate::gate::replay::Replay;
+use crate::gate::{Names, Policy, Screened};
+use crate::hello;
+use crate::quicapi::ConnectionId;
+use crate::quicapi::udp::RecvMeta;
 
 // ---------------------------------------------------------------------------
 // 3. Numbers packet-number expansion & duplicate-window parity
@@ -340,5 +347,415 @@ fn model_check_ech_replay_two_generation_rotation() {
     assert!(
         saw_prev_hit && saw_cross_reject && saw_rotation && saw_eviction,
         "BFS must cover previous hits, cross-address rejections, rotations, and evictions"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. gate::hold::Memory eviction & byte conservation exhaustive BFS (D115, D169)
+// ---------------------------------------------------------------------------
+
+/// Builds a minimal valid TLS 1.3 ClientHello carrying one `server_name` extension.
+fn minimal_client_hello(name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let list_len = u16::try_from(1 + 2 + name_bytes.len()).expect("short");
+    let ext_data_len = list_len + 2;
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0u8; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    let exts_len = 4 + ext_data_len;
+    body.extend_from_slice(&exts_len.to_be_bytes());
+    body.extend_from_slice(&[0x00, 0x00]);
+    body.extend_from_slice(&ext_data_len.to_be_bytes());
+    body.extend_from_slice(&list_len.to_be_bytes());
+    body.push(0x00);
+    body.extend_from_slice(
+        &u16::try_from(name_bytes.len())
+            .expect("short")
+            .to_be_bytes(),
+    );
+    body.extend_from_slice(name_bytes);
+
+    let [_, b1, b2, b3] = u32::try_from(body.len()).expect("short").to_be_bytes();
+    let mut msg = vec![hello::CLIENT_HELLO, b1, b2, b3];
+    msg.extend_from_slice(&body);
+    msg
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HoldOp {
+    /// First packet of a 2-packet valid ClientHello for slot `0..3`.
+    Incomplete(u8),
+    /// Second packet completing slot `0..3`'s ClientHello.
+    CompleteSecond(u8),
+    /// Conflicting fragment at offset 0 for slot `0..3`.
+    Conflict(u8),
+    /// Fresh single-packet valid ClientHello (fast-path release or byte-cap eviction).
+    SingleAdmit,
+    /// Fresh single-packet rejected ClientHello (`OtherName`, zero eviction).
+    SingleReject,
+    /// Fresh datagram with CRYPTO offset past `HOLD_HELLO_BYTES` (`TooLong`, zero eviction).
+    TooLong,
+    /// Fresh datagram larger than `max_flight_bytes` (`TooBig`, zero eviction).
+    TooBig,
+    /// Pop one released datagram.
+    PopReleased,
+    /// Advance clock past `HOLD_LIFETIME` and trigger expiry via a rejected probe.
+    Expire,
+    /// Clear all held flights (key-removal reload).
+    Clear,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct HoldStateKey {
+    flights: Vec<(u16, usize)>,
+    released: usize,
+    bytes: usize,
+}
+
+/// Exhaustively explores reachable states of [`Memory`]/[`Hold`] under compact limits
+/// (`max_flights = 2`, `max_flight_bytes = 260`, `max_total_bytes = 400`) across multi-packet
+/// start/complete/conflict, single-packet admit/reject, `TooLong`, `TooBig`, `pop_released`,
+/// `expire`, and `clear`, proving at every reachable state and transition:
+/// - `hold.bytes() == hold.recount()` (exact byte conservation);
+/// - `hold.flights() <= max_flights` and `hold.bytes() <= max_total_bytes`;
+/// - rejected single-packet probes (`SingleReject`, `TooLong`, `TooBig`) never evict any held
+///   flight;
+/// - single-packet admitted ClientHellos never evict held flights when byte room suffices even at
+///   `flights() == max_flights` (D115, D169).
+#[test]
+fn model_check_gate_hold_eviction_and_byte_conservation() {
+    const LIMITS: HoldLimits = HoldLimits {
+        max_flights: 2,
+        max_flight_bytes: 260,
+        max_total_bytes: 400,
+    };
+    const MAX_DEPTH: usize = 5;
+
+    let allowed = minimal_client_hello("allowed.example");
+    let split = allowed.len() / 2;
+    let first_half = &allowed[..split];
+    let second_half = &allowed[split..];
+    let mut conflict_half = first_half.to_vec();
+    conflict_half[0] ^= 0xff;
+    let wrong = minimal_client_hello("other.example");
+
+    let normal_dgram = vec![0u8; 100];
+    let big_dgram = vec![0u8; LIMITS.max_flight_bytes + 1];
+    let past_offset = u64::try_from(HOLD_HELLO_BYTES).expect("fits u64");
+    let policy = Arc::new(Policy::new(
+        Names::new(&["allowed.example".to_owned()]),
+        None,
+        false,
+    ));
+    let base_now = Instant::now();
+
+    let packet = |number: u64| Packet {
+        number,
+        number_length: 1,
+        reserved: 0,
+        scid: 0..0,
+        token: 0..0,
+    };
+
+    let replay = |trace: &[HoldOp]| -> (HoldStateKey, bool, bool, bool, bool) {
+        let mut memory = Memory::with_limits_for_tests(Arc::clone(&policy), LIMITS);
+        let mut now = base_now;
+        let mut saw_fast_admit_at_cap = false;
+        let mut saw_fast_reject_at_cap = false;
+        let mut saw_byte_evict = false;
+        let mut saw_expired = false;
+
+        for (step, &op) in trace.iter().enumerate() {
+            let flights_before = memory.hold.flights();
+            let bytes_before = memory.hold.bytes();
+            let mut drops = Vec::new();
+            let fresh_port = u16::try_from(100 + step).expect("small");
+            let fresh_dcid = u8::try_from(10 + step).expect("small");
+
+            match op {
+                HoldOp::Incomplete(id) => {
+                    let pkt = packet(0);
+                    let arrival = Arrival {
+                        now,
+                        meta: RecvMeta {
+                            addr: peer(u16::from(id) + 1),
+                            ..RecvMeta::default()
+                        },
+                        datagram: &normal_dgram,
+                        dcid: ConnectionId::new(&[id + 1; 8]),
+                        first: &pkt,
+                        more: &[],
+                    };
+                    let frags: &[(u64, &[u8])] = &[(0, first_half)];
+                    let _ = memory.take(&arrival, Ok(frags), &mut |from, why| {
+                        drops.push((from, why));
+                    });
+                }
+                HoldOp::CompleteSecond(id) => {
+                    let pkt = packet(1);
+                    let arrival = Arrival {
+                        now,
+                        meta: RecvMeta {
+                            addr: peer(u16::from(id) + 1),
+                            ..RecvMeta::default()
+                        },
+                        datagram: &normal_dgram,
+                        dcid: ConnectionId::new(&[id + 1; 8]),
+                        first: &pkt,
+                        more: &[],
+                    };
+                    let frags: &[(u64, &[u8])] =
+                        &[(u64::try_from(split).expect("small"), second_half)];
+                    let _ = memory.take(&arrival, Ok(frags), &mut |from, why| {
+                        drops.push((from, why));
+                    });
+                }
+                HoldOp::Conflict(id) => {
+                    let pkt = packet(1);
+                    let arrival = Arrival {
+                        now,
+                        meta: RecvMeta {
+                            addr: peer(u16::from(id) + 1),
+                            ..RecvMeta::default()
+                        },
+                        datagram: &normal_dgram,
+                        dcid: ConnectionId::new(&[id + 1; 8]),
+                        first: &pkt,
+                        more: &[],
+                    };
+                    let frags: &[(u64, &[u8])] = &[(0, &conflict_half)];
+                    let screened = memory.take(&arrival, Ok(frags), &mut |from, why| {
+                        drops.push((from, why));
+                    });
+                    assert_eq!(screened, Screened::Dropped);
+                }
+                HoldOp::SingleAdmit => {
+                    let pkt = packet(0);
+                    let arrival = Arrival {
+                        now,
+                        meta: RecvMeta {
+                            addr: peer(fresh_port),
+                            ..RecvMeta::default()
+                        },
+                        datagram: &normal_dgram,
+                        dcid: ConnectionId::new(&[fresh_dcid; 8]),
+                        first: &pkt,
+                        more: &[],
+                    };
+                    let frags: &[(u64, &[u8])] = &[(0, &allowed)];
+                    let screened = memory.take(&arrival, Ok(frags), &mut |from, why| {
+                        drops.push((from, why));
+                    });
+                    if bytes_before + normal_dgram.len() <= LIMITS.max_total_bytes {
+                        assert_eq!(screened, Screened::Released);
+                        assert!(drops.is_empty(), "direct release with room must not evict");
+                        assert_eq!(memory.hold.flights(), flights_before);
+                        if flights_before == LIMITS.max_flights {
+                            saw_fast_admit_at_cap = true;
+                        }
+                    } else if drops.iter().any(|(_, why)| *why == Dropped::Evicted) {
+                        saw_byte_evict = true;
+                    }
+                }
+                HoldOp::SingleReject => {
+                    let pkt = packet(0);
+                    let from = peer(fresh_port);
+                    let arrival = Arrival {
+                        now,
+                        meta: RecvMeta {
+                            addr: from,
+                            ..RecvMeta::default()
+                        },
+                        datagram: &normal_dgram,
+                        dcid: ConnectionId::new(&[fresh_dcid; 8]),
+                        first: &pkt,
+                        more: &[],
+                    };
+                    let frags: &[(u64, &[u8])] = &[(0, &wrong)];
+                    let screened = memory.take(&arrival, Ok(frags), &mut |addr, why| {
+                        drops.push((addr, why));
+                    });
+                    assert_eq!(screened, Screened::Dropped);
+                    assert_eq!(
+                        drops,
+                        vec![(from, Dropped::OtherName(b"other.example".to_vec()))]
+                    );
+                    assert_eq!(memory.hold.flights(), flights_before);
+                    if flights_before == LIMITS.max_flights {
+                        saw_fast_reject_at_cap = true;
+                    }
+                }
+                HoldOp::TooLong => {
+                    let pkt = packet(0);
+                    let from = peer(fresh_port);
+                    let arrival = Arrival {
+                        now,
+                        meta: RecvMeta {
+                            addr: from,
+                            ..RecvMeta::default()
+                        },
+                        datagram: &normal_dgram,
+                        dcid: ConnectionId::new(&[fresh_dcid; 8]),
+                        first: &pkt,
+                        more: &[],
+                    };
+                    let frags: &[(u64, &[u8])] = &[(past_offset, b"x")];
+                    let screened = memory.take(&arrival, Ok(frags), &mut |addr, why| {
+                        drops.push((addr, why));
+                    });
+                    assert_eq!(screened, Screened::Dropped);
+                    assert_eq!(drops, vec![(from, Dropped::TooLong)]);
+                    assert_eq!(memory.hold.flights(), flights_before);
+                }
+                HoldOp::TooBig => {
+                    let pkt = packet(0);
+                    let from = peer(fresh_port);
+                    let arrival = Arrival {
+                        now,
+                        meta: RecvMeta {
+                            addr: from,
+                            ..RecvMeta::default()
+                        },
+                        datagram: &big_dgram,
+                        dcid: ConnectionId::new(&[fresh_dcid; 8]),
+                        first: &pkt,
+                        more: &[],
+                    };
+                    let frags: &[(u64, &[u8])] = &[(0, first_half)];
+                    let screened = memory.take(&arrival, Ok(frags), &mut |addr, why| {
+                        drops.push((addr, why));
+                    });
+                    assert_eq!(screened, Screened::Dropped);
+                    assert_eq!(drops, vec![(from, Dropped::TooBig)]);
+                    assert_eq!(memory.hold.flights(), flights_before);
+                }
+                HoldOp::PopReleased => {
+                    let popped = memory.hold.pop_released();
+                    if let Some(d) = popped {
+                        assert_eq!(memory.hold.bytes(), bytes_before - d.bytes.len());
+                    }
+                }
+                HoldOp::Expire => {
+                    now += HOLD_LIFETIME;
+                    let pkt = packet(0);
+                    let from = peer(fresh_port);
+                    let arrival = Arrival {
+                        now,
+                        meta: RecvMeta {
+                            addr: from,
+                            ..RecvMeta::default()
+                        },
+                        datagram: &normal_dgram,
+                        dcid: ConnectionId::new(&[fresh_dcid; 8]),
+                        first: &pkt,
+                        more: &[],
+                    };
+                    let frags: &[(u64, &[u8])] = &[(0, &wrong)];
+                    let _ = memory.take(&arrival, Ok(frags), &mut |addr, why| {
+                        drops.push((addr, why));
+                    });
+                    if drops.iter().any(|(_, why)| *why == Dropped::Expired) {
+                        saw_expired = true;
+                    }
+                    assert_eq!(memory.hold.flights(), 0);
+                }
+                HoldOp::Clear => {
+                    memory.hold.clear();
+                    assert_eq!(memory.hold.flights(), 0);
+                }
+            }
+
+            assert_eq!(
+                memory.hold.bytes(),
+                memory.hold.recount(),
+                "byte count drifted after {op:?} in {trace:?}"
+            );
+            assert!(memory.hold.flights() <= LIMITS.max_flights);
+            assert!(memory.hold.bytes() <= LIMITS.max_total_bytes);
+        }
+
+        (
+            HoldStateKey {
+                flights: memory.flight_summary_for_tests(),
+                released: memory.hold.released_len(),
+                bytes: memory.hold.bytes(),
+            },
+            saw_fast_admit_at_cap,
+            saw_fast_reject_at_cap,
+            saw_byte_evict,
+            saw_expired,
+        )
+    };
+
+    let init = HoldStateKey {
+        flights: Vec::new(),
+        released: 0,
+        bytes: 0,
+    };
+    let mut visited: BTreeSet<HoldStateKey> = BTreeSet::new();
+    let mut queue: VecDeque<(HoldStateKey, Vec<HoldOp>)> = VecDeque::new();
+    visited.insert(init.clone());
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+    let mut saw_fast_admit_at_cap = false;
+    let mut saw_fast_reject_at_cap = false;
+    let mut saw_byte_evict = false;
+    let mut saw_expired = false;
+
+    while let Some((state, trace)) = queue.pop_front() {
+        let mut ops = vec![
+            HoldOp::Incomplete(0),
+            HoldOp::Incomplete(1),
+            HoldOp::Incomplete(2),
+            HoldOp::SingleAdmit,
+            HoldOp::SingleReject,
+            HoldOp::TooLong,
+            HoldOp::TooBig,
+        ];
+        for &(port, _) in &state.flights {
+            let id = (0u8..3)
+                .find(|&slot| peer(u16::from(slot) + 1).port() == port)
+                .expect("held flight port belongs to slots 0..3");
+            ops.push(HoldOp::CompleteSecond(id));
+            ops.push(HoldOp::Conflict(id));
+        }
+        if state.released > 0 {
+            ops.push(HoldOp::PopReleased);
+        }
+        if !state.flights.is_empty() {
+            ops.push(HoldOp::Expire);
+            ops.push(HoldOp::Clear);
+        }
+
+        for op in ops {
+            let mut next_trace = trace.clone();
+            next_trace.push(op);
+            let (next, fa, fr, be, ex) = replay(&next_trace);
+            saw_fast_admit_at_cap |= fa;
+            saw_fast_reject_at_cap |= fr;
+            saw_byte_evict |= be;
+            saw_expired |= ex;
+            transitions += 1;
+            if visited.insert(next.clone()) && next_trace.len() < MAX_DEPTH {
+                queue.push_back((next, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        saw_fast_admit_at_cap && saw_fast_reject_at_cap && saw_byte_evict && saw_expired,
+        "BFS must cover fast admit/reject at cap, byte eviction, and expiry: \
+         fast_admit={saw_fast_admit_at_cap} fast_reject={saw_fast_reject_at_cap} \
+         byte_evict={saw_byte_evict} expired={saw_expired}"
+    );
+    assert!(
+        visited.len() >= 25 && transitions >= 250,
+        "unexpectedly small Hold state graph: visited={}, transitions={transitions}",
+        visited.len()
     );
 }

@@ -93,12 +93,12 @@ pub const HOLD_FLIGHT_BYTES: usize = 64 * 1024;
 pub const HOLD_TOTAL_BYTES: usize = HOLD_FLIGHTS * HOLD_FLIGHT_BYTES;
 
 /// One received datagram the hold keeps, as quinn would have received it.
-pub(super) struct HeldDatagram {
+pub(crate) struct HeldDatagram {
     /// The receive metadata of the batch entry it came in: the source address, the ECN bits and the
     /// local address. Its `len` and `stride` are set to this one datagram when it is handed over.
     pub(super) meta: RecvMeta,
     /// The datagram's bytes, as they arrived.
-    pub(super) bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
 }
 
 /// Why a held first flight was dropped.
@@ -183,31 +183,43 @@ impl Flight {
     }
 }
 
+/// Compact hold limits for finite-state model checking (D169); compiled out in non-test builds so
+/// production uses the compile-time constants directly.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct HoldLimits {
+    pub(crate) max_flights: usize,
+    pub(crate) max_flight_bytes: usize,
+    pub(crate) max_total_bytes: usize,
+}
+
 /// Every flight held, and the datagrams of the flights already released.
-pub(super) struct Hold {
+pub(crate) struct Hold {
     /// Oldest first, which is the order both expiry and eviction take them in.
     flights: VecDeque<Flight>,
     /// Datagrams of admitted flights, in arrival order, for the next receive call to hand quinn.
     pub(super) released: VecDeque<HeldDatagram>,
     /// Every byte in `flights` and `released`, as [`HOLD_TOTAL_BYTES`] counts.
     bytes: usize,
+    #[cfg(test)]
+    limits: Option<HoldLimits>,
 }
 
 /// One opened first Initial, as the gate hands it to the hold.
-pub(super) struct Arrival<'a> {
+pub(crate) struct Arrival<'a> {
     /// When the receive call that read it began.
-    pub(super) now: Instant,
+    pub(crate) now: Instant,
     /// The receive metadata it came with.
-    pub(super) meta: RecvMeta,
+    pub(crate) meta: RecvMeta,
     /// The whole datagram, as received.
-    pub(super) datagram: &'a [u8],
+    pub(crate) datagram: &'a [u8],
     /// The Destination Connection ID of its first packet, which with the source address keys its
     /// flight.
-    pub(super) dcid: ConnectionId,
+    pub(crate) dcid: ConnectionId,
     /// The first Initial packet of the datagram.
-    pub(super) first: &'a Packet,
+    pub(crate) first: &'a Packet,
     /// Any additional Initial packets coalesced behind `first`.
-    pub(super) more: &'a [Opened],
+    pub(crate) more: &'a [Opened],
 }
 
 impl<'a> Arrival<'a> {
@@ -223,11 +235,52 @@ impl Hold {
             flights: VecDeque::new(),
             released: VecDeque::new(),
             bytes: 0,
+            #[cfg(test)]
+            limits: None,
         }
     }
 
-    pub(super) fn flights(&self) -> usize {
+    #[cfg(test)]
+    fn with_limits(limits: HoldLimits) -> Self {
+        Self {
+            flights: VecDeque::new(),
+            released: VecDeque::new(),
+            bytes: 0,
+            limits: Some(limits),
+        }
+    }
+
+    fn max_flights(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limits) = self.limits {
+            return limits.max_flights;
+        }
+        HOLD_FLIGHTS
+    }
+
+    fn max_flight_bytes(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limits) = self.limits {
+            return limits.max_flight_bytes;
+        }
+        HOLD_FLIGHT_BYTES
+    }
+
+    fn max_total_bytes(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limits) = self.limits {
+            return limits.max_total_bytes;
+        }
+        HOLD_TOTAL_BYTES
+    }
+
+    pub(crate) fn flights(&self) -> usize {
         self.flights.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn released_len(&self) -> usize {
+        self.released.len()
     }
 
     /// The room the hold's vectors have grown to, for the test that weighs it: the bytes of every
@@ -240,7 +293,7 @@ impl Hold {
     }
 
     /// Every byte the hold counts against [`HOLD_TOTAL_BYTES`].
-    pub(super) fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
 
@@ -251,7 +304,7 @@ impl Hold {
     /// The fuzz target and the tests compare it with [`Hold::bytes`] after every datagram, because
     /// a bound checked against the count alone cannot see a count that has drifted below what is
     /// held.
-    pub(super) fn recount(&self) -> usize {
+    pub(crate) fn recount(&self) -> usize {
         let flights: usize = self
             .flights
             .iter()
@@ -266,14 +319,14 @@ impl Hold {
 
     /// Drops every held flight, reporting none: for a reload that removed the key, after which
     /// nothing would ever judge them.
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         let released: usize = self.released.iter().map(|d| d.bytes.len()).sum();
         self.flights.clear();
         self.bytes = released;
     }
 
     /// Takes the next released datagram, keeping the byte count.
-    pub(super) fn pop_released(&mut self) -> Option<HeldDatagram> {
+    pub(crate) fn pop_released(&mut self) -> Option<HeldDatagram> {
         let datagram = self.released.pop_front()?;
         self.bytes -= datagram.bytes.len();
         Some(datagram)
@@ -325,7 +378,7 @@ impl Hold {
         arrival: &Arrival<'_>,
         report: &mut dyn FnMut(SocketAddr, Dropped),
     ) -> usize {
-        if self.flights.len() >= HOLD_FLIGHTS
+        if self.flights.len() >= self.max_flights()
             && let Some(oldest) = self.remove(0)
         {
             report(oldest.from, Dropped::Evicted);
@@ -359,13 +412,14 @@ impl Hold {
         growth: usize,
         report: &mut dyn FnMut(SocketAddr, Dropped),
     ) -> Result<usize, usize> {
-        while self.bytes + growth > HOLD_TOTAL_BYTES && index > 0 {
+        let limit = self.max_total_bytes();
+        while self.bytes + growth > limit && index > 0 {
             if let Some(oldest) = self.remove(0) {
                 report(oldest.from, Dropped::Evicted);
             }
             index -= 1;
         }
-        if self.bytes + growth > HOLD_TOTAL_BYTES {
+        if self.bytes + growth > limit {
             Err(index)
         } else {
             Ok(index)
@@ -380,7 +434,8 @@ impl Hold {
         datagram_len: usize,
         report: &mut dyn FnMut(SocketAddr, Dropped),
     ) -> bool {
-        while self.bytes + datagram_len > HOLD_TOTAL_BYTES {
+        let limit = self.max_total_bytes();
+        while self.bytes + datagram_len > limit {
             let Some(oldest) = self.remove(0) else {
                 return false;
             };
@@ -445,9 +500,9 @@ fn crypto_end(fragments: &[(u64, &[u8])]) -> Option<usize> {
 
 /// The policy in force, the hold and the replay record, behind one lock in the gate, so that
 /// whatever reads the policy holds the lock that guards the hold.
-pub(super) struct Memory {
+pub(crate) struct Memory {
     pub(super) policy: Arc<Policy>,
-    pub(super) hold: Hold,
+    pub(crate) hold: Hold,
     pub(super) replay: Replay,
 }
 
@@ -458,6 +513,28 @@ impl Memory {
             hold: Hold::new(),
             replay: Replay::new(),
         }
+    }
+
+    /// Builds a [`Memory`] with compact hold limits for exhaustive finite-state model checking
+    /// (D169).
+    #[cfg(test)]
+    pub(crate) fn with_limits_for_tests(policy: Arc<Policy>, limits: HoldLimits) -> Self {
+        Self {
+            policy,
+            hold: Hold::with_limits(limits),
+            replay: Replay::new(),
+        }
+    }
+
+    /// Compact summary of currently held flights `(port, datagram_count)` in queue order, for
+    /// finite-state model checking.
+    #[cfg(test)]
+    pub(crate) fn flight_summary_for_tests(&self) -> Vec<(u16, usize)> {
+        self.hold
+            .flights
+            .iter()
+            .map(|flight| (flight.from.port(), flight.datagrams.len()))
+            .collect()
     }
 
     /// Holds one opened first Initial and, if it completes its flight, judges the flight under
@@ -478,7 +555,7 @@ impl Memory {
     /// release directly to `hold.released`; otherwise a new flight, and room in the hold, both of
     /// which may evict the oldest flights; the write; the judgement. So a datagram dropped by one
     /// of those checks or rejected as a complete single-packet flight evicts no other flight.
-    pub(super) fn take(
+    pub(crate) fn take(
         &mut self,
         arrival: &Arrival<'_>,
         fragments: Result<&[(u64, &[u8])], Dropped>,
@@ -503,7 +580,7 @@ impl Memory {
             return self.drop_flight(found, from, Dropped::TooLong, report);
         };
         let after = self.hold.bytes_after(found, arrival.datagram.len(), end);
-        if after > HOLD_FLIGHT_BYTES {
+        if after > self.hold.max_flight_bytes() {
             return self.drop_flight(found, from, Dropped::TooBig, report);
         }
 
@@ -753,13 +830,8 @@ mod tests {
         );
         body.extend_from_slice(name_bytes);
 
-        let body_len = u32::try_from(body.len()).expect("short");
-        let mut msg = vec![
-            hello::CLIENT_HELLO,
-            ((body_len >> 16) & 0xff) as u8,
-            ((body_len >> 8) & 0xff) as u8,
-            (body_len & 0xff) as u8,
-        ];
+        let [_, b1, b2, b3] = u32::try_from(body.len()).expect("short").to_be_bytes();
+        let mut msg = vec![hello::CLIENT_HELLO, b1, b2, b3];
         msg.extend_from_slice(&body);
         msg
     }

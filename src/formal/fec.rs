@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 use super::peer;
 use crate::congestion::Silence;
 use crate::fec::{self, Decoder, Encoder, Fates, SEQ_MASK};
-use crate::quic::fec::{Flows, note_ceiling_over};
+use crate::quic::fec::{
+    Dormancy, Epoch, Flows, Framing, FramingAction, LoopState, PERIOD, RecvMode, ReportAction,
+    SETTLING_PERIOD, SendMode, note_ceiling_over,
+};
 
 // ---------------------------------------------------------------------------
 // 6. FEC Flows atomic counter conservation & by_peer ownership (D166, D169)
@@ -776,6 +779,348 @@ fn model_check_fec_decoder_ring_and_pivots() {
     assert!(
         visited.len() >= 25 && transitions >= 250,
         "unexpectedly small Decoder graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 12. FEC control LoopState dormancy & epoch exhaustive BFS (D166, D169)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SendModeKey {
+    Active,
+    Dormant,
+    Waking,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DormancyKey {
+    AwaitingSetup,
+    Disabled,
+    Enabled { send: SendModeKey, recv: RecvMode },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EpochKey {
+    Settling { has_last: bool },
+    Settled { zero_reported: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LoopStateKey {
+    dormancy: DormancyKey,
+    epoch: EpochKey,
+    asked: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LoopOp {
+    Report { repairs: u8, dormant: bool },
+    Framing(Framing),
+    PeriodPauseDrain,
+    DormantPathStats { high_loss: bool },
+    Tick { reading: Option<u8>, fast: bool },
+}
+
+fn loop_state_key(state: &LoopState) -> LoopStateKey {
+    let dormancy = match state.dormancy() {
+        Dormancy::AwaitingSetup => DormancyKey::AwaitingSetup,
+        Dormancy::Disabled => DormancyKey::Disabled,
+        Dormancy::Enabled { send, recv } => {
+            let send = match send {
+                SendMode::Active => SendModeKey::Active,
+                SendMode::Dormant { .. } => SendModeKey::Dormant,
+                SendMode::Waking => SendModeKey::Waking,
+            };
+            DormancyKey::Enabled { send, recv }
+        }
+    };
+    let epoch = match state.epoch() {
+        Epoch::Settling { last } => EpochKey::Settling {
+            has_last: last.is_some(),
+        },
+        Epoch::Settled { zero_reported } => EpochKey::Settled { zero_reported },
+    };
+    LoopStateKey {
+        dormancy,
+        epoch,
+        asked: state.asked,
+    }
+}
+
+fn loop_state_from_key(key: LoopStateKey, base: tokio::time::Instant) -> LoopState {
+    let dormancy = match key.dormancy {
+        DormancyKey::AwaitingSetup => Dormancy::AwaitingSetup,
+        DormancyKey::Disabled => Dormancy::Disabled,
+        DormancyKey::Enabled { send, recv } => {
+            let send = match send {
+                SendModeKey::Active => SendMode::Active,
+                SendModeKey::Dormant => SendMode::Dormant {
+                    base_sent: 100,
+                    base_lost: 0,
+                },
+                SendModeKey::Waking => SendMode::Waking,
+            };
+            Dormancy::Enabled { send, recv }
+        }
+    };
+    let epoch = match key.epoch {
+        EpochKey::Settling { has_last } => Epoch::Settling {
+            last: has_last.then_some((base, Some(0))),
+        },
+        EpochKey::Settled { zero_reported } => Epoch::Settled { zero_reported },
+    };
+    LoopState::from_parts(dormancy, epoch, key.asked)
+}
+
+/// Exhaustively explores 100% of reachable `(Dormancy, Epoch, asked)` states of
+/// [`LoopState`] starting from `LoopState::server()`, `LoopState::client(false)`, and
+/// `LoopState::client(true)` across `on_report`, `on_framing`, `on_period_pause_drain`,
+/// `on_dormant_path_stats`, `tick_period`, and `report_to_send`/`note_settled_report`, proving:
+/// - `Dormancy::Disabled` never emits dormancy actions and never leaves `Disabled`;
+/// - `RecvMode::Draining(left)` stays within `1..=2` and never underflows;
+/// - `Framing::Wake` in `Dormancy::Enabled` always resets `Epoch::Settling { last: None }` (D166);
+/// - `FramingAction::EnableSending` fires only from `SendMode::Waking` on `Framing::Ready`;
+/// - `report_to_send(Some(0))` always re-emits `R = 0` once per settled epoch after wakeup (D166,
+///   D169).
+#[tokio::test(start_paused = true)]
+async fn model_check_fec_control_loop_state_dormancy_and_epoch() {
+    let base = tokio::time::Instant::now();
+    let ops = [
+        LoopOp::Report {
+            repairs: 0,
+            dormant: false,
+        },
+        LoopOp::Report {
+            repairs: 0,
+            dormant: true,
+        },
+        LoopOp::Report {
+            repairs: 4,
+            dormant: true,
+        },
+        LoopOp::Framing(Framing::Paused),
+        LoopOp::Framing(Framing::Wake),
+        LoopOp::Framing(Framing::Ready),
+        LoopOp::PeriodPauseDrain,
+        LoopOp::DormantPathStats { high_loss: false },
+        LoopOp::DormantPathStats { high_loss: true },
+        LoopOp::Tick {
+            reading: None,
+            fast: true,
+        },
+        LoopOp::Tick {
+            reading: None,
+            fast: false,
+        },
+        LoopOp::Tick {
+            reading: Some(0),
+            fast: false,
+        },
+        LoopOp::Tick {
+            reading: Some(4),
+            fast: false,
+        },
+    ];
+
+    let mut visited: BTreeSet<LoopStateKey> = BTreeSet::new();
+    let mut queue: VecDeque<LoopStateKey> = VecDeque::new();
+    for init in [
+        LoopState::server(),
+        LoopState::client(false),
+        LoopState::client(true),
+    ] {
+        let key = loop_state_key(&init);
+        if visited.insert(key) {
+            queue.push_back(key);
+        }
+    }
+
+    let mut transitions = 0usize;
+    let mut saw_enable_sending = false;
+    let mut saw_wake_reset = false;
+    let mut saw_drain_complete = false;
+    let mut saw_post_wake_zero_resend = false;
+
+    while let Some(key) = queue.pop_front() {
+        // State invariants at every reachable state.
+        if let DormancyKey::Enabled {
+            recv: RecvMode::Draining(left),
+            ..
+        } = key.dormancy
+        {
+            assert!((1..=2).contains(&left), "draining counter out of range");
+        }
+        let check = loop_state_from_key(key, base);
+        assert_eq!(
+            check.is_sending_dormant(),
+            matches!(
+                key.dormancy,
+                DormancyKey::Enabled {
+                    send: SendModeKey::Dormant,
+                    ..
+                }
+            )
+        );
+        assert_eq!(
+            check.is_receiving_framed(),
+            !matches!(
+                key.dormancy,
+                DormancyKey::Enabled {
+                    recv: RecvMode::Unframed,
+                    ..
+                }
+            )
+        );
+        if matches!(key.dormancy, DormancyKey::Enabled { .. })
+            && key.epoch
+                == (EpochKey::Settled {
+                    zero_reported: false,
+                })
+            && key.asked == Some(0)
+        {
+            assert_eq!(
+                check.report_to_send(Some(0)),
+                Some(0),
+                "settled R = 0 must re-send once after wakeup even when asked == Some(0)"
+            );
+        }
+
+        for &op in &ops {
+            let mut state = loop_state_from_key(key, base);
+            match op {
+                LoopOp::Report { repairs, dormant } => {
+                    let action = state.on_report(repairs, dormant, || (100, 0));
+                    if key.dormancy == DormancyKey::Disabled {
+                        assert_eq!(action, ReportAction::None);
+                        assert_eq!(state.dormancy(), Dormancy::Disabled);
+                    }
+                    if action == ReportAction::PauseSending {
+                        assert_eq!(repairs, 0);
+                        assert!(state.is_sending_dormant());
+                    }
+                    if action == ReportAction::SendWake {
+                        assert!(repairs > 0);
+                        assert!(matches!(
+                            state.dormancy(),
+                            Dormancy::Enabled {
+                                send: SendMode::Waking,
+                                ..
+                            }
+                        ));
+                    }
+                }
+                LoopOp::Framing(framing) => {
+                    let action = state.on_framing(framing);
+                    if key.dormancy == DormancyKey::Disabled {
+                        assert_eq!(action, FramingAction::None);
+                        assert_eq!(state.dormancy(), Dormancy::Disabled);
+                    }
+                    if framing == Framing::Wake
+                        && matches!(key.dormancy, DormancyKey::Enabled { .. })
+                    {
+                        assert_eq!(action, FramingAction::ResumeAndReady);
+                        assert_eq!(state.epoch(), Epoch::Settling { last: None });
+                        assert!(state.is_receiving_framed());
+                        saw_wake_reset = true;
+                    }
+                    if action == FramingAction::EnableSending {
+                        assert_eq!(framing, Framing::Ready);
+                        assert!(matches!(
+                            key.dormancy,
+                            DormancyKey::Enabled {
+                                send: SendModeKey::Waking,
+                                ..
+                            }
+                        ));
+                        assert!(matches!(
+                            state.dormancy(),
+                            Dormancy::Enabled {
+                                send: SendMode::Active,
+                                ..
+                            }
+                        ));
+                        saw_enable_sending = true;
+                    }
+                }
+                LoopOp::PeriodPauseDrain => {
+                    let disabled = state.on_period_pause_drain();
+                    if key.dormancy == DormancyKey::Disabled {
+                        assert!(!disabled);
+                    }
+                    if disabled {
+                        assert!(matches!(
+                            key.dormancy,
+                            DormancyKey::Enabled {
+                                recv: RecvMode::Draining(1),
+                                ..
+                            }
+                        ));
+                        assert!(!state.is_receiving_framed());
+                        saw_drain_complete = true;
+                    }
+                }
+                LoopOp::DormantPathStats { high_loss } => {
+                    let (sent, lost) = if high_loss { (200, 3) } else { (150, 1) };
+                    let wake = state.on_dormant_path_stats(sent, lost);
+                    if key.dormancy == DormancyKey::Disabled {
+                        assert!(!wake);
+                    }
+                    if wake {
+                        assert!(high_loss);
+                        assert!(matches!(
+                            key.dormancy,
+                            DormancyKey::Enabled {
+                                send: SendModeKey::Dormant,
+                                ..
+                            }
+                        ));
+                        assert!(matches!(
+                            state.dormancy(),
+                            Dormancy::Enabled {
+                                send: SendMode::Waking,
+                                ..
+                            }
+                        ));
+                    }
+                }
+                LoopOp::Tick { reading, fast } => {
+                    let newest = if fast { Some(16) } else { Some(1) };
+                    let period = state.tick_period(reading, newest, base + SETTLING_PERIOD);
+                    assert!(period == PERIOD || period == SETTLING_PERIOD);
+                    if reading.is_some() {
+                        assert_eq!(period, PERIOD);
+                        assert!(matches!(state.epoch(), Epoch::Settled { .. }));
+                    }
+                    if let Some(repairs) = state.report_to_send(reading) {
+                        if matches!(key.dormancy, DormancyKey::Enabled { .. })
+                            && repairs == 0
+                            && key.asked == Some(0)
+                        {
+                            saw_post_wake_zero_resend = true;
+                        }
+                        state.asked = Some(repairs);
+                        state.note_settled_report(repairs);
+                    }
+                }
+            }
+
+            let next = loop_state_key(&state);
+            transitions += 1;
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+
+    assert!(
+        saw_enable_sending && saw_wake_reset && saw_drain_complete && saw_post_wake_zero_resend,
+        "BFS must cover EnableSending, Wake epoch reset, Draining->Unframed, and post-wake R=0"
+    );
+    assert!(
+        visited.len() >= 80 && transitions >= 1000,
+        "unexpectedly small LoopState graph: visited={}, transitions={transitions}",
         visited.len()
     );
 }

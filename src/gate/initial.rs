@@ -242,7 +242,7 @@ fn open_with(keys: &ClientInitialKeys, datagram: &[u8], header: &InitialHeader) 
 
 /// One Initial packet the gate opened: its frames, and what the hold compares between the packets
 /// of a flight.
-pub(super) struct Opened {
+pub(crate) struct Opened {
     pub(super) frames: BytesMut,
     pub(super) packet: Packet,
 }
@@ -250,18 +250,18 @@ pub(super) struct Opened {
 /// What quinn-proto checks of an Initial packet before it reads the packet's frames into a
 /// connection, as the hold compares it between the packets of one flight (`hold::read_alike`).
 #[derive(Debug)]
-pub(super) struct Packet {
+pub(crate) struct Packet {
     /// The Packet Number field once header protection is removed, which the gate opened the packet
     /// under as the whole number.
-    pub(super) number: u64,
+    pub(crate) number: u64,
     /// How many bytes the Packet Number field takes, one to four.
-    pub(super) number_length: usize,
+    pub(crate) number_length: usize,
     /// The Reserved Bits once header protection is removed.
-    pub(super) reserved: u8,
+    pub(crate) reserved: u8,
     /// The Source Connection ID, as a range into the datagram.
-    pub(super) scid: Range<usize>,
+    pub(crate) scid: Range<usize>,
     /// The Token field, as a range into the datagram.
-    pub(super) token: Range<usize>,
+    pub(crate) token: Range<usize>,
 }
 
 impl Packet {
