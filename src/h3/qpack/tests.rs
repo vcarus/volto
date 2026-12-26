@@ -306,6 +306,36 @@ fn a_field_section_past_the_limit_is_refused() {
     );
 }
 
+/// Truncation still reports `QPACK_DECOMPRESSION_FAILED` even when the declared non-Huffman
+/// literal length already exceeds `max_section_size`, while a complete oversized literal reports
+/// `FieldSectionTooLarge`.
+#[test]
+fn oversized_truncated_literal_still_reports_decompression_failed() {
+    // Name-reference literal (`:path`) declaring 512 plain bytes with only 4 present.
+    let mut name_ref = BytesMut::new();
+    encode(&mut name_ref, [(&b":path"[..], &vec![b'a'; 512][..])]);
+    let complete = decode(&name_ref, 256).expect_err("complete oversized literal is 431");
+    assert_eq!(complete.code(), Code::H3_EXCESSIVE_LOAD);
+    assert!(complete.is_field_section_too_large());
+
+    let truncated_ref = decode(&name_ref[..10], 256).expect_err("truncated wins over 431");
+    assert_eq!(truncated_ref.code(), Code::QPACK_DECOMPRESSION_FAILED);
+    assert!(!truncated_ref.is_connection_error());
+
+    // Literal-name field whose 512-byte name alone exceeds `max_section_size`, with a truncated
+    // value: truncation of the value must still beat `FieldSectionTooLarge`.
+    let mut lit_name = BytesMut::new();
+    encode(&mut lit_name, [(&vec![b'x'; 512][..], &vec![b'v'; 64][..])]);
+    let complete_lit = decode(&lit_name, 256).expect_err("complete oversized literal is 431");
+    assert_eq!(complete_lit.code(), Code::H3_EXCESSIVE_LOAD);
+    assert!(complete_lit.is_field_section_too_large());
+
+    let truncated_lit =
+        decode(&lit_name[..lit_name.len() - 1], 256).expect_err("truncated value wins over 431");
+    assert_eq!(truncated_lit.code(), Code::QPACK_DECOMPRESSION_FAILED);
+    assert!(!truncated_lit.is_connection_error());
+}
+
 /// The size formula of RFC 9114 §4.2.2 counts 32 bytes of overhead per field, so a section of many
 /// tiny fields is bounded too.
 #[test]

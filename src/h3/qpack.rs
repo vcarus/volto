@@ -44,10 +44,19 @@ pub struct Field {
     pub value: Cow<'static, [u8]>,
 }
 
+/// One field line's contribution to the field section size (RFC 9114 §4.2.2), saturating so
+/// extreme lengths never wrap.
+fn field_size(name_len: usize, value_len: usize) -> u64 {
+    len_u64(name_len)
+        .saturating_add(len_u64(value_len))
+        .saturating_add(FIELD_OVERHEAD)
+}
+
 impl Field {
     /// The field's contribution to the field section size (RFC 9114 §4.2.2).
+    #[cfg(test)]
     fn size(&self) -> u64 {
-        len_u64(self.name.len()) + len_u64(self.value.len()) + FIELD_OVERHEAD
+        field_size(self.name.len(), self.value.len())
     }
 }
 
@@ -212,6 +221,10 @@ pub(in crate::h3) fn decode_each(
                 return Err(dynamic_reference());
             }
             let (name, value) = static_entry(index)?;
+            size = size.saturating_add(field_size(name.len(), value.len()));
+            if size > max_section_size {
+                return Err(section_too_large(max_section_size));
+            }
             Field {
                 name: Cow::Borrowed(name),
                 value: Cow::Borrowed(value),
@@ -224,16 +237,71 @@ pub(in crate::h3) fn decode_each(
                 return Err(dynamic_reference());
             }
             let (name, _) = static_entry(index)?;
+            let value = match reader.take_raw_string(7)? {
+                RawString::Plain(literal) => {
+                    size = size.saturating_add(field_size(name.len(), literal.len()));
+                    if size > max_section_size {
+                        return Err(section_too_large(max_section_size));
+                    }
+                    literal.to_vec()
+                }
+                RawString::Huffman(literal) => {
+                    let decoded = huffman::decode(literal)?;
+                    size = size.saturating_add(field_size(name.len(), decoded.len()));
+                    if size > max_section_size {
+                        return Err(section_too_large(max_section_size));
+                    }
+                    decoded
+                }
+            };
             Field {
                 name: Cow::Borrowed(name),
-                value: Cow::Owned(reader.take_string(7)?),
+                value: Cow::Owned(value),
             }
         } else if first & 0b1110_0000 == 0b0010_0000 {
             // 4.5.6. Literal Field Line With Literal Name:
             // | 0 | 0 | 1 | N | H | Name Length (3+) |
+            let raw_name = reader.take_raw_string(3)?;
+            let raw_value = reader.take_raw_string(7)?;
+            // Decode any Huffman half first so QPACK_DECOMPRESSION_FAILED wins over
+            // FieldSectionTooLarge, then check the section limit before copying plain literals.
+            let (name, value) = match (raw_name, raw_value) {
+                (RawString::Plain(name), RawString::Plain(value)) => {
+                    size = size.saturating_add(field_size(name.len(), value.len()));
+                    if size > max_section_size {
+                        return Err(section_too_large(max_section_size));
+                    }
+                    (name.to_vec(), value.to_vec())
+                }
+                (RawString::Huffman(name), RawString::Plain(value)) => {
+                    let name = huffman::decode(name)?;
+                    size = size.saturating_add(field_size(name.len(), value.len()));
+                    if size > max_section_size {
+                        return Err(section_too_large(max_section_size));
+                    }
+                    (name, value.to_vec())
+                }
+                (RawString::Plain(name), RawString::Huffman(value)) => {
+                    let value = huffman::decode(value)?;
+                    size = size.saturating_add(field_size(name.len(), value.len()));
+                    if size > max_section_size {
+                        return Err(section_too_large(max_section_size));
+                    }
+                    (name.to_vec(), value)
+                }
+                (RawString::Huffman(name), RawString::Huffman(value)) => {
+                    let name = huffman::decode(name)?;
+                    let value = huffman::decode(value)?;
+                    size = size.saturating_add(field_size(name.len(), value.len()));
+                    if size > max_section_size {
+                        return Err(section_too_large(max_section_size));
+                    }
+                    (name, value)
+                }
+            };
             Field {
-                name: Cow::Owned(reader.take_string(3)?),
-                value: Cow::Owned(reader.take_string(7)?),
+                name: Cow::Owned(name),
+                value: Cow::Owned(value),
             }
         } else {
             // 4.5.3. Indexed Field Line With Post-Base Index and 4.5.5. Literal Field Line With
@@ -242,14 +310,6 @@ pub(in crate::h3) fn decode_each(
             return Err(dynamic_reference());
         };
 
-        size += field.size();
-        if size > max_section_size {
-            // Not a QPACK failure: the section decoded, it is simply larger than what
-            // SETTINGS_MAX_FIELD_SECTION_SIZE told the peer to send.
-            return Err(Violation::field_section_too_large(format!(
-                "field section exceeds the advertised {max_section_size} bytes"
-            )));
-        }
         on_field(field)?;
     }
 
@@ -386,6 +446,19 @@ fn stream_error(detail: &'static str) -> Violation {
     Violation::stream(Code::QPACK_DECOMPRESSION_FAILED, detail)
 }
 
+/// Exceeding `SETTINGS_MAX_FIELD_SECTION_SIZE` is a stream-level 431, not a QPACK failure.
+fn section_too_large(max_section_size: u64) -> Violation {
+    Violation::field_section_too_large(format!(
+        "field section exceeds the advertised {max_section_size} bytes"
+    ))
+}
+
+/// A wire-validated string literal before copying or Huffman decoding.
+enum RawString<'a> {
+    Plain(&'a [u8]),
+    Huffman(&'a [u8]),
+}
+
 /// A cursor over an encoded field section.
 struct Reader<'a> {
     buf: &'a [u8],
@@ -452,8 +525,10 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Reads a string literal: a length with an `H` bit above it, then bytes.
-    fn take_string(&mut self, prefix_bits: u32) -> Result<Vec<u8>, Violation> {
+    /// Reads a string literal's wire framing: a length with an `H` bit above it, then slices the
+    /// payload without allocating so callers can reject oversized non-Huffman literals before
+    /// copying.
+    fn take_raw_string(&mut self, prefix_bits: u32) -> Result<RawString<'a>, Violation> {
         let (flags, length) = self.take_int(prefix_bits)?;
         let length = usize::try_from(length).map_err(|_| truncated())?;
         if self.buf.len() < length {
@@ -465,9 +540,9 @@ impl<'a> Reader<'a> {
 
         // The Huffman bit is the one immediately above the length prefix.
         if flags & 1 == 0 {
-            Ok(literal.to_vec())
+            Ok(RawString::Plain(literal))
         } else {
-            huffman::decode(literal)
+            Ok(RawString::Huffman(literal))
         }
     }
 }
