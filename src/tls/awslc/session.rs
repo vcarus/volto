@@ -115,8 +115,8 @@ pub(super) fn start(
     let shared = Arc::new(SessionShared::new(shared));
     // SAFETY: `ssl` is fresh and owned here. The QUIC method table is a static; AWS-LC copies the
     // transport parameters. `index` is not negative (`session_index`), so `SSL_set_ex_data` does
-    // not abort. The ex_data value is the address of the `Shared` allocation, which the `Session`
-    // returned below keeps alive until after the SSL is freed (field order of `Session`).
+    // not abort. The ex_data value is the address of the `SessionShared` allocation, which the
+    // `Session` returned below keeps alive until after the SSL is freed (field order of `Session`).
     unsafe {
         match side {
             Side::Server => {

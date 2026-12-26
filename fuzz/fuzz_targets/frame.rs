@@ -55,10 +55,8 @@ fuzz_target!(|data: &[u8]| {
         loop {
             match decoder.next_item() {
                 Ok(Some(item)) => {
-                    if promote {
-                        if let Item::Frame(Frame::Headers(_)) = item {
-                            decoder.connect_completed();
-                        }
+                    if promote && let Item::Frame(Frame::Headers(_)) = item {
+                        decoder.connect_completed();
                     }
                 }
                 Ok(None) => break,
