@@ -247,7 +247,8 @@ mod tests {
             sent: Some(noop_sent),
             release: Some(noop_release),
         };
-        let cases: [(&str, fn(&mut RawCallbacks)); 6] = [
+        type ClearCallback = fn(&mut RawCallbacks);
+        let cases: [(&str, ClearCallback); 6] = [
             ("recv", |cb| cb.recv = None),
             ("recv_end", |cb| cb.recv_end = None),
             ("event", |cb| cb.event = None),
