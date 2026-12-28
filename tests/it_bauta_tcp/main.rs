@@ -1606,3 +1606,236 @@ async fn a_stopped_socks5_proxy_refuses_new_tunnels_at_once_in_retarget() {
     bauta.stop();
     bauta.ends().await;
 }
+
+/// While four bulk uploads fill `bauta`'s 10 MB `send_window` over a shaped uplink (0.5 MB/s,
+/// 30 ms one-way delay), new tunnels' first 2 KiB DATA frame (standing in for a TLS ClientHello)
+/// is admitted immediately through `ANSWER_ROOM` instead of waiting behind queued bulk chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tunnels_first_small_upload_is_admitted_beside_bulk_uploads() {
+    use std::sync::Mutex;
+    use tokio::net::{TcpListener, UdpSocket};
+    use tokio::sync::mpsc;
+
+    const BULK: usize = 4;
+    const PROBES: usize = 8;
+    const HELLO_LEN: usize = 2 * 1024;
+    const RATE: f64 = 0.5e6;
+    const DELAY: Duration = Duration::from_millis(30);
+    const QUEUE: usize = 60_000;
+    const BOUND_MS: u128 = 350;
+    const PATH_FLOOR: f64 = 250_000.0;
+
+    fn paced_leg(
+        out: Arc<UdpSocket>,
+        to: impl Fn() -> Option<SocketAddr> + Send + 'static,
+        carried: Arc<AtomicUsize>,
+        tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    ) -> mpsc::UnboundedSender<Vec<u8>> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (paced_tx, mut paced_rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        tasks.push(tokio::spawn({
+            let queued = queued.clone();
+            async move {
+                while let Some(pkt) = rx.recv().await {
+                    if queued.load(Ordering::Relaxed) + pkt.len() > QUEUE {
+                        continue;
+                    }
+                    queued.fetch_add(pkt.len(), Ordering::Relaxed);
+                    if in_tx.send(pkt).is_err() {
+                        return;
+                    }
+                }
+            }
+        }));
+        tasks.push(tokio::spawn(async move {
+            let mut next = tokio::time::Instant::now();
+            while let Some(pkt) = in_rx.recv().await {
+                let now = tokio::time::Instant::now();
+                let floor = now - Duration::from_millis(5);
+                if next < floor {
+                    next = floor;
+                }
+                if next > now {
+                    tokio::time::sleep_until(next).await;
+                }
+                #[allow(clippy::as_conversions)]
+                let len = pkt.len() as f64;
+                next += Duration::from_secs_f64(len / RATE);
+                queued.fetch_sub(pkt.len(), Ordering::Relaxed);
+                let due = tokio::time::Instant::now() + DELAY;
+                if paced_tx.send((due, pkt)).is_err() {
+                    return;
+                }
+            }
+        }));
+        tasks.push(tokio::spawn(async move {
+            while let Some((due, pkt)) = paced_rx.recv().await {
+                tokio::time::sleep_until(due).await;
+                if let Some(to) = to() {
+                    let _ = out.send_to(&pkt, to).await;
+                    carried.fetch_add(pkt.len(), Ordering::Relaxed);
+                }
+            }
+        }));
+        tx
+    }
+
+    let server = TestServer::start_with(&format!(
+        "{}[limits]\nmax_targets_per_conn = 512\n{ALLOW_PRIVATE}",
+        obfuscation(OBFUSCATION_KEY),
+    ))
+    .await;
+
+    // Shaped UDP proxy between `bauta` and `server`.
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind front"));
+    let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind back"));
+    let shaped_addr = front.local_addr().expect("front addr");
+    let client_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+    let up_carried = Arc::new(AtomicUsize::new(0));
+    let mut shaper_tasks = Vec::new();
+    let server_addr = server.addr;
+    let up = paced_leg(
+        back.clone(),
+        move || Some(server_addr),
+        up_carried.clone(),
+        &mut shaper_tasks,
+    );
+    let down = paced_leg(
+        front.clone(),
+        {
+            let client_addr = client_addr.clone();
+            move || *client_addr.lock().expect("client addr")
+        },
+        Arc::default(),
+        &mut shaper_tasks,
+    );
+    shaper_tasks.push(tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while let Ok((n, from)) = front.recv_from(&mut buf).await {
+            *client_addr.lock().expect("client addr") = Some(from);
+            if up.send(buf[..n].to_vec()).is_err() {
+                return;
+            }
+        }
+    }));
+    shaper_tasks.push(tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while let Ok((n, _)) = back.recv_from(&mut buf).await {
+            if down.send(buf[..n].to_vec()).is_err() {
+                return;
+            }
+        }
+    }));
+
+    // Local TCP sink for bulk uploads.
+    let sink_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind sink");
+    let sink_addr = sink_listener.local_addr().expect("sink addr");
+    let sink_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = sink_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+
+    // Local TCP target for probes: reads `HELLO_LEN` bytes and replies with 1 byte.
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind probe");
+    let probe_addr = probe_listener.local_addr().expect("probe addr");
+    let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel::<Instant>();
+    let probe_target = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = probe_listener.accept().await {
+            let arrived_tx = arrived_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; HELLO_LEN];
+                if sock.read_exact(&mut buf).await.is_ok() {
+                    let _ = arrived_tx.send(Instant::now());
+                    let _ = sock.write_all(&[0x01]).await;
+                }
+            });
+        }
+    });
+
+    let text = with_obfuscation(
+        &config_text_on(
+            shaped_addr,
+            &server.ca,
+            "unused",
+            "127.0.0.1:0",
+            Some("socket"),
+        ),
+        OBFUSCATION_KEY,
+    );
+    let mut bauta = start_bauta_with(TempDir::new("bauta-first-data-up"), &text).await;
+
+    let mut bulk_writers = Vec::with_capacity(BULK);
+    for _ in 0..BULK {
+        let (mut sock, reply) = connect_to(bauta.addr, sink_addr).await;
+        assert_eq!(reply, SUCCEEDED);
+        bulk_writers.push(tokio::spawn(async move {
+            let chunk = vec![0x5au8; 64 * 1024];
+            while sock.write_all(&chunk).await.is_ok() {}
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let carried_before = up_carried.load(Ordering::Relaxed);
+    let started = Instant::now();
+
+    let mut probe_sockets = Vec::with_capacity(PROBES);
+    for _ in 0..PROBES {
+        let (sock, reply) = connect_to(bauta.addr, probe_addr).await;
+        assert_eq!(reply, SUCCEEDED);
+        probe_sockets.push(sock);
+    }
+
+    let sent = Instant::now();
+    let hello = vec![0x16u8; HELLO_LEN];
+    for sock in &mut probe_sockets {
+        sock.write_all(&hello).await.expect("write ClientHello");
+    }
+    let mut lags = Vec::with_capacity(PROBES);
+    for _ in 0..PROBES {
+        let at = tokio::time::timeout(Duration::from_secs(15), arrived_rx.recv())
+            .await
+            .expect("probe ClientHello must arrive at target")
+            .expect("channel open");
+        lags.push(at.saturating_duration_since(sent).as_millis());
+    }
+    lags.sort_unstable();
+    let seconds = started.elapsed().as_secs_f64();
+    let up_bytes = up_carried.load(Ordering::Relaxed) - carried_before;
+
+    for w in bulk_writers {
+        w.abort();
+    }
+    for t in shaper_tasks {
+        t.abort();
+    }
+    sink_task.abort();
+    probe_target.abort();
+    bauta.stop();
+    bauta.ends().await;
+
+    #[allow(clippy::as_conversions)]
+    let rate = up_bytes as f64 / seconds;
+    let median = lags[lags.len() / 2];
+    println!(
+        "first_data_uplink: n={} median {} max {} ms | up path {:.2} MB/s | all={lags:?}",
+        lags.len(),
+        median,
+        lags.last().copied().unwrap_or(0),
+        rate / 1e6,
+    );
+
+    assert!(
+        rate >= PATH_FLOOR,
+        "uplink path carried {rate:.0} B/s during probes, below {PATH_FLOOR}"
+    );
+    assert!(
+        median <= BOUND_MS,
+        "median uplink first-DATA lag was {median} ms, above {BOUND_MS} ms: {lags:?}"
+    );
+}

@@ -282,6 +282,29 @@ async fn spawn_endless_source() -> OwnedTarget {
     OwnedTarget { addr, task }
 }
 
+/// A TCP target that reads `request_len` bytes (e.g. a TLS ClientHello) and immediately writes
+/// `response_len` bytes (e.g. a TLS ServerHello) back.
+async fn spawn_greeting_target(request_len: usize, response_len: usize) -> OwnedTarget {
+    use tokio::io::AsyncReadExt as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind greeting target");
+    let addr = listener.local_addr().expect("greeting address");
+    let task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut req = vec![0u8; request_len];
+                if socket.read_exact(&mut req).await.is_ok() {
+                    let resp = vec![0x42u8; response_len];
+                    let _ = socket.write_all(&resp).await;
+                }
+            });
+        }
+    });
+    OwnedTarget { addr, task }
+}
+
 /// What one cell sets up.
 #[derive(Clone, Copy)]
 struct Setup {
@@ -542,6 +565,123 @@ async fn a_200_is_written_at_once_beside_bulk_downloads() {
 /// probes run: half the rate of the path. With no bulk tunnels the path carried 2,100 to 2,600 bytes
 /// a second in three runs.
 const PATH_FLOOR: f64 = 250_000.0;
+
+/// A new tunnel's first small response DATA frame (4 KiB, standing in for a TLS ServerHello) is
+/// admitted into `ANSWER_ROOM` beside eight bulk downloads that fill the server's 10 MB
+/// `send_window`, completing its round trip without waiting behind queued bulk chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tunnels_first_small_data_is_admitted_beside_bulk_downloads() {
+    const PROBES: usize = 8;
+    const REQ_LEN: usize = 2 * 1024;
+    const RESP_LEN: usize = 4 * 1024;
+    // Physical wire floor on the 0.5 MB/s, 60 kB-queue path is ~240 to 390 ms; without
+    // `ANSWER_ROOM` admission the median round trip exceeded 1,300 ms behind bulk downloads.
+    const BOUND_MS: u128 = 600;
+
+    let mut server = TestServer::start_with(&format!(
+        "[limits]\nmax_targets_per_conn = 512\n{ALLOW_PRIVATE}"
+    ))
+    .await;
+    let shaped = shaper(
+        server.addr,
+        Path {
+            rate: 0.5e6,
+            delay: Duration::from_millis(30),
+            queue: 60_000,
+            loss_ppm: 0,
+        },
+    )
+    .await;
+    server.addr = shaped.addr;
+    let delivered = shaped.delivered.clone();
+    let source = spawn_endless_source().await;
+    let greeting = spawn_greeting_target(REQ_LEN, RESP_LEN).await;
+
+    let mut transport = quicapi::TransportConfig::default();
+    transport.receive_window((16 * MIB).into());
+    transport.stream_receive_window((12 * MIB).into());
+    let mut client = H3Client::connect_with_transport(&server, transport).await;
+
+    let mut readers = Vec::new();
+    for _ in 0..8 {
+        let mut stream = client
+            .send
+            .send_request(connect_request(&source.addr.to_string()))
+            .await
+            .expect("send bulk CONNECT");
+        stream.recv_response().await.expect("bulk 200");
+        readers.push(tokio::spawn(async move {
+            while stream.recv_data().await.is_ok_and(|d| d.is_some()) {}
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let delivered_before = delivered.load(Ordering::Relaxed);
+    let started = Instant::now();
+
+    let mut streams = Vec::with_capacity(PROBES);
+    for _ in 0..PROBES {
+        let mut stream = client
+            .send
+            .send_request(connect_request(&greeting.addr.to_string()))
+            .await
+            .expect("send probe CONNECT");
+        stream.recv_response().await.expect("probe 200");
+        streams.push(stream);
+    }
+
+    let req = bytes::Bytes::from(vec![0x16u8; REQ_LEN]);
+    let mut tasks = Vec::with_capacity(PROBES);
+    for mut stream in streams {
+        let req = req.clone();
+        tasks.push(tokio::spawn(async move {
+            let sent = Instant::now();
+            stream.send_data(req).await.expect("send ClientHello");
+            let mut got = 0usize;
+            while got < RESP_LEN {
+                let chunk = tokio::time::timeout(Duration::from_secs(15), stream.recv_data())
+                    .await
+                    .expect("ServerHello must arrive")
+                    .expect("recv_data")
+                    .expect("stream must not end before ServerHello");
+                got += chunk.len();
+            }
+            sent.elapsed().as_millis()
+        }));
+    }
+
+    let mut rtts = Vec::with_capacity(PROBES);
+    for task in tasks {
+        rtts.push(task.await.expect("probe task"));
+    }
+    rtts.sort_unstable();
+    let seconds = started.elapsed().as_secs_f64();
+    let path_bytes = delivered.load(Ordering::Relaxed) - delivered_before;
+    for reader in readers {
+        reader.abort();
+    }
+
+    #[allow(clippy::as_conversions)]
+    let rate = path_bytes as f64 / seconds;
+    println!(
+        "first_data_downlink: n={} median {} p90 {} max {} ms | path {:.2} MB/s",
+        rtts.len(),
+        at(&rtts, 0.5),
+        at(&rtts, 0.9),
+        rtts.last().copied().unwrap_or(0),
+        rate / 1e6,
+    );
+
+    assert!(
+        rate >= PATH_FLOOR,
+        "path carried {rate:.0} B/s during probes, below {PATH_FLOOR}"
+    );
+    let median = at(&rtts, 0.5);
+    assert!(
+        median <= BOUND_MS,
+        "median first-DATA round trip was {median} ms, above {BOUND_MS} ms: {rtts:?}"
+    );
+}
 
 /// An answer the client does not take holds the relays of its own connection until it lapses, and
 /// no longer.

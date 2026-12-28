@@ -30,15 +30,18 @@ use tokio::sync::watch;
 
 use super::handle::Handle;
 
-/// Bytes added to the connection's send window while an answer is being written.
+/// Bytes added to the connection's send window while an answer or a split tunnel stream's first
+/// small DATA frame is being admitted.
 ///
 /// An answer is one HEADERS frame. A 200 is tens of bytes, and a refusal that carries a
-/// `Proxy-Status` field is a few hundred. So 64 KiB holds a few hundred answers written at once.
-/// Relays do not take any of it: they hold their next write while an answer is being written.
+/// `Proxy-Status` field is a few hundred. A split tunnel stream's first DATA frame up to 16 KiB
+/// also takes at most one non-blocking poll inside this room so initial tunnel handshakes do not
+/// wait behind bulk relays (`stream::Writer::send_data_in_place`). Ongoing relays do not take any
+/// of it: they hold their next write while the room is active.
 ///
 /// It is room above the send window, not a share inside it. Relay data keeps exactly the send
 /// window it had (D47). The bound on what one connection holds unacknowledged becomes the send
-/// window plus this, for as long as an answer is being written.
+/// window plus this, for as long as the room is open.
 ///
 /// Public, through `h3api`, so the documentation of the send window can name it.
 pub const ANSWER_ROOM: u64 = 64 * 1024;
@@ -75,7 +78,7 @@ pub(super) struct Answering {
 ///
 /// Saturates at `u64::MAX` so release builds with `overflow-checks = true` never panic if `base`
 /// is within [`ANSWER_ROOM`] of the maximum.
-const fn window_for(base: u64, count: usize) -> u64 {
+pub(in crate::h3) const fn window_for(base: u64, count: usize) -> u64 {
     if count > 0 {
         base.saturating_add(ANSWER_ROOM)
     } else {
@@ -84,13 +87,13 @@ const fn window_for(base: u64, count: usize) -> u64 {
 }
 
 /// Counts one more answer in flight and returns the raised send window on the `0 -> 1` edge.
-fn step_start(base: u64, count: &mut usize) -> Option<u64> {
+pub(in crate::h3) fn step_start(base: u64, count: &mut usize) -> Option<u64> {
     *count = count.checked_add(1).expect("answer count overflow");
     (*count == 1).then(|| window_for(base, *count))
 }
 
 /// Counts one fewer answer in flight and returns `base` on the `1 -> 0` edge.
-fn step_drop(base: u64, count: &mut usize) -> Option<u64> {
+pub(in crate::h3) fn step_drop(base: u64, count: &mut usize) -> Option<u64> {
     *count = count
         .checked_sub(1)
         .expect("answer count underflow on drop");

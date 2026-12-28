@@ -200,6 +200,20 @@ async fn write_unless_answering(
     .await
 }
 
+/// Maximum payload length for which a split stream's first DATA frame is offered a single
+/// non-blocking poll inside [`ANSWER_ROOM`](crate::h3::answers::ANSWER_ROOM).
+///
+/// Matches `RELAY_BUF_SIZE` and `MAX_UNANSWERED` (16 KiB) so a new tunnel's initial handshake
+/// payload (such as TLS `ClientHello` or `ServerHello`) enters quinn without waiting behind bulk
+/// relays on a full `send_window`, while larger first writes fall through to the normal path.
+const FIRST_DATA_MAX_PAYLOAD: usize = 16 * 1024;
+
+/// Consumes a writer's one-shot first-DATA flag and reports whether a non-empty payload up to
+/// [`FIRST_DATA_MAX_PAYLOAD`] is eligible for a single non-blocking poll inside `ANSWER_ROOM`.
+fn take_first_data_room(first_data: &mut bool, payload_len: usize) -> bool {
+    std::mem::take(first_data) && payload_len > 0 && payload_len <= FIRST_DATA_MAX_PAYLOAD
+}
+
 /// The sending half of a split request stream.
 pub struct Writer {
     handle: Handle,
@@ -207,6 +221,9 @@ pub struct Writer {
     /// The count of answers being written on the connection, which [`Self::send_data_in_place`]
     /// waits on and reads to give way to them (D136).
     answers: watch::Receiver<usize>,
+    /// Whether the next [`Self::send_data_in_place`] call is the stream's first DATA frame and
+    /// therefore eligible for a single non-blocking poll inside `ANSWER_ROOM`.
+    first_data: bool,
 }
 
 impl Writer {
@@ -216,6 +233,7 @@ impl Writer {
             handle: handle.clone(),
             send,
             answers: handle.shared.answers.subscribe(),
+            first_data: true,
         }
     }
 
@@ -258,6 +276,17 @@ impl Writer {
     /// before quinn's, so the two locks are always taken in the same order. A step that waits for
     /// its stream's own credit is not woken by the raise, and cannot write either.
     ///
+    /// # First small DATA frame admission
+    ///
+    /// A `Writer` exists only for a split tunnel stream whose `HEADERS` already completed. On its
+    /// first `send_data_in_place` call, if the payload is at most `FIRST_DATA_MAX_PAYLOAD`
+    /// (16 KiB), it acquires `Answering` for a single synchronous poll of
+    /// `quinn::SendStream::write_chunks` and drops the guard before any `.await` suspension. When
+    /// only `send_window` was full and `ANSWER_ROOM` plus peer flow control have room, the frame
+    /// is accepted immediately without waiting behind bulk relays. When peer stream credit or
+    /// `ANSWER_ROOM` is exhausted, the guard drops at once without holding sibling relays and any
+    /// remaining bytes finish through the normal loop below.
+    ///
     /// # Panics
     ///
     /// If `block` holds nothing behind its room: a caller with no payload has reached EOF and has
@@ -267,8 +296,25 @@ impl Writer {
             handle,
             send,
             answers,
+            first_data,
         } = self;
+        let payload_len = block.len().saturating_sub(frame::DATA_HEADER_ROOM);
         let mut frame = [frame::seal_data(block)];
+        if take_first_data_room(first_data, payload_len) {
+            // Single synchronous poll inside `ANSWER_ROOM`: `_answering` drops before any `.await`
+            // suspension, so a peer with zero stream credit never holds sibling relays.
+            let first_poll = {
+                let _answering = crate::h3::answers::Answering::start(handle);
+                std::future::poll_fn(|cx| {
+                    let mut write = std::pin::pin!(send.write_chunks(&mut frame));
+                    std::task::Poll::Ready(write.as_mut().poll(cx))
+                })
+                .await
+            };
+            if let std::task::Poll::Ready(Err(error)) = first_poll {
+                return Err(handle.interpret_stream(error.into()));
+            }
+        }
         while !frame[0].is_empty() {
             // Fast path when no answer is in flight: take the watch read lock once instead of
             // calling `wait_for` first. `None` means an answer is in flight, so wait until the
@@ -362,78 +408,61 @@ impl Writer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::h3::message::FieldValue;
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{FIRST_DATA_MAX_PAYLOAD, take_first_data_room};
+    use crate::h3::answers::{ANSWER_ROOM, step_drop, step_start, window_for};
 
-    #[test]
-    fn static_response_frames_match_dynamic_encoder_byte_for_byte() {
-        let cases: [(Status, &[(&str, &str)]); 12] = [
-            (Status::OK, &[]),
-            (Status::OK, &[("capsule-protocol", "?1")]),
-            (Status::BAD_REQUEST, &[]),
-            (
-                Status::FORBIDDEN,
-                &[("proxy-status", "volto; error=destination_ip_prohibited")],
-            ),
-            (
-                Status::FORBIDDEN,
-                &[("proxy-status", "volto; error=http_request_denied")],
-            ),
-            (
-                Status::PROXY_AUTHENTICATION_REQUIRED,
-                &[("proxy-authenticate", "Basic realm=\"proxy\"")],
-            ),
-            (Status::REQUEST_HEADER_FIELDS_TOO_LARGE, &[]),
-            (
-                Status::INTERNAL_SERVER_ERROR,
-                &[("proxy-status", "volto; error=proxy_internal_error")],
-            ),
-            (Status::NOT_IMPLEMENTED, &[]),
-            (
-                Status::BAD_GATEWAY,
-                &[("proxy-status", "volto; error=dns_error")],
-            ),
-            (
-                Status::SERVICE_UNAVAILABLE,
-                &[("proxy-status", "volto; error=connection_limit_reached")],
-            ),
-            (
-                Status::GATEWAY_TIMEOUT,
-                &[("proxy-status", "volto; error=dns_timeout")],
-            ),
-        ];
+    /// Proves over all symbolic `base: u64`, payload lengths `len1`/`len2`/`len3: usize`, and
+    /// overlapping `active_answers <= 16` that `take_first_data_room` consumes `first_data`
+    /// unconditionally on the first call, admits iff `1 <= len1 <= FIRST_DATA_MAX_PAYLOAD`, never
+    /// admits a second or third write, and that a synchronous `step_start`/`step_drop` pair
+    /// restores `window_for(base, active_answers)` identically at every overlap depth (D136,
+    /// D169). Kept inside `src/h3/` so HTTP/3 internals stay behind `src/h3api.rs` (D78).
+    #[kani::proof]
+    fn proof_writer_first_data_room_single_shot_and_conservation() {
+        let base: u64 = kani::any();
+        let len1: usize = kani::any();
+        let len2: usize = kani::any();
+        let len3: usize = kani::any();
+        let active_answers: usize = kani::any();
+        kani::assume(active_answers <= 16);
 
-        for (status, pairs) in cases {
-            let mut fields = Fields::new();
-            for (name, value) in pairs {
-                fields.append(*name, FieldValue::parse(value.as_bytes()).expect("valid"));
+        let mut first_data = true;
+        let admitted1 = take_first_data_room(&mut first_data, len1);
+        assert!(!first_data);
+        assert!(admitted1 == (len1 > 0 && len1 <= FIRST_DATA_MAX_PAYLOAD));
+
+        if admitted1 {
+            let mut count = active_answers;
+            let before_window = window_for(base, count);
+            let expected_raised = base.saturating_add(ANSWER_ROOM);
+
+            let raised = step_start(base, &mut count);
+            assert!(count == active_answers + 1);
+            if active_answers == 0 {
+                assert!(matches!(raised, Some(window) if window == expected_raised));
+            } else {
+                assert!(raised.is_none());
             }
-            let fast = static_response_frame(status, &fields)
-                .unwrap_or_else(|| panic!("expected fast path for {status} {pairs:?}"));
-            let encoded = headers_frame(
-                std::iter::once((&b":status"[..], status.as_str().as_bytes())).chain(
-                    fields
-                        .iter()
-                        .map(|(name, value)| (name.as_bytes(), value.as_bytes())),
-                ),
-            );
-            assert_eq!(fast, encoded, "mismatch for {status} {pairs:?}");
+            assert!(window_for(base, count) == expected_raised);
+
+            let restored = step_drop(base, &mut count);
+            assert!(count == active_answers);
+            if active_answers == 0 {
+                assert!(matches!(restored, Some(window) if window == base));
+            } else {
+                assert!(restored.is_none());
+            }
+            assert!(window_for(base, count) == before_window);
         }
 
-        // Non-matching status, dynamic next-hop values, or extra fields fall back to the dynamic
-        // encoder.
-        assert!(static_response_frame(Status::FORBIDDEN, &Fields::new()).is_none());
-        let mut dynamic_hop = Fields::new();
-        dynamic_hop.append(
-            "proxy-status",
-            FieldValue::from_static("volto; error=connection_refused; next-hop=\"192.0.2.1:443\""),
-        );
-        assert!(static_response_frame(Status::BAD_GATEWAY, &dynamic_hop).is_none());
-        let mut two = Fields::new();
-        two.append("capsule-protocol", FieldValue::from_static("?1"));
-        two.append("x-other", FieldValue::from_static("1"));
-        assert!(static_response_frame(Status::OK, &two).is_none());
+        assert!(!take_first_data_room(&mut first_data, len2));
+        assert!(!first_data);
+        assert!(!take_first_data_room(&mut first_data, len3));
+        assert!(!first_data);
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -23,9 +23,9 @@
 //! that many bytes in front of each read, and [`Writer::send_data_in_place`] writes the DATA frame
 //! header there. What the header holds stays inside [`crate::h3`].
 //!
-//! [`ANSWER_ROOM`] is the room this layer adds to a connection's send window while an answer is
-//! being written (D136). It is named here so that the documentation of `quic::SEND_WINDOW` can
-//! state the bound with it.
+//! [`ANSWER_ROOM`] is the room this layer adds to a connection's send window while an answer or a
+//! split stream's first small DATA frame is being admitted (D136). It is named here so that the
+//! documentation of `quic::SEND_WINDOW` can state the bound with it.
 //!
 //! [`varint`] turns a [`Code`] into the QUIC error code that carries it, for a caller that closes a
 //! connection or a stream through quinn directly, as the client does when it closes its endpoint.
