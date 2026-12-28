@@ -1229,24 +1229,37 @@ fn retry_after_jitters_wait_and_escalates_delay_cleanly() {
     }
 }
 
-/// An idle connection stays open past 45 s against a server with `keep_alive_interval = None` and
-/// a 30 s idle timeout via `Link::log_end`'s jittered control-stream keep-alives, and sends zero
-/// keep-alive frames during intervals where outbound datagram work was transmitted.
+/// An idle connection stays open past 60 s (`5 * CLIENT_KEEP_ALIVE_MAX`, twice the 30 s idle
+/// timeout) against a server with `keep_alive_interval = None` via `Link::log_end`'s jittered
+/// `8..=12 s` control-stream keep-alives, and sends zero keep-alive frames during intervals where
+/// outbound datagram work was transmitted before each timer tick.
 #[tokio::test]
 async fn idle_connection_stays_alive_with_jittered_keep_alives_and_skips_when_active() {
     let clocks = TestClocks::new();
     let (link, mut served) = served_link(clocks.clone(), false);
     let conn = link.connection().await.expect("a connection");
     served.half().await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
 
     let streams_before = conn.quic().stats().frame_tx.stream;
     tokio::time::pause();
 
-    // Advance 45 s of idle virtual time in 1 s steps, letting loopback UDP deliver each probe/ACK.
-    for _ in 0..45 {
+    // Even if tick 1 (`<= 12 s`) absorbs initial HTTP/3 SETTINGS transmit work and ticks 2..=4 all
+    // draw the `12 s` jitter ceiling (`4 * 12 s = 48 s < 60 s`), advancing 60 s guarantees at least
+    // three idle keep-alive frames across every RNG draw.
+    for _ in 0..60 {
         tokio::time::sleep(Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         std::thread::sleep(Duration::from_millis(2));
-        for _ in 0..4 {
+        for _ in 0..8 {
             tokio::task::yield_now().await;
         }
     }
@@ -1258,22 +1271,33 @@ async fn idle_connection_stays_alive_with_jittered_keep_alives_and_skips_when_ac
     let streams_after_idle = conn.quic().stats().frame_tx.stream;
     assert!(
         streams_after_idle >= streams_before + 3,
-        "expected at least 3 idle keep-alive frames over 45 s, got {}",
+        "expected at least 3 idle keep-alive frames over 60 s, got {}",
         streams_after_idle - streams_before
     );
 
-    // During an active interval (sending a datagram every 2 s for 25 s), `log_end` sees outbound
-    // application work on every 8..=12 s tick and emits zero control-stream keep-alive frames.
+    // During an active interval (sending and flushing a datagram every 2 s before advancing virtual
+    // time for 25 s), `log_end` sees outbound work on every `8..=12 s` tick and emits zero
+    // control-stream keep-alive frames.
     let streams_before_active = conn.quic().stats().frame_tx.stream;
     for step in 0..25 {
         if step % 2 == 0 {
             conn.quic()
                 .send_datagram(bytes::Bytes::from_static(&[0, 0]))
                 .expect("send datagram");
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         std::thread::sleep(Duration::from_millis(2));
-        for _ in 0..4 {
+        for _ in 0..8 {
             tokio::task::yield_now().await;
         }
     }
