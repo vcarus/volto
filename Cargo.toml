@@ -1,6 +1,6 @@
 [package]
 name = "volto"
-version = "2.10.0"
+version = "2.10.1"
 edition = "2024"
 rust-version = "1.101"
 description = "MASQUE proxy server (HTTP/3 CONNECT + CONNECT-UDP)"
