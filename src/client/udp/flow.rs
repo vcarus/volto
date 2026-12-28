@@ -48,8 +48,8 @@ use crate::client::link::{Link, rejected};
 use crate::client::socks5::{Address, Host};
 use crate::datagram::UdpPayloadBuf;
 use crate::h3api::{
-    ClientConnection, Code, ConnectResponse, ExtendedConnect, FieldValue, Fields, Reader, Status,
-    StreamError, Writer, refused_after_goaway,
+    ClientConnection, Code, ConnectResponse, DatagramReceiver, ExtendedConnect, FieldValue, Fields,
+    Reader, Status, StreamError, Writer, refused_after_goaway,
 };
 use crate::tunnel::udp::WELL_KNOWN_PREFIX;
 
@@ -331,6 +331,7 @@ async fn request(
                             payload.payload(),
                             response.as_mut(),
                             &mut tunnel,
+                            &mut inbound,
                             capsule_sleep.as_mut(),
                         )
                         .await
@@ -436,6 +437,9 @@ enum Before {
     Refused(Outcome),
     /// The server rejected the request while the capsule waited.
     Rejected,
+    /// The local association closed while the capsule write was in flight; reset the stream so a
+    /// partial DATA frame never finishes with FIN (RFC 9114 §7.1).
+    LocalClosed,
 }
 
 /// The parts of a flow its loop writes to.
@@ -492,6 +496,7 @@ impl Flow {
         payload: &[u8],
         mut response: Pin<&mut R>,
         tunnel: &mut Option<Reader>,
+        inbound: &mut DatagramReceiver,
         mut sleep: Pin<&mut tokio::time::Sleep>,
     ) -> Option<RequestEnd>
     where
@@ -502,7 +507,13 @@ impl Flow {
             .as_mut()
             .reset(deadline_after(tokio::time::Instant::now(), FLOW_TIMEOUT));
         let before = {
-            let write = self.writer.send_data_in_place(block);
+            let Self {
+                target,
+                writer,
+                replies,
+                ..
+            } = self;
+            let write = writer.send_data_in_place(block);
             tokio::pin!(write);
             loop {
                 tokio::select! {
@@ -523,6 +534,11 @@ impl Flow {
                         Err(_) => Before::Failed { timed_out: false },
                     },
                     () = &mut sleep => break Before::Failed { timed_out: true },
+                    Some(reply) = inbound.recv() => {
+                        if !forward_reply_burst(target, replies, reply, || inbound.try_recv()).await {
+                            break Before::LocalClosed;
+                        }
+                    }
                 }
             }
         };
@@ -530,6 +546,10 @@ impl Flow {
             Before::Written => None,
             Before::Refused(outcome) => Some(self.abort(None, outcome)),
             Before::Rejected => Some(self.reject()),
+            Before::LocalClosed => {
+                self.writer.reset(Code::H3_REQUEST_CANCELLED);
+                Some(RequestEnd::Done(Outcome::Ended))
+            }
             Before::Failed { timed_out } => {
                 if timed_out {
                     self.writer.reset(Code::H3_REQUEST_CANCELLED);

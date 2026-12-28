@@ -200,18 +200,35 @@ async fn write_unless_answering(
     .await
 }
 
-/// Maximum payload length for which a split stream's first DATA frame is offered a single
+/// Maximum payload length for which a split stream's initial DATA frames are offered a single
 /// non-blocking poll inside [`ANSWER_ROOM`](crate::h3::answers::ANSWER_ROOM).
 ///
 /// Matches `RELAY_BUF_SIZE` and `MAX_UNANSWERED` (16 KiB) so a new tunnel's initial handshake
-/// payload (such as TLS `ClientHello` or `ServerHello`) enters quinn without waiting behind bulk
-/// relays on a full `send_window`, while larger first writes fall through to the normal path.
+/// payload (such as TLS `ClientHello`, `ServerHello`, or multi-capsule pre-200 `CONNECT-UDP` first
+/// flights like DNS queries and post-quantum QUIC Initials) enters quinn without waiting behind
+/// bulk relays on a full `send_window`, while larger writes fall through to the normal path.
 const FIRST_DATA_MAX_PAYLOAD: usize = 16 * 1024;
 
-/// Consumes a writer's one-shot first-DATA flag and reports whether a non-empty payload up to
-/// [`FIRST_DATA_MAX_PAYLOAD`] is eligible for a single non-blocking poll inside `ANSWER_ROOM`.
-fn take_first_data_room(first_data: &mut bool, payload_len: usize) -> bool {
-    std::mem::take(first_data) && payload_len > 0 && payload_len <= FIRST_DATA_MAX_PAYLOAD
+/// Total encoded DATA-frame wire bytes one [`Writer`] may offer to `ANSWER_ROOM` across its
+/// initial small writes: exact wire length of one 16 KiB DATA frame (`16_384 + 5 = 16_389` bytes).
+const FIRST_DATA_ROOM_BUDGET: u16 = 16_389;
+const _: () = assert!(FIRST_DATA_MAX_PAYLOAD + frame::DATA_HEADER_ROOM == 16_389);
+
+/// Consumes `frame_len` encoded bytes from a writer's [`FIRST_DATA_ROOM_BUDGET`] and reports
+/// whether the frame is eligible for a single non-blocking poll inside `ANSWER_ROOM`. Any empty,
+/// oversized, or over-budget write irreversibly zeroes `*room` so bulk streams never re-enter
+/// `ANSWER_ROOM`.
+fn take_first_data_room(room: &mut u16, payload_len: usize, frame_len: usize) -> bool {
+    let Ok(cost) = u16::try_from(frame_len) else {
+        *room = 0;
+        return false;
+    };
+    if payload_len == 0 || payload_len > FIRST_DATA_MAX_PAYLOAD || cost == 0 || cost > *room {
+        *room = 0;
+        return false;
+    }
+    *room -= cost;
+    true
 }
 
 /// The sending half of a split request stream.
@@ -221,9 +238,10 @@ pub struct Writer {
     /// The count of answers being written on the connection, which [`Self::send_data_in_place`]
     /// waits on and reads to give way to them (D136).
     answers: watch::Receiver<usize>,
-    /// Whether the next [`Self::send_data_in_place`] call is the stream's first DATA frame and
-    /// therefore eligible for a single non-blocking poll inside `ANSWER_ROOM`.
-    first_data: bool,
+    /// Remaining encoded DATA-frame bytes eligible for a single non-blocking poll inside
+    /// `ANSWER_ROOM`, initialized to [`FIRST_DATA_ROOM_BUDGET`] and irreversibly zeroed once
+    /// exhausted, exceeded, or stalled.
+    first_data_room: u16,
 }
 
 impl Writer {
@@ -233,7 +251,7 @@ impl Writer {
             handle: handle.clone(),
             send,
             answers: handle.shared.answers.subscribe(),
-            first_data: true,
+            first_data_room: FIRST_DATA_ROOM_BUDGET,
         }
     }
 
@@ -276,16 +294,17 @@ impl Writer {
     /// before quinn's, so the two locks are always taken in the same order. A step that waits for
     /// its stream's own credit is not woken by the raise, and cannot write either.
     ///
-    /// # First small DATA frame admission
+    /// # Initial small DATA frame admission
     ///
-    /// A `Writer` exists only for a split tunnel stream whose `HEADERS` already completed. On its
-    /// first `send_data_in_place` call, if the payload is at most `FIRST_DATA_MAX_PAYLOAD`
-    /// (16 KiB), it acquires `Answering` for a single synchronous poll of
-    /// `quinn::SendStream::write_chunks` and drops the guard before any `.await` suspension. When
-    /// only `send_window` was full and `ANSWER_ROOM` plus peer flow control have room, the frame
-    /// is accepted immediately without waiting behind bulk relays. When peer stream credit or
-    /// `ANSWER_ROOM` is exhausted, the guard drops at once without holding sibling relays and any
-    /// remaining bytes finish through the normal loop below.
+    /// A `Writer` exists only for a split tunnel stream whose `HEADERS` already completed. Initial
+    /// `send_data_in_place` calls whose payload is non-empty and at most `FIRST_DATA_MAX_PAYLOAD`
+    /// (16 KiB) draw their encoded frame length from `FIRST_DATA_ROOM_BUDGET` (16,389 bytes,
+    /// matching `ANSWER_ROOM`), acquiring `Answering` for one synchronous poll of
+    /// `quinn::SendStream::write_chunks` and dropping the guard before any `.await` suspension.
+    /// When only `send_window` was full and `ANSWER_ROOM` plus peer flow control have room, a
+    /// multi-packet initial burst is accepted without waiting behind bulk relays; any empty,
+    /// over-budget, partial, or `Pending` poll zeroes the remaining budget permanently and finishes
+    /// through the normal loop below.
     ///
     /// # Panics
     ///
@@ -296,11 +315,12 @@ impl Writer {
             handle,
             send,
             answers,
-            first_data,
+            first_data_room,
         } = self;
         let payload_len = block.len().saturating_sub(frame::DATA_HEADER_ROOM);
         let mut frame = [frame::seal_data(block)];
-        if take_first_data_room(first_data, payload_len) {
+        let frame_len = frame[0].len();
+        if take_first_data_room(first_data_room, payload_len, frame_len) {
             // Single synchronous poll inside `ANSWER_ROOM`: `_answering` drops before any `.await`
             // suspension, so a peer with zero stream credit never holds sibling relays.
             let first_poll = {
@@ -313,6 +333,9 @@ impl Writer {
             };
             if let std::task::Poll::Ready(Err(error)) = first_poll {
                 return Err(handle.interpret_stream(error.into()));
+            }
+            if !frame[0].is_empty() {
+                *first_data_room = 0;
             }
         }
         while !frame[0].is_empty() {
@@ -410,57 +433,80 @@ impl Writer {
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::{FIRST_DATA_MAX_PAYLOAD, take_first_data_room};
+    use super::{FIRST_DATA_MAX_PAYLOAD, FIRST_DATA_ROOM_BUDGET, take_first_data_room};
     use crate::h3::answers::{ANSWER_ROOM, step_drop, step_start, window_for};
 
-    /// Proves over all symbolic `base: u64`, payload lengths `len1`/`len2`/`len3: usize`, and
-    /// overlapping `active_answers <= 16` that `take_first_data_room` consumes `first_data`
-    /// unconditionally on the first call, admits iff `1 <= len1 <= FIRST_DATA_MAX_PAYLOAD`, never
-    /// admits a second or third write, and that a synchronous `step_start`/`step_drop` pair
-    /// restores `window_for(base, active_answers)` identically at every overlap depth (D136,
-    /// D169). Kept inside `src/h3/` so HTTP/3 internals stay behind `src/h3api.rs` (D78).
+    /// Proves over all symbolic `base: u64`, three arbitrary `(payload_len, frame_len)` writes,
+    /// and overlapping `active_answers <= 16` that `take_first_data_room` monotonically conserves
+    /// `FIRST_DATA_ROOM_BUDGET` (`sum(admitted_frame_lens) + room <= FIRST_DATA_ROOM_BUDGET`),
+    /// irreversibly latches `room == 0` on any refused write, never admits after `room == 0`, and
+    /// that each synchronous `step_start`/`step_drop` pair restores `window_for(base, active_answers)`
+    /// identically at every overlap depth (D136, D169). Kept inside `src/h3/` so HTTP/3 internals
+    /// stay behind `src/h3api.rs` (D78).
     #[kani::proof]
     fn proof_writer_first_data_room_single_shot_and_conservation() {
         let base: u64 = kani::any();
-        let len1: usize = kani::any();
-        let len2: usize = kani::any();
-        let len3: usize = kani::any();
         let active_answers: usize = kani::any();
         kani::assume(active_answers <= 16);
 
-        let mut first_data = true;
-        let admitted1 = take_first_data_room(&mut first_data, len1);
-        assert!(!first_data);
-        assert!(admitted1 == (len1 > 0 && len1 <= FIRST_DATA_MAX_PAYLOAD));
+        let writes: [(usize, usize); 3] = [
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+        ];
 
-        if admitted1 {
-            let mut count = active_answers;
-            let before_window = window_for(base, count);
-            let expected_raised = base.saturating_add(ANSWER_ROOM);
+        let mut room = FIRST_DATA_ROOM_BUDGET;
+        let mut admitted_bytes: usize = 0;
 
-            let raised = step_start(base, &mut count);
-            assert!(count == active_answers + 1);
-            if active_answers == 0 {
-                assert!(matches!(raised, Some(window) if window == expected_raised));
+        for (payload_len, frame_len) in writes {
+            let before_room = room;
+            let admitted = take_first_data_room(&mut room, payload_len, frame_len);
+            let expected = payload_len > 0
+                && payload_len <= FIRST_DATA_MAX_PAYLOAD
+                && frame_len > 0
+                && frame_len <= usize::from(before_room);
+            assert!(admitted == expected);
+            assert!(room <= before_room);
+
+            if admitted {
+                assert!(usize::from(room) == usize::from(before_room) - frame_len);
+                admitted_bytes += frame_len;
+                assert!(admitted_bytes + usize::from(room) == usize::from(FIRST_DATA_ROOM_BUDGET));
+
+                let mut count = active_answers;
+                let before_window = window_for(base, count);
+                let expected_raised = base.saturating_add(ANSWER_ROOM);
+
+                let raised = step_start(base, &mut count);
+                assert!(count == active_answers + 1);
+                if active_answers == 0 {
+                    assert!(matches!(raised, Some(window) if window == expected_raised));
+                } else {
+                    assert!(raised.is_none());
+                }
+                assert!(window_for(base, count) == expected_raised);
+
+                let restored = step_drop(base, &mut count);
+                assert!(count == active_answers);
+                if active_answers == 0 {
+                    assert!(matches!(restored, Some(window) if window == base));
+                } else {
+                    assert!(restored.is_none());
+                }
+                assert!(window_for(base, count) == before_window);
             } else {
-                assert!(raised.is_none());
+                assert!(room == 0);
             }
-            assert!(window_for(base, count) == expected_raised);
-
-            let restored = step_drop(base, &mut count);
-            assert!(count == active_answers);
-            if active_answers == 0 {
-                assert!(matches!(restored, Some(window) if window == base));
-            } else {
-                assert!(restored.is_none());
-            }
-            assert!(window_for(base, count) == before_window);
+            assert!(admitted_bytes <= usize::from(FIRST_DATA_ROOM_BUDGET));
         }
 
-        assert!(!take_first_data_room(&mut first_data, len2));
-        assert!(!first_data);
-        assert!(!take_first_data_room(&mut first_data, len3));
-        assert!(!first_data);
+        // Once zeroed, any subsequent write is refused and leaves room at 0.
+        if room == 0 {
+            let extra_payload: usize = kani::any();
+            let extra_frame: usize = kani::any();
+            assert!(!take_first_data_room(&mut room, extra_payload, extra_frame));
+            assert!(room == 0);
+        }
     }
 }
 
