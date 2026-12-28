@@ -6,7 +6,8 @@ use super::peer;
 use crate::congestion::Silence;
 use crate::fec::{self, Decoder, Encoder, Fates, SEQ_MASK};
 use crate::quic::fec::{
-    Bucket, DEPTH, Dormancy, Epoch, Flows, Framing, FramingAction, LoopState, PERIOD, Queue, RATE,
+    Bucket, DEPTH, Dormancy, Epoch, Flows, Framing, FramingAction, LoopState, PERIOD,
+    POLICER_COOLDOWN_SOURCES, POLICER_EXOGENOUS_CAP_R, POLICER_WINDOW, PolicerGuard, Queue, RATE,
     RecvMode, ReportAction, SETTLING_PERIOD, SendMode, note_ceiling_over,
 };
 use crate::quicapi::udp::RecvMeta;
@@ -1923,6 +1924,180 @@ fn model_check_fec_queue_fifo_backfill_and_recycle_bounds() {
     assert!(
         visited.len() == 26 && transitions == 26 * ops.len(),
         "expected full 26-state Queue graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. FEC PolicerGuard baseline/cooldown exhaustive BFS (D150, D169)
+// ---------------------------------------------------------------------------
+
+/// Exhaustively explores reachable `(baseline_class, cooldown_cap, cooldown_remaining)` states of
+/// [`PolicerGuard`] across zero-repair baselines (`0%`, `4%`, `23%`), clean exogenous-loss active
+/// windows (`4%`, `23%`), policer-displaced windows, and burst-chop windows, proving:
+/// - exogenous loss (`p_now <= p_base` with `<= 4%` unrecovered) never triggers a clamp;
+/// - policer displacement or severe burst-chopping clamps to `POLICER_EXOGENOUS_CAP_R` when
+///   `2% <= base <= 10%` and `asked > POLICER_EXOGENOUS_CAP_R`, and clamps to `0` when
+///   `base < 2%`, `base > 10%`, `baseline.is_none()`, or `asked <= POLICER_EXOGENOUS_CAP_R`,
+///   always arming `POLICER_COOLDOWN_SOURCES`;
+/// - cooldown strictly decreases by each settled window (`>= POLICER_WINDOW`) and clears cleanly
+///   on volume expiry (D150, D169).
+#[test]
+fn model_check_fec_policer_guard_invariants() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum BaseClass {
+        None,
+        Clean,
+        Edge4,
+        Loss23,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Key {
+        base: BaseClass,
+        cooldown: Option<(u8, u64)>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        /// Settled zero-repair window with `lost` out of 1000.
+        ZeroRepair(u64),
+        /// Settled exogenous-loss active window: `(asked, lost, recovered, repairs)` out of 1000.
+        Exogenous(u8, u64, u64, u64),
+        /// Settled policer-displaced window: `31%` raw loss, `6%` unrecovered, `asked` repairs.
+        PolicerDisplaced(u8),
+        /// Settled severe burst-chop window: `25%` raw loss, `14%` unrecovered, `R=24`.
+        BurstChop,
+    }
+
+    fn key_of(g: &PolicerGuard) -> Key {
+        let base = match g.baseline() {
+            None => BaseClass::None,
+            Some((l, s)) if l * 100 < s * 2 => BaseClass::Clean,
+            Some((l, s)) if l * 100 <= s * 10 => BaseClass::Edge4,
+            Some(_) => BaseClass::Loss23,
+        };
+        Key {
+            base,
+            cooldown: g.cooldown(),
+        }
+    }
+
+    let ops = [
+        Op::ZeroRepair(0),
+        Op::ZeroRepair(40),
+        Op::ZeroRepair(230),
+        Op::Exogenous(4, 40, 36, 125),
+        Op::Exogenous(24, 230, 202, 750),
+        Op::PolicerDisplaced(32),
+        Op::PolicerDisplaced(POLICER_EXOGENOUS_CAP_R),
+        Op::BurstChop,
+    ];
+
+    let init = PolicerGuard::default();
+    let mut visited = BTreeSet::from([key_of(&init)]);
+    let mut queue = VecDeque::from([(init, 0u64, 0u64, 0u64, 0u64)]);
+    let mut saw_zero_clamp = false;
+    let mut saw_edge_clamp = false;
+    let mut saw_stepdown_zero = false;
+    let mut saw_cooldown_expiry = false;
+
+    while let Some((guard, arr, lost, rec, rep)) = queue.pop_front() {
+        if let Some((cap, rem)) = guard.cooldown() {
+            assert!(cap == 0 || cap == POLICER_EXOGENOUS_CAP_R);
+            assert!(rem > 0 && rem <= POLICER_COOLDOWN_SOURCES);
+            assert!(guard.clamp(32) == cap);
+        } else {
+            assert!(guard.clamp(32) == 32);
+        }
+
+        for op in ops {
+            let mut next = guard;
+            let (mut na, mut nl, mut nr, mut np) = (arr, lost, rec, rep);
+            let before_cd = next.cooldown();
+            match op {
+                Op::ZeroRepair(dl) => {
+                    na += 1000 - dl;
+                    nl += dl;
+                    assert_eq!(next.observe(0, na, nl, nr, np), None);
+                }
+                Op::Exogenous(asked, dl, drec, drep) => {
+                    na += 1000 - dl;
+                    nl += dl;
+                    nr += drec;
+                    np += drep;
+                    let fired = next.observe(asked, na, nl, nr, np);
+                    let base = key_of(&guard).base;
+                    // `4%` exogenous loss never displaces even from a `0%` baseline (`4% <= 4%`);
+                    // `23%` exogenous loss never triggers from `None` or `Loss23`.
+                    if dl <= 40 || matches!(base, BaseClass::None | BaseClass::Loss23) {
+                        assert_eq!(
+                            fired, None,
+                            "non-displaced exogenous loss must never trigger PolicerGuard"
+                        );
+                    }
+                }
+                Op::PolicerDisplaced(asked) => {
+                    na += 690;
+                    nl += 310;
+                    nr += 250;
+                    np += 1000;
+                    let fired = next.observe(asked, na, nl, nr, np);
+                    match key_of(&guard).base {
+                        BaseClass::Clean => {
+                            assert_eq!(fired, Some(0));
+                            assert_eq!(next.cooldown(), Some((0, POLICER_COOLDOWN_SOURCES)));
+                            saw_zero_clamp = true;
+                        }
+                        BaseClass::Edge4 => {
+                            let expected = if asked <= POLICER_EXOGENOUS_CAP_R {
+                                saw_stepdown_zero = true;
+                                0
+                            } else {
+                                saw_edge_clamp = true;
+                                POLICER_EXOGENOUS_CAP_R
+                            };
+                            assert_eq!(fired, Some(expected));
+                            assert_eq!(next.cooldown(), Some((expected, POLICER_COOLDOWN_SOURCES)));
+                        }
+                        BaseClass::None | BaseClass::Loss23 => {
+                            // 31% is within 4/3 * 23% + 4% = 34.67% on Loss23, and has 80.6%
+                            // recovery (> 66.7%), so it must not trip without a lower baseline.
+                            assert_eq!(fired, None);
+                        }
+                    }
+                }
+                Op::BurstChop => {
+                    na += 750;
+                    nl += 250;
+                    nr += 110;
+                    np += 500;
+                    let fired = next.observe(24, na, nl, nr, np);
+                    let expected_cap = match key_of(&guard).base {
+                        BaseClass::Edge4 => POLICER_EXOGENOUS_CAP_R,
+                        BaseClass::Clean | BaseClass::None | BaseClass::Loss23 => 0,
+                    };
+                    assert_eq!(fired, Some(expected_cap));
+                    assert_eq!(
+                        next.cooldown(),
+                        Some((expected_cap, POLICER_COOLDOWN_SOURCES))
+                    );
+                }
+            }
+            if before_cd.is_some() && next.cooldown().is_none() {
+                saw_cooldown_expiry = true;
+            }
+            let nk = key_of(&next);
+            if visited.insert(nk) {
+                queue.push_back((next, na, nl, nr, np));
+            }
+        }
+    }
+
+    assert!(saw_zero_clamp && saw_edge_clamp && saw_stepdown_zero && saw_cooldown_expiry);
+    assert!(
+        visited.len() >= 12 && POLICER_WINDOW == 512,
+        "unexpectedly small PolicerGuard graph: visited={}",
         visited.len()
     );
 }

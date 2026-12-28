@@ -461,6 +461,25 @@ impl Flow {
         receiver.decoder.reset();
     }
 
+    /// Clears the sliding fate window while preserving cumulative settled counts, used when
+    /// `PolicerGuard` clamps a self-congesting repair rate.
+    pub(crate) fn reset_fates_window(&self) {
+        self.shared.receiver().fates.reset_window();
+    }
+
+    /// Cumulative receiver counters `(arrived, lost, recovered, repairs_received)` under the
+    /// receiver lock alone, for `PolicerGuard`.
+    pub(crate) fn recv_counters(&self) -> (u64, u64, u64, u64) {
+        let receiver = self.shared.receiver();
+        let (arrived, lost) = receiver.fates.settled();
+        (
+            arrived,
+            lost,
+            receiver.counts.recovered,
+            receiver.counts.repairs_received,
+        )
+    }
+
     /// What the flow did so far, read when the caller asks and still readable after the flow ends.
     pub(crate) fn tally(&self) -> Tally {
         self.tally.clone()

@@ -13,6 +13,10 @@ use crate::quic::obfuscation::Keys;
 use crate::quicapi::AsyncUdpSocket;
 use crate::quicapi::udp::Transmit;
 
+/// Maximum repair segments batched into one UDP GSO transmit call, matching quinn's own pacing
+/// burst scale so shallow policers are not hit with single 32-segment (~45 KiB) repair dumps.
+const MAX_REPAIR_GSO_SEGMENTS: usize = 8;
+
 /// Adds `delta` to `now`, halving `delta` on overflow so burst and quiet-repair deadlines clamp
 /// cleanly instead of panicking under `overflow-checks = true`.
 fn saturating_deadline(now: Instant, mut delta: Duration) -> Instant {
@@ -126,6 +130,9 @@ pub(super) struct Sender {
     /// Whether this sender has opened a protected burst under the current ceiling span, so a
     /// ceiling cutoff fires the unprotected-transition handoff only after real FEC protection.
     protected_under_ceiling: bool,
+    /// Whether the sender is currently inside an unframed `Bbr` `Startup`-overshoot span, so `next`
+    /// advances once on entry rather than per unframed datagram.
+    startup_unframed: bool,
 }
 
 impl Sender {
@@ -158,6 +165,39 @@ impl Sender {
             counts: SenderCounts::default(),
             watch: None,
             protected_under_ceiling: false,
+            startup_unframed: false,
+        }
+    }
+
+    /// Whether the attached `Bbr` controller is currently in window-filling `Startup` overshoot.
+    pub(super) fn is_startup_overshoot(&self) -> bool {
+        self.watch
+            .as_ref()
+            .is_some_and(|watch| watch.startup_overshoot())
+    }
+
+    /// Accounts for an unframed `Startup`-overshoot transmit: drains `ceiling` so bucket accounting
+    /// and `note_ceiling_over` remain exact, cancels any open burst, and advances `next` once on
+    /// entering the unframed span so post-`Startup` repair windows never span across it.
+    pub(super) fn skip_startup_overshoot<'a>(
+        &mut self,
+        datagrams: impl Iterator<Item = &'a [u8]>,
+        now: Instant,
+    ) {
+        for datagram in datagrams {
+            if self.ceiling.drain(datagram.len(), now) {
+                self.note_ceiling_over();
+            }
+        }
+        if !self.startup_unframed {
+            self.startup_unframed = true;
+            if let Some(Pending {
+                stage: Stage::Open, ..
+            }) = self.pending.take()
+            {
+                let _ = self.encoder.close(now, self.age);
+            }
+            self.next = add(self.next, 1);
         }
     }
 
@@ -184,8 +224,10 @@ impl Sender {
                 let _ = self.encoder.close(super::now(), self.age);
             }
             self.protected_under_ceiling = false;
+            self.startup_unframed = false;
         } else if !self.framing {
             self.next = add(self.next, 1);
+            self.startup_unframed = false;
         }
         self.framing = active;
     }
@@ -233,6 +275,7 @@ impl Sender {
         route: RouteRef<'_>,
         now: Instant,
     ) -> bool {
+        self.startup_unframed = false;
         let mut opened = false;
         // An open burst's repairs go through the socket of its last source, so a burst that one of
         // these sources fills sends them through `route`.
@@ -358,7 +401,12 @@ impl Sender {
         if each == 0 {
             return;
         }
-        let batch = each.saturating_mul(route.socket.max_transmit_segments().max(1));
+        let batch = each.saturating_mul(
+            route
+                .socket
+                .max_transmit_segments()
+                .clamp(1, MAX_REPAIR_GSO_SEGMENTS),
+        );
         let mut before = 0;
         for contents in self.scratch.chunks(batch) {
             let count = contents.len() / each;

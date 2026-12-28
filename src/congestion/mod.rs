@@ -336,6 +336,10 @@ pub(super) struct Bbr {
     unsent: Option<u64>,
     /// The send past the window during a silence, and the in-flight data it is counted from.
     silence: Silence,
+    /// Latched once `Bbr` fills the window or exceeds `INITIAL_WINDOW` during `Startup`, cleared
+    /// only when `Startup` ends, so the FEC sender sees one monotonic unframed span instead of
+    /// flickering on every ACK batch.
+    startup_overshoot_latched: bool,
 }
 
 impl Bbr {
@@ -372,6 +376,7 @@ impl Bbr {
             flight: 0,
             unsent: None,
             silence: Silence::new(now),
+            startup_overshoot_latched: false,
         }
     }
 
@@ -447,6 +452,20 @@ impl Bbr {
             Some(recovery) if self.startup.ended => window.min(recovery.window),
             _ => window,
         };
+        self.update_startup_overshoot();
+    }
+
+    /// Latches `startup_overshoot_latched` once `Startup` fills the window or grows `cap` above
+    /// `INITIAL_WINDOW` and clears it only when `Startup` ends, mirroring the state onto `Watch`
+    /// without altering any `Bbr` congestion-control state.
+    fn update_startup_overshoot(&mut self) {
+        if self.startup.ended {
+            self.startup_overshoot_latched = false;
+        } else if self.silence.is_full() || self.cap.is_some_and(|cap| cap > INITIAL_WINDOW) {
+            self.startup_overshoot_latched = true;
+        }
+        self.silence
+            .set_startup_overshoot(!self.startup.ended && self.startup_overshoot_latched);
     }
 
     /// One debug line per delivery-rate sample, with the terms that limit the window after the ACK
@@ -633,6 +652,7 @@ impl Controller for Bbr {
             self.record.silence_sends = self.record.silence_sends.saturating_add(1);
             tracing::debug!(bytes, "a send past the window after a silence");
         }
+        self.update_startup_overshoot();
     }
 
     fn on_ack(
@@ -698,6 +718,7 @@ impl Controller for Bbr {
         }
         self.silence
             .on_end_acks(now, in_flight, self.srtt, self.window, self.mtu);
+        self.update_startup_overshoot();
     }
 
     fn on_congestion_event(
@@ -716,12 +737,14 @@ impl Controller for Bbr {
         self.base.on_loss(sent, lost_bytes);
         self.lost = self.lost.saturating_add(lost_bytes);
         self.silence.on_lost(now, lost_bytes, self.window, self.mtu);
+        self.update_startup_overshoot();
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.mtu = new_mtu.into();
         self.refresh();
         self.silence.on_window(self.window, self.mtu);
+        self.update_startup_overshoot();
     }
 
     fn window(&self) -> u64 {

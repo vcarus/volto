@@ -6,7 +6,8 @@ use crate::fec::{
     gf_scale_in_place, ring_covers, ring_seq_of, ring_slot, rule_need,
 };
 use crate::quic::fec::{
-    AGES, Ceiling, Dormancy, Epoch, LoopState, NONCE_LEN, RecvMode, SETTLING_PERIOD,
+    AGES, Ceiling, Dormancy, Epoch, LoopState, NONCE_LEN, POLICER_COOLDOWN_SOURCES,
+    POLICER_EXOGENOUS_CAP_R, POLICER_WINDOW, PolicerGuard, RecvMode, SETTLING_PERIOD,
     SETTLING_SOURCES, SendMode, TRAILER_FLOWS, TrailerFields, TrailerKind, bounded_age,
     dormant_path_stats_step, segments_fit, settling,
 };
@@ -618,6 +619,77 @@ fn proof_fec_control_message_encode_decode_roundtrip_and_totality() {
                     assert!(tag == 2 && a <= 2 && ceiling.is_none() && !dormant);
                 }
             }
+        }
+    }
+}
+
+/// Proves with zero heap allocation and zero 128-bit division that `PolicerGuard::observe` is
+/// panic-free and overflow-free across the entire `u64` counter domain (`0..=u64::MAX`), never
+/// fires on exogenous-loss windows where `p_now <= p_base` and `unrecovered <= 4%`, always clamps
+/// to `0` or `POLICER_EXOGENOUS_CAP_R` with `POLICER_COOLDOWN_SOURCES` on severe burst chopping,
+/// and strictly bounds `clamp(r) <= r` (D150, D169).
+#[kani::proof]
+fn proof_fec_policer_guard_bounds_and_regimes() {
+    match kani::any::<u8>() & 1 {
+        0 => {
+            // Full u64 domain totality and overflow-freedom over two arbitrary ticks.
+            let mut guard = PolicerGuard::default();
+            let asked1: u8 = kani::any();
+            let a1: u64 = kani::any();
+            let l1: u64 = kani::any();
+            let r1: u64 = kani::any();
+            let p1: u64 = kani::any();
+            let out1 = guard.observe(asked1, a1, l1, r1, p1);
+            if let Some(cap) = out1 {
+                assert!(cap == 0 || cap == POLICER_EXOGENOUS_CAP_R);
+            }
+
+            let asked2: u8 = kani::any();
+            let a2: u64 = kani::any();
+            let l2: u64 = kani::any();
+            let r2: u64 = kani::any();
+            let p2: u64 = kani::any();
+            let out2 = guard.observe(asked2, a2, l2, r2, p2);
+            if let Some(cap) = out2 {
+                assert!(cap == 0 || cap == POLICER_EXOGENOUS_CAP_R);
+                assert!(guard.cooldown() == Some((cap, POLICER_COOLDOWN_SOURCES)));
+            }
+            let req: u8 = kani::any();
+            assert!(guard.clamp(req) <= req);
+        }
+        _ => {
+            // Exogenous loss regime: baseline p_base in 0..=30%, active window has p_now <= p_base
+            // and unrecovered <= 4% -> must never fire.
+            let mut guard = PolicerGuard::default();
+            let sources: u64 = kani::any();
+            kani::assume(sources >= POLICER_WINDOW && sources <= 4096);
+            let base_lost: u64 = kani::any();
+            kani::assume(base_lost <= sources / 3);
+            assert!(
+                guard
+                    .observe(0, sources - base_lost, base_lost, 0, 0)
+                    .is_none()
+            );
+
+            let active_lost: u64 = kani::any();
+            kani::assume(active_lost <= base_lost);
+            let unrec: u64 = kani::any();
+            kani::assume(unrec <= active_lost && unrec * 100 <= sources * 4);
+            let recovered = active_lost - unrec;
+            let asked: u8 = kani::any();
+            kani::assume(asked >= 1 && asked <= MOST);
+            let repairs: u64 = kani::any();
+            kani::assume(repairs >= 1 && repairs <= sources);
+
+            let res = guard.observe(
+                asked,
+                (sources - base_lost) + (sources - active_lost),
+                base_lost + active_lost,
+                recovered,
+                repairs,
+            );
+            assert!(res.is_none());
+            assert!(guard.clamp(asked) == asked);
         }
     }
 }

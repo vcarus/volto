@@ -226,7 +226,8 @@ pub(crate) use ceiling::{DEPTH, MOST_DEPTH, MOST_RATE, RATE};
 #[cfg(any(test, kani))]
 #[allow(unused_imports)]
 pub(crate) use control::{
-    Dormancy, Epoch, FramingAction, LoopState, PERIOD, RecvMode, ReportAction, SETTLING_PERIOD,
+    Dormancy, Epoch, FramingAction, LoopState, PERIOD, POLICER_COOLDOWN_SOURCES,
+    POLICER_EXOGENOUS_CAP_R, POLICER_WINDOW, PolicerGuard, RecvMode, ReportAction, SETTLING_PERIOD,
     SETTLING_SOURCES, SendMode, dormant_path_stats_step, settling,
 };
 pub(crate) use control::{PROTOCOL, protect, serve};
@@ -381,6 +382,25 @@ impl Protected {
         let mut sender = flow.sender();
         if !sender.framing {
             return None;
+        }
+        if sender.is_startup_overshoot() {
+            buf.clear();
+            buf.extend_from_slice(transmit.contents);
+            for datagram in buf.chunks_mut(segment) {
+                mask(datagram);
+            }
+            let masked = Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: buf,
+                segment_size: transmit.segment_size,
+                src_ip: transmit.src_ip,
+            };
+            if let Err(error) = self.inner.try_send(&masked) {
+                return Some(Err(error));
+            }
+            sender.skip_startup_overshoot(transmit.contents.chunks(segment), now());
+            return Some(Ok(()));
         }
         buf.clear();
         let segments = transmit.contents.len().div_ceil(segment);

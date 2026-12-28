@@ -53,7 +53,10 @@ use crate::h3api::{ClientConnection, Code, Fields, Reader, StreamError, Writer};
 use crate::quicapi;
 #[cfg(any(test, kani))]
 #[allow(unused_imports)]
-pub(crate) use state::{Dormancy, Epoch, RecvMode, SendMode, dormant_path_stats_step, settling};
+pub(crate) use state::{
+    Dormancy, Epoch, POLICER_COOLDOWN_SOURCES, POLICER_EXOGENOUS_CAP_R, POLICER_WINDOW,
+    PolicerGuard, RecvMode, SendMode, dormant_path_stats_step, settling,
+};
 pub(crate) use state::{FramingAction, LoopState, ReportAction};
 
 /// How often a loop reads the round trip time, the remote address and its rule's answer, unless
@@ -381,19 +384,35 @@ impl<'a> Control<'a> {
                         return ended;
                     }
                     if state.is_receiving_framed() {
-                        let reading = flow.reading();
-                        let now = Instant::now();
-                        let period = state.tick_period(reading.repairs, reading.newest, now);
-                        if period != tick.period() {
-                            tick = ticks(saturating_add_instant(now, period), period);
-                        }
-                        if let Some(repairs) = state.report_to_send(reading.repairs) {
-                            if let Err(ended) =
-                                self.report(end, flow, repairs, &mut state.asked).await
-                            {
-                                return ended;
+                        let (arrived, lost, recovered, repairs_received) = flow.recv_counters();
+                        if let Some(cap_r) =
+                            state.observe_policer(arrived, lost, recovered, repairs_received)
+                        {
+                            flow.reset_fates_window();
+                            if state.asked.is_some_and(|asked| asked > cap_r) {
+                                if let Err(ended) =
+                                    self.report(end, flow, cap_r, &mut state.asked).await
+                                {
+                                    return ended;
+                                }
+                                state.note_settled_report(cap_r);
                             }
-                            state.note_settled_report(repairs);
+                        } else {
+                            let reading = flow.reading();
+                            let clamped = reading.repairs.map(|r| state.clamp_repairs(r));
+                            let now = Instant::now();
+                            let period = state.tick_period(clamped, reading.newest, now);
+                            if period != tick.period() {
+                                tick = ticks(saturating_add_instant(now, period), period);
+                            }
+                            if let Some(repairs) = state.report_to_send(clamped) {
+                                if let Err(ended) =
+                                    self.report(end, flow, repairs, &mut state.asked).await
+                                {
+                                    return ended;
+                                }
+                                state.note_settled_report(repairs);
+                            }
                         }
                     }
                 }

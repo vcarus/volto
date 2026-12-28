@@ -1863,14 +1863,16 @@ async fn recovered_datagrams_wait_for_free_slots() {
     let mut rng = Rng::new(14);
     let sent: Vec<Vec<u8>> = (0..32).map(|id| datagram(&mut rng, id, 300)).collect();
     server.send(CLIENT, &sent).expect("the send");
-    let repairs = server.wire.take().pop().expect("the repairs");
-    assert_eq!(
-        opened(&on_server, std::slice::from_ref(&repairs)).1.len(),
-        32
-    );
-    client
-        .wire
-        .arrive(SERVER, repairs.contents, 300 + TRAILER_LEN);
+    // Source transmit comes first; repair transmits follow, capped at 8 GSO segments each.
+    let mut wire = server.wire.take();
+    let repair_transmits = wire.split_off(1);
+    assert_eq!(repair_transmits.len(), 4);
+    assert_eq!(opened(&on_server, &repair_transmits).1.len(), 32);
+    let mut joined = Vec::new();
+    for batch in repair_transmits {
+        joined.extend_from_slice(&batch.contents);
+    }
+    client.wire.arrive(SERVER, joined, 300 + TRAILER_LEN);
 
     let mut storage = vec![0; 1 << 16];
     let mut cx = Context::from_waker(Waker::noop());

@@ -281,6 +281,11 @@ pub(crate) struct Watch {
     /// Incremented each time an active FEC sender crosses its bulk ceiling into unprotected sending
     /// so `Bbr` clears stale FEC-masked base-loss readings and probes the unmasked path (D150).
     unprotected_epoch: AtomicU64,
+    /// Read-only mirror of `Bbr`'s latched `Startup`-overshoot state (armed once `Startup` fills
+    /// the congestion window or grows `cap` past `INITIAL_WINDOW`, cleared when `Startup` ends) so
+    /// the FEC sender skips framing during `Startup` capacity discovery without affecting short
+    /// fetches or interactive traffic.
+    startup_overshoot: AtomicBool,
 }
 
 impl Watch {
@@ -294,7 +299,18 @@ impl Watch {
             failure: Notify::new(),
             closing: AtomicBool::new(false),
             unprotected_epoch: AtomicU64::new(0),
+            startup_overshoot: AtomicBool::new(false),
         }
+    }
+
+    /// Updates the read-only latched `Startup`-overshoot observer mirror.
+    pub(crate) fn set_startup_overshoot(&self, overshoot: bool) {
+        self.startup_overshoot.store(overshoot, Ordering::Relaxed);
+    }
+
+    /// Whether `Bbr` is currently inside a latched `Startup`-overshoot span.
+    pub(crate) fn startup_overshoot(&self) -> bool {
+        self.startup_overshoot.load(Ordering::Relaxed)
     }
 
     /// Records that an active FEC sender crossed its bulk ceiling into unprotected sending (D150).
@@ -541,6 +557,16 @@ impl Silence {
         Arc::clone(&self.watch)
     }
 
+    /// Whether the congestion window was full at the latest update.
+    pub(crate) fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// Updates the read-only `Startup`-overshoot observer on the shared [`Watch`].
+    pub(crate) fn set_startup_overshoot(&self, overshoot: bool) {
+        self.watch.set_startup_overshoot(overshoot);
+    }
+
     /// What the controller answers a reading of `window`, the window it has stored: `u64::MAX` when
     /// the window is full, the silence has sends left and a ticket is open, which the reading then
     /// takes; the stored window otherwise.
@@ -632,12 +658,6 @@ impl Silence {
     #[cfg(test)]
     pub(crate) fn sends(&self) -> u64 {
         self.sends
-    }
-
-    /// Whether the controller currently treats the window as full, for formal model checks (D169).
-    #[cfg(test)]
-    pub(crate) fn is_full(&self) -> bool {
-        self.full
     }
 
     /// Current tracked in-flight bytes, for formal model checks (D169).

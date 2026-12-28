@@ -109,6 +109,152 @@ pub(crate) fn dormant_path_stats_step(
     false
 }
 
+/// Minimum newly settled sources (`arrived + lost`) per [`PolicerGuard`] judgment window, matching
+/// `crate::fec::rule::MIN_FATES`.
+pub(crate) const POLICER_WINDOW: u64 = 512;
+
+/// Settled sources over which a policer clamp stays active before re-evaluating higher `R`,
+/// spanning multiple 2 MiB bursts (~1,500 packets each) and decaying solely by settled volume.
+pub(crate) const POLICER_COOLDOWN_SOURCES: u64 = 4096;
+
+/// Clamped repair count when a policer triggers on a path that also has exogenous baseline loss
+/// (`>= 2%`, e.g. `4%` sub-capacity edge loss on Host A).
+pub(crate) const POLICER_EXOGENOUS_CAP_R: u8 = 4;
+
+/// Shifts `(lost, sources)` right equally so `sources <= (1 << 55)` and `412 * l * s` never
+/// overflows `u128` across the full `u64` counter domain, with zero 128-bit division (D169).
+fn scale_pair(lost: u64, sources: u64) -> (u128, u128) {
+    let shift = 64u32
+        .saturating_sub(sources.leading_zeros())
+        .saturating_sub(55);
+    (u128::from(lost >> shift), u128::from(sources >> shift))
+}
+
+/// Pure self-verifying policer / self-congestion guard for the receiver's FEC control loop.
+///
+/// Checks the premise of `R > 0` over settled windows of at least [`POLICER_WINDOW`] sources:
+/// repairs must heal exogenous losses without inflating raw source loss or leaving heavy
+/// unrecovered burst chops. All ratio checks use `u128` cross-multiplication with zero 128-bit
+/// division so `overflow-checks = true` and Kani CBMC stay overflow-free (D169).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PolicerGuard {
+    snap_arrived: u64,
+    snap_lost: u64,
+    snap_recovered: u64,
+    snap_repairs: u64,
+    /// Baseline `(lost, sources)` observed in a settled window with `d_repairs == 0` (or a lower
+    /// raw-loss active window), `None` until one window settles.
+    baseline: Option<(u64, u64)>,
+    /// Active clamp `(cap_r, remaining_sources)` capping requested `R` to `cap_r`.
+    cooldown: Option<(u8, u64)>,
+}
+
+impl PolicerGuard {
+    /// Evaluates cumulative receiver counters `(arrived, lost, recovered, repairs_received)` under
+    /// currently requested repair count `asked`. Returns `Some(cap_r)` when policer
+    /// self-congestion is detected and the caller must clamp `R` to `cap_r` and reset `Fates`.
+    pub(crate) fn observe(
+        &mut self,
+        asked: u8,
+        arrived: u64,
+        lost: u64,
+        recovered: u64,
+        repairs_received: u64,
+    ) -> Option<u8> {
+        let d_arrived = arrived.saturating_sub(self.snap_arrived);
+        let d_lost = lost.saturating_sub(self.snap_lost);
+        let d_sources = d_arrived.saturating_add(d_lost);
+        if d_sources < POLICER_WINDOW {
+            return None;
+        }
+        let d_rec = recovered.saturating_sub(self.snap_recovered);
+        let d_rep = repairs_received.saturating_sub(self.snap_repairs);
+        self.snap_arrived = arrived;
+        self.snap_lost = lost;
+        self.snap_recovered = recovered;
+        self.snap_repairs = repairs_received;
+
+        if let Some((cap, rem)) = self.cooldown {
+            if rem > d_sources {
+                self.cooldown = Some((cap, rem - d_sources));
+            } else {
+                self.cooldown = None;
+            }
+        }
+
+        if asked == 0 || d_rep == 0 {
+            self.baseline = Some((d_lost, d_sources));
+            return None;
+        }
+
+        let d_unrec = d_lost.saturating_sub(d_rec);
+        let (nl, ns) = scale_pair(d_lost, d_sources);
+
+        // Condition (a): raw loss jumped above `4/3 * p_base + 4%` (with at least 16 lost sources)
+        // even when repairs heal part of the self-inflicted policer drops.
+        let displaced = d_lost >= 16
+            && self.baseline.is_some_and(|(bl, bs)| {
+                let (sbl, sbs) = scale_pair(bl, bs);
+                300u128 * nl * sbs > 400u128 * sbl * ns + 12u128 * ns * sbs
+            });
+
+        // Condition (b): heavy repair rate (`R >= 16` and `d_rep >= 25%` of sources) yet decoder
+        // recovered fewer than two-thirds of losses and left `> 6%` unrecovered (policer burst
+        // chopping even without a prior zero-repair baseline).
+        let burst_chop = asked >= 16
+            && u128::from(d_rep) * 4 >= u128::from(d_sources)
+            && u128::from(d_unrec) * 100 > u128::from(d_sources) * 6
+            && u128::from(d_rec) * 3 < u128::from(d_lost) * 2;
+
+        if displaced || burst_chop {
+            let cap_r = if asked <= POLICER_EXOGENOUS_CAP_R {
+                0
+            } else {
+                match self.baseline {
+                    Some((bl, bs))
+                        if u128::from(bl) * 100 >= u128::from(bs) * 2
+                            && u128::from(bl) * 100 <= u128::from(bs) * 10 =>
+                    {
+                        POLICER_EXOGENOUS_CAP_R
+                    }
+                    _ => 0,
+                }
+            };
+            self.cooldown = Some((cap_r, POLICER_COOLDOWN_SOURCES));
+            return Some(cap_r);
+        }
+
+        // Refresh baseline downward if active repairs saw lower raw loss than the stored baseline.
+        if let Some((bl, bs)) = self.baseline {
+            let (sbl, sbs) = scale_pair(bl, bs);
+            if nl * sbs < sbl * ns {
+                self.baseline = Some((d_lost, d_sources));
+            }
+        }
+        None
+    }
+
+    /// Clamps a rule repair request to the active cooldown ceiling, if any.
+    pub(crate) fn clamp(&self, repairs: u8) -> u8 {
+        match self.cooldown {
+            Some((cap, _)) => repairs.min(cap),
+            None => repairs,
+        }
+    }
+
+    /// Active cooldown state, for tests and formal model checks (D169).
+    #[cfg(any(test, kani))]
+    pub(crate) fn cooldown(&self) -> Option<(u8, u64)> {
+        self.cooldown
+    }
+
+    /// Stored baseline `(lost, sources)`, for tests and formal model checks (D169).
+    #[cfg(any(test, kani))]
+    pub(crate) fn baseline(&self) -> Option<(u64, u64)> {
+        self.baseline
+    }
+}
+
 /// Per-loop control state held across ticks and received messages.
 pub(crate) struct LoopState {
     pub(crate) asked: Option<u8>,
@@ -117,6 +263,7 @@ pub(crate) struct LoopState {
     pub(super) peer: Option<SocketAddr>,
     dormancy: Dormancy,
     epoch: Epoch,
+    policer: PolicerGuard,
 }
 
 impl LoopState {
@@ -144,7 +291,31 @@ impl LoopState {
             peer: None,
             dormancy,
             epoch: Epoch::Settling { last: None },
+            policer: PolicerGuard::default(),
         }
+    }
+
+    /// Evaluates receiver counters against [`PolicerGuard`], returning `Some(cap_r)` when policer
+    /// self-congestion tripped and the caller must clamp `R` to `cap_r` and reset `Fates`.
+    pub(crate) fn observe_policer(
+        &mut self,
+        arrived: u64,
+        lost: u64,
+        recovered: u64,
+        repairs_received: u64,
+    ) -> Option<u8> {
+        self.policer.observe(
+            self.asked.unwrap_or(0),
+            arrived,
+            lost,
+            recovered,
+            repairs_received,
+        )
+    }
+
+    /// Clamps a rule reading `repairs` to the active [`PolicerGuard`] ceiling, if any.
+    pub(crate) fn clamp_repairs(&self, repairs: u8) -> u8 {
+        self.policer.clamp(repairs)
     }
 
     /// Whether the outgoing direction is dormant and monitoring QUIC path stats for loss.
@@ -348,6 +519,7 @@ impl LoopState {
             peer: None,
             dormancy,
             epoch,
+            policer: PolicerGuard::default(),
         }
     }
 }
@@ -454,5 +626,60 @@ mod tests {
                 recv: RecvMode::Framed,
             }
         );
+    }
+
+    #[test]
+    fn policer_guard_distinguishes_exogenous_loss_from_policer_self_congestion() {
+        // Exogenous 23% random loss (L23_loss): baseline 23%, active R=24 recovers 88% (unrec 2.8%)
+        // -> must never trigger.
+        let mut l23 = PolicerGuard::default();
+        assert_eq!(l23.observe(0, 770, 230, 0, 0), None);
+        assert_eq!(l23.observe(24, 1540, 460, 202, 750), None);
+        assert_eq!(l23.clamp(24), 24);
+
+        // Exogenous 4% loss + policer (P5_p0_A): stays protected at R=4 with 0.4% unrecovered, and
+        // clamps to POLICER_EXOGENOUS_CAP_R (4) if a policer burst spikes raw loss to 22%.
+        let mut p5 = PolicerGuard::default();
+        assert_eq!(p5.observe(0, 960, 40, 0, 0), None);
+        assert_eq!(p5.observe(4, 1920, 80, 36, 125), None);
+        assert_eq!(p5.clamp(4), 4);
+        assert_eq!(
+            p5.observe(24, 2700, 300, 156, 875),
+            Some(POLICER_EXOGENOUS_CAP_R)
+        );
+        assert_eq!(p5.clamp(24), POLICER_EXOGENOUS_CAP_R);
+
+        // Zero-loss shallow policer (P1): even when FEC heals 86% of its own self-inflicted drops
+        // (unrec = 3.3% <= 4%), raw loss jumping from 4% to 24% triggers displacement and clamps
+        // to 0 across POLICER_COOLDOWN_SOURCES (4096) settled sources.
+        let mut p1 = PolicerGuard::default();
+        assert_eq!(p1.observe(0, 960, 40, 0, 0), None);
+        assert_eq!(
+            p1.observe(24, 1720, 280, 207, 1000),
+            Some(POLICER_EXOGENOUS_CAP_R)
+        );
+        assert_eq!(p1.clamp(24), POLICER_EXOGENOUS_CAP_R);
+        // Stepping down further when asked <= POLICER_EXOGENOUS_CAP_R still displaces clamps to 0.
+        assert_eq!(p1.observe(4, 2480, 520, 400, 1200), Some(0));
+        assert_eq!(p1.clamp(16), 0);
+        assert_eq!(p1.observe(0, 6576, 520, 400, 1200), None);
+        assert_eq!(p1.clamp(16), 16);
+
+        // Tight 8 kB policer (P2) with > 10% baseline chop clamps straight to 0 (not 4).
+        let mut p2 = PolicerGuard::default();
+        assert_eq!(p2.observe(0, 880, 120, 0, 0), None);
+        assert_eq!(p2.observe(24, 1630, 370, 110, 500), Some(0));
+        assert_eq!(p2.clamp(24), 0);
+
+        // Dormancy Framing::Wake must NOT clear an active policer cooldown.
+        let mut loop_state = LoopState::client(true);
+        loop_state.asked = Some(24);
+        assert_eq!(loop_state.observe_policer(750, 250, 110, 500), Some(0));
+        assert_eq!(loop_state.clamp_repairs(24), 0);
+        assert_eq!(
+            loop_state.on_framing(Framing::Wake),
+            FramingAction::ResumeAndReady
+        );
+        assert_eq!(loop_state.clamp_repairs(24), 0);
     }
 }
