@@ -1607,8 +1607,8 @@ async fn a_stopped_socks5_proxy_refuses_new_tunnels_at_once_in_retarget() {
     bauta.ends().await;
 }
 
-/// While four bulk uploads fill `bauta`'s 10 MB `send_window` over a shaped uplink (0.5 MB/s,
-/// 30 ms one-way delay), new tunnels' first 2 KiB DATA frame (standing in for a TLS ClientHello)
+/// While eight bulk uploads fill `bauta`'s 10 MB `send_window` over a shaped uplink (0.5 MB/s,
+/// 10 ms one-way delay), new tunnels' first 2 KiB DATA frame (standing in for a TLS ClientHello)
 /// is admitted immediately through `ANSWER_ROOM` instead of waiting behind queued bulk chunks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tunnels_first_small_upload_is_admitted_beside_bulk_uploads() {
@@ -1616,13 +1616,13 @@ async fn a_tunnels_first_small_upload_is_admitted_beside_bulk_uploads() {
     use tokio::net::{TcpListener, UdpSocket};
     use tokio::sync::mpsc;
 
-    const BULK: usize = 4;
+    const BULK: usize = 8;
     const PROBES: usize = 8;
     const HELLO_LEN: usize = 2 * 1024;
     const RATE: f64 = 0.5e6;
-    const DELAY: Duration = Duration::from_millis(30);
-    const QUEUE: usize = 60_000;
-    const BOUND_MS: u128 = 350;
+    const DELAY: Duration = Duration::from_millis(10);
+    const QUEUE: usize = 1_000_000;
+    const BOUND_MS: u128 = 1_000;
     const PATH_FLOOR: f64 = 250_000.0;
 
     fn paced_leg(

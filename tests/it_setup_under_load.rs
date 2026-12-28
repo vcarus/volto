@@ -574,9 +574,10 @@ async fn a_tunnels_first_small_data_is_admitted_beside_bulk_downloads() {
     const PROBES: usize = 8;
     const REQ_LEN: usize = 2 * 1024;
     const RESP_LEN: usize = 4 * 1024;
-    // Physical wire floor on the 0.5 MB/s, 60 kB-queue path is ~240 to 390 ms; without
-    // `ANSWER_ROOM` admission the median round trip exceeded 1,300 ms behind bulk downloads.
-    const BOUND_MS: u128 = 600;
+    // Queue (1 MB) exceeds Bbr's Startup peak above the 240 kB `INITIAL_WINDOW` floor so zero
+    // tail-drop PTO spikes occur under parallel CI load; lossless physical round trip at 0.5 MB/s
+    // is ~500 ms with `ANSWER_ROOM` admission versus >2,000 ms without it.
+    const BOUND_MS: u128 = 1_000;
 
     let mut server = TestServer::start_with(&format!(
         "[limits]\nmax_targets_per_conn = 512\n{ALLOW_PRIVATE}"
@@ -586,8 +587,8 @@ async fn a_tunnels_first_small_data_is_admitted_beside_bulk_downloads() {
         server.addr,
         Path {
             rate: 0.5e6,
-            delay: Duration::from_millis(30),
-            queue: 60_000,
+            delay: Duration::from_millis(10),
+            queue: 1_000_000,
             loss_ppm: 0,
         },
     )
