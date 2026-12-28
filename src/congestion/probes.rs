@@ -1,4 +1,5 @@
-//! The probes a base-loss reading needs.
+//! The probes a base-loss reading needs, and the guarded early probe on sustained steady-state
+//! RTT inflation.
 //!
 //! [`Bbr`] brings probes forward for the readings. The first regular probe would come when the
 //! minimum RTT expires, 10 s after it was last taken. So when a startup ends having lost
@@ -31,16 +32,142 @@
 //! an outage or an episode then acts until that probe has closed, about thirteen round trips, not
 //! until the next regular probe 10 s or more later. It costs one probe and the lower of two
 //! readings.
+//!
+//! [`InflationProbe`] also arms a single early `ProbeRTT` when steady-state intervals stay above
+//! the controller's own self-queue ceiling ([`rtt_inflated`]) for [`INFLATION_INTERVALS`]
+//! consecutive non-app-limited rounds (D108). Waiting strictly longer than [`rate::SAMPLES`] lets
+//! stale pre-drop bandwidth slots expire before probing after a forward rate fall, and the single
+//! shot latch resets only when `min_rtt` is initialized or lowered so a standing competing-flow
+//! queue never triggers repeated probes.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::base_loss::{Closed, READING_PACKETS};
-use super::{Bbr, rate};
+use super::{Bbr, LOSS_DELAY_EXTRA_PERMILLE, rate};
 
 /// How many sample intervals after a first reading of 5 percent or more the probe that confirms it
 /// is due: the estimate's window, so that the reading acts for about as long as the estimate holds
 /// a sample. Our own value (D117).
 pub(crate) const CONFIRM_INTERVALS: usize = rate::SAMPLES;
+
+/// Headroom above the controller's own steady-state surviving in-flight ceiling, in per mille of
+/// `min_rtt`, required before an interval's lowest non-silent RTT counts as externally inflated:
+/// half of the 250 per mille steady queue allowance (D108).
+pub(crate) const INFLATION_MARGIN_PERMILLE: u128 = 125;
+
+/// Consecutive non-app-limited steady-state intervals with inflated minimum RTT required to arm an
+/// early `ProbeRTT`: strictly greater than [`rate::SAMPLES`] so all pre-drop bandwidth slots expire
+/// before probing after a forward rate drop (D108).
+pub(crate) const INFLATION_INTERVALS: u8 = 11;
+
+#[allow(clippy::as_conversions)]
+const _: () = assert!(
+    (INFLATION_INTERVALS as usize) > rate::SAMPLES,
+    "inflation probe must wait for all DeliveryRate max-filter slots to expire"
+);
+
+/// Returns whether `interval_min_rtt` exceeds the controller's steady-state self-queue ceiling
+/// for `min_rtt`, `gain_permille`, and `base_ppm` plus [`INFLATION_MARGIN_PERMILLE`] and is at
+/// least the Little's-Law drain time of `window`'s surviving bytes at `estimate` (D108, D117,
+/// D121).
+///
+/// Under steady gain `g` and base loss `p`, the wire window holds `g * (1 + t * p) / (1 - p)` BDP
+/// (`t = LOSS_DELAY_EXTRA_PERMILLE`), of which `(1 - p)` survives into the bottleneck queue, so
+/// surviving in-flight data is at most `g * (1 + t * p)` BDP. Checking `window`'s surviving drain
+/// time `window * (1 - p) / estimate` in addition prevents false positives on low-BDP paths where
+/// `INITIAL_WINDOW` (240 kB) itself exceeds `1.25 * BDP`, while still catching mid-rate paths that
+/// touch the floor as their estimate decays. All comparisons use `u128` saturating arithmetic.
+pub(crate) fn rtt_inflated(
+    interval_min_rtt: Duration,
+    min_rtt: Duration,
+    gain_permille: u64,
+    base_ppm: u64,
+    window: u64,
+    estimate: u64,
+) -> bool {
+    if min_rtt.is_zero() || estimate == 0 || interval_min_rtt <= min_rtt {
+        return false;
+    }
+    let base = u128::from(base_ppm.min(1_000_000));
+    let surviving_gain_permille = u128::from(gain_permille)
+        .saturating_mul(1_000_000_000u128 + LOSS_DELAY_EXTRA_PERMILLE * base)
+        / 1_000_000_000;
+    let threshold_permille = surviving_gain_permille.saturating_add(INFLATION_MARGIN_PERMILLE);
+    let above_gain = interval_min_rtt.as_nanos().saturating_mul(1_000)
+        > min_rtt.as_nanos().saturating_mul(threshold_permille);
+    if !above_gain {
+        return false;
+    }
+    let window_surviving = u128::from(window).saturating_mul(1_000_000u128 - base) / 1_000_000;
+    let lhs = interval_min_rtt
+        .as_micros()
+        .saturating_mul(u128::from(estimate));
+    let rhs = window_surviving.saturating_mul(1_000_000);
+    lhs >= rhs
+}
+
+/// Guarded early `ProbeRTT` detector for sustained steady-state RTT inflation (D108, D169).
+///
+/// Counts consecutive non-app-limited steady-state intervals whose lowest non-silent RTT exceeds
+/// the self-queue ceiling ([`rtt_inflated`]). After [`INFLATION_INTERVALS`] such intervals it
+/// returns `true` once and latches `probed = true` until `min_rtt` is initialized or lowered.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct InflationProbe {
+    /// Consecutive non-app-limited steady-state inflated intervals observed since the last reset.
+    streaks: u8,
+    /// Single-shot latch set when an inflation probe is armed and cleared only when `min_rtt` is
+    /// initialized or lowered.
+    probed: bool,
+}
+
+impl InflationProbe {
+    /// Resets the streak and single-shot latch when `min_rtt` is initialized or lowered.
+    pub(crate) fn on_min_rtt_lowered(&mut self) {
+        self.streaks = 0;
+        self.probed = false;
+    }
+
+    /// Advances the detector on a closed `DeliveryRate` interval and returns whether an early
+    /// `ProbeRTT` should be armed.
+    ///
+    /// `steady` is `true` only when the interval ran in steady state outside Startup, any active
+    /// `Probe`, and any open base-loss reading. Seeing an un-inflated RTT (`Some(false)`) resets
+    /// `streaks` even on an app-limited interval because it proves the path is not persistently
+    /// inflated.
+    pub(crate) fn on_interval(
+        &mut self,
+        steady: bool,
+        app_limited: bool,
+        inflated: Option<bool>,
+    ) -> bool {
+        if !steady || inflated == Some(false) {
+            self.streaks = 0;
+            return false;
+        }
+        if self.probed || app_limited || inflated != Some(true) {
+            return false;
+        }
+        self.streaks = self.streaks.saturating_add(1);
+        if self.streaks >= INFLATION_INTERVALS {
+            self.streaks = 0;
+            self.probed = true;
+            return true;
+        }
+        false
+    }
+
+    /// Current consecutive inflated interval count, for unit and formal tests (D169).
+    #[cfg(any(test, kani))]
+    pub(crate) fn streaks(&self) -> u8 {
+        self.streaks
+    }
+
+    /// Whether the single-shot latch is currently armed, for unit and formal tests (D169).
+    #[cfg(any(test, kani))]
+    pub(crate) fn probed(&self) -> bool {
+        self.probed
+    }
+}
 
 /// Early, repeat, and confirming probe schedule for base-loss readings (D117, D150, D169).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,7 +176,8 @@ pub(crate) struct ProbeSchedule {
     /// ACK whose sample is above the minimum RTT, that does not find the sender app-limited and
     /// that comes while no reading is open: set when a startup that lost
     /// [`EARLY_PROBE_PPM`](super::base_loss::EARLY_PROBE_PPM) of its bytes or more ends with no
-    /// reading kept, again for `repeat`, and when `confirm` runs out.
+    /// reading kept, again for `repeat`, when `confirm` runs out, and when [`InflationProbe`]
+    /// detects sustained steady-state RTT inflation.
     pub(super) probe_due: bool,
     /// Whether the early probe repeats: set with `probe_due` at the end of a startup. Cleared once
     /// a reading is kept, when a probe closes short having counted under a quarter of
@@ -72,6 +200,11 @@ impl ProbeSchedule {
     /// Consumes a due flag when a probe starts.
     pub(crate) fn on_probe_start(&mut self) {
         self.probe_due = false;
+    }
+
+    /// Arms a single early `ProbeRTT` after sustained steady-state RTT inflation (D108).
+    pub(crate) fn arm_inflation_probe(&mut self) {
+        self.probe_due = true;
     }
 
     /// Discards any pending confirming countdown and arms an immediate repeating early probe on
@@ -216,258 +349,16 @@ impl Bbr {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Instant;
-
-    use super::*;
-    use crate::congestion::test_support::{
-        BANDWIDTH, MIN_RTT, SRTT, ack, end_acks, estimated, interval, ms, share_interval, starting,
-    };
-    use crate::quicapi::congestion::Controller;
-
-    #[test]
-    fn a_startup_that_lost_five_percent_starts_the_first_probe_at_the_next_ack() {
-        // A startup that loses `ppm` of its bytes and ends at its first interval without growth,
-        // with `reading` kept or not.
-        let ended = |ppm: u64, reading: bool| {
-            let mut c = starting();
-            if reading {
-                c.base.push(0);
-            }
-            let mut t = Instant::now();
-            end_acks(&mut c, t, false);
-            for rate in [10_000_000, 20_000_000, 40_000_000, 40_000_000] {
-                t = share_interval(&mut c, t, rate, ppm);
-            }
-            assert!(c.startup.ended);
-            (c, t)
-        };
-
-        let (mut c, t) = ended(51_000, false);
-        assert!(c.probes.probe_due);
-        ack(&mut c, t + ms(1), ms(70), 0, true);
-        assert!(c.probe.is_none(), "an app-limited ACK does not start it");
-        ack(&mut c, t + ms(2), ms(70), 0, false);
-        assert!(c.probe.is_some(), "the next ACK does, 10 s early");
-        assert!(!c.probes.probe_due);
-
-        let (c, _) = ended(49_000, false);
-        assert!(
-            !c.probes.probe_due,
-            "4.9 percent waits for the minimum RTT to expire"
-        );
-        let (c, _) = ended(51_000, true);
-        assert!(!c.probes.probe_due, "a reading is kept");
-    }
-
-    /// Closes one reading on `c`: a probe entered at `t` after a round trip of 100 ms in which 150
-    /// kB arrived, holding its window for 200 ms from 10 ms after it, with `acked` bytes arriving
-    /// and `lost` lost, a ratio under 0.75. Returns when it closed.
-    fn reading(c: &mut Bbr, t: Instant, acked: u64, lost: u64) -> Instant {
-        c.base.enter(t, ms(100));
-        c.base.on_ack(t - ms(50), 150_000);
-        c.base.begin(t + ms(10));
-        c.base.span_ends(t + ms(210));
-        c.base.on_ack(t + ms(10), acked);
-        c.base.on_loss(t + ms(10), lost);
-        let closed = t + ms(210) + SRTT * 2;
-        end_acks(c, closed, false);
-        closed
-    }
-
-    #[test]
-    fn a_first_reading_is_confirmed_by_a_probe_ten_intervals_later() {
-        let t0 = Instant::now();
-        let mut c = estimated(t0);
-        c.startup.ended = true;
-        let mut t = reading(&mut c, t0, 150_000, 30_000);
-        assert_eq!(c.base.ppm(), 166_666);
-        assert_eq!(
-            c.probes.confirm,
-            Some(CONFIRM_INTERVALS),
-            "from zero to 16.7 percent"
-        );
-        for _ in 0..CONFIRM_INTERVALS - 1 {
-            t = interval(&mut c, t, BANDWIDTH, false);
-            assert!(!c.probes.probe_due);
-        }
-        // The next ACK would start the probe, so the interval is closed by hand.
-        let end = t + SRTT;
-        c.record_ack(end, end - MIN_RTT, BANDWIDTH / 10, false, SRTT);
-        end_acks(&mut c, end, false);
-        assert!(c.probes.probe_due, "the tenth interval");
-        assert_eq!(c.probes.confirm, None, "once");
-
-        // A further reading while the base loss is in force is not confirmed.
-        let mut c = estimated(t0);
-        c.startup.ended = true;
-        c.base.push(200_000);
-        reading(&mut c, t0, 150_000, 30_000);
-        assert_eq!(c.probes.confirm, None, "not from zero");
-        // Nor is a first reading under 5 percent.
-        let mut c = estimated(t0);
-        c.startup.ended = true;
-        reading(&mut c, t0, 150_000, 6_000);
-        assert_eq!(c.base.ppm(), 38_461);
-        assert_eq!(c.probes.confirm, None, "3.8 percent");
-    }
-
-    #[test]
-    fn a_short_early_probe_makes_the_next_one_due_when_it_counted_a_quarter_reading_and_lost_five_percent()
-     {
-        // A startup that lost 5.1 percent, then its early probe, in which the packets sent while it
-        // held its window had `acked` bytes acknowledged and `lost` bytes lost, and those sent in
-        // the 60 ms before it was entered had `before` bytes acknowledged.
-        let early = |before: u64, acked: u64, lost: u64| {
-            let mut c = starting();
-            let mut t = Instant::now();
-            end_acks(&mut c, t, false);
-            for rate in [10_000_000, 20_000_000, 40_000_000, 40_000_000] {
-                t = share_interval(&mut c, t, rate, 51_000);
-            }
-            assert!(c.probes.repeat && c.probes.probe_due);
-            let t1 = t + ms(2);
-            ack(&mut c, t1, ms(70), 0, false);
-            c.on_end_acks(t1, 0, false, None);
-            assert!(
-                c.probe.as_ref().is_some_and(|p| p.clock().is_some()),
-                "drained"
-            );
-            assert!(!c.probes.probe_due);
-            ack(&mut c, t1 + ms(50), ms(100), before, false);
-            ack(&mut c, t1 + ms(100), MIN_RTT, acked, false);
-            c.on_congestion_event(t1 + ms(100), t1 + ms(50), false, lost);
-            end_acks(&mut c, t1 + ms(200), false);
-            assert!(c.probe.is_none());
-            end_acks(&mut c, t1 + ms(400), false);
-            c
-        };
-
-        // As much arriving before as in the probe: a ratio of 0.3.
-        let c = early(28_500, 28_500, 1_500);
-        assert!(
-            c.probes.probe_due && c.probes.repeat,
-            "25 packets of 1200 bytes with 5 percent lost: the next is due"
-        );
-        let c = early(29_000, 29_000, 1_000);
-        assert!(
-            !c.probes.probe_due && !c.probes.repeat,
-            "under 5 percent lost: the repeat ends"
-        );
-        let c = early(28_000, 28_000, 1_999);
-        assert!(
-            !c.probes.probe_due && !c.probes.repeat,
-            "under 25 packets: one early probe"
-        );
-        let c = early(150_000, 150_000, 0);
-        assert!(c.base.has_reading());
-        assert!(
-            !c.probes.probe_due && !c.probes.repeat,
-            "a kept reading stops the repeat"
-        );
-        // A third as much arriving before: a ratio of 0.9.
-        let c = early(9_500, 28_500, 1_500);
-        assert!(matches!(
-            c.last_closed,
-            Some((_, Closed::Unverified { .. }))
-        ));
-        assert!(
-            !c.probes.probe_due && !c.probes.repeat,
-            "arrivals that did not fall end the repeat"
-        );
-    }
-
-    #[test]
-    fn unprotected_transition_clears_stale_base_loss_and_arms_probe_in_steady_state() {
-        let t0 = Instant::now();
-        let mut c = estimated(t0);
-        c.startup.ended = true;
-        for _ in 0..4 {
-            c.base.push(10_000);
-        }
-        c.probes.confirm = Some(5);
-        assert_eq!(c.base.ppm(), 10_000);
-
-        c.watch().note_unprotected_transition();
-        end_acks(&mut c, t0 + SRTT, false);
-
-        assert!(!c.base.has_reading(), "stale FEC-masked readings cleared");
-        assert_eq!(c.base.ppm(), 0);
-        assert_eq!(c.probes.confirm, None);
-        assert!(
-            c.probes.probe_due && c.probes.repeat,
-            "early unprotected probe armed"
-        );
-
-        // Consuming the epoch once does not re-trigger on subsequent ACK batches.
-        c.probes.probe_due = false;
-        c.probes.repeat = false;
-        end_acks(&mut c, t0 + 2 * SRTT, false);
-        assert!(!c.probes.probe_due && !c.probes.repeat);
-    }
-
-    #[test]
-    fn unprotected_transition_mid_startup_waits_until_startup_ends() {
-        let mut c = starting();
-        let mut t = Instant::now();
-        end_acks(&mut c, t, false);
-        t = share_interval(&mut c, t, 10_000_000, 10_000);
-        // FEC cuts off during Startup while cumulative loss is still below 5 percent.
-        c.watch().note_unprotected_transition();
-        t = share_interval(&mut c, t, 20_000_000, 10_000);
-        assert!(!c.startup.ended);
-        assert!(!c.probes.probe_due, "must not probe mid-Startup");
-
-        for rate in [40_000_000, 40_000_000, 40_000_000] {
-            t = share_interval(&mut c, t, rate, 10_000);
-        }
-        assert!(c.startup.ended);
-        assert!(
-            c.startup.lost_ppm() < c.base.early_probe_ppm(),
-            "startup loss alone would not have armed an early probe"
-        );
-        assert!(
-            c.probes.probe_due && c.probes.repeat,
-            "deferred unprotected transition arms early probe when Startup ends"
-        );
-    }
-
-    #[test]
-    fn unprotected_transition_during_active_probe_waits_for_probe_to_finish() {
-        let t0 = Instant::now();
-        let mut c = estimated(t0);
-        c.startup.ended = true;
-        c.base.push(10_000);
-        c.probes.probe_due = true;
-        // Enter ProbeRTT on an ACK above min_rtt.
-        let t1 = t0 + ms(20);
-        ack(&mut c, t1, ms(70), 1200, false);
-        c.on_end_acks(t1, 0, false, None);
-        assert!(c.probe.is_some());
-        assert!(!c.probes.probe_due);
-
-        // Cutoff arrives mid-probe: probe continues and stale reading is not cleared yet.
-        c.watch().note_unprotected_transition();
-        end_acks(&mut c, t1 + ms(50), false);
-        assert!(c.probe.is_some());
-        assert!(c.base.has_reading());
-        assert!(!c.probes.probe_due);
-
-        // Once a packet sent during the probe is acknowledged and PROBE_TIME elapses, the probe
-        // ends, the mixed reading is discarded, and a clean unprotected probe is armed immediately.
-        ack(&mut c, t1 + ms(100), MIN_RTT, 1200, false);
-        end_acks(&mut c, t1 + ms(250), false);
-        assert!(c.probe.is_none());
-        assert!(!c.base.has_reading());
-        assert!(!c.base.open());
-        assert!(c.probes.probe_due && c.probes.repeat);
-    }
-}
+mod tests;
 
 #[cfg(kani)]
 mod kani_proofs {
+    use std::time::Duration;
+
     use super::super::base_loss::Closed;
-    use super::{CONFIRM_INTERVALS, ProbeSchedule};
+    use super::{
+        CONFIRM_INTERVALS, INFLATION_INTERVALS, InflationProbe, ProbeSchedule, rtt_inflated,
+    };
 
     /// Proves over all symbolic [`ProbeSchedule`] states (`confirm` is `None` or
     /// `Some(1..=CONFIRM_INTERVALS)`) and all symbolic transition inputs across `on_probe_start`,
@@ -643,6 +534,115 @@ mod kani_proofs {
                 assert!(s.probe_due == initial.probe_due);
                 assert!(s.repeat == (initial.repeat && !has_reading));
             }
+        }
+    }
+
+    /// Proves over all valid symbolic [`InflationProbe`] states (`streaks < INFLATION_INTERVALS`,
+    /// `probed ==> streaks == 0`), an extreme 64-bit corner matrix for [`rtt_inflated`], and a
+    /// compact symbolic grid that no arithmetic panics or overflows, every state invariant holds
+    /// across `on_interval` and `on_min_rtt_lowered`, and `rtt_inflated` never reports inflation
+    /// when `min_rtt` is zero, `estimate` is zero, or `interval_min_rtt <= min_rtt` (D108, D169).
+    #[kani::proof]
+    fn proof_inflation_probe_transitions_and_rtt_inflated() {
+        // 1. Extreme 64-bit corner matrix: proves panic- and overflow-freedom across
+        // `Duration::MAX` and `u64::MAX` without bit-blasting full-width 128-bit multipliers.
+        const DURS: [Duration; 5] = [
+            Duration::ZERO,
+            Duration::from_micros(1),
+            Duration::from_millis(60),
+            Duration::from_secs(600),
+            Duration::MAX,
+        ];
+        const VALS: [u64; 4] = [0, 1, 1_250, u64::MAX];
+        let i_rtt: usize = kani::any();
+        let i_min: usize = kani::any();
+        let i_gain: usize = kani::any();
+        let i_base: usize = kani::any();
+        let i_win: usize = kani::any();
+        let i_est: usize = kani::any();
+        kani::assume(i_rtt < DURS.len());
+        kani::assume(i_min < DURS.len());
+        kani::assume(i_gain < VALS.len());
+        kani::assume(i_base < VALS.len());
+        kani::assume(i_win < VALS.len());
+        kani::assume(i_est < VALS.len());
+        let corner_rtt = DURS[i_rtt];
+        let corner_min = DURS[i_min];
+        let corner_est = VALS[i_est];
+        let corner_res = rtt_inflated(
+            corner_rtt,
+            corner_min,
+            VALS[i_gain],
+            VALS[i_base],
+            VALS[i_win],
+            corner_est,
+        );
+        if corner_min.is_zero() || corner_est == 0 || corner_rtt <= corner_min {
+            assert!(!corner_res);
+        }
+
+        // 2. Compact symbolic grid over realistic RTT, gain, base-loss, window, and estimate ranges.
+        let rtt_ms: u16 = kani::any();
+        let min_ms: u16 = kani::any();
+        let gain_step: u8 = kani::any();
+        let base_step: u8 = kani::any();
+        let win_kb: u16 = kani::any();
+        let est_kbs: u16 = kani::any();
+        kani::assume(rtt_ms <= 2_000);
+        kani::assume(min_ms <= 2_000);
+        kani::assume(gain_step <= 4);
+        kani::assume(base_step <= 10);
+        let interval_min_rtt = Duration::from_millis(u64::from(rtt_ms));
+        let min_rtt = Duration::from_millis(u64::from(min_ms));
+        let gain_permille = 1_050 + u64::from(gain_step) * 50;
+        let base_ppm = u64::from(base_step) * 50_000;
+        let window = u64::from(win_kb) * 1_000;
+        let estimate = u64::from(est_kbs) * 1_000;
+
+        let inflated_res = rtt_inflated(
+            interval_min_rtt,
+            min_rtt,
+            gain_permille,
+            base_ppm,
+            window,
+            estimate,
+        );
+        if min_rtt.is_zero() || estimate == 0 || interval_min_rtt <= min_rtt {
+            assert!(!inflated_res);
+        }
+
+        // 3. Exhaustive symbolic state transitions for `InflationProbe`.
+        let streaks: u8 = kani::any();
+        let probed: bool = kani::any();
+        kani::assume(streaks < INFLATION_INTERVALS);
+        kani::assume(!probed || streaks == 0);
+        let initial = InflationProbe { streaks, probed };
+
+        let mut reset = initial;
+        reset.on_min_rtt_lowered();
+        assert!(reset.streaks() == 0 && !reset.probed());
+
+        let steady: bool = kani::any();
+        let app_limited: bool = kani::any();
+        let has_sample: bool = kani::any();
+        let inflated = if has_sample { Some(inflated_res) } else { None };
+        let mut next = initial;
+        let fired = next.on_interval(steady, app_limited, inflated);
+
+        assert!(next.streaks() < INFLATION_INTERVALS);
+        assert!(!next.probed() || next.streaks() == 0);
+        if initial.probed() {
+            assert!(!fired);
+            assert!(next.probed());
+        }
+        let expected_fire = steady
+            && !app_limited
+            && inflated == Some(true)
+            && !initial.probed()
+            && streaks + 1 == INFLATION_INTERVALS;
+        assert!(fired == expected_fire);
+        if fired {
+            assert!(next.probed() && next.streaks() == 0);
         }
     }
 }

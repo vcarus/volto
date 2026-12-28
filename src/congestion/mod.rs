@@ -104,10 +104,10 @@ use min_rtt::Probe;
 pub(crate) use min_rtt::{Arrivals, LowSamples};
 #[cfg(not(any(test, kani)))]
 use min_rtt::{Arrivals, LowSamples};
-#[cfg(not(test))]
-use probes::ProbeSchedule;
 #[cfg(test)]
-pub(crate) use probes::{CONFIRM_INTERVALS, ProbeSchedule};
+pub(crate) use probes::{CONFIRM_INTERVALS, InflationProbe, ProbeSchedule};
+#[cfg(not(test))]
+use probes::{InflationProbe, ProbeSchedule};
 #[cfg(any(test, kani))]
 pub(crate) use rate::DeliveryRate;
 #[cfg(not(any(test, kani)))]
@@ -300,6 +300,12 @@ pub(super) struct Bbr {
     acks: Arrivals,
     /// Early, repeat, and confirming probe schedule for base-loss readings (`probes.rs`, D117).
     probes: ProbeSchedule,
+    /// Guarded early `ProbeRTT` detector for sustained steady-state RTT inflation (`probes.rs`,
+    /// D108).
+    inflation: InflationProbe,
+    /// Lowest non-silent RTT sample observed during the open `DeliveryRate` interval outside a
+    /// probe; cleared on probe entry and idle-interval resume (D108).
+    interval_min_rtt: Option<Duration>,
     /// When the latest reading closed and what became of it, for `line_sim`.
     #[cfg(test)]
     last_closed: Option<(Instant, Closed)>,
@@ -351,6 +357,8 @@ impl Bbr {
             base: BaseLoss::default(),
             acks: Arrivals::default(),
             probes: ProbeSchedule::default(),
+            inflation: InflationProbe::default(),
+            interval_min_rtt: None,
             #[cfg(test)]
             last_closed: None,
             #[cfg(test)]
@@ -472,6 +480,8 @@ impl Bbr {
     fn on_interval(&mut self, sample: &Sample) {
         let was_ended = self.startup.ended;
         let flight = std::mem::take(&mut self.flight);
+        let interval_min_rtt = std::mem::take(&mut self.interval_min_rtt);
+        let interval_gain_permille = self.gain.permille;
         let (cap, window) = self.before_probe.take().unwrap_or((self.cap, self.window));
         // Nothing below changes the estimate or the base loss.
         let estimate = self.rate.max().unwrap_or(0);
@@ -522,6 +532,34 @@ impl Bbr {
             }
         } else {
             self.gain = Gain::default();
+        }
+        let steady = was_ended && self.startup.ended && self.probe.is_none() && !self.base.open();
+        let inflated = interval_min_rtt.zip(self.min_rtt).map(|(rtt, (min, _))| {
+            // Compute the steady window from the same `estimate` snapshot so an expiring bandwidth
+            // slot does not pair the pre-refresh window with the post-expiry estimate.
+            let steady_window = cap_for(
+                estimate,
+                min,
+                interval_gain_permille,
+                base_ppm,
+                self.mtu,
+                true,
+                false,
+            );
+            probes::rtt_inflated(
+                rtt,
+                min,
+                interval_gain_permille,
+                base_ppm,
+                steady_window,
+                estimate,
+            )
+        });
+        if self
+            .inflation
+            .on_interval(steady, sample.app_limited, inflated)
+        {
+            self.probes.arm_inflation_probe();
         }
         self.count_confirm();
     }
@@ -590,6 +628,7 @@ impl Controller for Bbr {
     fn on_sent(&mut self, now: Instant, bytes: u64, _last_packet_number: u64) {
         if self.unsent.take() == Some(0) {
             self.rate.resume();
+            self.interval_min_rtt = None;
         }
         if self.silence.on_sent(now, bytes, self.window, self.mtu) {
             self.record.silence_sends = self.record.silence_sends.saturating_add(1);

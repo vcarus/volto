@@ -155,6 +155,11 @@ pub(super) struct Scenario {
     /// A timed small flow-control window `(from, until, bytes)` that keeps the sender app-limited
     /// at a trickle rate before lifting to bulk sending at `until`.
     pub(super) app_limited_window: Option<(Duration, Duration, u64)>,
+    /// Timed extra delay `(from, until, extra)` added to the return ACK path, modelling a FIFO
+    /// uplink queue on the reverse direction without altering forward-path queuing or loss.
+    pub(super) return_delay_spans: &'static [(Duration, Duration, Duration)],
+    /// Changes of the forward queue drain rate: from each second given, the rate in Mbit/s.
+    pub(super) queue_rate_steps: &'static [(u64, f64)],
     pub(super) seed: u64,
 }
 
@@ -196,6 +201,8 @@ impl Scenario {
             wait: LONGEST_WAIT,
             unprotected_at: None,
             app_limited_window: None,
+            return_delay_spans: &[],
+            queue_rate_steps: &[],
             seed,
         }
     }
@@ -252,6 +259,24 @@ impl Scenario {
             .find(|&&(from, _)| now >= from * 1_000_000_000)
             .map_or(self.rtt, |&(_, rtt)| rtt);
         nanos(rtt)
+    }
+
+    /// Extra one-way return-path delay for an ACK leaving the receiver at `now`.
+    pub(super) fn return_extra_delay(&self, now: u64) -> u64 {
+        self.return_delay_spans
+            .iter()
+            .rev()
+            .find(|&&(from, until, _)| now >= nanos(from) && now < nanos(until))
+            .map_or(0, |&(_, _, extra)| nanos(extra))
+    }
+
+    /// The forward queue drain rate in bytes per second at `now`.
+    pub(super) fn queue_rate(&self, now: u64, default_rate: f64) -> f64 {
+        self.queue_rate_steps
+            .iter()
+            .rev()
+            .find(|&&(from, _)| now >= from * 1_000_000_000)
+            .map_or(default_rate, |&(_, mbps)| mbps * 1e6 / 8.0)
     }
 }
 
@@ -366,11 +391,12 @@ impl Path {
         }
         let mut left = now;
         if let Some(q) = sc.queue {
-            let backlog = to_f64(self.queue_free_at.saturating_sub(now)) / 1e9 * q.rate;
+            let rate = sc.queue_rate(now, q.rate);
+            let backlog = to_f64(self.queue_free_at.saturating_sub(now)) / 1e9 * rate;
             if backlog + to_f64(size) > q.limit {
                 return Fate::Limited;
             }
-            left = self.queue_free_at.max(now) + to_u64(to_f64(size) / q.rate * 1e9);
+            left = self.queue_free_at.max(now) + to_u64(to_f64(size) / rate * 1e9);
             self.queue_free_at = left;
         }
         let outage = match (sc.outage, self.outage_from) {

@@ -82,6 +82,8 @@ pub(super) struct Sender {
     pub(super) last_tick: Option<u64>,
     /// Whether `Scenario::unprotected_at` has already fired on `Watch`.
     pub(super) unprotected_notified: bool,
+    /// Monotonic ACK arrival floor so return-path delay changes never reorder ACKs.
+    pub(super) last_ack_at: u64,
 }
 
 impl Sim {
@@ -123,6 +125,7 @@ impl Sim {
                 app_limited: false,
                 last_tick: None,
                 unprotected_notified: false,
+                last_ack_at: 0,
             },
             obs: Observations {
                 timeouts: 0,
@@ -338,7 +341,11 @@ impl Sim {
                     {
                         self.obs.passed += 1;
                     }
-                    let back = self.batch_time(arrived + self.sc.path_rtt(now) / 2);
+                    let base_back = arrived + self.sc.path_rtt(now) / 2;
+                    let delayed_back = base_back + self.sc.return_extra_delay(arrived);
+                    let monotonic_back = self.sender.last_ack_at.max(delayed_back);
+                    self.sender.last_ack_at = monotonic_back;
+                    let back = self.batch_time(monotonic_back);
                     self.sender.pending.push_back((packet, back));
                 }
                 Fate::Dropped => {

@@ -1000,3 +1000,92 @@ fn burst_resume_after_app_limited_trickle_keeps_warm_bandwidth_estimate() {
         );
     }
 }
+
+/// Asymmetric bidirectional upload onset at both 100 Mbit/s (375 kB queue) and 32 Mbit/s (160 kB
+/// queue, where the estimate decays onto the 240 kB `INITIAL_WINDOW` floor by Interval 10): a 60 ms
+/// base RTT path experiences +60 ms of return-path ACK delay from t = 4 s to t = 30 s, interrupted
+/// by 200 ms peer uplink `ProbeRTT` drains at 10.0..10.2 s and 20.0..20.2 s. Without guarded early
+/// `ProbeRTT` on sustained steady-state RTT inflation, `min_rtt` stays pinned at 60 ms and
+/// downlink goodput collapses toward the 240 kB / 120 ms floor (~16 Mbit/s).
+#[test]
+fn asymmetric_return_queue_delay_recovers_downlink_goodput() {
+    const RETURN_DELAYS: &[(Duration, Duration, Duration)] = &[
+        (
+            Duration::from_secs(4),
+            Duration::from_secs(10),
+            Duration::from_millis(60),
+        ),
+        (
+            Duration::from_millis(10_200),
+            Duration::from_secs(20),
+            Duration::from_millis(60),
+        ),
+        (
+            Duration::from_millis(20_200),
+            Duration::from_secs(30),
+            Duration::from_millis(60),
+        ),
+    ];
+    for (mbps, queue_bytes, min_delivered) in [(100.0, 375e3, 85.0), (32.0, 160e3, 25.0)] {
+        for seed in SEEDS {
+            let mut sc = Scenario::new(60, 0.0, seed).queue(mbps, queue_bytes);
+            sc.seconds = 30;
+            sc.warmup = 4;
+            sc.return_delay_spans = RETURN_DELAYS;
+            let r = run(
+                &format!("asymmetric return queue delay {mbps} Mbit/s"),
+                sc,
+                false,
+            );
+            println!(
+                "BIDIR_RETURN_DELAY {mbps:.0} Mbit/s seed {seed}: delivered={:.1} Mbit/s, \
+                 floor_share={:.2}, probes={:.2?}",
+                r.delivered, r.floor_share, r.probes
+            );
+            assert!(
+                r.delivered >= min_delivered,
+                "{mbps:.0} Mbit/s seed {seed}: downlink collapsed under return-path queue delay \
+                 to {:.1} Mbit/s (expected >= {min_delivered:.1})",
+                r.delivered
+            );
+        }
+    }
+}
+
+/// Premise test (`rfall60`, D108): after a forward rate drop from 150 to 30 Mbit/s behind a 1100
+/// kB deep queue at 60 ms propagation RTT (at t = 5 s, midway through `MIN_RTT_LIFETIME`), waiting
+/// `INFLATION_INTERVALS > rate::SAMPLES` ensures pre-drop bandwidth slots expire before any early
+/// probe runs, so `ProbeRTT` drains the forward queue to zero and records the true propagation RTT
+/// rather than a false queued `min_rtt`.
+#[test]
+fn forward_rate_drop_behind_deep_queue_records_no_false_min_rtt() {
+    for seed in SEEDS {
+        let mut sc = Scenario::new(60, 0.0, seed).queue(150.0, 1_100e3);
+        sc.seconds = 25;
+        sc.warmup = 8;
+        sc.queue_rate_steps = &[(5, 30.0)];
+        let r = run("rfall60 deep queue", sc, false);
+        let max_min_rtt = r
+            .min_rtt_changes
+            .iter()
+            .filter(|&&(t, _, _)| t >= 5.0)
+            .map(|&(_, v, _)| v)
+            .fold(0.0_f64, f64::max);
+        println!(
+            "RFALL60 seed {seed}: delivered={:.1} Mbit/s, max_min_rtt_after_drop={max_min_rtt:.1} \
+             ms, probes={:.2?}",
+            r.delivered, r.probes
+        );
+        assert!(
+            max_min_rtt <= 75.0,
+            "seed {seed}: false queued min_rtt recorded after rate drop: {max_min_rtt:.1} ms \
+             (changes: {:?})",
+            r.min_rtt_changes
+        );
+        assert!(
+            r.delivered >= 26.0,
+            "seed {seed}: rfall60 delivered only {:.1} Mbit/s",
+            r.delivered
+        );
+    }
+}

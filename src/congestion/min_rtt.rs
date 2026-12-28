@@ -427,12 +427,14 @@ impl Bbr {
             }
             return;
         }
+        self.interval_min_rtt = Some(self.interval_min_rtt.map_or(rtt, |prev| prev.min(rtt)));
         match self.min_rtt {
             Some((min, at)) if rtt > min => {
                 let expired =
                     self.probes.probe_due() || now.saturating_duration_since(at) > MIN_RTT_LIFETIME;
                 if !app_limited && expired && !self.base.open() {
                     self.probes.on_probe_start();
+                    self.interval_min_rtt = None;
                     // The round trip before the probe, by send time.
                     self.base.enter(now, min);
                     // This ACK is already in the open sample interval, and it did not count as a
@@ -455,12 +457,14 @@ impl Bbr {
                 self.low.add(now, rtt, Some(LOW_SAMPLE_LIFETIME));
                 if let Some(confirmed) = self.low.confirmed() {
                     self.min_rtt = Some((confirmed, now));
+                    self.inflation.on_min_rtt_lowered();
                     self.low = LowSamples::default();
                     self.refresh();
                 }
             }
             None => {
                 self.min_rtt = Some((rtt, now));
+                self.inflation.on_min_rtt_lowered();
                 self.refresh();
             }
         }
@@ -489,6 +493,9 @@ impl Bbr {
             {
                 // A probe too short for the confirmations takes its lowest sample.
                 let min = self.low.confirmed().unwrap_or(probe.min);
+                if self.min_rtt.is_none_or(|(old, _)| min < old) {
+                    self.inflation.on_min_rtt_lowered();
+                }
                 self.min_rtt = Some((min, now));
                 self.low = LowSamples::default();
                 self.probe = None;
