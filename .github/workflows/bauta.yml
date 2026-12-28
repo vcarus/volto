@@ -16,18 +16,18 @@ name: bauta
 # when the push run of ci.yml on the tagged commit concluded `success`, and a
 # job that is never started fails its run.
 #
-# On 2026-12-10 and 2026-12-11 the macOS jobs ran in ci.yml. The suite passed
-# in about 8 minutes and the universal build in about 3 with a warm cache.
-# Five of thirteen macOS jobs were never started: GitHub cancelled each after
-# 15 minutes or more with the annotation "The job was not acquired by Runner
-# of type hosted even after multiple attempts" and the notice "Due to capacity
-# constraints, jobs targeting macOS arm64 runners may experience longer queue
-# times." At that rate about every second push to main had a red ci.yml run,
-# and the release gate refused a tag for a reason that was not a defect.
+# On 2026-12-10 and 2026-12-11 the macOS jobs ran in ci.yml on `macos-latest`
+# (arm64). Five of thirteen arm64 jobs were never started, and on 2026-12-28
+# three consecutive `bauta-release.yml` runs on `macos-latest` were cancelled
+# after 15 minutes with "The job was not acquired by Runner of type hosted even
+# after multiple attempts" under GitHub's arm64 capacity constraints. Both
+# macOS workflows therefore run on `macos-26-intel` (standard 4-core, 14 GB RAM
+# x86_64 macOS 26 hosted runner), which cross-compiles the `aarch64` slice and
+# natively compiles the `x86_64` slice in `.github/actions/bauta-universal`.
 #
-# In this workflow the supply of hosted macOS runners cannot hold a release or
-# turn ci.yml red. A macOS failure is the red run of this workflow on the
-# commit. Neither release.yml nor bauta-release.yml reads it.
+# In this workflow the supply of hosted macOS runners still cannot hold a server
+# release or turn ci.yml red. A macOS failure is the red run of this workflow on
+# the commit. Neither release.yml nor bauta-release.yml reads it.
 
 # Both triggers carry the same `paths`, so a change that cannot change `bauta`
 # starts no macOS runner. A commit with no run builds the same `bauta` as the
@@ -94,14 +94,12 @@ jobs:
     #
     # Not a required check of the branch protection. The header says why.
     name: bauta (macOS)
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     # The release profile is fat LTO with one codegen unit, and the two
-    # targets share no build artefact. On a 4-core Intel development host, the
-    # x86_64 target took 6 min 31 s with only its small crates already built:
-    # AWS-LC, the crate and the link. The runner is assumed to take as long
-    # per target, so two cold targets come near 15 minutes. The lints and the
-    # tests before them took part of the 8 minutes of the whole suite.
-    timeout-minutes: 30
+    # targets share no build artefact. On a 4-core Intel runner (`macos-26-intel`,
+    # 14 GB RAM), two cold targets plus lints and client tests fit comfortably
+    # within 45 minutes.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master

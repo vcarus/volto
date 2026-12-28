@@ -73,15 +73,16 @@ jobs:
           echo "ci.yml is green for the push of ${{ github.sha }} to main ($green successful run(s))"
 
   build:
-    # A hosted macOS runner is sometimes never acquired (the header of
-    # bauta.yml has the measurement). The job then fails and nothing is
-    # published; re-run this workflow from the Actions tab.
+    # Uses the standard 4-core Intel macOS 26 pool (`macos-26-intel`), matching
+    # `bauta.yml` so release tags avoid GitHub's oversubscribed `macos-latest`
+    # arm64 runner queue while still building and signing both `aarch64` and
+    # `x86_64` slices via `.github/actions/bauta-universal`.
     name: build (universal macOS)
     needs: ci-passed
-    runs-on: macos-latest
-    # The limit of the `bauta` job of bauta.yml, whose comment says why two
-    # release builds need it. No cache is restored, so both are cold.
-    timeout-minutes: 30
+    runs-on: macos-26-intel
+    # Matches the limit of the `bauta` job of bauta.yml: no cache is restored,
+    # so both fat-LTO targets build cold on 4 Intel cores.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
