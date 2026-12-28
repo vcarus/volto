@@ -200,10 +200,13 @@ impl<T: Stamp + Ord> DeliveryRate<T> {
     /// An interval that has acknowledged something is left as it is. The ACK that emptied the
     /// flight is in it, and quinn reports a sender with nothing to send as app-limited, so the
     /// interval is not stored unless it is above the estimate, and the record leaves it out.
-    pub(crate) fn resume(&mut self) {
+    /// Returns whether the open interval was reset to idle.
+    pub(crate) fn resume(&mut self) -> bool {
         if self.started.is_some() && self.bytes == 0 {
             self.idle = true;
+            return true;
         }
+        false
     }
 
     /// Snapshot of internal interval tracking state for exhaustive formal tests (D169).

@@ -626,8 +626,7 @@ impl Controller for Bbr {
     /// quinn calls this once per datagram batch, after its packets count as in flight (quinn-proto
     /// `src/connection/mod.rs`, `Connection::poll_transmit`).
     fn on_sent(&mut self, now: Instant, bytes: u64, _last_packet_number: u64) {
-        if self.unsent.take() == Some(0) {
-            self.rate.resume();
+        if self.unsent.take() == Some(0) && self.rate.resume() {
             self.interval_min_rtt = None;
         }
         if self.silence.on_sent(now, bytes, self.window, self.mtu) {

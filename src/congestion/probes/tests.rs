@@ -573,3 +573,30 @@ fn model_check_inflation_probe_state_space() {
     assert_eq!(visited.len(), usize::from(INFLATION_INTERVALS) + 1);
     assert_eq!(fire_transitions, 1);
 }
+
+#[test]
+fn mid_interval_flight_drain_by_loss_preserves_uninflated_interval_min_rtt() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    end_acks(&mut c, t0, false);
+    let mut t = interval(&mut c, t0, BANDWIDTH, false);
+
+    // Build 5 inflated steady-state intervals (`120 ms` RTT > `1.375 * 60 ms`).
+    for _ in 0..5 {
+        t = rtt_interval(&mut c, t, ms(120), BANDWIDTH, false);
+    }
+    assert_eq!(c.inflation.streaks(), 5);
+
+    // Early in the 6th interval, an un-inflated ACK arrives (`62 ms` RTT), leaving 12 kB in flight
+    // that is then declared lost (`unsent` becomes 0 while `rate.bytes > 0`, so `rate.resume()`
+    // leaves the interval open). Sending again and closing the interval later with an inflated ACK
+    // must keep the 62 ms reading and reset `streaks` to 0.
+    t += ms(20);
+    c.record_ack(t, t - ms(62), 12_000, false, SRTT);
+    c.on_end_acks(t, 12_000, false, None);
+    c.on_congestion_event(t + ms(1), t - ms(50), false, 12_000);
+    c.on_sent(t + ms(2), 12_000, 100);
+
+    let _ = rtt_interval(&mut c, t, ms(120), BANDWIDTH, false);
+    assert_eq!(c.inflation.streaks(), 0);
+}
