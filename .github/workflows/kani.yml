@@ -61,7 +61,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/share/volto-kani
-          key: kani-bundle-${{ runner.os }}-${{ runner.arch }}-${{ env.KANI_VERSION }}-${{ env.KANI_SHA256 }}
+          key: kani-bundle-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.KANI_VERSION }}-${{ env.KANI_SHA256 }}
 
       - name: Install pinned Kani bundle and matching Rust toolchain
         run: |
@@ -89,10 +89,11 @@ jobs:
           toolchain="$(tr -d '[:space:]' < "$bundle/rust-toolchain-version")"
           host_toolchain="${toolchain}-x86_64-unknown-linux-gnu"
           cached_sysroot="$kani_home/toolchains/$host_toolchain"
-          if [ -x "$cached_sysroot/bin/rustc" ]; then
-            ln -sfn "$cached_sysroot" "$rustup_root/toolchains/$host_toolchain"
-          fi
-          if ! rustc +"$toolchain" --version >/dev/null 2>&1; then
+          # Probe cached files directly: invoking `rustc +"$toolchain"` triggers rustup's implicit
+          # minimal auto-install without `cargo` or `rust-src`.
+          if [ ! -x "$cached_sysroot/bin/rustc" ] ||
+             [ ! -x "$cached_sysroot/bin/cargo" ] ||
+             [ ! -d "$cached_sysroot/lib/rustlib/src/rust/library" ]; then
             rm -rf "$rustup_root/toolchains/$host_toolchain" "$cached_sysroot"
             rustup toolchain install "$toolchain" \
               --profile minimal \
@@ -103,7 +104,12 @@ jobs:
             cp -a "$sysroot" "$cached_sysroot"
           fi
 
+          ln -sfn "$cached_sysroot" "$rustup_root/toolchains/$host_toolchain"
+          rm -rf "$bundle/toolchain"
           ln -sfn "$cached_sysroot" "$bundle/toolchain"
+          test -x "$bundle/toolchain/bin/cargo"
+          test -x "$bundle/toolchain/bin/rustc"
+          test -d "$bundle/toolchain/lib/rustlib/src/rust/library"
           ln -sfn kani-driver "$bundle/bin/cargo-kani"
           ln -sfn kani-driver "$bundle/bin/kani"
           "$bundle/bin/cargo-kani" --version
@@ -115,7 +121,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/share/volto-kani
-          key: kani-bundle-${{ runner.os }}-${{ runner.arch }}-${{ env.KANI_VERSION }}-${{ env.KANI_SHA256 }}
+          key: kani-bundle-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.KANI_VERSION }}-${{ env.KANI_SHA256 }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
