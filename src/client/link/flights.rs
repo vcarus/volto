@@ -184,9 +184,7 @@ impl Plan {
     /// When the next offset of `offsets` passes, while one is left and a flight may still be sent.
     pub(crate) fn next_offset(&self) -> Option<Instant> {
         let offset = self.offsets.get(self.passed)?;
-        (self.sent < MAX_FLIGHTS)
-            .then(|| self.started.checked_add(*offset))
-            .flatten()
+        (self.sent < MAX_FLIGHTS).then(|| saturating_deadline(self.started, *offset))
     }
 
     /// The next offset has passed. Whether to send a flight: only when the attempt has received
@@ -210,8 +208,7 @@ impl Plan {
     /// ends.
     pub(crate) fn event_flight_at(&self) -> Option<Instant> {
         self.waiting
-            .then(|| self.last.checked_add(EVENT_FLIGHT_SPACING))
-            .flatten()
+            .then(|| saturating_deadline(self.last, EVENT_FLIGHT_SPACING))
     }
 
     /// A flight was sent at `now`, on a path event when `on_event`. It goes on the path as it is
@@ -298,7 +295,9 @@ pub(super) async fn quic_handshake<'p>(
             plan.event_flight_at(),
             plan.next_offset(),
         );
-        wake_sleep.as_mut().reset(wake_at);
+        if wake_sleep.deadline() != wake_at {
+            wake_sleep.as_mut().reset(wake_at);
+        }
         let on_event = tokio::select! {
             biased;
             joined = flights.join_next() => {
@@ -538,5 +537,14 @@ mod tests {
 
         plan.event();
         assert_eq!(plan.event_flight_at(), Some(later + EVENT_FLIGHT_SPACING));
+    }
+
+    /// `Plan::next_offset` saturates extreme offsets instead of disarming the timer with `None`.
+    #[test]
+    fn plan_deadlines_saturate_on_extreme_offsets() {
+        let start = Instant::now();
+        let plan = Plan::with_offsets(start, [Duration::MAX, Duration::MAX]);
+        let expected = saturating_deadline(start, Duration::MAX);
+        assert_eq!(plan.next_offset(), Some(expected));
     }
 }

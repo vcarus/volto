@@ -230,9 +230,10 @@ impl RecvSlot {
 /// Send and receive state sit behind separate cache-padded locks and are never locked together:
 /// every critical section is a leaf lock that moves `Vec<u8>` handles or updates counters, while
 /// payload copies, heap allocations, deallocations, channel sends, and `Waker::wake` calls run
-/// outside both locks. `drain_batch` is acquired only on the flow's serial dispatch queue outside
-/// `send` to reuse the outer `Vec<Vec<u8>>` allocation across drains without pooling datagram
-/// buffers (D141).
+/// outside both locks. Strict lock order is `drain_batch -> send` with `recv` independent:
+/// `drain_batch` is acquired only in [`Shared::drain_with`] to preserve serial `emit` order and
+/// reuse the outer `Vec<Vec<u8>>` allocation across drains without pooling datagram buffers
+/// (D141), while `send` is released before waking parked writers or running `emit`.
 pub(super) struct Shared {
     pub(super) id: FlowId,
     pub(super) target: Target,
@@ -361,6 +362,9 @@ impl Shared {
         park_on_empty: Option<&Waker>,
     ) -> usize {
         let limit = bufs.len().min(metas.len());
+        if limit == 0 {
+            return 0;
+        }
         let from = self.target.remote;
         let mut total = 0;
         while total < limit {
@@ -394,15 +398,10 @@ impl Shared {
                     dst_ip: None,
                 };
             }
-            total += got;
+            total = total.saturating_add(got);
             if got < want {
                 break;
             }
-        }
-        if total == 0
-            && let Some(waker) = park_on_empty
-        {
-            self.with_recv(|recv| recv.park(waker));
         }
         total
     }
@@ -485,7 +484,10 @@ impl Handler for Shared {
 impl Shared {
     /// Drains ready outbound datagrams through `emit` using the reused serial `drain_batch`
     /// buffer, freeing each inner `Vec<u8>` immediately while keeping the outer pointer-array
-    /// capacity for subsequent drains, and waking parked writers after releasing both locks.
+    /// capacity for subsequent drains. Parked writers are woken immediately after releasing the
+    /// `send` lock and before the serial `emit` loop so producers can refill `outbound`
+    /// concurrently; `drain_batch` remains held solely to preserve serial `emit` order and never
+    /// conflicts with writers because writers acquire only `send`, never `drain_batch`.
     fn drain_with(&self, mut emit: impl FnMut(&[u8])) {
         let hint = self
             .send
@@ -503,11 +505,11 @@ impl Shared {
             batch.reserve(hint);
         }
         let writers = self.with_send(|send| send.take_into(&mut batch));
+        writers.into_iter().for_each(Waker::wake);
         for datagram in batch.drain(..) {
             emit(&datagram);
         }
         drop(batch);
-        writers.into_iter().for_each(Waker::wake);
     }
     /// Fails the flow after a callback panic, sampling the error line through `sampler` and waking
     /// any parked writers or reader so the supervisor replaces the broken flow promptly.
@@ -636,7 +638,7 @@ impl SendState {
             .outbound
             .len()
             .min(IN_FLIGHT.saturating_sub(self.in_flight));
-        self.in_flight += count;
+        self.in_flight = self.in_flight.saturating_add(count);
         batch.extend(self.outbound.drain(..count));
         if self.outbound.len() < SEND_QUEUE {
             mem::take(&mut self.writers)
@@ -749,13 +751,13 @@ impl RecvState {
     }
 
     fn pop_batch(&mut self, out: &mut [Vec<u8>]) -> usize {
-        let mut count = 0;
+        let mut count = 0usize;
         for slot in out {
             let Some(datagram) = self.inbound.pop_front() else {
                 break;
             };
             *slot = datagram;
-            count += 1;
+            count = count.saturating_add(1);
         }
         count
     }

@@ -1165,3 +1165,56 @@ fn model_check_nw_socket_send_state_lifecycle_and_drain_conservation() {
     assert!(saw_drain_wakeup);
     assert!(saw_drop_wakeup);
 }
+
+/// `Shared::drain_with` wakes parked writers after releasing the `send` lock and before invoking
+/// `emit`, allowing a producer to refill `outbound` concurrently while serial `emit` runs, and
+/// `Shared::read` fast-returns `0` when `limit == 0` without parking or locking `recv`.
+#[test]
+fn drain_with_wakes_writers_before_emit_and_zero_limit_read_fast_returns() {
+    let shared = ready();
+    for _ in 0..SEND_QUEUE {
+        let _ = shared.queue(&transmit(b"fill")).expect("queue room");
+    }
+    let (writer_wakes, writer_waker) = counter();
+    assert!(!shared.writable(&writer_waker));
+    assert_eq!(writer_wakes.0.load(Ordering::Relaxed), 0);
+
+    let mut emitted = 0usize;
+    let mut refilled_during_emit = false;
+    shared.drain_with(|_| {
+        assert_eq!(
+            writer_wakes.0.load(Ordering::Relaxed),
+            1,
+            "parked writer must be woken before serial emit runs"
+        );
+        if !refilled_during_emit {
+            // `send` lock is already released during `emit`, so queuing a follow-up datagram must
+            // succeed immediately and request the next drain.
+            assert!(
+                shared
+                    .queue(&transmit(b"next"))
+                    .expect("refill during emit")
+            );
+            refilled_during_emit = true;
+        }
+        emitted += 1;
+    });
+    assert_eq!(emitted, SEND_QUEUE);
+    assert!(refilled_during_emit);
+
+    let (next_batch, _) = drain_batch(&shared);
+    assert_eq!(next_batch, vec![b"next".to_vec()]);
+
+    // Zero-slot read returns 0 immediately without locking `recv` or parking a waker.
+    let (reader_wakes, reader_waker) = counter();
+    let _recv_held = shared.recv.0.state.lock().expect("recv mutex uncontested");
+    let mut empty_bufs: [IoSliceMut<'_>; 0] = [];
+    let mut metas = [RecvMeta::default()];
+    assert_eq!(
+        shared.read(&mut empty_bufs, &mut metas, Some(&reader_waker)),
+        0
+    );
+    drop(_recv_held);
+    assert_eq!(reader_wakes.0.load(Ordering::Relaxed), 0);
+    assert!(shared.with_recv(|recv| recv.reader.is_none()));
+}

@@ -82,6 +82,11 @@ const QUEUE: usize = 64;
 /// batches of 16. In a bulk download through `bauta` with this cap, the mean batch was 4.6 to 6.0.
 const BATCH: usize = 8;
 
+/// The most uplink datagrams drained from the association's UDP socket at one wake: the one
+/// `recv_from` yields and up to 31 more already ready via `try_recv_from`. The other arms of its
+/// `select!` are served between batches.
+const RECV_BATCH: usize = 32;
+
 /// The least send buffer the association's socket is given: one reply of the largest size, a
 /// payload of [`MAX_UDP_PAYLOAD`] behind a header that names a domain of [`socks5::MAX_DOMAIN`]
 /// bytes.
@@ -309,7 +314,12 @@ impl Association {
                     }
                 }
                 received = self.socket.recv_from(&mut datagram) => match received {
-                    Ok((length, from)) => self.take(&datagram[..length], from).await,
+                    Ok((length, from)) => {
+                        if let Err(error) = self.take_batch(&mut datagram, length, from).await {
+                            debug!(%error, "the association's UDP socket failed");
+                            break;
+                        }
+                    }
                     // A reply that the client's closed port refused comes back once as this error,
                     // and the loop goes on. Our rule is that the association ends with its TCP
                     // connection and with nothing else. RFC 1928 §6 states the first half:
@@ -355,27 +365,79 @@ impl Association {
         }
     }
 
+    /// Takes the first received datagram and drains up to [`RECV_BATCH`] - 1 additional
+    /// already-ready datagrams from `self.socket` in one wake, sharing a single clock reading and
+    /// one activity touch across the batch. Returns `Err` only on a fatal socket error.
+    async fn take_batch(
+        &mut self,
+        datagram: &mut [u8],
+        first_len: usize,
+        first_from: SocketAddr,
+    ) -> std::io::Result<()> {
+        let mut now = None;
+        let mut any_sent = self
+            .take_at(&datagram[..first_len], first_from, &mut now)
+            .await;
+        for _ in 1..RECV_BATCH {
+            match self.socket.try_recv_from(datagram) {
+                Ok((length, from)) => {
+                    any_sent |= self.take_at(&datagram[..length], from, &mut now).await;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                // Keep draining past a transient ICMP port-unreachable error per RFC 1928 §6.
+                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {}
+                Err(error) => {
+                    if any_sent && let Some(now) = now {
+                        self.activity.touch_at(now);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if any_sent && let Some(now) = now {
+            self.activity.touch_at(now);
+        }
+        Ok(())
+    }
+
     /// Takes one datagram from `from`, and hands its payload to the flow for its target.
+    #[cfg(test)]
     async fn take(&mut self, datagram: &[u8], from: SocketAddr) {
+        let mut now = None;
+        if self.take_at(datagram, from, &mut now).await
+            && let Some(now) = now
+        {
+            self.activity.touch_at(now);
+        }
+    }
+
+    /// Takes one datagram from `from`, lazily sampling `now` once per batch, and returns whether
+    /// its payload was handed to a flow.
+    async fn take_at(
+        &mut self,
+        datagram: &[u8],
+        from: SocketAddr,
+        now: &mut Option<Instant>,
+    ) -> bool {
         if matches!(self.client, Peer::Unknown) && from.ip().is_loopback() {
             self.connect(from);
         }
         if self.client.address() != Some(from) {
             self.record.dropped.foreign = self.record.dropped.foreign.saturating_add(1);
-            return;
+            return false;
         }
         let (target, payload) = match socks5::udp_header_ref(datagram) {
             Ok(parsed) => parsed,
             Err(Unusable::Fragment) => {
                 self.record.dropped.fragment = self.record.dropped.fragment.saturating_add(1);
-                return;
+                return false;
             }
             Err(Unusable::Malformed) => {
                 self.record.dropped.malformed = self.record.dropped.malformed.saturating_add(1);
-                return;
+                return false;
             }
         };
-        let now = Instant::now();
+        let now = *now.get_or_insert_with(Instant::now);
         let delivery = loop {
             match self.table.deliver(target, payload, now) {
                 Delivery::Closed => {
@@ -398,22 +460,22 @@ impl Association {
             Delivery::Queued => {}
             Delivery::Full => {
                 self.record.dropped.full = self.record.dropped.full.saturating_add(1);
-                return;
+                return false;
             }
             Delivery::Refused => {
                 self.record.dropped.refused = self.record.dropped.refused.saturating_add(1);
-                return;
+                return false;
             }
             Delivery::NoFlow => {
                 if !self.open(Arc::new(target.to_owned()), payload, now) {
                     self.record.dropped.no_slot = self.record.dropped.no_slot.saturating_add(1);
-                    return;
+                    return false;
                 }
             }
             Delivery::Closed => unreachable!("handled in loop above"),
         }
         self.record.sent.add(payload.len());
-        self.activity.touch_at(now);
+        true
     }
 
     /// Takes `client` as the association's client, and connects the socket to it. A failure leaves

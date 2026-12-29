@@ -524,3 +524,95 @@ async fn give_refreshes_distinct_targets_in_a_mixed_batch() {
         port: 53,
     }));
 }
+
+/// `Association::take_batch` drains up to `RECV_BATCH` already-ready uplink SOCKS5 UDP datagrams
+/// in one wake, preserves delivery order, counts malformed frames accurately, and leaves datagrams
+/// beyond `RECV_BATCH` queued for the next wake.
+#[tokio::test]
+async fn take_batch_drains_ready_uplink_burst_in_order_and_respects_batch_cap() {
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind a client");
+    let client_addr = client.local_addr().expect("client addr");
+    let (mut association, _returned) = association(client_addr).await;
+    let assoc_addr = association.socket.local_addr().expect("association addr");
+
+    let target = Arc::new(Address {
+        host: Host::Ip(Ipv4Addr::new(127, 0, 0, 30).into()),
+        port: 53,
+    });
+    let now = Instant::now();
+    let permit = association
+        .link
+        .udp_flows()
+        .free(&association.owner, now)
+        .expect("permit");
+    let (tx, mut rx) = mpsc::channel(QUEUE);
+    association.table.open(target.clone(), tx, permit, now);
+
+    // Queue `RECV_BATCH + 6` frames: 1 malformed frame at index 3, the rest valid payloads.
+    let total_frames = RECV_BATCH + 6;
+    let mut expected_payloads = Vec::new();
+    for seq in 0..total_frames {
+        if seq == 3 {
+            client
+                .send_to(&[0, 0], assoc_addr)
+                .await
+                .expect("send malformed frame");
+            continue;
+        }
+        let payload = format!("pkt-{seq:02}");
+        let mut frame = Vec::new();
+        socks5::put_udp_header(&mut frame, &target);
+        frame.extend_from_slice(payload.as_bytes());
+        client
+            .send_to(&frame, assoc_addr)
+            .await
+            .expect("send valid frame");
+        expected_payloads.push(payload.into_bytes());
+    }
+
+    let mut buf = vec![0; MAX_UDP_PAYLOAD];
+
+    // First wake: drains exactly `RECV_BATCH` datagrams (31 valid + 1 malformed).
+    let (len, from) = tokio::time::timeout(TIMEOUT, association.socket.recv_from(&mut buf))
+        .await
+        .expect("first datagram arrives")
+        .expect("recv_from first");
+    association
+        .take_batch(&mut buf, len, from)
+        .await
+        .expect("first take_batch succeeds");
+    assert_eq!(association.record.dropped.malformed, 1);
+    assert_eq!(
+        association.record.sent.datagrams,
+        u64::try_from(RECV_BATCH - 1).expect("fits")
+    );
+
+    // Second wake: drains the remaining 6 valid datagrams and hits `WouldBlock`.
+    let (len, from) = tokio::time::timeout(TIMEOUT, association.socket.recv_from(&mut buf))
+        .await
+        .expect("remaining datagrams arrive")
+        .expect("recv_from remaining");
+    association
+        .take_batch(&mut buf, len, from)
+        .await
+        .expect("second take_batch succeeds");
+    assert_eq!(
+        association.record.sent.datagrams,
+        u64::try_from(expected_payloads.len()).expect("fits")
+    );
+    assert_eq!(association.record.dropped.malformed, 1);
+    assert_eq!(
+        association
+            .socket
+            .try_recv_from(&mut buf)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WouldBlock
+    );
+
+    let mut delivered = Vec::new();
+    while let Ok(item) = rx.try_recv() {
+        delivered.push(item.payload().to_vec());
+    }
+    assert_eq!(delivered, expected_payloads);
+}
