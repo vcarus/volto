@@ -16,14 +16,13 @@ name: bauta
 # when the push run of ci.yml on the tagged commit concluded `success`, and a
 # job that is never started fails its run.
 #
-# On 2026-12-10 and 2026-12-11 the macOS jobs ran in ci.yml on `macos-latest`
-# (arm64). Five of thirteen arm64 jobs were never started, and on 2026-12-28
-# three consecutive `bauta-release.yml` runs on `macos-latest` were cancelled
-# after 15 minutes with "The job was not acquired by Runner of type hosted even
-# after multiple attempts" under GitHub's arm64 capacity constraints. Both
-# macOS workflows therefore run on `macos-26-intel` (standard 4-core, 14 GB RAM
-# x86_64 macOS 26 hosted runner), which cross-compiles the `aarch64` slice and
-# natively compiles the `x86_64` slice in `.github/actions/bauta-universal`.
+# On 2026-12-10 and 2026-12-11 the macOS jobs ran in ci.yml on `macos-latest`,
+# and in late December 2026 GitHub moved `macos-latest` to `macos-26` (arm64),
+# where default-label demand repeatedly cancelled `macos-latest` jobs after 15
+# minutes without acquiring a runner (while `macos-26-intel` virtualized Intel
+# hardware took >31 minutes in `cargo clippy` alone). Both macOS workflows
+# therefore pin `macos-15` (active GA Apple Silicon arm64 macOS 15 runner pool,
+# separate from the `macos-latest` default queue).
 #
 # In this workflow the supply of hosted macOS runners still cannot hold a server
 # release or turn ci.yml red. A macOS failure is the red run of this workflow on
@@ -94,12 +93,12 @@ jobs:
     #
     # Not a required check of the branch protection. The header says why.
     name: bauta (macOS)
-    runs-on: macos-26-intel
+    runs-on: macos-15
     # The release profile is fat LTO with one codegen unit, and the two
-    # targets share no build artefact. On a 4-core Intel runner (`macos-26-intel`,
-    # 14 GB RAM), two cold targets plus lints and client tests fit comfortably
-    # within 45 minutes.
-    timeout-minutes: 45
+    # targets share no build artefact. On an Apple Silicon `macos-15` runner,
+    # warm runs complete in ~7 minutes and cold dual-target runs fit well
+    # within 30 minutes.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master

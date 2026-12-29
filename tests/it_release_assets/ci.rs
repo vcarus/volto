@@ -281,8 +281,8 @@ fn the_bauta_job_runs_what_only_a_mac_checks() {
     let keys = job_keys(BAUTA_WORKFLOW, BAUTA_JOB);
     for key in [
         "name: bauta (macOS)",
-        "runs-on: macos-26-intel",
-        "timeout-minutes: 45",
+        "runs-on: macos-15",
+        "timeout-minutes: 30",
     ] {
         assert!(
             keys.iter().any(|line| line == key),

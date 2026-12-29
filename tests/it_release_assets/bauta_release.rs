@@ -92,7 +92,7 @@ fn the_bauta_release_jobs_wait_for_the_gate_and_let_no_failure_through() {
         );
     }
     let build_keys = job_keys(BAUTA_RELEASE, "build");
-    for key in ["runs-on: macos-26-intel", "timeout-minutes: 45"] {
+    for key in ["runs-on: macos-15", "timeout-minutes: 30"] {
         assert!(
             build_keys.iter().any(|line| line == key),
             "the `build` job of {BAUTA_RELEASE} must match bauta.yml on `{key}`: {build_keys:?}"
