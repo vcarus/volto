@@ -49,7 +49,7 @@ pub(crate) struct LeafMetadata {
 pub(super) fn sha256_fingerprint(der: &[u8]) -> String {
     let digest = digest::digest(&digest::SHA256, der);
     let bytes = digest.as_ref();
-    let mut out = String::with_capacity(bytes.len() * 3 - 1);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(3).saturating_sub(1));
     for (index, byte) in bytes.iter().enumerate() {
         if index > 0 {
             out.push(':');
@@ -73,10 +73,12 @@ pub(super) unsafe fn asn1_time_rfc3339(time: *const sys::ASN1_TIME) -> Result<St
     // the broken-down UTC calendar fields into `tm`.
     let rc = unsafe { sys::ASN1_TIME_to_tm(time, &mut tm) };
     ffi::check(rc, "ASN1_TIME_to_tm")?;
+    // Widen calendar fields to `i64` before adding offsets so synthetic or fuzzed extreme
+    // `tm_year` values cannot overflow `i32` under `overflow-checks = true`.
     Ok(format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
+        i64::from(tm.tm_year) + 1900,
+        i64::from(tm.tm_mon) + 1,
         tm.tm_mday,
         tm.tm_hour,
         tm.tm_min,

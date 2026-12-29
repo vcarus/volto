@@ -3298,3 +3298,40 @@ async fn multi_segment_gso_try_send_frames_all_segments_in_single_reservation() 
     assert_eq!(seqs, vec![0, 1, 2, 3]);
     assert!(repairs.is_empty());
 }
+
+/// A dormant flow bypasses its sender mutex in `Protected::try_send` even while a sibling flow on
+/// the same endpoint keeps `any_sending()` true, leaving the dormant flow unframed and its
+/// sequence numbers untouched.
+#[tokio::test]
+async fn dormant_flow_try_send_bypasses_sender_lock_while_sibling_sends() {
+    let (server, _client, active_flow, _on_client) = pair(0, 0);
+    let dormant_flow = server.flows.assign().expect("assign dormant flow");
+    dormant_flow.set_peer(OTHER);
+    dormant_flow.set_sending_framed(false);
+
+    assert!(active_flow.is_sending_framed());
+    assert!(!dormant_flow.is_sending_framed());
+    assert!(server.flows.any_sending());
+
+    let mut rng = Rng::new(93);
+    let payload = datagram(&mut rng, 1, 160);
+    let transmit = Transmit {
+        destination: OTHER,
+        ecn: None,
+        contents: &payload,
+        segment_size: None,
+        src_ip: None,
+    };
+
+    // Hold the dormant flow's sender mutex across `try_send`; any attempt to lock it would
+    // deadlock on this thread, proving the lock-free bypass via `Shared::is_sending_framed`.
+    let _held = dormant_flow.shared().sender();
+    let mut buf = Vec::new();
+    let result = server.layer.try_send(&transmit, |_| {}, &mut buf);
+    drop(_held);
+
+    assert!(result.is_none());
+    assert!(buf.is_empty());
+    assert!(server.wire.take().is_empty());
+    assert_eq!(dormant_flow.tally().counts().sources_sent, 0);
+}

@@ -310,3 +310,34 @@ fn mutated_valid_cert_and_key_never_panic_and_preserve_invariants() {
         }
     });
 }
+
+/// `sha256_fingerprint` formats the exact SHA-256 digest and `asn1_time_rfc3339` handles extreme
+/// GeneralizedTime year boundaries (`0000` and `9999`) without calendar arithmetic overflow.
+#[test]
+fn sha256_fingerprint_and_extreme_asn1_time_years_format_cleanly() {
+    assert_eq!(
+        sha256_fingerprint(b""),
+        "E3:B0:C4:42:98:FC:1C:14:9A:FB:F4:C8:99:6F:B9:24:\
+         27:AE:41:E4:64:9B:93:4C:A4:95:99:1B:78:52:B8:55"
+    );
+    assert_eq!(sha256_fingerprint(b"").len(), 95);
+
+    for (raw, expected) in [
+        (c"00000101000000Z", "0000-01-01T00:00:00Z"),
+        (c"99991231235959Z", "9999-12-31T23:59:59Z"),
+    ] {
+        // SAFETY: `ASN1_TIME_new` allocates an owned `ASN1_TIME` freed unconditionally below, and
+        // `raw` is a NUL-terminated C string literal valid for the duration of the call.
+        let time = unsafe { sys::ASN1_TIME_new() };
+        assert!(!time.is_null());
+        // SAFETY: `time` is a valid owned `ASN1_TIME` and `raw` is a valid C string.
+        let set_rc = unsafe { sys::ASN1_TIME_set_string(time, raw.as_ptr()) };
+        assert_eq!(set_rc, 1, "ASN1_TIME_set_string failed for {expected}");
+        // SAFETY: `time` is a valid initialized `ASN1_TIME`.
+        let formatted = unsafe { asn1_time_rfc3339(time) }.expect("format ASN1_TIME");
+        // SAFETY: `time` was allocated by `ASN1_TIME_new` above and is not used again.
+        unsafe { sys::ASN1_TIME_free(time) };
+        assert_eq!(formatted, expected);
+        assert!(error_queue_empty());
+    }
+}

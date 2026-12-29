@@ -379,6 +379,12 @@ impl Protected {
             return None;
         }
         let flow = self.flows.by_peer(transmit.destination)?;
+        // Skip the per-flow sender mutex when this flow is dormant (D166) while sibling flows on
+        // the same endpoint keep `any_sending()` true; recheck `sender.framing` after locking so a
+        // concurrent `set_sending_framed(false)` transition stays race-free.
+        if !flow.is_sending_framed() {
+            return None;
+        }
         let mut sender = flow.sender();
         if !sender.framing {
             return None;
@@ -420,7 +426,9 @@ impl Protected {
             destination: transmit.destination,
             ecn: transmit.ecn,
             contents: buf,
-            segment_size: transmit.segment_size.map(|size| size + TRAILER_LEN),
+            segment_size: transmit
+                .segment_size
+                .map(|size| size.saturating_add(TRAILER_LEN)),
             src_ip: transmit.src_ip,
         };
         if let Err(error) = self.inner.try_send(&framed) {
@@ -432,8 +440,8 @@ impl Protected {
             src_ip: transmit.src_ip,
         };
         let sources = buf
-            .chunks(segment + TRAILER_LEN)
-            .map(|framed| &framed[..framed.len() - TRAILER_LEN]);
+            .chunks(segment.saturating_add(TRAILER_LEN))
+            .map(|framed| &framed[..framed.len().saturating_sub(TRAILER_LEN)]);
         if sender.sent(sources, route, now()) {
             flow.opened();
         }
@@ -509,8 +517,8 @@ impl Protected {
         // A framed datagram is longer than what the layer above takes by the trailer, so caller
         // buffers shorter than `needed` cannot hold it: the inner socket reads into the layer's
         // own `SLOT`-byte buffers and copies up.
-        if buffers.len() < SLOT * slots {
-            buffers.resize(SLOT * BATCH_SIZE, 0);
+        if buffers.len() < SLOT.saturating_mul(slots) {
+            buffers.resize(SLOT.saturating_mul(BATCH_SIZE), 0);
         }
         let mut chunks = buffers.chunks_mut(SLOT);
         let mut owned: [IoSliceMut<'_>; BATCH_SIZE] =

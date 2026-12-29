@@ -74,7 +74,9 @@ impl Queue {
             self.spare.pop().unwrap_or_default()
         };
         buf.clear();
-        buf.reserve_exact(bytes.len());
+        // Grow geometrically instead of `reserve_exact` so recycled buffers amortize reallocations
+        // to O(log N) across escalating recovered datagram sizes.
+        buf.reserve(bytes.len());
         buf.extend_from_slice(bytes);
         meta.len = bytes.len();
         meta.stride = bytes.len();
@@ -116,7 +118,7 @@ impl Queue {
                 self.recycle(next.bytes);
             };
             *meta = delivered;
-            filled = filled.max(slot + 1);
+            filled = filled.max(slot.saturating_add(1));
         }
         filled
     }
@@ -182,5 +184,36 @@ mod tests {
             assert_eq!(queue.deliver(&mut bufs, &mut metas, 0), 1);
         }
         assert_eq!(queue.spare.len(), RECOVERED);
+    }
+
+    #[test]
+    fn queue_grows_recycled_buffers_geometrically_across_escalating_sizes() {
+        let mut queue = Queue::default();
+        let mut slot = [0u8; 1500];
+        let mut prev_cap = 0usize;
+        let mut reallocations = 0usize;
+        let sizes = [64, 96, 128, 160, 192, 224, 256, 320, 512, 768, 1024, 1400];
+
+        for (step, &size) in sizes.iter().enumerate() {
+            let fill = u8::try_from((step + 1) * 17 % 251).expect("below 251");
+            let payload = vec![fill; size];
+            queue.recovered(RecvMeta::default(), &payload);
+            let cap = queue.recovered[0].bytes.capacity();
+            assert!(cap >= size);
+            if cap > prev_cap {
+                reallocations = reallocations.saturating_add(1);
+                prev_cap = cap;
+            }
+            let mut bufs = [IoSliceMut::new(&mut slot)];
+            let mut metas = [RecvMeta::default()];
+            assert_eq!(queue.deliver(&mut bufs, &mut metas, 0), 1);
+            assert_eq!(&bufs[0][..metas[0].len], payload.as_slice());
+            assert!(queue.spare_len() <= RECOVERED);
+        }
+        assert!(
+            reallocations < sizes.len(),
+            "geometric reserve must avoid reallocating on every size step-up ({reallocations}/{})",
+            sizes.len()
+        );
     }
 }

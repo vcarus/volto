@@ -689,8 +689,7 @@ impl Shared {
         self.number
     }
 
-    /// Whether outgoing wire framing is currently active, for tests.
-    #[cfg(test)]
+    /// Whether outgoing wire framing is currently active.
     pub(super) fn is_sending_framed(&self) -> bool {
         self.sending_framed.load(Ordering::Acquire)
     }
