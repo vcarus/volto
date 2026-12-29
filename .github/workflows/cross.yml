@@ -41,6 +41,11 @@ on:
       - .github/cross/**
       - script/**
       - src/**
+      - '!src/**/tests.rs'
+      - '!src/**/tests/**'
+      - '!src/formal/**'
+      - '!src/congestion/line_sim/**'
+      - '!src/kani/**'
   pull_request:
     paths:
       - Cargo.toml
@@ -52,6 +57,12 @@ on:
       - .github/cross/**
       - script/**
       - src/**
+      - '!src/**/tests.rs'
+      - '!src/**/tests/**'
+      - '!src/formal/**'
+      - '!src/congestion/line_sim/**'
+      - '!src/kani/**'
+  workflow_dispatch:
 
 # As in ci.yml: a new push to a pull request supersedes its running check, and
 # on main every commit keeps its own run. A push keys on its commit, because
@@ -68,6 +79,47 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    # Whether this event changed `script/` or `cross.yml`, the only tracked
+    # inputs the `deployed` job reads (`deployed` downloads published GitHub
+    # releases and builds nothing from `src/`). Defaults to `true` on manual
+    # dispatch or if the base revision is unavailable so nothing is skipped on
+    # doubt.
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      deploy: ${{ steps.diff.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          deploy=true
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            changed="$(git diff --name-only HEAD^1 HEAD)"
+            printf '%s\n' "$changed"
+            deploy=false
+            if grep -qE '^(script/|\.github/workflows/cross\.yml$)' <<<"$changed"; then
+              deploy=true
+            fi
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ -n "${BEFORE}" ] &&
+               [ "${BEFORE}" != "0000000000000000000000000000000000000000" ] &&
+               git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only "${BEFORE}" "${GITHUB_SHA}")"
+            printf '%s\n' "$changed"
+            deploy=false
+            if grep -qE '^(script/|\.github/workflows/cross\.yml$)' <<<"$changed"; then
+              deploy=true
+            fi
+          fi
+          echo "deploy=${deploy}" >> "$GITHUB_OUTPUT"
+
   build:
     name: cross (${{ matrix.target }})
     runs-on: ubuntu-latest
@@ -491,6 +543,8 @@ jobs:
     # a network failure fails it with the script's own line, and it is here and not in ci.yml, whose
     # run the release gate reads.
     name: deployed (${{ matrix.runner }})
+    needs: changes
+    if: needs.changes.outputs.deploy == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:

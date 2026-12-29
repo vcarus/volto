@@ -754,6 +754,47 @@ fn editing_release_yml_triggers_the_cross_workflow() {
              one change this workflow most needs to react to, an edit to the \
              build step it mirrors, is the one change that runs nothing."
         );
+        for excluded in [
+            "- '!src/**/tests.rs'",
+            "- '!src/**/tests/**'",
+            "- '!src/formal/**'",
+            "- '!src/congestion/line_sim/**'",
+            "- '!src/kani/**'",
+        ] {
+            assert_eq!(
+                lines.iter().filter(|line| *line == excluded).count(),
+                1,
+                "cross.yml `{key}` paths must list `{excluded}` once"
+            );
+        }
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("src/bin") || line.contains("src/client")),
+            "cross.yml `{key}` paths must not exclude `src/bin/**` or `src/client/**`, which \
+             `cross build --release` compiles"
+        );
+    }
+
+    // `deployed` builds nothing from `src/` and is gated on `script/` or `cross.yml` changes via
+    // `changes`, while `build` and `installed` never carry an `if:` condition.
+    for job in ["build", "installed"] {
+        assert!(
+            !job_keys("cross.yml", job)
+                .iter()
+                .any(|key| key.starts_with("if:")),
+            "the `{job}` job of cross.yml must not carry a job-level `if:` condition"
+        );
+    }
+    let deployed_keys = job_keys("cross.yml", "deployed");
+    for required in [
+        "needs: changes",
+        "if: needs.changes.outputs.deploy == 'true'",
+    ] {
+        assert!(
+            deployed_keys.iter().any(|key| key == required),
+            "the `deployed` job of cross.yml is missing `{required}`: {deployed_keys:?}"
+        );
     }
 }
 

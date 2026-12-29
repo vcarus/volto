@@ -579,14 +579,16 @@ fn files_under(directory: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The `push` and the `pull_request` trigger of [`BAUTA_WORKFLOW`] carry one `paths` list, and it
-/// holds every path that can change what [`BAUTA_JOB`] checks.
+/// `push` on `main` in [`BAUTA_WORKFLOW`] holds every path that can change what [`BAUTA_JOB`]
+/// checks, while `pull_request` narrows to the client, `nwflow/`, manifests, client test suites,
+/// the macOS build files and every `src/` file carrying a `target_os` platform branch.
 ///
-/// A change outside the list starts no hosted macOS runner. The list must hold the root crate's
-/// sources, its manifest and lock file and its build script if it has one, `nwflow/`, the shared
-/// test code under tests/common/, each file of each test target the job runs, the bauta-universal
-/// action and the workflow itself. An entry is a path, or a directory followed by `/**`. Any other
-/// glob is refused, because this test reads no other.
+/// A change outside a trigger's list starts no hosted macOS runner. `push` must hold the root
+/// crate's sources, its manifest and lock file and its build script if it has one, `nwflow/`, the
+/// shared test code under tests/common/, each file of each test target the job runs, the
+/// bauta-universal action and the workflow itself. `pull_request` must be covered by `push` and
+/// hold every `src/` file whose code names `target_os` so no new macOS conditional branch escapes
+/// pre-merge checking. An entry is a path, or a directory followed by `/**`.
 #[test]
 fn the_bauta_workflow_runs_on_every_path_that_can_change_bauta() {
     let paths = |key: &str| -> Vec<String> {
@@ -601,30 +603,27 @@ fn the_bauta_workflow_runs_on_every_path_that_can_change_bauta() {
             .map(str::to_owned)
             .collect()
     };
-    let filter = paths("push");
-    assert_eq!(
-        filter,
-        paths("pull_request"),
-        "the `push` and the `pull_request` triggers of {BAUTA_WORKFLOW} carry different `paths`, \
-         so a change can start a run on one event and none on the other"
-    );
-    for entry in &filter {
-        let plain = entry.strip_suffix("/**").unwrap_or(entry);
-        assert!(
-            !plain.contains(['*', '?', '[', '!', '"', '\'']),
-            "`{entry}` in the `paths` of {BAUTA_WORKFLOW} is neither a path nor a directory \
-             followed by `/**`"
-        );
+    let push_filter = paths("push");
+    let pr_filter = paths("pull_request");
+    for (trigger, list) in [("push", &push_filter), ("pull_request", &pr_filter)] {
+        for entry in list {
+            let plain = entry.strip_suffix("/**").unwrap_or(entry);
+            assert!(
+                !plain.contains(['*', '?', '[', '!', '"', '\'']),
+                "`{entry}` in the `{trigger}` `paths` of {BAUTA_WORKFLOW} is neither a path nor a \
+                 directory followed by `/**`"
+            );
+        }
     }
-    let covered = |path: &str| {
-        filter.iter().any(|entry| match entry.strip_suffix("/**") {
+    let covered_by = |list: &[String], path: &str| {
+        list.iter().any(|entry| match entry.strip_suffix("/**") {
             Some(directory) => path.starts_with(&format!("{directory}/")),
             None => entry == path,
         })
     };
 
     let root = repo_root();
-    let mut required: Vec<String> = vec![
+    let mut required_push: Vec<String> = vec![
         "Cargo.toml".to_owned(),
         "Cargo.lock".to_owned(),
         format!(".github/actions/{BAUTA_UNIVERSAL}/action.yml"),
@@ -634,12 +633,12 @@ fn the_bauta_workflow_runs_on_every_path_that_can_change_bauta() {
         .lines()
         .find_map(|line| line.strip_prefix("build = "))
         .map(|value| value.trim_matches('"').to_owned());
-    required.extend(build_script.filter(|value| value != "false"));
+    required_push.extend(build_script.filter(|value| value != "false"));
     if root.join("build.rs").is_file() {
-        required.push("build.rs".to_owned());
+        required_push.push("build.rs".to_owned());
     }
     for directory in ["src", "nwflow", "tests/common", "tests/fixtures"] {
-        required.extend(
+        required_push.extend(
             files_under(&root.join(directory))
                 .iter()
                 .map(|file| from_root(file)),
@@ -651,15 +650,67 @@ fn the_bauta_workflow_runs_on_every_path_that_can_change_bauta() {
             .iter()
             .find(|(found, _)| *found == name)
             .unwrap_or_else(|| panic!("`--test {name}` names no test target under tests/"));
-        required.extend(target_files(target_root).iter().map(|file| from_root(file)));
+        required_push.extend(target_files(target_root).iter().map(|file| from_root(file)));
     }
 
-    let missing: Vec<&String> = required.iter().filter(|path| !covered(path)).collect();
+    let missing_push: Vec<&String> = required_push
+        .iter()
+        .filter(|path| !covered_by(&push_filter, path))
+        .collect();
     assert!(
-        missing.is_empty(),
-        "the `paths` of {BAUTA_WORKFLOW} do not hold {missing:?}, so a change to them starts no \
-         run of the `{BAUTA_JOB}` job"
+        missing_push.is_empty(),
+        "the `push` `paths` of {BAUTA_WORKFLOW} do not hold {missing_push:?}, so a change to them \
+         starts no `main` run of the `{BAUTA_JOB}` job"
     );
+
+    let mut required_pr: Vec<String> = vec![
+        "Cargo.toml".to_owned(),
+        "Cargo.lock".to_owned(),
+        "tests/it_bauta_udp.rs".to_owned(),
+        format!(".github/actions/{BAUTA_UNIVERSAL}/action.yml"),
+        format!(".github/workflows/{BAUTA_WORKFLOW}"),
+    ];
+    for directory in [
+        "nwflow",
+        "src/bin/bauta",
+        "src/client",
+        "tests/common",
+        "tests/fixtures",
+        "tests/it_bauta_tcp",
+    ] {
+        required_pr.extend(
+            files_under(&root.join(directory))
+                .iter()
+                .map(|file| from_root(file)),
+        );
+    }
+    for file in files_under(&root.join("src")) {
+        if file.extension().is_some_and(|ext| ext == "rs") {
+            let mentions_target_os = read_text(&file)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.starts_with("//"))
+                .any(|line| line.contains("target_os"));
+            if mentions_target_os {
+                required_pr.push(from_root(&file));
+            }
+        }
+    }
+    let missing_pr: Vec<&String> = required_pr
+        .iter()
+        .filter(|path| !covered_by(&pr_filter, path))
+        .collect();
+    assert!(
+        missing_pr.is_empty(),
+        "the `pull_request` `paths` of {BAUTA_WORKFLOW} do not hold {missing_pr:?}, so a PR \
+         changing client or `target_os`-gated code skips pre-merge macOS verification"
+    );
+    for path in &required_pr {
+        assert!(
+            covered_by(&push_filter, path),
+            "`pull_request` covers {path} while `push` on `main` does not"
+        );
+    }
 }
 
 /// The `runs-on:` value of `job` in `.github/workflows/<name>`.
@@ -1145,5 +1196,124 @@ fn run_local_runs_the_suites_of_the_interop_job() {
     assert_eq!(
         local_runs, ci_runs,
         "run-local.sh and the interop job of ci.yml run different suites"
+    );
+}
+
+/// Every negated `src/` exclusion in `kani.yml` and `docs.yml` is strictly outside the target that
+/// workflow compiles, and `kani.yml` caches its digest-pinned bundle immediately after install.
+#[test]
+fn lossless_workflow_exclusions_and_kani_cache_hold() {
+    let root = repo_root();
+
+    // Every `mod tests;` outside `src/congestion/line_sim/` (which is itself `#[cfg(test)]`) must
+    // carry a `#[cfg(...test...)]` gate, and `formal`, `kani` and `line_sim` must stay cfg-gated.
+    let lib_rs = read_text(&root.join("src/lib.rs"));
+    assert!(
+        lib_rs.contains("#[cfg(test)]\nmod formal;") && lib_rs.contains("#[cfg(kani)]\nmod kani;"),
+        "src/lib.rs no longer gates `mod formal` on `cfg(test)` and `mod kani` on `cfg(kani)`"
+    );
+    let congestion_rs = read_text(&root.join("src/congestion/mod.rs"));
+    assert!(
+        congestion_rs.contains("#[cfg(test)]\nmod line_sim;"),
+        "src/congestion/mod.rs no longer gates `mod line_sim` on `cfg(test)`"
+    );
+
+    for file in files_under(&root.join("src")) {
+        if !file.extension().is_some_and(|ext| ext == "rs") {
+            continue;
+        }
+        let rel = from_root(&file);
+        let text = read_text(&file);
+        if !rel.starts_with("src/congestion/line_sim/") {
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            for (idx, line) in lines.iter().enumerate() {
+                if line.ends_with("mod tests;") {
+                    let prev = lines[idx.saturating_sub(3)..idx].join(" ");
+                    assert!(
+                        prev.contains("#[cfg") && prev.contains("test"),
+                        "{rel}:{} declares `{line}` without a `#[cfg(...test...)]` gate",
+                        idx + 1
+                    );
+                }
+            }
+        }
+        let kani_excluded = rel.ends_with("/tests.rs")
+            || rel.contains("/tests/")
+            || rel.starts_with("src/formal/")
+            || rel.starts_with("src/congestion/line_sim/")
+            || rel.starts_with("src/bin/");
+        if kani_excluded {
+            assert!(
+                !text.contains("#[kani::")
+                    && !text.contains("cfg(kani")
+                    && !text.contains("any(test, kani)"),
+                "{rel} is excluded from kani.yml triggers but contains Kani items or cfg gates"
+            );
+        }
+    }
+
+    for key in ["push", "pull_request"] {
+        let kani_trigger = trigger_code("kani.yml", key);
+        for entry in [
+            "- src/**",
+            "- '!src/**/tests.rs'",
+            "- '!src/**/tests/**'",
+            "- '!src/formal/**'",
+            "- '!src/congestion/line_sim/**'",
+            "- '!src/bin/**'",
+        ] {
+            assert!(
+                kani_trigger.iter().any(|line| line == entry),
+                "kani.yml `{key}` trigger is missing `{entry}`"
+            );
+        }
+    }
+
+    let kani_steps = job_steps("kani.yml", "kani");
+    let pos = |needle: &str| {
+        kani_steps
+            .iter()
+            .position(|step| step.iter().any(|line| line.contains(needle)))
+            .unwrap_or_else(|| panic!("kani.yml is missing step containing `{needle}`"))
+    };
+    let restore = pos("actions/cache/restore@");
+    let install = pos("sha256sum --check --strict -");
+    let save = pos("actions/cache/save@");
+    let verify = pos("cargo kani ");
+    assert!(
+        restore < install && save == install + 1 && save < verify,
+        "kani.yml must restore, verify/install, immediately save, and only then run cargo kani"
+    );
+
+    // docs.yml keeps `push` on `main` unfiltered so Pages always deploys, while narrowing PRs.
+    assert!(
+        !trigger_code("docs.yml", "push")
+            .iter()
+            .any(|line| line == "paths:"),
+        "docs.yml `push` trigger must stay unfiltered so GitHub Pages always deploys on main"
+    );
+    let docs_pr = trigger_code("docs.yml", "pull_request");
+    for entry in [
+        "- docs/**",
+        "- book.toml",
+        "- Cargo.toml",
+        "- Cargo.lock",
+        "- src/**",
+        "- '!src/**/tests.rs'",
+        "- '!src/**/tests/**'",
+        "- '!src/formal/**'",
+        "- '!src/congestion/line_sim/**'",
+        "- '!src/kani/**'",
+        "- .github/actions/cmake-libclang/**",
+        "- .github/workflows/docs.yml",
+    ] {
+        assert!(
+            docs_pr.iter().any(|line| line == entry),
+            "docs.yml `pull_request` trigger is missing `{entry}`"
+        );
+    }
+    assert!(
+        !docs_pr.iter().any(|line| line.contains("src/bin")),
+        "docs.yml must not exclude `src/bin/**`, which `cargo doc --no-deps` documents"
     );
 }

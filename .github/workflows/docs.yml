@@ -18,6 +18,19 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths:
+      - docs/**
+      - book.toml
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - '!src/**/tests.rs'
+      - '!src/**/tests/**'
+      - '!src/formal/**'
+      - '!src/congestion/line_sim/**'
+      - '!src/kani/**'
+      - .github/actions/cmake-libclang/**
+      - .github/workflows/docs.yml
   workflow_dispatch:
 
 # Runs of `main`, a push or a manual one, share the `pages` group, and only

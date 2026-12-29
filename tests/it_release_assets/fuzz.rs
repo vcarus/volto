@@ -79,6 +79,12 @@ fn the_fuzz_smoke_job_runs_every_target() {
         "- fuzz/**",
         "- .github/workflows/fuzz.yml",
         "- src/**",
+        "- '!src/**/tests.rs'",
+        "- '!src/**/tests/**'",
+        "- '!src/formal/**'",
+        "- '!src/congestion/line_sim/**'",
+        "- '!src/kani/**'",
+        "- '!src/bin/**'",
         "- Cargo.toml",
         "- Cargo.lock",
     ] {

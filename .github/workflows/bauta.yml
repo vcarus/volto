@@ -28,12 +28,15 @@ name: bauta
 # release or turn ci.yml red. A macOS failure is the red run of this workflow on
 # the commit. Neither release.yml nor bauta-release.yml reads it.
 
-# Both triggers carry the same `paths`, so a change that cannot change `bauta`
-# starts no macOS runner. A commit with no run builds the same `bauta` as the
-# last commit before it that has one. The list is the root crate's sources and
-# manifests, the shared test code, each test file the job runs, the action and
-# this file; a test in tests/it_release_assets/ holds it. The root crate has
-# no build script.
+# `push` on `main` keeps the full crate `paths` list so every merged commit
+# that can change `bauta` gets a verified macOS run on `main` and refreshes the
+# `main` cache; a commit on `main` with no run builds the same `bauta` as the
+# last commit before it that has one. `pull_request` narrows `paths` to the
+# client, `nwflow/`, files carrying `target_os` platform branches, manifests,
+# client test suites and the macOS build files (held by tests/it_release_assets/
+# scanning `src/` for `target_os`), avoiding duplicate hosted Mac runs on pure
+# server or protocol PRs already covered by Linux `ci.yml` and local macOS
+# checks.
 on:
   push:
     branches: [main]
@@ -53,19 +56,24 @@ on:
       - .github/workflows/bauta.yml
   pull_request:
     paths:
-      - src/**
       - nwflow/**
+      - src/bin/bauta/**
+      - src/bin/volto/diagnostics.rs
+      - src/client/**
+      - src/quic/**
+      - src/net/host.rs
+      - src/net/host/**
+      - src/systemd.rs
+      - src/systemd/**
       - Cargo.toml
       - Cargo.lock
       - tests/common/**
       - tests/fixtures/**
       - tests/it_bauta_tcp/**
       - tests/it_bauta_udp.rs
-      - tests/it_fec.rs
-      - tests/it_props.rs
-      - tests/it_reload.rs
       - .github/actions/bauta-universal/**
       - .github/workflows/bauta.yml
+  workflow_dispatch:
 
 # As in ci.yml: a new push to a pull request supersedes its running check, and
 # on main every commit keeps its own run, so the run of a commit is never
