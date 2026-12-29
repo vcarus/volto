@@ -279,13 +279,14 @@ async fn request(
     queue: &mut mpsc::Receiver<UdpPayloadBuf>,
     replies: &mpsc::Sender<Reply>,
 ) -> RequestEnd {
+    let cfg = link.config();
+    let fields = if connection.session_authenticated() {
+        link.udp_session_fields()
+    } else {
+        &cfg.udp_fields
+    };
     let request = connection
-        .extended_connect(
-            "connect-udp",
-            link.proxy(),
-            path,
-            link.udp_fields_for(connection),
-        )
+        .extended_connect("connect-udp", &cfg.proxy, path, fields)
         .await;
     let ExtendedConnect {
         writer,

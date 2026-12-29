@@ -144,10 +144,11 @@ async fn masked_connect_randomizes_initial_mtu_within_ceiling() {
     )
     .expect("masked client endpoint");
     let ceiling = endpoint
-        .randomized
-        .as_ref()
-        .expect("masked endpoint randomizes initial_mtu")
-        .initial_mtu_ceiling;
+        .connect_config
+        .lock()
+        .unwrap()
+        .randomized_ceiling
+        .expect("masked endpoint randomizes initial_mtu");
     assert_eq!(ceiling, transport::MAX_RANDOMIZED_INITIAL_MTU);
 
     let mut seen_lengths = HashSet::new();
@@ -195,7 +196,12 @@ async fn degenerate_initial_mtu_ceiling_skips_randomized_connect() {
     )
     .expect("degenerate masked endpoint");
     assert!(
-        degenerate.randomized.is_none(),
+        degenerate
+            .connect_config
+            .lock()
+            .unwrap()
+            .randomized_ceiling
+            .is_none(),
         "degenerate 1200..=1200 ceiling must skip per-attempt ClientConfig rebuilds"
     );
 
@@ -211,9 +217,49 @@ async fn degenerate_initial_mtu_ceiling_skips_randomized_connect() {
     )
     .expect("normal masked endpoint");
     assert!(
-        normal.randomized.is_some(),
+        normal
+            .connect_config
+            .lock()
+            .unwrap()
+            .randomized_ceiling
+            .is_some(),
         "ceiling above MIN_INITIAL_MTU must populate randomized connect parameters"
     );
+}
+
+/// `ClientEndpoint::reload` swaps `base_tls` and `initial_rtt` while preserving masked
+/// `randomized_ceiling` and `fec`/`proxy_overhead` bounds.
+#[tokio::test]
+async fn client_endpoint_reload_updates_initial_rtt_and_preserves_randomized_ceiling() {
+    let b64 = crate::base64::encode(&[9; crate::config::OBFUSCATION_KEY_LEN]);
+    let key: crate::config::ObfuscationKey = serde::Deserialize::deserialize(
+        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&b64),
+    )
+    .expect("obfuscation key");
+    let (_, initial_tls) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let endpoint = client_endpoint(
+        None,
+        initial_tls,
+        Datapath::Socket,
+        Some(&key),
+        true,
+        Duration::from_millis(150),
+        0,
+    )
+    .expect("masked fec endpoint");
+    let before_ceiling = endpoint.connect_config.lock().unwrap().randomized_ceiling;
+    assert_eq!(before_ceiling, Some(transport::MAX_RANDOMIZED_INITIAL_MTU));
+
+    let (_, rotated_tls) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    endpoint
+        .reload(rotated_tls, Duration::from_millis(240))
+        .expect("reload endpoint config");
+    let guard = endpoint.connect_config.lock().unwrap();
+    assert_eq!(guard.initial_rtt, Duration::from_millis(240));
+    assert_eq!(guard.randomized_ceiling, before_ceiling);
+    assert!(guard.fec);
 }
 
 /// `ProxyRebinder::rebind` wraps `path_events` across `u64::MAX -> 0` without panicking.
@@ -271,6 +317,7 @@ mod plain_retarget {
     /// alone does not matter to a plain socket.
     #[tokio::test]
     async fn the_socket_is_replaced_when_the_family_or_the_interface_changes() {
+        let (_, tls) = crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
         let endpoint = ClientEndpoint {
             under: Under {
                 endpoint: quicapi::Endpoint::client("0.0.0.0:0".parse().expect("an address"))
@@ -282,7 +329,13 @@ mod plain_retarget {
                 interface: None,
             })),
             path_events: watch::Sender::new(0),
-            randomized: None,
+            connect_config: std::sync::Mutex::new(ConnectConfig {
+                base_tls: tls,
+                initial_rtt: Duration::from_millis(150),
+                fec: false,
+                proxy_overhead: 0,
+                randomized_ceiling: None,
+            }),
         };
         let (lo0, other) = (index("lo0"), another_interface());
         let v4 = |last| SocketAddr::from(([127, 0, 0, last], 443));

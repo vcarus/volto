@@ -1077,3 +1077,99 @@ fn startup_stamp_changed_keys_detects_every_non_log_field_without_exposing_secre
         );
     }
 }
+
+#[test]
+fn startup_stamp_partition_changes_and_advance_reloaded_separate_reloadable_from_startup_only() {
+    let load = |text: &str| Loaded::parse(Path::new("bauta.toml"), text).expect("valid config");
+    let obf_key = crate::config::tests::OBFUSCATION_KEY;
+    let base_text = file(
+        &format!("datapath = \"socket\"\nobfuscation_key = \"{obf_key}\"\nfec = true"),
+        "",
+    );
+    let mut active = load(&base_text).stamp;
+    let other_fp = FINGERPRINT.replacen("00", "FF", 1);
+
+    // Edit both reloadable keys and startup-only keys together.
+    let edited_text = base_text
+        .replace("proxy.example.com", "rotated.example.com")
+        .replace(FINGERPRINT, &other_fp)
+        .replace(
+            "fec = true",
+            &format!(
+                "fec = true\nfec_burst_mb = 8\nfec_rate_mbps = 16\ninitial_rtt_ms = 200\nech_config = \"{}\"",
+                ech_config()
+            ),
+        )
+        .replace("password = \"s3cret\"", "password = \"rotated-pw\"")
+        .replace("127.0.0.1:1080", "127.0.0.1:1081")
+        .replace(&format!("obfuscation_key = \"{obf_key}\"\n"), "")
+        // Removing obfuscation_key requires fec = false, which also exercises startup-only server.fec.
+        .replace("fec = true\nfec_burst_mb = 8\nfec_rate_mbps = 16\n", "");
+    let edited = load(&edited_text).stamp;
+
+    let (reloaded, startup_only) = active.partition_changes(&edited);
+    assert_eq!(
+        reloaded,
+        vec![
+            "server.sni",
+            "server.certificate_sha256",
+            "server.ech_config",
+            "server.initial_rtt_ms",
+            "auth",
+        ]
+    );
+    assert_eq!(
+        startup_only,
+        vec!["server.obfuscation_key", "server.fec", "socks5.listen"]
+    );
+
+    // After advancing reloaded fields, a second comparison against the same config must report
+    // zero reloaded keys while keeping every unapplied startup-only key warning.
+    active.advance_reloaded(&edited);
+    let (reloaded_again, startup_only_again) = active.partition_changes(&edited);
+    assert!(reloaded_again.is_empty(), "{reloaded_again:?}");
+    assert_eq!(
+        startup_only_again,
+        vec!["server.obfuscation_key", "server.fec", "socks5.listen"]
+    );
+
+    // FEC burst/rate changes reload and stop repeating once advanced while FEC remains enabled.
+    let mut fec_active = load(&base_text).stamp;
+    let fec_tuned = load(&base_text.replace(
+        "fec = true",
+        "fec = true\nfec_burst_mb = 8\nfec_rate_mbps = 16",
+    ))
+    .stamp;
+    let (reloaded, startup_only) = fec_active.partition_changes(&fec_tuned);
+    assert_eq!(
+        reloaded,
+        vec!["server.fec_burst_mb", "server.fec_rate_mbps"]
+    );
+    assert!(startup_only.is_empty(), "{startup_only:?}");
+    fec_active.advance_reloaded(&fec_tuned);
+    let (reloaded, startup_only) = fec_active.partition_changes(&fec_tuned);
+    assert!(reloaded.is_empty(), "{reloaded:?}");
+    assert!(startup_only.is_empty(), "{startup_only:?}");
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut name_active = load(&file_at(
+            "proxy.example.com:443",
+            "[surge]\ncli = \"/opt/surge-a\"\n",
+        ))
+        .stamp;
+        let name_edited = load(&file_at(
+            "other.example.com:443",
+            "[surge]\ncli = \"/opt/surge-b\"\n",
+        ))
+        .stamp;
+        let (reloaded, startup_only) = name_active.partition_changes(&name_edited);
+        assert_eq!(reloaded, vec!["surge.cli"]);
+        assert_eq!(startup_only, vec!["server.address"]);
+
+        name_active.advance_reloaded(&name_edited);
+        let (reloaded, startup_only) = name_active.partition_changes(&name_edited);
+        assert!(reloaded.is_empty(), "{reloaded:?}");
+        assert_eq!(startup_only, vec!["server.address"]);
+    }
+}

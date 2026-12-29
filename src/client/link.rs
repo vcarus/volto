@@ -43,8 +43,9 @@ mod flights;
 mod state;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, Weak};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -98,6 +99,25 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// this time still takes requests, and the request is not sent again.
 const REJECTION_WAIT: Duration = Duration::from_secs(2);
 
+/// Reloadable link settings read per connection attempt or tunnel setup without holding a lock
+/// across `.await` (D22, D139).
+pub(super) struct LinkConfig {
+    pub(super) sni: String,
+    /// The server's authority as a UDP proxy, which every CONNECT-UDP request names: the SNI and
+    /// the server's port.
+    pub(super) proxy: String,
+    /// The fields of a CONNECT request before session authentication is active, and of the request
+    /// that asks for forward error correction: the credentials.
+    pub(super) credentials: Fields,
+    /// The fields of a CONNECT-UDP request before session authentication is active, after the
+    /// pseudo-header fields.
+    pub(super) udp_fields: Fields,
+    /// With `server.fec`, the ceiling the client asks for.
+    pub(super) fec: Option<Ceiling>,
+    /// Path to `surge-cli` when `server` is [`Address::Name`], reloadable on `SIGHUP`.
+    pub(super) surge_cli: Option<PathBuf>,
+}
+
 /// The connection to the server.
 pub(super) struct Link {
     endpoint: ClientEndpoint,
@@ -105,23 +125,13 @@ pub(super) struct Link {
     server: Address,
     /// Cached formatted `server` label cloned into per-connection background tasks.
     server_label: Arc<str>,
-    sni: String,
-    /// The server's authority as a UDP proxy, which every CONNECT-UDP request names: the SNI and
-    /// the server's port.
-    proxy: String,
-    /// The fields of a CONNECT request before session authentication is active, and of the request
-    /// that asks for forward error correction: the credentials.
-    credentials: Fields,
+    /// Hot-reloadable settings swapped atomically on `SIGHUP` (D22).
+    config: RwLock<Arc<LinkConfig>>,
     /// Empty fields for CONNECT requests once connection-level session authentication is active.
     empty_fields: Fields,
-    /// The fields of a CONNECT-UDP request before session authentication is active, after the
-    /// pseudo-header fields.
-    udp_fields: Fields,
     /// The fields of a CONNECT-UDP request once connection-level session authentication is active,
     /// after the pseudo-header fields (`capsule-protocol` alone).
     udp_session_fields: Fields,
-    /// With `server.fec`, the ceiling the client asks for.
-    fec: Option<Ceiling>,
     /// Held across an attempt, so that requests arriving during it wait for its result instead of
     /// starting attempts of their own. Shared with the task [`Link::release_after_goaway`] starts.
     state: Arc<Mutex<State>>,
@@ -202,21 +212,29 @@ impl Link {
             )),
             Address::Ip(_) | Address::Name { .. } => None,
         };
+        let surge_cli = match &server {
+            Address::Name { cli, .. } => Some(cli.clone()),
+            Address::Ip(_) | Address::Proxied { .. } => None,
+        };
         let empty_fields = Fields::new();
         let udp_session_fields = udp::request_fields(&empty_fields);
         let server_label = Arc::from(server.to_string());
+        let config = Arc::new(LinkConfig {
+            proxy: format!("{sni}:{}", server.port()),
+            udp_fields: udp::request_fields(&credentials),
+            sni,
+            credentials,
+            fec,
+            surge_cli,
+        });
         Self {
             endpoint,
             proxy_carrier,
-            proxy: format!("{sni}:{}", server.port()),
-            udp_fields: udp::request_fields(&credentials),
-            udp_session_fields,
-            credentials,
+            config: RwLock::new(config),
             empty_fields,
-            fec,
+            udp_session_fields,
             server,
             server_label,
-            sni,
             state: Arc::default(),
             failures: AtomicU64::new(0),
             udp_flows: Arc::new(udp::Permits::new(super::MAX_UDP_FLOWS)),
@@ -224,35 +242,66 @@ impl Link {
         }
     }
 
+    /// Snapshots the current reloadable link settings.
+    pub(super) fn config(&self) -> Arc<LinkConfig> {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Empty fields for CONNECT requests once connection-level session authentication is active.
+    pub(super) fn empty_fields(&self) -> &Fields {
+        &self.empty_fields
+    }
+
+    /// The fields of a CONNECT-UDP request once connection-level session authentication is active
+    /// (`capsule-protocol` alone).
+    pub(super) fn udp_session_fields(&self) -> &Fields {
+        &self.udp_session_fields
+    }
+
+    /// Applies reloadable settings on the QUIC endpoint first, then swaps [`LinkConfig`] so an
+    /// endpoint error leaves the running link unchanged (D22).
+    pub(super) fn reload_endpoint_and_link(&self, config: &super::config::Config) -> Result<()> {
+        self.endpoint
+            .reload(config.tls.clone(), config.initial_rtt)?;
+        self.reload(config);
+        Ok(())
+    }
+
+    /// Swaps reloadable link settings, preserving startup-only `server.fec` presence and
+    /// `server.address` port/kind, and clears [`Self::route_cache`] when `sni` or `surge_cli`
+    /// changed.
+    fn reload(&self, config: &super::config::Config) {
+        let mut guard = self.config.write().unwrap_or_else(PoisonError::into_inner);
+        let prev = &*guard;
+        let fec = match (prev.fec, config.fec) {
+            (Some(_), Some(next)) => Some(next),
+            (prev_fec, _) => prev_fec,
+        };
+        let surge_cli = match (&prev.surge_cli, &config.server) {
+            (Some(_), Address::Name { cli, .. }) => Some(cli.clone()),
+            (prev_cli, _) => prev_cli.clone(),
+        };
+        let clear_route = prev.sni != config.sni || prev.surge_cli != surge_cli;
+        *guard = Arc::new(LinkConfig {
+            proxy: format!("{}:{}", config.sni, self.server.port()),
+            udp_fields: udp::request_fields(&config.credentials),
+            sni: config.sni.clone(),
+            credentials: config.credentials.clone(),
+            fec,
+            surge_cli,
+        });
+        drop(guard);
+        if clear_route {
+            self.route_cache.clear();
+        }
+    }
+
     /// The permits of the UDP flows, one for each flow the link allows open.
     pub(super) fn udp_flows(&self) -> &Arc<udp::Permits> {
         &self.udp_flows
-    }
-
-    /// The fields of a CONNECT request on `connection`: empty once connection-level session
-    /// authentication is active on `connection`, and the credentials until then.
-    pub(super) fn connect_fields(&self, connection: &ClientConnection) -> &Fields {
-        if connection.session_authenticated() {
-            &self.empty_fields
-        } else {
-            &self.credentials
-        }
-    }
-
-    /// The server's authority as a UDP proxy.
-    pub(super) fn proxy(&self) -> &str {
-        &self.proxy
-    }
-
-    /// The fields of a CONNECT-UDP request on `connection`, after the pseudo-header fields:
-    /// `capsule-protocol` alone once connection-level session authentication is active on
-    /// `connection`, and credentials plus `capsule-protocol` until then.
-    pub(super) fn udp_fields_for(&self, connection: &ClientConnection) -> &Fields {
-        if connection.session_authenticated() {
-            &self.udp_session_fields
-        } else {
-            &self.udp_fields
-        }
     }
 
     /// A connection that takes new requests, opened now if there is none.
@@ -617,13 +666,14 @@ impl Link {
     /// Starts the task that asks the server to protect `connection`, when the client asks for it
     /// and the endpoint protects.
     fn protect(&self, connection: &Arc<ClientConnection>) {
-        if let (Some(flows), Some(ceiling)) = (self.endpoint.fec(), self.fec) {
+        let cfg = self.config();
+        if let (Some(flows), Some(ceiling)) = (self.endpoint.fec(), cfg.fec) {
             tokio::spawn(fec::protect(
                 connection.clone(),
                 flows.clone(),
                 ceiling,
-                self.sni.clone(),
-                self.credentials.clone(),
+                cfg.sni.clone(),
+                cfg.credentials.clone(),
             ));
         }
     }
@@ -674,10 +724,12 @@ impl Link {
         outage: Option<Outage>,
         began: Reading,
     ) -> Result<ClientConnection> {
+        let cfg = self.config();
         let progress = || progress.lock().unwrap_or_else(PoisonError::into_inner);
         let (remote, route, used_cached_route) = match &self.server {
             Address::Ip(address) => (*address, None, false),
             Address::Name { name, port, cli } => {
+                let cli = cfg.surge_cli.as_deref().unwrap_or(cli.as_path());
                 let (route, used_cache) = self.route_cache.route(cli, name).await?;
                 (
                     SocketAddr::new(route.address, *port),
@@ -718,7 +770,7 @@ impl Link {
         let started = Instant::now();
         progress().step = Step::Answer;
         let quic =
-            flights::quic_handshake(&self.endpoint, &self.sni, remote, &progress, began).await?;
+            flights::quic_handshake(&self.endpoint, &cfg.sni, remote, &progress, began).await?;
         let flights = {
             let mut progress = progress();
             progress.step = Step::Http3;

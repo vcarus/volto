@@ -224,17 +224,25 @@ async fn sighup_reloads_log_level_without_cutting_open_tunnels_and_ignores_bad_f
         bauta.log
     );
 
-    // Rewrite bauta.toml with `log.level = "volto=debug"` and a startup-only setting change.
+    // Rewrite bauta.toml with `log.level = "volto=debug"`, a hot-reloadable key
+    // (`server.initial_rtt_ms`), and a startup-only key (`socks5.listen`).
     let debug_cfg = base
         .replacen("level = \"debug\"", "level = \"volto=debug\"", 1)
-        .replacen("[server]\n", "[server]\ninitial_rtt_ms = 220\n", 1);
+        .replacen("[server]\n", "[server]\ninitial_rtt_ms = 220\n", 1)
+        .replacen("listen = \"127.0.0.1:0\"", "listen = \"127.0.0.1:1089\"", 1);
     std::fs::write(&config_path, &debug_cfg).expect("rewrite config");
     bauta.signal(Signal::HUP);
     bauta.wait_for("log.level changed, and the new filter is in force");
-    bauta.wait_for("settings outside [log] changed, and SIGHUP reloads log.level alone");
+    bauta.wait_for("applied reloaded settings for new connections");
     assert!(
-        bauta.log.contains("changed=server.initial_rtt_ms"),
-        "expected changed=server.initial_rtt_ms on g5y1z4s8:\n{}",
+        bauta.log.contains("reloaded=server.initial_rtt_ms"),
+        "expected reloaded=server.initial_rtt_ms on h8m4p2v7:\n{}",
+        bauta.log
+    );
+    bauta.wait_for("startup-only settings changed and were not reloaded");
+    assert!(
+        bauta.log.contains("changed=socks5.listen"),
+        "expected changed=socks5.listen on g5y1z4s8:\n{}",
         bauta.log
     );
 
@@ -268,4 +276,126 @@ async fn sighup_reloads_log_level_without_cutting_open_tunnels_and_ignores_bad_f
     bauta.signal(Signal::TERM);
     let log = bauta.exited(TIMEOUT);
     assert!(log.contains("bauta stopped"), "{log}");
+}
+
+/// `Client::reload_handle().apply` hot-reloads `[auth]`, `server.sni`, and
+/// `server.certificate_sha256` for subsequent requests and connections while an active SOCKS5
+/// tunnel continues relaying bytes without interruption (D22, D139).
+#[tokio::test]
+async fn reload_handle_swaps_auth_sni_and_certificate_pin_without_interrupting_active_tunnels() {
+    use common::DELIBERATE;
+    use tokio::sync::oneshot;
+    use volto::client::Client;
+    use volto::client::config::Config;
+
+    let initial_extra = format!(
+        "{DELIBERATE}{}[security]\nallow_private_networks = true\nexpected_sni = [\"localhost\"]\n",
+        auth_section(&[("user1", "old-password")])
+    );
+    let server = TestServer::start_with(&initial_extra).await;
+    let target = spawn_echo_target().await;
+
+    let dir = TempDir::new("bauta-reload-handle");
+    let initial_cfg_text = config_text_on(
+        server.addr,
+        &server.ca,
+        "old-password",
+        "127.0.0.1:0",
+        Some("socket"),
+    );
+    let cfg_path = write_config(&dir, &initial_cfg_text);
+    let client = Client::bind(Config::load(&cfg_path).expect("load initial bauta config"))
+        .await
+        .expect("bind bauta client");
+    let listen = client.local_addr().expect("bauta listen addr");
+    let reload = client.reload_handle();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let client_task = tokio::spawn(async move {
+        client
+            .run(
+                async move {
+                    let _ = stop_rx.await;
+                },
+                std::future::pending(),
+            )
+            .await
+    });
+
+    // Open a long-lived tunnel before rotating server and client settings.
+    let (mut kept, reply) = connect_to(listen, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut kept, b"before-reload").await, b"before-reload");
+
+    // Rotate the server's certificate, SNI gate, and password, then reload the server.
+    let rotated = rcgen::generate_simple_self_signed(vec!["rotated.example".to_owned()])
+        .expect("generate rotated certificate");
+    std::fs::write(server.dir().join("cert.pem"), rotated.cert.pem()).expect("write rotated cert");
+    std::fs::write(
+        server.dir().join("key.pem"),
+        rotated.signing_key.serialize_pem(),
+    )
+    .expect("write rotated key");
+    let rotated_ca = rotated.cert.der().clone();
+    let rotated_extra = format!(
+        "{DELIBERATE}{}[security]\nallow_private_networks = true\nexpected_sni = [\"rotated.example\"]\n",
+        auth_section(&[("user1", "new-password")])
+    );
+    server.rewrite_config(&rotated_extra);
+    server
+        .reload()
+        .expect("reload server with rotated cert, SNI, and auth");
+
+    // Apply the matching rotated configuration on the running bauta client.
+    let rotated_cfg_text = config_text_on(
+        server.addr,
+        &rotated_ca,
+        "new-password",
+        "127.0.0.1:0",
+        Some("socket"),
+    )
+    .replacen("sni = \"localhost\"", "sni = \"rotated.example\"", 1);
+    let rotated_cfg_path = write_config(&dir, &rotated_cfg_text);
+    reload
+        .apply(&Config::load(&rotated_cfg_path).expect("load rotated bauta config"))
+        .expect("apply rotated bauta config");
+
+    // The active tunnel opened before reload continues relaying uninterrupted.
+    assert_eq!(
+        echo(&mut kept, b"after-reload-on-existing-tunnel").await,
+        b"after-reload-on-existing-tunnel"
+    );
+
+    // A new tunnel on the pre-reload QUIC connection immediately sends the reloaded password,
+    // which the server's pre-reload connection (still holding the old auth table) rejects with
+    // 407, surfacing as a local reset without disturbing `kept`.
+    let (mut same_conn, reply) = connect_to(listen, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_reset(&mut same_conn).await;
+    assert_eq!(
+        echo(&mut kept, b"still-alive-after-407").await,
+        b"still-alive-after-407"
+    );
+    finish(&mut kept).await;
+
+    // Wait for the old QUIC connection to close on idle so the next tunnel must open a fresh QUIC
+    // handshake using the reloaded SNI, rotated certificate pin, and rotated password.
+    until("old connection closes on idle", || {
+        server.open_connections() == 0
+    })
+    .await;
+
+    let (mut fresh_conn, reply) = connect_to(listen, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(
+        echo(&mut fresh_conn, b"rotated-cert-and-sni").await,
+        b"rotated-cert-and-sni"
+    );
+    finish(&mut fresh_conn).await;
+
+    let _ = stop_tx.send(());
+    let stopped = tokio::time::timeout(TIMEOUT, client_task)
+        .await
+        .expect("client stops")
+        .expect("client task did not panic");
+    assert_eq!(stopped, volto::quic::Stopped::Shutdown);
 }

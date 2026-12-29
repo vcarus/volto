@@ -388,15 +388,25 @@ const ACCOUNTED: &[Accounted] = &[
         reason: "One per configuration warning produced by a successful bauta SIGHUP reload.",
     },
     Accounted {
+        id: "h8m4p2v7",
+        file: "bin/bauta/signals.rs",
+        level: Level::Info,
+        message: "applied reloaded settings for new connections",
+        fields: &["log_id", "reloaded"],
+        bound: Bound::Lifecycle,
+        reason: "At most one per successful bauta SIGHUP reload when any hot-reloadable \
+                 setting outside [log] changed.",
+    },
+    Accounted {
         id: "g5y1z4s8",
         file: "bin/bauta/signals.rs",
         level: Level::Warn,
-        message: "settings outside [log] changed, and SIGHUP reloads log.level alone; \
-                  send SIGUSR1 or restart bauta to apply other changes",
+        message: "startup-only settings changed and were not reloaded; send SIGUSR1 or \
+                  restart bauta to apply them",
         fields: &["log_id", "changed"],
         bound: Bound::Lifecycle,
-        reason: "At most one per successful bauta SIGHUP reload when any setting outside \
-                 [log] differs from startup.",
+        reason: "At most one per successful bauta SIGHUP reload when any startup-only \
+                 setting differs from startup.",
     },
     Accounted {
         id: "retzfd0c",

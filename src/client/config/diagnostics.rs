@@ -202,8 +202,26 @@ impl Diagnostics {
     }
 }
 
-/// Secret-safe snapshot of every setting outside `[log]`, used on `SIGHUP` to detect whether any
-/// startup-only setting changed since `bauta` started.
+/// Whether a configuration key outside `[log]` reloads on `SIGHUP` without restarting `bauta`
+/// (D22).
+fn is_reloadable_key(key: &str) -> bool {
+    matches!(
+        key,
+        "server.sni"
+            | "server.certificate_sha256"
+            | "server.ml_dsa_certificate_sha256"
+            | "server.ml_dsa_algorithm"
+            | "server.ech_config"
+            | "server.fec_burst_mb"
+            | "server.fec_rate_mbps"
+            | "server.initial_rtt_ms"
+            | "auth"
+            | "surge.cli"
+    )
+}
+
+/// Secret-safe snapshot of every setting outside `[log]`, used on `SIGHUP` to partition hot-reloaded
+/// settings from startup-only settings that require a restart (D22).
 ///
 /// Not `Debug`: holds the encoded credentials and obfuscation key in zeroizing buffers for
 /// constant-time comparison.
@@ -333,6 +351,37 @@ impl StartupStamp {
             changed.push("socks5.listen");
         }
         changed
+    }
+
+    /// Partitions changed keys outside `[log]` between `self` and `other` into
+    /// `(reloaded, startup_only)` without duplicating comparison logic (D22).
+    pub fn partition_changes(&self, other: &Self) -> (Vec<&'static str>, Vec<&'static str>) {
+        self.changed_keys(other)
+            .into_iter()
+            .partition(|key| is_reloadable_key(key))
+    }
+
+    /// Advances only the hot-reloadable fields of `self` to match `other`, keeping startup-only
+    /// fields anchored to the running process so unapplied startup-only edits continue warning on
+    /// subsequent `SIGHUP` reloads (D22).
+    pub fn advance_reloaded(&mut self, other: &Self) {
+        self.sni = other.sni.clone();
+        self.certificate_pin = other.certificate_pin.clone();
+        self.ech_config = other.ech_config.clone();
+        self.initial_rtt = other.initial_rtt;
+        self.credentials = other.credentials.clone();
+        if let (Some(current_fec), Some(next_fec)) = (&mut self.fec, other.fec) {
+            *current_fec = next_fec;
+        }
+        if let (
+            Address::Name {
+                cli: current_cli, ..
+            },
+            Address::Name { cli: next_cli, .. },
+        ) = (&mut self.server, &other.server)
+        {
+            *current_cli = next_cli.clone();
+        }
     }
 
     /// Returns `true` when every setting outside `[log]` matches `other`.

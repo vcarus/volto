@@ -474,18 +474,21 @@ async fn send_connect(
     link: &Link,
     authority: &str,
 ) -> Result<(Writer, PendingResponse), StreamError> {
-    match connection
-        .connect(authority, link.connect_fields(connection))
-        .await
-    {
+    let cfg = (!connection.session_authenticated()).then(|| link.config());
+    let fields = cfg
+        .as_deref()
+        .map_or_else(|| link.empty_fields(), |cfg| &cfg.credentials);
+    match connection.connect(authority, fields).await {
         Err(error) if refused_after_goaway(&error) => {
             let Some(next) = link.connection().await else {
                 return Err(error);
             };
             *connection = next;
-            connection
-                .connect(authority, link.connect_fields(connection))
-                .await
+            let cfg = (!connection.session_authenticated()).then(|| link.config());
+            let fields = cfg
+                .as_deref()
+                .map_or_else(|| link.empty_fields(), |cfg| &cfg.credentials);
+            connection.connect(authority, fields).await
         }
         sent => sent,
     }

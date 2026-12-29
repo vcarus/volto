@@ -110,6 +110,21 @@ pub struct Client {
     link: Arc<Link>,
 }
 
+/// Handle for applying hot-reloaded configuration settings to a running [`Client`] without
+/// dropping active connections or tunnels (D22, D139).
+#[derive(Clone)]
+pub struct ReloadHandle {
+    link: Arc<Link>,
+}
+
+impl ReloadHandle {
+    /// Applies reloadable settings from `config` for subsequent QUIC connections and HTTP/3
+    /// requests. All-or-nothing: an error leaves the running configuration unchanged.
+    pub fn apply(&self, config: &Config) -> Result<()> {
+        self.link.reload_endpoint_and_link(config)
+    }
+}
+
 impl Client {
     /// Logs the configuration's warnings, then binds the SOCKS5 listener and the QUIC endpoint, and
     /// logs the listener's address. The first connection to the server is opened by
@@ -175,6 +190,13 @@ impl Client {
         self.listener
             .local_addr()
             .context("failed to read the SOCKS5 listener's address")
+    }
+
+    /// Returns a handle that hot-reloads connection and request settings on `SIGHUP` (D22).
+    pub fn reload_handle(&self) -> ReloadHandle {
+        ReloadHandle {
+            link: self.link.clone(),
+        }
     }
 
     /// Serves SOCKS5 clients until it stops, then closes every connection with H3_NO_ERROR and ends

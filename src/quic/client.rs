@@ -121,7 +121,7 @@ fn client_endpoint_with_options(options: ClientEndpointOptions<'_>) -> Result<Cl
     let max_udp_payload = (fec || proxy_overhead > 0).then_some(upper_bound);
     let config = endpoint_config(sockets.keys.as_deref(), max_udp_payload)?;
     let socket = sockets.open(bound)?;
-    let mut endpoint =
+    let endpoint =
         quicapi::Endpoint::new_with_abstract_socket(config, None, socket, sockets.runtime.clone())
             .context("failed to build the client's QUIC endpoint")?;
     if let Some(keys) = &sockets.keys {
@@ -133,18 +133,18 @@ fn client_endpoint_with_options(options: ClientEndpointOptions<'_>) -> Result<Cl
         proxy_overhead,
     )?));
     let initial_mtu_ceiling = upper_bound.min(transport::MAX_RANDOMIZED_INITIAL_MTU);
-    let randomized = sockets
+    let randomized_ceiling = sockets
         .keys
         .as_ref()
         .filter(|_| initial_mtu_ceiling > crate::config::MIN_INITIAL_MTU)
-        .map(|_| RandomizedConnect {
-            base_tls: tls.clone(),
-            initial_rtt,
-            fec,
-            proxy_overhead,
-            initial_mtu_ceiling,
-        });
-    endpoint.set_default_client_config(tls);
+        .map(|_| initial_mtu_ceiling);
+    let connect_config = std::sync::Mutex::new(ConnectConfig {
+        base_tls: tls,
+        initial_rtt,
+        fec,
+        proxy_overhead,
+        randomized_ceiling,
+    });
     let under = Under { endpoint, sockets };
     let path_events = watch::Sender::new(0);
     let carrier = match datapath {
@@ -161,7 +161,7 @@ fn client_endpoint_with_options(options: ClientEndpointOptions<'_>) -> Result<Cl
         under,
         carrier,
         path_events,
-        randomized,
+        connect_config,
     })
 }
 
@@ -286,14 +286,18 @@ pub(crate) struct Target {
     pub(crate) interface: Option<NonZeroU32>,
 }
 
-/// Per-attempt handshake `initial_mtu` randomization parameters for masked client endpoints.
-struct RandomizedConnect {
-    /// Base client configuration (TLS + `initial_dst_cid_provider`) cloned per attempt.
+/// Reloadable per-attempt QUIC client configuration, unifying plain and masked randomized-MTU
+/// handshakes behind one lock taken once per handshake (D22, D139).
+struct ConnectConfig {
+    /// Base client configuration (TLS, `initial_dst_cid_provider` when masked, and default
+    /// transport configuration).
     base_tls: quicapi::ClientConfig,
     initial_rtt: Duration,
     fec: bool,
     proxy_overhead: u16,
-    initial_mtu_ceiling: u16,
+    /// Upper bound for per-attempt `initial_mtu` randomization on masked endpoints, or `None` when
+    /// unmasked or clamped to `MIN_INITIAL_MTU`.
+    randomized_ceiling: Option<u16>,
 }
 
 /// The client's endpoint, and the one owner of what carries its packets.
@@ -302,9 +306,9 @@ pub(crate) struct ClientEndpoint {
     carrier: Carrier,
     /// Advanced by the Network.framework supervisor (`nw`): see [`ClientEndpoint::path_events`].
     path_events: watch::Sender<u64>,
-    /// Present when `obfuscation_key` is set and `initial_mtu_ceiling > MIN_INITIAL_MTU`, to draw
-    /// a per-attempt `initial_mtu` in `connect`.
-    randomized: Option<RandomizedConnect>,
+    /// Reloadable TLS and transport parameters read once per QUIC handshake (zero packet-path
+    /// locks).
+    connect_config: std::sync::Mutex<ConnectConfig>,
 }
 
 /// What carries a client endpoint's packets, as built.
@@ -317,31 +321,69 @@ enum Carrier {
 }
 
 impl ClientEndpoint {
-    /// Starts a QUIC connection to `addr` with `server_name`. Masked endpoints draw a fresh
-    /// `initial_mtu` in `MIN_INITIAL_MTU..=initial_mtu_ceiling` per attempt so Initial datagrams
-    /// vary in wire size without affecting 1-RTT DPLPMTUD.
+    /// Starts a QUIC connection to `addr` with `server_name`. Masked endpoints with a ceiling
+    /// above `MIN_INITIAL_MTU` draw a fresh `initial_mtu` in `MIN_INITIAL_MTU..=ceiling` per
+    /// attempt so Initial datagrams vary in wire size without affecting 1-RTT DPLPMTUD.
     pub(crate) fn connect(
         &self,
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<quicapi::Connecting, quicapi::ConnectError> {
-        let Some(randomized) = &self.randomized else {
-            return self.under.endpoint.connect(addr, server_name);
+        let (mut config, randomized) = {
+            let current = self
+                .connect_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                current.base_tls.clone(),
+                current.randomized_ceiling.map(|ceiling| {
+                    (
+                        current.initial_rtt,
+                        current.fec,
+                        current.proxy_overhead,
+                        ceiling,
+                    )
+                }),
+            )
         };
-        let initial_mtu = crate::jitter::range_u16(
-            crate::config::MIN_INITIAL_MTU,
-            randomized.initial_mtu_ceiling,
-        );
-        let mut config = randomized.base_tls.clone();
-        config.transport_config(Arc::new(
-            transport::client_transport_config_with_initial_mtu(
-                randomized.initial_rtt,
-                randomized.fec,
-                randomized.proxy_overhead,
-                initial_mtu,
-            ),
-        ));
+        if let Some((initial_rtt, fec, proxy_overhead, ceiling)) = randomized {
+            let initial_mtu = crate::jitter::range_u16(crate::config::MIN_INITIAL_MTU, ceiling);
+            config.transport_config(Arc::new(
+                transport::client_transport_config_with_initial_mtu(
+                    initial_rtt,
+                    fec,
+                    proxy_overhead,
+                    initial_mtu,
+                ),
+            ));
+        }
         self.under.endpoint.connect_with(config, addr, server_name)
+    }
+
+    /// Replaces the TLS and `initial_rtt` configuration for subsequent QUIC handshakes without
+    /// affecting active connections (D22). Builds and validates the transport configuration before
+    /// mutating state so any error leaves the running endpoint unchanged.
+    pub(crate) fn reload(
+        &self,
+        mut tls: quicapi::ClientConfig,
+        initial_rtt: Duration,
+    ) -> Result<()> {
+        if let Some(keys) = &self.under.sockets.keys {
+            tls.initial_dst_cid_provider(keys.first_ids());
+        }
+        let mut guard = self
+            .connect_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let transport = Arc::new(transport::client_transport_config(
+            initial_rtt,
+            guard.fec,
+            guard.proxy_overhead,
+        )?);
+        tls.transport_config(transport);
+        guard.base_tls = tls;
+        guard.initial_rtt = initial_rtt;
+        Ok(())
     }
 
     /// Has the endpoint's packets go to `target` from now on. The link calls it before each
