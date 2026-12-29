@@ -6,7 +6,7 @@
 //! family at the same time. `dump summary` takes no input from `dns lookup`, so running both
 //! together hides the summary's startup and query time behind DNS. [`RouteCache`] keeps only the
 //! last verified `(address, interface)` pair as a fallback when a later lookup fails, reports
-//! `N/A`, or exceeds [`CACHED_LOOKUP_TIMEOUT`] while that physical interface still exists on the
+//! `N/A`, or exceeds `CACHED_LOOKUP_TIMEOUT` while that physical interface still exists on the
 //! host (D139).
 //!
 //! Both answers are read in the program's text form, which needs no JSON parser, and only the text
