@@ -1116,23 +1116,41 @@ async fn an_address_in_flight_when_the_budget_ends_is_remembered() {
 }
 
 /// A target whose only address is remembered is dialled at once, as if nothing were remembered: the
-/// memory only orders, and skips nothing (D134).
+/// memory only orders, and skips nothing (D134). On the first silent walk before it is remembered,
+/// the lone address is hedged once at [`SINGLE_ADDRESS_RETRY_DELAY`] and recorded once in `silent`;
+/// on a subsequent walk while it is remembered, it is dialled once with no hedge (D171).
 #[tokio::test(start_paused = true)]
 async fn a_target_whose_only_address_is_remembered_is_dialled_at_once() {
     let lab = new_lab();
-    lab.walk(&["192.0.2.1"], Some(ms(1_000)), |_| Dial::Silent)
+    let first = lab
+        .walk(&["192.0.2.1"], Some(ms(1_000)), |_| Dial::Silent)
         .await;
+    assert_eq!(first.attempts, 2);
+    assert_eq!(first.silent, vec![at("192.0.2.1")]);
     assert_eq!(lab.slow.since(at("192.0.2.1")), Some(ms(0)));
+
+    // While remembered as slow, a silent walk dials it once at once and does not hedge.
+    let second = lab
+        .walk(&["192.0.2.1"], Some(ms(1_000)), |_| Dial::Silent)
+        .await;
+    assert_eq!(second.attempts, 1);
+    assert_eq!(second.silent, vec![at("192.0.2.1")]);
 
     let walk = lab
         .walk(&["192.0.2.1"], Some(ms(1_000)), |_| Dial::Connects(ms(0)))
         .await;
     assert_eq!(reached(&walk), at("192.0.2.1"));
+    assert_eq!(walk.attempts, 1);
     assert_eq!(
         lab.dialled(),
-        vec![(at("192.0.2.1"), ms(0)), (at("192.0.2.1"), ms(1_000))]
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("192.0.2.1"), SINGLE_ADDRESS_RETRY_DELAY),
+            (at("192.0.2.1"), ms(1_000)),
+            (at("192.0.2.1"), ms(2_000)),
+        ]
     );
-    assert_eq!(lab.now(), ms(1_000));
+    assert_eq!(lab.now(), ms(2_000));
 }
 
 /// With every address remembered, the walk keeps resolution order, and each attempt on a remembered
@@ -1411,4 +1429,298 @@ fn first_reachable_then_future_stays_compact() {
         size <= 640,
         "first_reachable_then future grew to {size} bytes (limit 640)"
     );
+}
+
+// -----------------------------------------------------------------------
+// Single-address SYN-loss hedge (D171)
+// -----------------------------------------------------------------------
+
+/// A lone non-remembered address whose first dial is silent gets one parallel retry after
+/// [`SINGLE_ADDRESS_RETRY_DELAY`]. When that retry connects, the walk finishes with `attempts == 2`
+/// and `silent` empty (the address itself just answered), returns the spare slot, and drops the
+/// original silent dial immediately.
+#[tokio::test(start_paused = true)]
+async fn a_silent_single_address_is_hedged_once_after_the_retry_delay() {
+    use std::cell::Cell;
+
+    let lab = new_lab();
+    let calls = Cell::new(0usize);
+    let walk = lab
+        .walk(&["192.0.2.1"], Some(ms(10_000)), |_| {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 0 {
+                Dial::Silent
+            } else {
+                Dial::Connects(ms(40))
+            }
+        })
+        .await;
+
+    assert_eq!(reached(&walk), at("192.0.2.1"));
+    assert_eq!(walk.attempts, 2);
+    assert_eq!(walk.reached, Some(at("192.0.2.1")));
+    assert!(walk.silent.is_empty());
+    assert_eq!(lab.slow.len(), 0);
+    assert_eq!(
+        lab.dialled(),
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("192.0.2.1"), SINGLE_ADDRESS_RETRY_DELAY),
+        ]
+    );
+    assert_eq!(
+        lab.ended(),
+        vec![(at("192.0.2.1"), ms(390)), (at("192.0.2.1"), ms(390))],
+        "the original silent dial must be dropped when the hedge answers"
+    );
+    assert_eq!(lab.now(), ms(390));
+    assert_eq!((lab.spares.most(), lab.spares.held()), (1, 0));
+}
+
+/// A lone address that answers one millisecond before [`SINGLE_ADDRESS_RETRY_DELAY`] starts only
+/// one attempt and asks for no spare slot.
+#[tokio::test(start_paused = true)]
+async fn a_single_address_answering_before_the_retry_delay_is_not_hedged() {
+    let lab = new_lab();
+    let after = SINGLE_ADDRESS_RETRY_DELAY - ms(1);
+    let walk = lab
+        .walk(&["192.0.2.1"], Some(ms(10_000)), |_| Dial::Connects(after))
+        .await;
+
+    assert_eq!(reached(&walk), at("192.0.2.1"));
+    assert_eq!(walk.attempts, 1);
+    assert_eq!(lab.dialled(), vec![(at("192.0.2.1"), ms(0))]);
+    assert_eq!(lab.now(), after);
+    assert_eq!((lab.spares.most(), lab.spares.held()), (0, 0));
+}
+
+/// A lone address that fails fast before [`SINGLE_ADDRESS_RETRY_DELAY`] returns that failure
+/// immediately with one attempt and never hedges.
+#[tokio::test(start_paused = true)]
+async fn a_single_address_failing_fast_is_not_hedged() {
+    let lab = new_lab();
+    let walk = lab
+        .walk(&["192.0.2.1"], Some(ms(10_000)), |_| Dial::Refuses(ms(20)))
+        .await;
+
+    let err = failure(&walk);
+    assert_eq!(err.error.kind(), io::ErrorKind::ConnectionRefused);
+    assert_eq!(err.next_hop, Some(at("192.0.2.1")));
+    assert_eq!(walk.attempts, 1);
+    assert_eq!(lab.dialled(), vec![(at("192.0.2.1"), ms(0))]);
+    assert_eq!(lab.now(), ms(20));
+    assert_eq!((lab.spares.most(), lab.spares.held()), (0, 0));
+}
+
+/// When the primary family yields one address and the other family lookup is still running:
+/// - if the other family returns empty at 20 ms, the lone address is hedged at 350 ms;
+/// - if the other family returns empty late at 400 ms while the first attempt is still silent, the
+///   lone address is hedged immediately at 400 ms (not before `later` finishes, and not waiting a
+///   fresh 350 ms past 400 ms);
+/// - if the other family returns an address at 20 ms, standard multi-address 250 ms staggering
+///   dials the other family's address at 250 ms and no same-address hedge fires.
+#[tokio::test(start_paused = true)]
+async fn single_address_hedge_coordinates_with_the_other_family_lookup() {
+    use std::cell::Cell;
+
+    // Empty other family at 20 ms -> hedge at 350 ms.
+    let lab = Lab::new(
+        Answer::Addresses(ms(0), vec!["192.0.2.1"]),
+        Answer::NoData(ms(20)),
+        Answer::Never,
+    );
+    let calls = Cell::new(0usize);
+    let (walk, _) = lab
+        .tcp(IpFamilyPreference::Ipv4, Some(ms(10_000)), |_| {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 0 {
+                Dial::Silent
+            } else {
+                Dial::Connects(ms(10))
+            }
+        })
+        .await;
+    assert_eq!(reached(&walk), at("192.0.2.1"));
+    assert_eq!(walk.attempts, 2);
+    assert_eq!(
+        lab.dialled(),
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("192.0.2.1"), SINGLE_ADDRESS_RETRY_DELAY),
+        ]
+    );
+    assert_eq!(lab.now(), ms(360));
+
+    // Empty other family late at 400 ms -> hedge immediately at 400 ms.
+    let lab = Lab::new(
+        Answer::Addresses(ms(0), vec!["192.0.2.1"]),
+        Answer::NoData(ms(400)),
+        Answer::Never,
+    );
+    let calls = Cell::new(0usize);
+    let (walk, _) = lab
+        .tcp(IpFamilyPreference::Ipv4, Some(ms(10_000)), |_| {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 0 {
+                Dial::Silent
+            } else {
+                Dial::Connects(ms(10))
+            }
+        })
+        .await;
+    assert_eq!(reached(&walk), at("192.0.2.1"));
+    assert_eq!(walk.attempts, 2);
+    assert_eq!(
+        lab.dialled(),
+        vec![(at("192.0.2.1"), ms(0)), (at("192.0.2.1"), ms(400))]
+    );
+    assert_eq!(lab.now(), ms(410));
+
+    // Non-empty other family at 20 ms -> normal 250 ms stagger, no same-address hedge.
+    let lab = Lab::new(
+        Answer::Addresses(ms(0), vec!["192.0.2.1"]),
+        Answer::Addresses(ms(20), vec!["2001:db8::1"]),
+        Answer::Never,
+    );
+    let (walk, _) = lab
+        .tcp(IpFamilyPreference::Ipv4, Some(ms(10_000)), |address| {
+            if address == at("2001:db8::1") {
+                Dial::Connects(ms(150))
+            } else {
+                Dial::Silent
+            }
+        })
+        .await;
+    assert_eq!(reached(&walk), at("2001:db8::1"));
+    assert_eq!(walk.attempts, 2);
+    assert_eq!(
+        lab.dialled(),
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("2001:db8::1"), CONNECT_ATTEMPT_DELAY),
+        ]
+    );
+    assert_eq!(lab.now(), ms(400));
+}
+
+/// Without a spare slot no single-address hedge starts, and the walk asks again after another
+/// [`SINGLE_ADDRESS_RETRY_DELAY`] so a slot freed in the meantime is used on the next wake.
+#[tokio::test(start_paused = true)]
+async fn single_address_hedge_respects_spare_slot_availability() {
+    use std::cell::Cell;
+
+    // `no_spare_slot` never grants a slot, so a silent lone address is dialled only once.
+    let lab = new_lab();
+    let walk = first_reachable_then(
+        vec![at("192.0.2.1")],
+        None::<Later<std::future::Ready<Vec<SocketAddr>>>>,
+        Some(ms(1_000)),
+        lab.dialler(|_| Dial::Silent),
+        no_spare_slot,
+        nothing_remembered,
+        "test",
+    )
+    .await;
+    assert_eq!(failure(&walk).error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(walk.attempts, 1);
+    assert_eq!(lab.dialled(), vec![(at("192.0.2.1"), ms(0))]);
+
+    // Exhausted spares at 350 ms, then one slot becomes free at 500 ms -> retries at 700 ms.
+    let lab = new_lab();
+    lab.spares.set_cap(0);
+    let calls = Cell::new(0usize);
+    let (walk, ()) = tokio::join!(
+        lab.walk(&["192.0.2.1"], Some(ms(10_000)), |_| {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 0 {
+                Dial::Silent
+            } else {
+                Dial::Connects(ms(20))
+            }
+        }),
+        async {
+            tokio::time::sleep(ms(500)).await;
+            lab.spares.set_cap(1);
+        },
+    );
+
+    assert_eq!(reached(&walk), at("192.0.2.1"));
+    assert_eq!(walk.attempts, 2);
+    assert_eq!(
+        lab.dialled(),
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("192.0.2.1"), SINGLE_ADDRESS_RETRY_DELAY * 2),
+        ]
+    );
+    assert_eq!(lab.now(), ms(720));
+    assert_eq!((lab.spares.most(), lab.spares.held()), (1, 0));
+}
+
+/// When one of the two in-flight attempts on a hedged single address fails, the spare slot is
+/// released immediately, no second hedge starts, and the surviving attempt continues until it
+/// answers (and if the original attempt wins after the hedge starts, `silent` remains empty).
+#[tokio::test(start_paused = true)]
+async fn single_address_hedge_fires_at_most_once_and_releases_spare_on_failure() {
+    use std::cell::Cell;
+
+    // Hedge fails at 400 ms (50 ms after starting); original attempt answers at 1,000 ms.
+    let lab = new_lab();
+    let calls = Cell::new(0usize);
+    let (walk, held_after_fail) = tokio::join!(
+        lab.walk(&["192.0.2.1"], Some(ms(10_000)), |_| {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 0 {
+                Dial::Connects(ms(1_000))
+            } else {
+                Dial::Refuses(ms(50))
+            }
+        }),
+        async {
+            tokio::time::sleep(ms(450)).await;
+            lab.spares.held()
+        },
+    );
+    assert_eq!(held_after_fail, 0, "spare slot must be returned on failure");
+    assert_eq!(reached(&walk), at("192.0.2.1"));
+    assert_eq!(walk.attempts, 2, "must not spawn a second hedge");
+    assert!(walk.silent.is_empty());
+    assert_eq!(
+        lab.dialled(),
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("192.0.2.1"), SINGLE_ADDRESS_RETRY_DELAY),
+        ]
+    );
+    assert_eq!(lab.now(), ms(1_000));
+    assert_eq!((lab.spares.most(), lab.spares.held()), (1, 0));
+
+    // Original attempt answers at 400 ms while the hedge is still in flight -> hedge is dropped
+    // and `silent` stays empty.
+    let lab = new_lab();
+    let calls = Cell::new(0usize);
+    let walk = lab
+        .walk(&["192.0.2.1"], Some(ms(10_000)), |_| {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 0 {
+                Dial::Connects(ms(400))
+            } else {
+                Dial::Silent
+            }
+        })
+        .await;
+    assert_eq!(reached(&walk), at("192.0.2.1"));
+    assert_eq!(walk.attempts, 2);
+    assert!(walk.silent.is_empty());
+    assert_eq!(
+        lab.ended(),
+        vec![(at("192.0.2.1"), ms(400)), (at("192.0.2.1"), ms(400))]
+    );
+    assert_eq!((lab.spares.most(), lab.spares.held()), (1, 0));
 }

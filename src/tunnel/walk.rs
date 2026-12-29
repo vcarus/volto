@@ -30,6 +30,17 @@ pub const CONNECT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 /// to as the "Minimum Connection Attempt Delay"."
 pub const REMEMBERED_ATTEMPT_DELAY: Duration = Duration::from_millis(100);
 
+/// How long the walk waits after starting the sole attempt on a single non-remembered address
+/// before starting one parallel retry to the same address to hedge against initial TCP SYN loss
+/// (D171).
+///
+/// RFC 8305 §5 defines multi-address staggering with a 10 ms hard floor and a 100 ms recommended
+/// minimum ("a subsequent connection MUST NOT be started within 10 milliseconds of the previous
+/// attempt. The recommended minimum value is 100 milliseconds"). Hedging a lone confirmed address
+/// after 350 ms to avoid waiting on Linux's 1,000 ms initial TCP SYN RTO is our own rule (D128,
+/// D134, D171).
+pub const SINGLE_ADDRESS_RETRY_DELAY: Duration = Duration::from_millis(350);
+
 /// The most connect attempts one tunnel has in flight at once (D128).
 ///
 /// Our own rule, not a protocol number. The walk this replaced gave each attempt at least three
@@ -82,8 +93,8 @@ pub(crate) struct Walk<T> {
     pub(crate) waited: Duration,
     /// Every address the walk knew of by the end, in the order it tries them.
     pub(crate) addresses: Vec<std::net::SocketAddr>,
-    /// How many addresses the walk started an attempt on. The TCP tunnel prints it as `attempts` on
-    /// its established line.
+    /// How many connect attempts the walk started (including any single-address SYN-loss hedge).
+    /// The TCP tunnel prints it as `attempts` on its established line.
     pub(crate) attempts: usize,
     /// The address of the attempt that answered, when one did.
     pub(crate) reached: Option<std::net::SocketAddr>,
@@ -162,7 +173,8 @@ fn saturating_deadline(now: tokio::time::Instant, mut delta: Duration) -> tokio:
 }
 
 /// Compact 1-byte state replacing `later_started: Option<bool>` while also tracking whether the
-/// next loop pass can reuse `due` as `now`, keeping `first_reachable_then`'s future frame compact.
+/// next loop pass can reuse `due` as `now` and whether the single-address SYN-loss hedge has
+/// already started, keeping `first_reachable_then`'s future frame compact.
 #[derive(Clone, Copy)]
 struct WalkFlags(u8);
 
@@ -170,6 +182,7 @@ impl WalkFlags {
     const LATER_PRESENT: u8 = 1 << 0;
     const LATER_STARTED: u8 = 1 << 1;
     const REUSE_DUE: u8 = 1 << 2;
+    const HEDGED: u8 = 1 << 3;
 
     fn new(later_started: Option<bool>) -> Self {
         let mut bits = Self::REUSE_DUE;
@@ -192,8 +205,12 @@ impl WalkFlags {
         self.0 |= Self::REUSE_DUE;
     }
 
+    fn has_later(self) -> bool {
+        self.0 & Self::LATER_PRESENT != 0
+    }
+
     fn take_later(&mut self) -> bool {
-        let present = self.0 & Self::LATER_PRESENT != 0;
+        let present = self.has_later();
         self.clear_later();
         present
     }
@@ -202,8 +219,16 @@ impl WalkFlags {
         self.0 &= !(Self::LATER_PRESENT | Self::LATER_STARTED);
     }
 
+    fn hedged(self) -> bool {
+        self.0 & Self::HEDGED != 0
+    }
+
+    fn mark_hedged(&mut self) {
+        self.0 |= Self::HEDGED;
+    }
+
     fn poll_later_beside(self, all_started: bool) -> bool {
-        (self.0 & Self::LATER_PRESENT != 0) && ((self.0 & Self::LATER_STARTED != 0) || all_started)
+        self.has_later() && ((self.0 & Self::LATER_STARTED != 0) || all_started)
     }
 }
 
@@ -251,11 +276,15 @@ fn reset_timer(
 /// flight. When the most recent start was on an address that `remembered` names, the wait is
 /// [`REMEMBERED_ATTEMPT_DELAY`]. That covers the remembered address that could not be moved: one
 /// that was the only address known when the walk started, with the other family's addresses still
-/// to come. RFC 8305 §5: "Starting a new connection attempt does not affect previous attempts, as
-/// multiple connection attempts may occur in parallel." So an attempt is not ended when a later one
-/// starts. It runs until it answers, fails, or the budget ends. The section's lower bound on the
-/// delay is read as a bound between attempts that are in flight together. An address that starts on
-/// a failure is not beside the attempt that failed, so it starts at once. That reading is ours.
+/// to come. When the walk has only one usable address, no other-family lookup is still pending,
+/// that address is not remembered, and its initial attempt is still in flight after
+/// [`SINGLE_ADDRESS_RETRY_DELAY`], the walk starts at most one parallel retry to that same address
+/// using a spare slot to hedge against initial TCP SYN loss (D171). RFC 8305 §5: "Starting a new
+/// connection attempt does not affect previous attempts, as multiple connection attempts may occur
+/// in parallel." So an attempt is not ended when a later one starts. It runs until it answers,
+/// fails, or the budget ends. The section's lower bound on the delay is read as a bound between
+/// attempts that are in flight together. An address that starts on a failure is not beside the
+/// attempt that failed, so it starts at once. That reading is ours.
 ///
 /// **Which attempt wins.** The first to answer, and of two that answer at one instant, the one that
 /// started first. Every other attempt is dropped at that moment, which closes its socket. RFC 8305
@@ -324,9 +353,10 @@ where
     tokio::pin!(later_addresses);
     let mut waited = Duration::ZERO;
     let mut last = None;
-    // The first address not started yet. Each address is started once, so this is also the number
-    // of attempts.
+    // The first address not started yet (`0..=addresses.len()`).
     let mut next = 0;
+    // Total `dial(...)` calls started, including any single-address SYN-loss hedge (D171).
+    let mut attempts = 0;
     // Slot 0 is stack-pinned to eliminate `Box::pin` and `Vec` allocations on the common
     // single-attempt path. `primary` is populated only while `overflow` is empty, preserving exact
     // start-order priority across `[primary, overflow...]`. Storing the index into `addresses`
@@ -369,6 +399,7 @@ where
             let addr_index = next;
             let address = addresses[addr_index];
             next += 1;
+            attempts += 1;
             // An attempt on an address that recently did not answer holds the next address back
             // for the shorter delay only (D134).
             if remembered(address).is_some() {
@@ -385,6 +416,46 @@ where
                 });
             }
             total_in_flight += 1;
+        }
+
+        // Single-address SYN-loss hedge (D171): when a lone non-remembered address is still
+        // pending after `SINGLE_ADDRESS_RETRY_DELAY` and no other-family lookup remains, start at
+        // most one parallel retry on a spare slot to avoid waiting on Linux's 1,000 ms SYN RTO.
+        let mut hedge_due = None;
+        if addresses.len() == 1
+            && next == 1
+            && !flags.has_later()
+            && !flags.hedged()
+            && total_in_flight == 1
+            && let Some((addr_index, began)) = primary_meta
+        {
+            let address = addresses[addr_index];
+            if remembered(address).is_none() {
+                // `due` starts at `began + CONNECT_ATTEMPT_DELAY` (< `SINGLE_ADDRESS_RETRY_DELAY`)
+                // and advances by `SINGLE_ADDRESS_RETRY_DELAY` if `spare()` refuses, so taking the
+                // max covers both the initial 350 ms wait and subsequent spare-slot retries without
+                // adding a second timer field to the future frame.
+                let target = due.max(saturating_deadline(began, SINGLE_ADDRESS_RETRY_DELAY));
+                if now >= target {
+                    let room = spares.len() >= total_in_flight
+                        || spare().map(|slot| spares.push(slot)).is_some();
+                    if room {
+                        overflow.push(Attempt {
+                            address,
+                            began: now,
+                            dial: Box::pin(dial(address)),
+                        });
+                        attempts += 1;
+                        total_in_flight += 1;
+                        flags.mark_hedged();
+                    } else {
+                        due = saturating_deadline(now, SINGLE_ADDRESS_RETRY_DELAY);
+                        hedge_due = Some(due);
+                    }
+                } else {
+                    hedge_due = Some(target);
+                }
+            }
         }
         // The slots the attempts in flight no longer need go back now.
         spares.truncate(total_in_flight.saturating_sub(1));
@@ -423,7 +494,8 @@ where
 
         let beside = flags.poll_later_beside(next == addresses.len());
         let more = next < addresses.len() && total_in_flight < MAX_ATTEMPTS_IN_FLIGHT;
-        let next_wake = match (deadline, more.then_some(due)) {
+        let stagger = more.then_some(due).or(hedge_due);
+        let next_wake = match (deadline, stagger) {
             (Some(d), Some(s)) => Some(d.min(s)),
             (Some(d), None) => Some(d),
             (None, Some(s)) => Some(s),
@@ -481,32 +553,38 @@ where
                         if let Some((other_index, other_began)) = primary_meta.take() {
                             primary_dial.set(None);
                             let other_addr = addresses[other_index];
-                            let after = other_began.elapsed();
-                            debug!(
-                                address = %other_addr,
-                                after_ms = after.as_millis(),
-                                "target address had not answered when another did"
-                            );
-                            if after >= CONNECT_ATTEMPT_DELAY {
-                                silent.push(other_addr);
+                            // A same-address hedge overtake means `address` itself just answered,
+                            // so never record it as silent (D171).
+                            if other_addr != address {
+                                let after = other_began.elapsed();
+                                debug!(
+                                    address = %other_addr,
+                                    after_ms = after.as_millis(),
+                                    "target address had not answered when another did"
+                                );
+                                if after >= CONNECT_ATTEMPT_DELAY {
+                                    silent.push(other_addr);
+                                }
                             }
                         }
                         for other in overflow.drain(..) {
-                            let after = other.began.elapsed();
-                            debug!(
-                                address = %other.address,
-                                after_ms = after.as_millis(),
-                                "target address had not answered when another did"
-                            );
-                            if after >= CONNECT_ATTEMPT_DELAY {
-                                silent.push(other.address);
+                            if other.address != address {
+                                let after = other.began.elapsed();
+                                debug!(
+                                    address = %other.address,
+                                    after_ms = after.as_millis(),
+                                    "target address had not answered when another did"
+                                );
+                                if after >= CONNECT_ATTEMPT_DELAY {
+                                    silent.push(other.address);
+                                }
                             }
                         }
                         return Walk {
                             result: Ok(reached),
                             waited,
                             addresses,
-                            attempts: next,
+                            attempts,
                             reached: Some(address),
                             silent,
                         };
@@ -554,7 +632,7 @@ where
         });
     }
     for attempt in overflow.drain(..) {
-        if attempt.began.elapsed() >= CONNECT_ATTEMPT_DELAY {
+        if attempt.began.elapsed() >= CONNECT_ATTEMPT_DELAY && !silent.contains(&attempt.address) {
             silent.push(attempt.address);
         }
         let error = std::io::Error::new(
@@ -572,7 +650,7 @@ where
         result: Err(last.unwrap_or_else(Unreachable::no_addresses)),
         waited,
         addresses,
-        attempts: next,
+        attempts,
         reached: None,
         silent,
     }
@@ -702,10 +780,10 @@ mod kani_proofs {
     use super::WalkFlags;
 
     /// Proves over all symbolic initial `later_started: Option<bool>` values and 4 symbolic
-    /// transitions that `WalkFlags` keeps `REUSE_DUE` strictly isolated from `LATER_PRESENT` and
-    /// `LATER_STARTED`, that `clear_later` and `take_later` clear both later bits with no stale
-    /// bit bleed, and that `poll_later_beside(all_started)` matches its boolean specification at
-    /// every step (D128, D169).
+    /// transitions that `WalkFlags` keeps `REUSE_DUE`, `HEDGED`, `LATER_PRESENT`, and
+    /// `LATER_STARTED` strictly isolated, that `clear_later` and `take_later` clear both later bits
+    /// with no stale bit bleed, and that `has_later`, `hedged`, and `poll_later_beside` match their
+    /// boolean specifications at every step (D128, D169, D171).
     #[kani::proof]
     fn proof_walk_flags_bitfield_isolation_and_transitions() {
         let init_present: bool = kani::any();
@@ -720,38 +798,47 @@ mod kani_proofs {
         let mut reuse_due = true;
         let mut later_present = init_present;
         let mut later_is_started = init_present && init_started;
+        let mut hedged = false;
 
+        assert!(flags.has_later() == later_present);
+        assert!(flags.hedged() == hedged);
         assert!(flags.poll_later_beside(false) == (later_present && later_is_started));
         assert!(flags.poll_later_beside(true) == later_present);
         assert!((flags.0 & WalkFlags::REUSE_DUE != 0) == reuse_due);
 
         let mut step = || {
             let op: u8 = kani::any();
-            kani::assume(op < 5);
+            kani::assume(op < 6);
             match op {
                 0 => {
                     let got = flags.take_reuse_due();
                     assert!(got == reuse_due);
                     reuse_due = false;
-                    // `REUSE_DUE` mutations never alter `LATER_PRESENT` or `LATER_STARTED`.
+                    // `REUSE_DUE` mutations never alter `LATER_PRESENT`, `LATER_STARTED`, or
+                    // `HEDGED`.
                     assert!((flags.0 & WalkFlags::LATER_PRESENT != 0) == later_present);
                     assert!((flags.0 & WalkFlags::LATER_STARTED != 0) == later_is_started);
+                    assert!(flags.hedged() == hedged);
                 }
                 1 => {
                     flags.mark_reuse_due();
                     reuse_due = true;
-                    // `REUSE_DUE` mutations never alter `LATER_PRESENT` or `LATER_STARTED`.
+                    // `REUSE_DUE` mutations never alter `LATER_PRESENT`, `LATER_STARTED`, or
+                    // `HEDGED`.
                     assert!((flags.0 & WalkFlags::LATER_PRESENT != 0) == later_present);
                     assert!((flags.0 & WalkFlags::LATER_STARTED != 0) == later_is_started);
+                    assert!(flags.hedged() == hedged);
                 }
                 2 => {
                     let got = flags.take_later();
                     assert!(got == later_present);
                     later_present = false;
                     later_is_started = false;
-                    // `take_later` clears both later bits and never alters `REUSE_DUE`.
+                    // `take_later` clears both later bits and never alters `REUSE_DUE` or `HEDGED`.
                     assert!((flags.0 & WalkFlags::REUSE_DUE != 0) == reuse_due);
+                    assert!(flags.hedged() == hedged);
                     assert!(flags.0 & (WalkFlags::LATER_PRESENT | WalkFlags::LATER_STARTED) == 0);
+                    assert!(!flags.has_later());
                     assert!(!flags.poll_later_beside(false));
                     assert!(!flags.poll_later_beside(true));
                 }
@@ -759,11 +846,23 @@ mod kani_proofs {
                     flags.clear_later();
                     later_present = false;
                     later_is_started = false;
-                    // `clear_later` clears both later bits and never alters `REUSE_DUE`.
+                    // `clear_later` clears both later bits without altering `REUSE_DUE` or
+                    // `HEDGED`.
                     assert!((flags.0 & WalkFlags::REUSE_DUE != 0) == reuse_due);
+                    assert!(flags.hedged() == hedged);
                     assert!(flags.0 & (WalkFlags::LATER_PRESENT | WalkFlags::LATER_STARTED) == 0);
+                    assert!(!flags.has_later());
                     assert!(!flags.poll_later_beside(false));
                     assert!(!flags.poll_later_beside(true));
+                }
+                4 => {
+                    flags.mark_hedged();
+                    hedged = true;
+                    // `mark_hedged` never alters `REUSE_DUE`, `LATER_PRESENT`, or `LATER_STARTED`.
+                    assert!((flags.0 & WalkFlags::REUSE_DUE != 0) == reuse_due);
+                    assert!((flags.0 & WalkFlags::LATER_PRESENT != 0) == later_present);
+                    assert!((flags.0 & WalkFlags::LATER_STARTED != 0) == later_is_started);
+                    assert!(flags.hedged());
                 }
                 _ => {
                     let all_started: bool = kani::any();
@@ -772,6 +871,8 @@ mod kani_proofs {
                 }
             }
             let check_all: bool = kani::any();
+            assert!(flags.has_later() == later_present);
+            assert!(flags.hedged() == hedged);
             assert!(
                 flags.poll_later_beside(check_all)
                     == (later_present && (later_is_started || check_all))

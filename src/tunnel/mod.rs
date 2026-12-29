@@ -56,7 +56,10 @@ pub(crate) use status::{
     refuse_with, respond,
 };
 pub use udp::budget::CONNECTION_UNANSWERED_MULTIPLIER;
-pub use walk::{CONNECT_ATTEMPT_DELAY, MAX_ATTEMPTS_IN_FLIGHT, REMEMBERED_ATTEMPT_DELAY};
+pub use walk::{
+    CONNECT_ATTEMPT_DELAY, MAX_ATTEMPTS_IN_FLIGHT, REMEMBERED_ATTEMPT_DELAY,
+    SINGLE_ADDRESS_RETRY_DELAY,
+};
 #[cfg(test)]
 pub(crate) use walk::{Later, first_reachable};
 pub(crate) use walk::{first_reachable_then, later_addresses, no_spare_slot, nothing_remembered};
