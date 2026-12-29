@@ -88,7 +88,7 @@ If no request arrives after startup and `server.fec` is off, the unauthenticated
 
 ### A host name as the address
 
-When `server.address` is a DNS name such as `"proxy.example.com:443"` and `server.socks5_proxy` is unset, `bauta` queries Surge via `[surge].cli` on every connection attempt instead of calling the system resolver. It runs `surge-cli dns lookup NAME` and `surge-cli dump summary` concurrently, picks the first IPv4 address (or IPv6 when none is returned), and caches neither answer across attempts.
+When `server.address` is a DNS name such as `"proxy.example.com:443"` and `server.socks5_proxy` is unset, `bauta` queries Surge via `[surge].cli` on every connection attempt instead of calling the system resolver. It runs `surge-cli dns lookup NAME` and `surge-cli dump summary` concurrently, picks the first IPv4 address (or IPv6 when none is returned), and keeps the last verified `(address, interface)` pair only as a fallback when a later lookup fails, prints `N/A`, or exceeds 2 s while that physical interface still exists on the host (clearing the cached route immediately if an attempt using it fails).
 
 To bypass Surge's virtual TUN interface, the `socket` datapath binds directly to the primary physical interface, while `network-framework` restricts flows to that primary interface's media type (Wi-Fi, wired, cellular or loopback). Do not add `addresses=` to Surge's `external` policy line when using a host name.
 

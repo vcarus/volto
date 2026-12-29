@@ -1548,3 +1548,87 @@ async fn stalled_connection_surviving_tunnel_recovers_after_replacement_wakes_it
         .expect("reply bytes");
     assert_eq!(&client_got[..], b"pong");
 }
+
+/// When an attempt uses a cached Surge route and fails during the handshake, `Link` clears its
+/// `RouteCache` immediately so the next attempt fails at `step=lookup` instead of retrying the
+/// failed cached IP forever (D139).
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn failed_attempt_using_cached_surge_route_clears_route_cache() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (server_config, client_config) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+        .expect("the server's endpoint");
+    let port = server.local_addr().expect("server address").port();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    refuse(server, attempts.clone(), None);
+
+    let dir = std::env::temp_dir().join(format!("bauta-link-route-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let mode = dir.join("mode");
+    std::fs::write(&mode, "ok").expect("write initial mode");
+    let cli = dir.join("surge-cli");
+    let script = r#"#!/bin/sh
+mode="$(cat "$(dirname "$0")/mode")"
+case "$mode:$*" in
+  "ok:dns lookup example.test")
+    printf 'Domain: example.test\nA: 127.0.0.1\nAAAA: (none)\n' ;;
+  "ok:dump summary")
+    printf 'Network Configuration:\n  Primary IPv4 interface: lo0\n' ;;
+  "fail:dns lookup example.test")
+    echo "Error: [Network is not ready]" >&2; exit 1 ;;
+  "fail:dump summary")
+    echo "Error: summary failed" >&2; exit 1 ;;
+  *) exit 1 ;;
+esac
+"#;
+    std::fs::write(&cli, script).expect("write script");
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod script");
+
+    let endpoint = crate::quic::client_endpoint(
+        None,
+        client_config,
+        Datapath::Socket,
+        None,
+        false,
+        crate::config::Limits::default().initial_rtt(),
+        0,
+    )
+    .expect("client endpoint");
+    let path_events = endpoint.path_event_counter();
+    let link = Link::new(
+        endpoint,
+        Address::Name {
+            name: "example.test".to_owned(),
+            port,
+            cli,
+        },
+        "localhost".to_owned(),
+        Fields::new(),
+        None,
+    );
+
+    // Attempt 1: fresh Surge lookup succeeds and caches (127.0.0.1, lo0); server refuses QUIC.
+    assert!(link.connection().await.is_none());
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+    // Attempt 2: surge-cli fails, Link reuses cached (127.0.0.1, lo0), server refuses again, and
+    // Link clears the cache immediately on failure.
+    std::fs::write(&mode, "fail").expect("switch to failing surge-cli");
+    path_events.send_modify(|c| *c += 1);
+    assert!(link.connection().await.is_none());
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+    // Attempt 3: cache is now empty, so surge-cli failure fails at lookup with 0 QUIC flights.
+    path_events.send_modify(|c| *c += 1);
+    assert!(link.connection().await.is_none());
+    assert_eq!(
+        attempts.load(Ordering::Relaxed),
+        2,
+        "cleared cache must not send another QUIC flight while surge-cli fails"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

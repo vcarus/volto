@@ -131,6 +131,24 @@ pub(super) struct Link {
     /// One permit for each UDP flow that may be open, over every association:
     /// [`super::MAX_UDP_FLOWS`].
     udp_flows: Arc<udp::Permits>,
+    /// Last verified Surge route for `Address::Name`, reused only when a transient lookup fails
+    /// while the physical interface still exists on the host (D139).
+    route_cache: surge::RouteCache,
+}
+
+/// Clears a cached Surge route when an attempt that relied on it returns an error or is cancelled
+/// by [`HANDSHAKE_TIMEOUT`], preventing `bauta` from staying pinned to a stale IP or interface.
+struct ClearRouteOnFailure<'a> {
+    cache: &'a surge::RouteCache,
+    armed: bool,
+}
+
+impl Drop for ClearRouteOnFailure<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cache.clear();
+        }
+    }
 }
 
 /// Outcome of inspecting an existing [`State::Connected`] slot in [`Link::connect`].
@@ -202,6 +220,7 @@ impl Link {
             state: Arc::default(),
             failures: AtomicU64::new(0),
             udp_flows: Arc::new(udp::Permits::new(super::MAX_UDP_FLOWS)),
+            route_cache: surge::RouteCache::default(),
         }
     }
 
@@ -656,11 +675,15 @@ impl Link {
         began: Reading,
     ) -> Result<ClientConnection> {
         let progress = || progress.lock().unwrap_or_else(PoisonError::into_inner);
-        let (remote, route) = match &self.server {
-            Address::Ip(address) => (*address, None),
+        let (remote, route, used_cached_route) = match &self.server {
+            Address::Ip(address) => (*address, None, false),
             Address::Name { name, port, cli } => {
-                let route = surge::route(cli, name).await?;
-                (SocketAddr::new(route.address, *port), Some(route))
+                let (route, used_cache) = self.route_cache.route(cli, name).await?;
+                (
+                    SocketAddr::new(route.address, *port),
+                    Some(route),
+                    used_cache,
+                )
             }
             Address::Proxied { .. } => {
                 let peer = self
@@ -668,8 +691,12 @@ impl Link {
                     .as_ref()
                     .expect("Address::Proxied builds a proxy carrier")
                     .quinn_peer();
-                (peer, None)
+                (peer, None, false)
             }
+        };
+        let mut clear_cache = ClearRouteOnFailure {
+            cache: &self.route_cache,
+            armed: used_cached_route,
         };
         progress().step = Step::Retarget;
         if let Some(carrier) = &self.proxy_carrier {
@@ -732,6 +759,7 @@ impl Link {
             failing_for_s,
             "connected to the server"
         );
+        clear_cache.armed = false;
         Ok(connection)
     }
 

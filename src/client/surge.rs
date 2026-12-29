@@ -3,8 +3,11 @@
 //! `bauta` resolves no name itself. Surge already resolves the name for its own policies, and on
 //! the same machine its command line program answers without a password. Each connection attempt
 //! runs `dns lookup` for the name's addresses and `dump summary` for the primary interface of each
-//! family at the same time, keeping nothing between attempts. `dump summary` takes no input from
-//! `dns lookup`, so running both together hides the summary's startup and query time behind DNS.
+//! family at the same time. `dump summary` takes no input from `dns lookup`, so running both
+//! together hides the summary's startup and query time behind DNS. [`RouteCache`] keeps only the
+//! last verified `(address, interface)` pair as a fallback when a later lookup fails, reports
+//! `N/A`, or exceeds [`CACHED_LOOKUP_TIMEOUT`] while that physical interface still exists on the
+//! host (D139).
 //!
 //! Both answers are read in the program's text form, which needs no JSON parser, and only the text
 //! form of `dump summary` names a primary interface for each family. Text that does not read as
@@ -18,6 +21,7 @@ use std::path::Path;
 use std::process::Stdio;
 #[cfg(any(target_os = "macos", test))]
 use std::str::FromStr;
+use std::sync::{Mutex, PoisonError};
 #[cfg(target_os = "macos")]
 use std::time::Duration;
 
@@ -30,12 +34,142 @@ use anyhow::{Context as _, ensure};
 #[cfg(target_os = "macos")]
 const LOOKUP_FAILURE_GRACE: Duration = Duration::from_millis(250);
 
+/// Bound on a warm-cache lookup before falling back to the verified cached route: more than four
+/// times the measured 473 ms live DoQ cache-miss RTT, cutting 3 s off 5 s post-wake DoQ hangs
+/// (D139).
+#[cfg(target_os = "macos")]
+const CACHED_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Where Surge says the server is.
+#[derive(Clone)]
 pub(super) struct Route {
     /// The address to connect to.
     pub(super) address: IpAddr,
     /// The name of the interface to send through, such as `en0`.
     pub(super) interface: String,
+}
+
+/// Last verified Surge route held as a fallback for transient lookup failures (D139).
+///
+/// Under Surge Enhanced Mode, an unbound socket to an external relay IP routes into `utun` and
+/// loops back into Surge. This cache therefore reuses a physical interface name only while
+/// [`crate::quic::interface_index`] still resolves it on the host and never falls back to an
+/// unbound route.
+#[derive(Default)]
+pub(super) struct RouteCache(Mutex<Option<Route>>);
+
+impl RouteCache {
+    /// Drops any cached route so the next attempt requires a fresh Surge answer.
+    pub(super) fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Resolves `name` via `cli`, returning the route and whether the cached route contributed.
+    #[cfg(target_os = "macos")]
+    pub(super) async fn route(&self, cli: &Path, name: &str) -> Result<(Route, bool)> {
+        let cached = {
+            let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.as_ref() {
+                Some(prev) if interface_usable(&prev.interface) => Some(prev.clone()),
+                Some(_) => {
+                    *guard = None;
+                    None
+                }
+                None => None,
+            }
+        };
+        let (resolved, used_cache) = match cached {
+            None => (route(cli, name).await?, false),
+            Some(prev) => route_with_cache(cli, name, prev).await?,
+        };
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(resolved.clone());
+        Ok((resolved, used_cache))
+    }
+
+    /// Resolves `name` via `cli`; Surge route lookup is supported on macOS only.
+    #[cfg(not(target_os = "macos"))]
+    pub(super) async fn route(&self, cli: &Path, name: &str) -> Result<(Route, bool)> {
+        let fresh = route(cli, name).await?;
+        Ok((fresh, false))
+    }
+}
+
+/// Whether `interface` still resolves to a non-zero kernel index on this host.
+#[cfg(target_os = "macos")]
+fn interface_usable(interface: &str) -> bool {
+    crate::quic::interface_index(interface).is_ok()
+}
+
+/// Runs `dns lookup` and `dump summary` concurrently under [`CACHED_LOOKUP_TIMEOUT`], falling back
+/// to `prev` when DNS fails or times out, or merging a fresh same-family IP with `prev.interface`
+/// when `dump summary` transiently fails, times out, or prints `N/A`.
+#[cfg(target_os = "macos")]
+async fn route_with_cache(cli: &Path, name: &str, prev: Route) -> Result<(Route, bool)> {
+    let deadline = tokio::time::Instant::now() + CACHED_LOOKUP_TIMEOUT;
+    let lookup_args = ["dns", "lookup", name];
+    let summary_args = ["dump", "summary"];
+    let Ok(lookup_child) = spawn(cli, &lookup_args) else {
+        return Ok((prev, true));
+    };
+    let summary_child = spawn(cli, &summary_args);
+
+    let lookup = finish(cli, &lookup_args, lookup_child);
+    let summary = async {
+        match summary_child {
+            Ok(child) => finish(cli, &summary_args, child).await,
+            Err(err) => Err(err),
+        }
+    };
+    let timeout = tokio::time::sleep_until(deadline);
+    tokio::pin!(lookup, summary, timeout);
+
+    let mut summary_result: Option<Result<String>> = None;
+    let lookup_result = loop {
+        tokio::select! {
+            biased;
+            res = &mut lookup => break Some(res),
+            res = &mut summary, if summary_result.is_none() => {
+                summary_result = Some(res);
+            }
+            () = &mut timeout => break None,
+        }
+    };
+
+    let Some(Ok(lookup_out)) = lookup_result else {
+        return Ok((prev, true));
+    };
+    let Ok(Some(address)) = first_address(&lookup_out) else {
+        return Ok((prev, true));
+    };
+
+    let summary_result = match summary_result {
+        Some(res) => res,
+        None => tokio::select! {
+            biased;
+            res = &mut summary => res,
+            () = &mut timeout => Err(anyhow::anyhow!(
+                "`{}` did not finish within {} s",
+                format_command(cli, &summary_args),
+                CACHED_LOOKUP_TIMEOUT.as_secs()
+            )),
+        },
+    };
+    match summary_result.and_then(|out| primary_interface(&out, address.is_ipv6())) {
+        Ok(interface) => Ok((Route { address, interface }, false)),
+        Err(summary_err) => {
+            if address.is_ipv6() == prev.address.is_ipv6() {
+                Ok((
+                    Route {
+                        address,
+                        interface: prev.interface,
+                    },
+                    true,
+                ))
+            } else {
+                Err(summary_err)
+            }
+        }
+    }
 }
 
 /// Asks the program at `cli` for the address of `name` and for the interface to reach it through.
@@ -192,282 +326,4 @@ fn primary_interface(text: &str, ipv6: bool) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `dns lookup` of a name with two IPv4 addresses, as Surge printed it on 2026-12-04, with
-    /// documentation addresses.
-    const TWO_V4: &str = "Domain: example.com\n\
-                          A: 192.0.2.10, 192.0.2.11\n\
-                          AAAA: (none)\n\
-                          Server: quic://192.0.2.53\n\
-                          Path: example.com -> 192.0.2.10, 192.0.2.11\n\
-                          Duration: 93.19 ms\n\
-                          Expires in: 300.0 s\n";
-
-    /// `dump summary` as Surge printed it on 2026-12-04, cut to its first section, with
-    /// documentation addresses.
-    const SUMMARY: &str = "Available interfaces:\n\
-                           \n\
-                           Network Configuration:\n  \
-                             Primary interface type: Wi-Fi\n  \
-                             Primary IPv4 interface: en0\n  \
-                             Primary IPv4 address: 192.0.2.24\n  \
-                             Default IPv4 router: 192.0.2.1\n  \
-                             Primary IPv6 interface: en1\n  \
-                             Primary IPv6 address: 2001:db8::24\n";
-
-    #[test]
-    fn the_first_ipv4_address_is_taken() {
-        assert_eq!(
-            first_address(TWO_V4).expect("an answer"),
-            Some("192.0.2.10".parse().expect("an address"))
-        );
-        let one = TWO_V4.replace("A: 192.0.2.10, 192.0.2.11", "A: 192.0.2.12");
-        assert_eq!(
-            first_address(&one).expect("an answer"),
-            Some("192.0.2.12".parse().expect("an address"))
-        );
-    }
-
-    /// Not seen from Surge, whose answers held no IPv6 address on the dev host: the `AAAA` line is
-    /// taken to list addresses as the `A` line does.
-    #[test]
-    fn an_ipv6_address_is_taken_only_without_an_ipv4_one() {
-        let both = TWO_V4.replace("AAAA: (none)", "AAAA: 2001:db8::10, 2001:db8::11");
-        assert_eq!(
-            first_address(&both).expect("an answer"),
-            Some("192.0.2.10".parse().expect("an address"))
-        );
-        let v6 = both.replace("A: 192.0.2.10, 192.0.2.11", "A: (none)");
-        assert_eq!(
-            first_address(&v6).expect("an answer"),
-            Some("2001:db8::10".parse().expect("an address"))
-        );
-    }
-
-    /// A mapped address on the `AAAA` line is the IPv4 address it carries, so the route asks for
-    /// the primary IPv4 interface.
-    #[test]
-    fn a_mapped_address_is_its_ipv4_address() {
-        let mapped = TWO_V4
-            .replace("AAAA: (none)", "AAAA: ::ffff:192.0.2.10")
-            .replace("A: 192.0.2.10, 192.0.2.11", "A: (none)");
-        let address = first_address(&mapped).expect("an answer");
-        assert_eq!(address, Some("192.0.2.10".parse().expect("an address")));
-    }
-
-    /// Surge answers a name it has no address for with a failure on stderr, so `(none)` on both
-    /// lines is a case the reader still handles.
-    #[test]
-    fn no_address_is_none() {
-        let none = TWO_V4.replace("A: 192.0.2.10, 192.0.2.11", "A: (none)");
-        assert_eq!(first_address(&none).expect("an answer"), None);
-    }
-
-    #[test]
-    fn an_answer_that_does_not_read_is_an_error() {
-        for (text, expected) in [
-            ("", "expected a line `A: `"),
-            ("A: (none)\n", "expected a line `AAAA: `"),
-            (
-                "A: 192.0.2.10,192.0.2.11\nAAAA: (none)\n",
-                "separated by `, `",
-            ),
-            ("A: 2001:db8::10\nAAAA: (none)\n", "separated by `, `"),
-            ("A: 192.0.2.10, bad\nAAAA: (none)\n", "separated by `, `"),
-            ("A: (none)\nAAAA: 192.0.2.10\n", "separated by `, `"),
-            ("A: \nAAAA: (none)\n", "separated by `, `"),
-        ] {
-            let error = format!("{:#}", first_address(text).expect_err(text));
-            assert!(error.contains(expected), "{text:?}: {error}");
-        }
-    }
-
-    #[test]
-    fn the_interface_of_the_addresss_family_is_taken() {
-        assert_eq!(
-            primary_interface(SUMMARY, false).expect("an interface"),
-            "en0"
-        );
-        assert_eq!(
-            primary_interface(SUMMARY, true).expect("an interface"),
-            "en1"
-        );
-        let cellular = SUMMARY.replace("IPv4 interface: en0", "IPv4 interface: pdp_ip0");
-        assert_eq!(
-            primary_interface(&cellular, false).expect("cellular interface"),
-            "pdp_ip0"
-        );
-    }
-
-    #[test]
-    fn a_summary_without_an_interface_is_an_error() {
-        let error = format!(
-            "{:#}",
-            primary_interface("Network Configuration:\n", false).expect_err("no line")
-        );
-        assert!(
-            error.contains("expected a line `Primary IPv4 interface: `"),
-            "{error}"
-        );
-
-        for value in ["", "N/A", "en0 en1"] {
-            let text = SUMMARY.replace("IPv4 interface: en0", &format!("IPv4 interface: {value}"));
-            let error = format!("{:#}", primary_interface(&text, false).expect_err(value));
-            assert!(
-                error.contains("expected an interface name"),
-                "{value:?}: {error}"
-            );
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    struct ScriptDir(std::path::PathBuf);
-
-    #[cfg(target_os = "macos")]
-    impl ScriptDir {
-        fn new(tag: &str) -> Self {
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let dir =
-                std::env::temp_dir().join(format!("volto-surge-{tag}-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("create temp dir");
-            Self(dir)
-        }
-
-        fn write_cli(&self, body: &str) -> std::path::PathBuf {
-            use std::os::unix::fs::PermissionsExt as _;
-
-            let path = self.0.join("surge-cli");
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake cli");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod fake cli");
-            path
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    impl Drop for ScriptDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn lookup_and_summary_run_at_once() {
-        let dir = ScriptDir::new("parallel");
-        std::fs::write(dir.0.join("lookup.txt"), TWO_V4).expect("write lookup fixture");
-        std::fs::write(dir.0.join("summary.txt"), SUMMARY).expect("write summary fixture");
-        let cli = dir.write_cli(
-            r#"dir="$(dirname "$0")"
-case "$*" in
-  "dns lookup example.com")
-    : > "$dir/in-lookup"
-    i=0
-    while [ ! -e "$dir/in-summary" ]; do
-      i=$((i + 1))
-      [ "$i" -ge 100 ] && { echo "timed out waiting for summary" >&2; exit 1; }
-      sleep 0.02
-    done
-    cat "$dir/lookup.txt"
-    ;;
-  "dump summary")
-    : > "$dir/in-summary"
-    i=0
-    while [ ! -e "$dir/in-lookup" ]; do
-      i=$((i + 1))
-      [ "$i" -ge 100 ] && { echo "timed out waiting for lookup" >&2; exit 1; }
-      sleep 0.02
-    done
-    cat "$dir/summary.txt"
-    ;;
-  *) exit 1 ;;
-esac"#,
-        );
-
-        let result = route(&cli, "example.com").await.expect("concurrent route");
-        assert_eq!(result.address, "192.0.2.10".parse::<IpAddr>().unwrap());
-        assert_eq!(result.interface, "en0");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn lookup_error_takes_precedence_when_both_commands_fail() {
-        let dir = ScriptDir::new("both-fail");
-        let cli = dir.write_cli(
-            r#"case "$*" in
-  "dump summary") echo "Error: summary failed" >&2; exit 1 ;;
-  "dns lookup example.com") sleep 0.04; echo "Error: Surge is not running" >&2; exit 1 ;;
-  *) exit 1 ;;
-esac"#,
-        );
-
-        let error = format!(
-            "{:#}",
-            route(&cli, "example.com").await.err().expect("route fails")
-        );
-        assert!(error.contains("dns lookup example.com` failed"), "{error}");
-        assert!(error.contains("Error: Surge is not running"), "{error}");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn failing_lookup_aborts_a_hanging_summary_without_waiting() {
-        let dir = ScriptDir::new("hang-summary");
-        let cli = dir.write_cli(
-            r#"case "$*" in
-  "dns lookup example.com") echo "Error: lookup failed" >&2; exit 1 ;;
-  "dump summary") exec sleep 30 ;;
-  *) exit 1 ;;
-esac"#,
-        );
-
-        // Well below the 30 s `sleep` so a `route` that waits for `dump summary` still fails, and
-        // wide enough for two `/bin/sh` spawns under full-suite parallel load on macOS.
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            route(&cli, "example.com"),
-        )
-        .await
-        .expect("route did not wait for hanging summary");
-        let error = format!("{:#}", outcome.err().expect("route fails"));
-        assert!(error.contains("dns lookup example.com` failed"), "{error}");
-        assert!(error.contains("Error: lookup failed"), "{error}");
-    }
-
-    #[test]
-    fn format_command_joins_cli_and_args() {
-        assert_eq!(
-            format_command(
-                Path::new("/usr/local/bin/surge-cli"),
-                &["dns", "lookup", "example.com"]
-            ),
-            "/usr/local/bin/surge-cli dns lookup example.com"
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn non_utf8_stdout_reports_formatted_command() {
-        let dir = ScriptDir::new("non-utf8");
-        let cli = dir.write_cli(
-            r#"case "$*" in
-  "dns lookup example.com") printf '\377\376\n' ;;
-  "dump summary") printf 'Network Configuration:\n  Primary IPv4 interface: en0\n' ;;
-  *) exit 1 ;;
-esac"#,
-        );
-
-        let error = format!(
-            "{:#}",
-            route(&cli, "example.com").await.err().expect("route fails")
-        );
-        let expected = format!(
-            "`{} dns lookup example.com` printed text that is not UTF-8",
-            cli.display()
-        );
-        assert!(error.contains(&expected), "{error}");
-    }
-}
+mod tests;
