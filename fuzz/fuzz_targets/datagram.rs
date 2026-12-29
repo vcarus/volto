@@ -1,9 +1,12 @@
 //! Two modes on the HTTP/3 datagram codec, chosen by the first byte.
 //!
-//! Even inputs: arbitrary bytes through [`datagram::decode`]. A successful decode is re-encoded and
-//! decoded again, and the two decodes must agree: the wire form may shorten (varints have
-//! non-canonical spellings) but the meaning must not move. [`varint::peek_varint`] and
-//! [`varint::take_varint`] must also agree with each other on the raw bytes.
+//! Even inputs: arbitrary bytes through [`datagram::decode`], cross-checked against an independent
+//! RFC 9000 §16 + RFC 9297 §2.1 reference decoder across both `Ok` and exact [`DecodeError`]
+//! outcomes (`MissingQuarterStreamId`, `QuarterStreamIdTooLarge`, `MissingContextId`). A
+//! successful decode is re-encoded and decoded again, and the two decodes must agree: the wire
+//! form may shorten (varints have non-canonical spellings) but the meaning must not move.
+//! [`varint::peek_varint`] and [`varint::take_varint`] must also agree with each other and with
+//! the independent RFC 9000 §16 varint decoder on the raw bytes.
 //!
 //! Odd inputs: a structured round trip through [`datagram::encode`], with [`datagram::encoded_len`]
 //! checked against the bytes actually produced, plus a byte-for-byte equivalence oracle between
@@ -13,8 +16,35 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use volto::datagram::{self, CONTEXT_ID_UDP_PAYLOAD, MAX_QUARTER_STREAM_ID, UdpPayloadBuf};
+use volto::datagram::{
+    self, CONTEXT_ID_UDP_PAYLOAD, DecodeError, MAX_QUARTER_STREAM_ID, UdpPayloadBuf,
+};
 use volto::varint::{self, VARINT_MAX};
+
+/// Independent RFC 9000 §16 variable-length integer decoder.
+fn ref_decode_varint(input: &[u8]) -> Option<(u64, usize)> {
+    let &first = input.first()?;
+    let len = 1usize << (first >> 6);
+    if input.len() < len {
+        return None;
+    }
+    let mut value = u64::from(first & 0x3f);
+    for &byte in &input[1..len] {
+        value = (value << 8) | u64::from(byte);
+    }
+    Some((value, len))
+}
+
+/// Independent RFC 9297 §2.1 HTTP Datagram reference decoder.
+fn ref_decode_datagram(input: &[u8]) -> Result<(u64, u64, &[u8]), DecodeError> {
+    let (qsid, q_len) = ref_decode_varint(input).ok_or(DecodeError::MissingQuarterStreamId)?;
+    if qsid > MAX_QUARTER_STREAM_ID {
+        return Err(DecodeError::QuarterStreamIdTooLarge(qsid));
+    }
+    let after_qsid = &input[q_len..];
+    let (ctx, c_len) = ref_decode_varint(after_qsid).ok_or(DecodeError::MissingContextId)?;
+    Ok((qsid, ctx, &after_qsid[c_len..]))
+}
 
 fuzz_target!(|data: &[u8]| {
     let Some((&mode, rest)) = data.split_first() else {
@@ -22,18 +52,47 @@ fuzz_target!(|data: &[u8]| {
     };
 
     if mode & 1 == 0 {
-        match (varint::peek_varint(rest), {
+        let peeked = varint::peek_varint(rest);
+        let taken = {
             let mut buf = Bytes::copy_from_slice(rest);
             varint::take_varint(&mut buf).map(|value| (value, rest.len() - buf.len()))
-        }) {
-            (Some(peeked), Some(taken)) => assert_eq!(peeked, taken, "peek and take agree"),
-            (None, None) => {}
-            (peeked, taken) => panic!("peek said {peeked:?} but take said {taken:?}"),
-        }
-
-        let Ok(first) = datagram::decode(Bytes::copy_from_slice(rest)) else {
-            return;
         };
+        let reference = ref_decode_varint(rest);
+        assert_eq!(peeked, taken, "peek_varint and take_varint must agree");
+        assert_eq!(
+            peeked, reference,
+            "varint codec must match RFC 9000 §16 reference decoder"
+        );
+
+        let actual = datagram::decode(Bytes::copy_from_slice(rest));
+        let expected = ref_decode_datagram(rest);
+        let first = match (actual, expected) {
+            (Ok(first), Ok((ref_qsid, ref_ctx, ref_payload))) => {
+                assert_eq!(first.quarter_stream_id, ref_qsid);
+                assert_eq!(first.context_id, ref_ctx);
+                assert_eq!(&first.payload[..], ref_payload);
+                first
+            }
+            (Err(actual_err), Err(ref_err)) => {
+                assert_eq!(
+                    actual_err, ref_err,
+                    "DecodeError variant must match RFC 9297 §2.1 reference"
+                );
+                assert_eq!(
+                    actual_err.is_connection_error(),
+                    matches!(
+                        ref_err,
+                        DecodeError::MissingQuarterStreamId
+                            | DecodeError::QuarterStreamIdTooLarge(_)
+                    )
+                );
+                return;
+            }
+            (actual, expected) => {
+                panic!("datagram::decode returned {actual:?} but reference returned {expected:?}");
+            }
+        };
+
         let reencoded = datagram::encode(first.quarter_stream_id, first.context_id, &first.payload);
         if first.context_id == CONTEXT_ID_UDP_PAYLOAD {
             let via_buf = UdpPayloadBuf::copy_from(&first.payload).encode(first.quarter_stream_id);

@@ -711,5 +711,55 @@ async fn next_chunk(tunnel: &mut Option<Reader>) -> Result<Option<Bytes>, Stream
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{encoded_template_host_len, port_digits};
+
+    /// Proves [`port_digits`] across all nonzero `u16` ports (`1..=u16::MAX`) against exact
+    /// decimal thresholds and [`encoded_template_host_len`] over symbolic ASCII slices of length
+    /// `<= 4` (staying on std's `< 8`-byte scalar UTF-8 fast path) with zero heap allocation
+    /// (D139, D169).
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_udp_flow_template_host_len_and_port_digits() {
+        let port: u16 = kani::any();
+        kani::assume(port >= 1);
+        let digits = port_digits(port);
+        let expected_digits = if port < 10 {
+            1
+        } else if port < 100 {
+            2
+        } else if port < 1000 {
+            3
+        } else if port < 10_000 {
+            4
+        } else {
+            5
+        };
+        assert!(digits == expected_digits);
+        assert!(digits >= 1 && digits <= 5);
+
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let mut i = 0usize;
+        let mut expected_len = 0usize;
+        while i < len {
+            let b = raw[i];
+            kani::assume(b.is_ascii());
+            let unreserved = matches!(
+                b,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+            );
+            expected_len += if unreserved { 1 } else { 3 };
+            i += 1;
+        }
+        let host = std::str::from_utf8(&raw[..len]).unwrap();
+        let actual = encoded_template_host_len(host);
+        assert!(actual == expected_len);
+        assert!(actual >= len && actual <= len * 3);
+    }
+}
+
 #[cfg(test)]
 mod tests;

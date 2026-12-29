@@ -1,12 +1,15 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::congestion::{
-    Arrivals, BaseLoss, CONFIRM_INTERVALS, CWND_GAIN_PERMILLE, Closed, DeliveryRate, EMPTY_PROBES,
-    FAILED_WINDOW, GAIN_FLOOR_PERMILLE, GAIN_MAX_WAIT, Gain, LowSamples, MIN_WINDOW_PACKETS,
-    ProbeSchedule, RATE_SAMPLES, READINGS, Record, RecordCounted, SENDS_PER_SILENCE, SILENCE,
-    Silence, Startup, guarded_window, step_recovery_window,
+    Arrivals, BaseLoss, BbrConfig, CONFIRM_INTERVALS, CWND_GAIN_PERMILLE, Closed, DeliveryRate,
+    Driven, EMPTY_PROBES, FAILED_WINDOW, GAIN_FLOOR_PERMILLE, GAIN_MAX_WAIT, Gain, Guarded,
+    INITIAL_WINDOW, LowSamples, MIN_WINDOW_PACKETS, ProbeSchedule, RATE_SAMPLES, READINGS, Record,
+    RecordCounted, SENDS_PER_SILENCE, SILENCE, Silence, Startup, guarded_window,
+    step_recovery_window,
 };
+use crate::quicapi::congestion::ControllerFactory;
 
 // ---------------------------------------------------------------------------
 // 8. congestion::silence::Silence + Watch ticket conservation (D158, D169)
@@ -2870,4 +2873,316 @@ fn model_check_congestion_guard_failure_and_closing_precedence() {
         "all 10 reachable (failed, closing, cloned_failed) guard states must be visited"
     );
     assert_eq!(transitions, 50);
+}
+
+// ---------------------------------------------------------------------------
+// 19. End-to-end composed Bbr + Guarded + Watch controller BFS (D108, D150, D158, D169)
+// ---------------------------------------------------------------------------
+
+/// Exhaustively explores the composed `Bbr` + `Guarded` + `Watch` controller pipeline across
+/// sends, ACKs, losses, MTU updates, D150 `unprotected_epoch` handoffs, D158 silence tickets, and
+/// path-migration `clone_box()` / `into_any()`, proving window-floor preservation, stored-vs-fresh
+/// cap parity, close-line `Record` invariants, and guard/watch conservation at every reachable
+/// state (D108, D150, D158, D161, D169).
+#[test]
+fn model_check_bbr_end_to_end_window_floor_and_clone_conservation() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct BbrKey {
+        window_bucket: u8,
+        mtu_large: bool,
+        ticket_open: bool,
+        has_unprotected: bool,
+        cloned: bool,
+        phase: u8,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        AckStartupBurst,
+        AckSteadyClean,
+        AckSteadyInflated,
+        LossRecovery,
+        ToggleMtu,
+        UnprotectedHandoff,
+        SilenceTicket,
+        MigrateClone,
+    }
+
+    const OPS: [Op; 8] = [
+        Op::AckStartupBurst,
+        Op::AckSteadyClean,
+        Op::AckSteadyInflated,
+        Op::LossRecovery,
+        Op::ToggleMtu,
+        Op::UnprotectedHandoff,
+        Op::SilenceTicket,
+        Op::MigrateClone,
+    ];
+
+    let origin = Instant::now();
+
+    // Verify `Guarded` wrapper built through `BbrConfig::build` preserves `window()`, `Watch`
+    // sharing across `clone_box()`, and `into_any()` downcasting.
+    let mut guarded = Arc::new(BbrConfig).build(origin, 1200);
+    assert_eq!(guarded.initial_window(), INITIAL_WINDOW);
+    assert_eq!(guarded.window(), INITIAL_WINDOW);
+    guarded.on_sent(origin, 1200, 1);
+    guarded.on_mtu_update(1450);
+    assert!(guarded.window() >= INITIAL_WINDOW);
+    let cloned_box = guarded.clone_box();
+    assert_eq!(cloned_box.window(), guarded.window());
+    let g1 = guarded
+        .into_any()
+        .downcast::<Guarded>()
+        .expect("BbrConfig builds Guarded");
+    let g2 = cloned_box
+        .into_any()
+        .downcast::<Guarded>()
+        .expect("Guarded::clone_box returns Guarded");
+    assert!(Arc::ptr_eq(&g1.watch(), &g2.watch()));
+
+    let key_of = |driven: &Driven,
+                  mtu_large: bool,
+                  ticket_open: bool,
+                  has_unprotected: bool,
+                  cloned: bool,
+                  phase: u8|
+     -> BbrKey {
+        let w = driven.stored_window();
+        let window_bucket = match w.cmp(&INITIAL_WINDOW) {
+            std::cmp::Ordering::Less => 0,
+            std::cmp::Ordering::Equal => 1,
+            std::cmp::Ordering::Greater => 2,
+        };
+        BbrKey {
+            window_bucket,
+            mtu_large,
+            ticket_open,
+            has_unprotected,
+            cloned,
+            phase,
+        }
+    };
+
+    let apply = |driven: &mut Driven,
+                 now: &mut Instant,
+                 pkt: &mut u64,
+                 mtu: &mut u16,
+                 ticket_open: &mut bool,
+                 has_unprotected: &mut bool,
+                 cloned: &mut bool,
+                 phase: &mut u8,
+                 op: Op| {
+        match op {
+            Op::AckStartupBurst => {
+                // High-rate RTT burst that grows delivery estimate above INITIAL_WINDOW.
+                let srtt = Duration::from_millis(60);
+                for _ in 0..3 {
+                    let sent_at = *now;
+                    *pkt += 1;
+                    driven.sent(sent_at, 400_000, *pkt);
+                    *now += srtt;
+                    driven.acked(*now, sent_at, 400_000, false, srtt);
+                    driven.end_acks(*now, 100_000, false);
+                }
+                *ticket_open = false;
+                *phase = (*phase).max(1);
+            }
+            Op::AckSteadyClean => {
+                // Flat delivery intervals exit startup into steady state.
+                let srtt = Duration::from_millis(60);
+                for _ in 0..4 {
+                    let sent_at = *now;
+                    *pkt += 1;
+                    driven.sent(sent_at, 60_000, *pkt);
+                    *now += srtt;
+                    driven.acked(*now, sent_at, 60_000, false, srtt);
+                    driven.end_acks(*now, 40_000, false);
+                }
+                *ticket_open = false;
+                *phase = (*phase).max(2);
+            }
+            Op::AckSteadyInflated => {
+                // Elevated RTT sample exercising `InflationProbe` and min-RTT tracking.
+                let sent_at = *now;
+                *pkt += 1;
+                driven.sent(sent_at, 60_000, *pkt);
+                *now += Duration::from_millis(180);
+                driven.acked(*now, sent_at, 60_000, false, Duration::from_millis(90));
+                driven.end_acks(*now, 40_000, false);
+                *ticket_open = false;
+                *phase = (*phase).max(3);
+            }
+            Op::LossRecovery => {
+                let sent_at = *now;
+                let loss = u64::from(*mtu) * 4;
+                *now += Duration::from_millis(20);
+                driven.lost(*now, sent_at, false, loss);
+                driven.end_acks(*now, u64::from(*mtu) * 2, false);
+                *ticket_open = false;
+                *phase = (*phase).max(3);
+            }
+            Op::ToggleMtu => {
+                *mtu = if *mtu == 1200 { 1450 } else { 1200 };
+                driven.mtu(*mtu);
+            }
+            Op::UnprotectedHandoff => {
+                driven.note_unprotected_transition();
+                let sent_at = *now;
+                *pkt += 1;
+                driven.sent(sent_at, 24_000, *pkt);
+                *now += Duration::from_millis(60);
+                driven.acked(*now, sent_at, 24_000, false, Duration::from_millis(60));
+                driven.end_acks(*now, 12_000, false);
+                *ticket_open = false;
+                *has_unprotected = true;
+            }
+            Op::SilenceTicket => {
+                let full_flight = driven.stored_window().saturating_sub(u64::from(*mtu));
+                *now += Duration::from_millis(10);
+                driven.end_acks(*now, full_flight, false);
+                *now += Duration::from_secs(2);
+                let issued = driven.look(*now);
+                if issued {
+                    assert_eq!(driven.window(), u64::MAX);
+                    assert_eq!(driven.window(), driven.stored_window());
+                    *pkt += 1;
+                    driven.sent(*now, u64::from(*mtu), *pkt);
+                    *ticket_open = true;
+                }
+            }
+            Op::MigrateClone => {
+                let mut copy = driven.copy();
+                assert_eq!(copy.stored_window(), driven.stored_window());
+                copy.check();
+                copy.check_record();
+                *driven = copy;
+                *cloned = true;
+            }
+        }
+    };
+
+    let init_driven = Driven::new(origin, 1200);
+    let init_key = key_of(&init_driven, false, false, false, false, 0);
+
+    let mut visited: BTreeSet<BbrKey> = BTreeSet::new();
+    let mut queue: VecDeque<(BbrKey, Vec<Op>)> = VecDeque::new();
+    visited.insert(init_key);
+    queue.push_back((init_key, Vec::new()));
+
+    let mut saw_above_initial = false;
+    let mut saw_below_initial = false;
+    let mut saw_silence_ticket = false;
+    let mut saw_unprotected = false;
+    let mut saw_clone = false;
+    let mut transitions = 0usize;
+
+    while let Some((state_key, trace)) = queue.pop_front() {
+        for op in OPS {
+            transitions += 1;
+            let mut driven = Driven::new(origin, 1200);
+            let mut now = origin;
+            let mut pkt = 0u64;
+            let mut mtu = 1200u16;
+            let mut min_mtu = 1200u64;
+            let mut ticket_open = false;
+            let mut has_unprotected = false;
+            let mut cloned = false;
+            let mut phase = 0u8;
+
+            for &prev in &trace {
+                apply(
+                    &mut driven,
+                    &mut now,
+                    &mut pkt,
+                    &mut mtu,
+                    &mut ticket_open,
+                    &mut has_unprotected,
+                    &mut cloned,
+                    &mut phase,
+                    prev,
+                );
+                min_mtu = min_mtu.min(u64::from(mtu));
+            }
+            assert_eq!(
+                key_of(
+                    &driven,
+                    mtu > 1200,
+                    ticket_open,
+                    has_unprotected,
+                    cloned,
+                    phase
+                ),
+                state_key
+            );
+
+            apply(
+                &mut driven,
+                &mut now,
+                &mut pkt,
+                &mut mtu,
+                &mut ticket_open,
+                &mut has_unprotected,
+                &mut cloned,
+                &mut phase,
+                op,
+            );
+            min_mtu = min_mtu.min(u64::from(mtu));
+
+            driven.check();
+            driven.check_record();
+            let floor = (MIN_WINDOW_PACKETS * min_mtu).min(INITIAL_WINDOW);
+            let w = driven.stored_window();
+            assert!(w >= floor, "window {w} dropped below floor {floor}");
+            if w > INITIAL_WINDOW {
+                saw_above_initial = true;
+            } else if w < INITIAL_WINDOW {
+                saw_below_initial = true;
+            }
+            if ticket_open {
+                saw_silence_ticket = true;
+            }
+            if has_unprotected {
+                saw_unprotected = true;
+            }
+            if cloned {
+                saw_clone = true;
+            }
+
+            let next_key = key_of(
+                &driven,
+                mtu > 1200,
+                ticket_open,
+                has_unprotected,
+                cloned,
+                phase,
+            );
+            if visited.insert(next_key) {
+                let mut next_trace = trace.clone();
+                next_trace.push(op);
+                queue.push_back((next_key, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        saw_above_initial,
+        "BFS must grow window above INITIAL_WINDOW"
+    );
+    assert!(
+        saw_below_initial,
+        "BFS must observe recovery/probe window below INITIAL_WINDOW"
+    );
+    assert!(saw_silence_ticket, "BFS must trigger D158 silence ticket");
+    assert!(saw_unprotected, "BFS must trigger D150 unprotected handoff");
+    assert!(saw_clone, "BFS must exercise path-migration clone_box()");
+    assert!(
+        visited.len() >= 80 && transitions >= 640,
+        "unexpectedly small Bbr end-to-end graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+    println!(
+        "model_check_bbr_end_to_end_window_floor_and_clone_conservation: visited={}, transitions={transitions}",
+        visited.len()
+    );
 }

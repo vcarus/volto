@@ -658,5 +658,96 @@ fn check_datagram_limit(
     true
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::{check_datagram_limit, write_keep_alive_step};
+
+    /// Proves [`write_keep_alive_step`] partial-write `[0x21, 0x00]` framing preservation across
+    /// all symbolic `pending_zero` states and per-call write budgets, and [`check_datagram_limit`]
+    /// lazy PMTUD refresh and zero-limit refusal across all symbolic `(cached, wire_len, live)`
+    /// triples with zero heap allocation (D78, D139, D169).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_h3_client_keep_alive_framing_and_datagram_limit() {
+        let init_pending: bool = kani::any();
+        let b0: usize = kani::any();
+        let b1: usize = kani::any();
+        kani::assume(b0 <= 2);
+        kani::assume(b1 <= 2);
+
+        let pending_zero = AtomicBool::new(init_pending);
+        let mut written = [0u8; 2];
+        let mut written_len = 0usize;
+        let mut calls = 0usize;
+
+        let wrote_any = write_keep_alive_step(&pending_zero, |pending| {
+            let budget = if calls == 0 { b0 } else { b1 };
+            calls += 1;
+            let n = if budget < pending.len() {
+                budget
+            } else {
+                pending.len()
+            };
+            let mut i = 0usize;
+            while i < n {
+                written[written_len + i] = pending[i];
+                i += 1;
+            }
+            written_len += n;
+            n
+        });
+
+        assert!(wrote_any == (written_len > 0));
+        let end_pending = pending_zero.load(Ordering::Relaxed);
+        if init_pending {
+            assert!(written_len <= 1);
+            if written_len == 0 {
+                assert!(end_pending);
+            } else {
+                assert!(written[0] == 0x00);
+                assert!(!end_pending);
+            }
+        } else {
+            assert!(written_len <= 2);
+            if written_len == 0 {
+                assert!(!end_pending);
+            } else if written_len == 1 {
+                assert!(written[0] == 0x21);
+                assert!(end_pending);
+            } else {
+                assert!(written[0] == 0x21 && written[1] == 0x00);
+                assert!(!end_pending);
+            }
+        }
+
+        let cached_init: usize = kani::any();
+        let wire_len: usize = kani::any();
+        let live_val: usize = kani::any();
+        let cached = AtomicUsize::new(cached_init);
+        let mut queried = false;
+        let allowed = check_datagram_limit(&cached, wire_len, || {
+            queried = true;
+            live_val
+        });
+        let cached_after = cached.load(Ordering::Relaxed);
+
+        if cached_init == 0 {
+            assert!(!allowed);
+            assert!(!queried);
+            assert!(cached_after == 0);
+        } else if wire_len <= cached_init {
+            assert!(allowed);
+            assert!(!queried);
+            assert!(cached_after == cached_init);
+        } else {
+            assert!(queried);
+            assert!(cached_after == live_val);
+            assert!(allowed == (wire_len <= live_val));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -286,3 +286,182 @@ fn encode_pre_sizes_capacity_with_exact_wire_parity() {
         assert_eq!(&encoded[DATA_HEADER_ROOM..], expected_wire.as_ref());
     }
 }
+
+/// Exhaustively explores [`CapsuleDecoder::keeping`] with [`TYPES`] and [`Message::decode`] over
+/// a multi-capsule stream containing `Flow`, `Report`, `Framing`, skipped unknown capsules,
+/// trailing extension varints, clamped repair counts, saturated ceilings, and invalid framing
+/// codes across arbitrary chunk-split boundaries, verifying exact prefix parity against a
+/// reference model and boundary synchronization at every reachable state (D150, D169).
+#[test]
+fn model_check_fec_message_capsule_stream_and_chunk_splits() {
+    use std::collections::{BTreeSet, VecDeque};
+
+    let items: &[(Bytes, Option<Message>)] = &[
+        (
+            raw_capsule(FLOW, &[7, 1]),
+            Some(Message::Flow {
+                number: 7,
+                salt: 1,
+                dormant: false,
+            }),
+        ),
+        (
+            raw_capsule(FLOW, &[4095, 99, 3, 77]),
+            Some(Message::Flow {
+                number: 4095,
+                salt: 99,
+                dormant: true,
+            }),
+        ),
+        // Unknown capsule type skipped by `CapsuleDecoder::keeping(TYPES)`.
+        (raw_capsule(0x5555, &[11, 22, 33]), None),
+        // Over-limit repair count clamped to 32, over-u32 depth saturated to `u32::MAX`, trailing
+        // extension varint ignored.
+        (
+            raw_capsule(REPORT, &[100, 1 << 40, 7, 3, 55]),
+            Some(Message::Report {
+                repairs: 32,
+                ceiling: Some(Ceiling {
+                    depth: u32::MAX,
+                    rate: 7,
+                }),
+                dormant: true,
+            }),
+        ),
+        // Truncated ceiling (depth without rate) yields `ceiling: None`.
+        (
+            raw_capsule(REPORT, &[8, 100]),
+            Some(Message::Report {
+                repairs: 8,
+                ceiling: None,
+                dormant: false,
+            }),
+        ),
+        (
+            raw_capsule(FRAMING, &[0]),
+            Some(Message::Framing(Framing::Paused)),
+        ),
+        (
+            raw_capsule(FRAMING, &[1, 88]),
+            Some(Message::Framing(Framing::Wake)),
+        ),
+        // Unknown framing code dropped cleanly without desynchronizing the stream.
+        (raw_capsule(FRAMING, &[3]), None),
+        (
+            raw_capsule(FRAMING, &[2]),
+            Some(Message::Framing(Framing::Ready)),
+        ),
+    ];
+
+    let mut wire = Vec::new();
+    let mut boundary_offsets: BTreeSet<usize> = BTreeSet::new();
+    let mut expected_at_boundary: Vec<(usize, usize)> = Vec::new();
+    let mut expected_messages: Vec<Message> = Vec::new();
+    boundary_offsets.insert(0);
+    for (bytes, expected) in items {
+        wire.extend_from_slice(bytes);
+        if let Some(msg) = *expected {
+            expected_messages.push(msg);
+        }
+        boundary_offsets.insert(wire.len());
+        expected_at_boundary.push((wire.len(), expected_messages.len()));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct SplitKey {
+        offset: usize,
+        emitted: usize,
+        at_boundary: bool,
+    }
+
+    const CHUNKS: [usize; 6] = [1, 2, 3, 5, 7, 13];
+
+    let init = SplitKey {
+        offset: 0,
+        emitted: 0,
+        at_boundary: true,
+    };
+    let mut visited: BTreeSet<SplitKey> = BTreeSet::new();
+    let mut queue: VecDeque<(SplitKey, Vec<usize>)> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back((init, Vec::new()));
+
+    let mut saw_end = false;
+    let mut transitions = 0usize;
+
+    while let Some((state, trace)) = queue.pop_front() {
+        if state.offset == wire.len() {
+            assert_eq!(state.emitted, expected_messages.len());
+            assert!(state.at_boundary);
+            saw_end = true;
+            continue;
+        }
+
+        for step in CHUNKS {
+            let next_offset = (state.offset + step).min(wire.len());
+            transitions += 1;
+
+            let mut decoder = CapsuleDecoder::keeping(TYPES);
+            let mut emitted = Vec::new();
+            let mut pos = 0usize;
+            for &chunk_end in trace.iter().chain(std::iter::once(&next_offset)) {
+                decoder.push(Bytes::copy_from_slice(&wire[pos..chunk_end]));
+                while let Some((capsule_type, value)) = decoder.next_kept() {
+                    if let Some(msg) = Message::decode(capsule_type, value) {
+                        emitted.push(msg);
+                    }
+                }
+                pos = chunk_end;
+            }
+
+            assert!(
+                emitted.len() <= expected_messages.len(),
+                "decoded more messages than reference stream"
+            );
+            assert_eq!(
+                &emitted[..],
+                &expected_messages[..emitted.len()],
+                "decoded message prefix diverged at offset {next_offset}"
+            );
+            let expected_boundary = boundary_offsets.contains(&next_offset);
+            assert_eq!(
+                decoder.at_capsule_boundary(),
+                expected_boundary,
+                "boundary mismatch at offset {next_offset}"
+            );
+            if let Some(&(_, expected_count)) = expected_at_boundary
+                .iter()
+                .find(|&&(end, _)| end == next_offset)
+            {
+                assert_eq!(emitted.len(), expected_count);
+            }
+
+            let next_key = SplitKey {
+                offset: next_offset,
+                emitted: emitted.len(),
+                at_boundary: expected_boundary,
+            };
+            if visited.insert(next_key) {
+                let mut next_trace = trace.clone();
+                next_trace.push(next_offset);
+                queue.push_back((next_key, next_trace));
+            }
+        }
+    }
+
+    assert!(saw_end, "BFS must reach end of wire stream");
+    // Verify `fec_messages` round-trip idempotence over the same stream split 1 byte at a time.
+    let one_byte_chunks: Vec<Bytes> = wire.chunks(1).map(Bytes::copy_from_slice).collect();
+    let encoded_again = fec_messages(one_byte_chunks);
+    assert_eq!(encoded_again.len(), expected_messages.len());
+    assert_eq!(fec_messages(encoded_again.iter().cloned()), encoded_again);
+    assert!(
+        visited.len() >= 40 && transitions >= 200,
+        "unexpectedly small FEC message split graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+    println!(
+        "model_check_fec_message_capsule_stream_and_chunk_splits: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
