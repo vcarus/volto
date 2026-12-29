@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -56,13 +56,45 @@ struct Table {
 }
 
 /// The repairs per full burst the client's last flow asked of the server, and those the server
-/// asked of it, which a flow the client joins starts with. Nothing expires them: a new connection
-/// runs on the same line. A client holds one flow at a time except while a new connection replaces
-/// an old one; then the flow that writes last wins.
+/// asked of it, which a flow the client joins starts with. Each direction expires after
+/// [`crate::fec::MAX_AGE`] (`60 s`, matching `Fates::recent`) so stale high repair counts from an
+/// earlier transient outage do not carry over across reconnects (D150). A client holds one flow at
+/// a time except while a new connection replaces an old one; then the flow that writes last wins.
 #[derive(Default)]
-struct Memory {
-    asked: AtomicU8,
-    repairs: AtomicU8,
+struct MemoryState {
+    asked: Option<(Instant, u8)>,
+    repairs: Option<(Instant, u8)>,
+}
+
+#[derive(Default)]
+struct Memory(Mutex<MemoryState>);
+
+impl Memory {
+    fn lock(&self) -> MutexGuard<'_, MemoryState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn asked_at(&self, now: Instant) -> u8 {
+        self.lock()
+            .asked
+            .filter(|&(at, _)| now.saturating_duration_since(at) <= crate::fec::MAX_AGE)
+            .map_or(0, |(_, repairs)| repairs)
+    }
+
+    fn set_asked_at(&self, repairs: u8, now: Instant) {
+        self.lock().asked = Some((now, repairs));
+    }
+
+    fn repairs_at(&self, now: Instant) -> u8 {
+        self.lock()
+            .repairs
+            .filter(|&(at, _)| now.saturating_duration_since(at) <= crate::fec::MAX_AGE)
+            .map_or(0, |(_, repairs)| repairs)
+    }
+
+    fn set_repairs_at(&self, repairs: u8, now: Instant) {
+        self.lock().repairs = Some((now, repairs));
+    }
 }
 
 #[derive(Default)]
@@ -168,9 +200,7 @@ impl Flows {
             Origin::Server => (Origin::Client, None),
             Origin::Client => (Origin::Server, Some(self.0.memory.clone())),
         };
-        let repairs = memory
-            .as_ref()
-            .map_or(0, |memory| memory.repairs.load(Ordering::Relaxed));
+        let repairs = memory.as_ref().map_or(0, |memory| memory.repairs_at(now()));
         let keys = &self.0.keys;
         let sending = Direction::new(keys, salt, origin);
         let shared = Arc::new(Shared {
@@ -365,7 +395,7 @@ impl Flow {
         let repairs = repairs.min(MOST);
         self.shared.sender().repairs = repairs;
         if let Some(memory) = &self.memory {
-            memory.repairs.store(repairs, Ordering::Relaxed);
+            memory.set_repairs_at(repairs, now());
         }
     }
 
@@ -404,17 +434,20 @@ impl Flow {
     }
 
     /// The repairs per full burst this end asks of the peer before its rule answers: on a flow the
-    /// client joined, what the table's last flow asked last; on the server's, 0.
+    /// client joined, what the table's last flow asked within [`crate::fec::MAX_AGE`]; on the
+    /// server's, 0.
     pub(crate) fn first_ask(&self) -> u8 {
         self.memory
             .as_ref()
-            .map_or(0, |memory| memory.asked.load(Ordering::Relaxed))
+            .map_or(0, |memory| memory.asked_at(now()))
     }
 
-    /// Records that this end asked the peer for `repairs` per full burst.
-    pub(crate) fn asked(&self, repairs: u8) {
-        if let Some(memory) = &self.memory {
-            memory.asked.store(repairs, Ordering::Relaxed);
+    /// Records that this end asked the peer for `repairs` per full burst, updating the client
+    /// table's line memory only when `remember` is `true` so startup echoes and counter-only
+    /// refreshes do not extend the [`crate::fec::MAX_AGE`] TTL (D150, D171).
+    pub(crate) fn asked(&self, repairs: u8, remember: bool) {
+        if remember && let Some(memory) = &self.memory {
+            memory.set_asked_at(repairs, now());
         }
         let counts = &mut self.shared.receiver().counts;
         counts.asked = repairs;
@@ -938,5 +971,53 @@ mod tests {
         assert_eq!(got, vec![b"gamma-2".to_vec()]);
         assert_eq!(receiver.counts.repairs_received, u64::MAX);
         assert_eq!(receiver.counts.recovered, u64::MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn memory_expires_after_max_age() {
+        let base = Instant::now();
+        let mem = Memory::default();
+        mem.set_asked_at(8, base);
+        mem.set_repairs_at(16, base);
+        assert_eq!(mem.asked_at(base + crate::fec::MAX_AGE), 8);
+        assert_eq!(mem.repairs_at(base + crate::fec::MAX_AGE), 16);
+        assert_eq!(
+            mem.asked_at(base + crate::fec::MAX_AGE + Duration::from_nanos(1)),
+            0
+        );
+        assert_eq!(
+            mem.repairs_at(base + crate::fec::MAX_AGE + Duration::from_nanos(1)),
+            0
+        );
+
+        let flows = Flows::for_tests();
+        let first = flows.join(1, 0).expect("free flow");
+        first.asked(8, true);
+        first.set_repairs(16);
+        drop(first);
+
+        // Halfway through TTL, an unremembered startup echo / counter-only flush must not extend
+        // the `MAX_AGE` deadline while still recording the flow's local `asked` counts.
+        tokio::time::advance(crate::fec::MAX_AGE / 2).await;
+        let middle = flows.join(2, 0).expect("free flow");
+        assert_eq!(middle.first_ask(), 8);
+        assert_eq!(middle.shared().sender().repairs, 16);
+        middle.asked(8, false);
+        assert_eq!(middle.tally().counts().asked, 8);
+        assert_eq!(middle.tally().counts().asked_most, 8);
+        drop(middle);
+
+        // Exactly at `MAX_AGE` from the original write: still valid.
+        tokio::time::advance(crate::fec::MAX_AGE / 2).await;
+        let at_edge = flows.join(3, 0).expect("free flow");
+        assert_eq!(at_edge.first_ask(), 8);
+        assert_eq!(at_edge.shared().sender().repairs, 16);
+        drop(at_edge);
+
+        // 1 ns past `MAX_AGE`: expired despite the unremembered `asked(8, false)` at T/2.
+        tokio::time::advance(Duration::from_nanos(1)).await;
+        let expired = flows.join(4, 0).expect("free flow");
+        assert_eq!(expired.first_ask(), 0);
+        assert_eq!(expired.shared().sender().repairs, 0);
     }
 }

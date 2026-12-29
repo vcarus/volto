@@ -1932,16 +1932,21 @@ fn model_check_fec_queue_fifo_backfill_and_recycle_bounds() {
 // 13. FEC PolicerGuard baseline/cooldown exhaustive BFS (D150, D169)
 // ---------------------------------------------------------------------------
 
-/// Exhaustively explores reachable `(baseline_class, cooldown_cap, cooldown_remaining)` states of
-/// [`PolicerGuard`] across zero-repair baselines (`0%`, `4%`, `23%`), clean exogenous-loss active
-/// windows (`4%`, `23%`), policer-displaced windows, and burst-chop windows, proving:
+/// Exhaustively explores reachable `(baseline_class, cooldown_cap, cooldown_remaining,
+/// prev_unpaying)` states of [`PolicerGuard`] across zero-repair baselines (`0%`, `4%`, `23%`),
+/// clean exogenous-loss active windows (`4%`, `23%`), policer-displaced windows, burst-chop
+/// windows, and sparse unpaying windows, proving:
 /// - exogenous loss (`p_now <= p_base` with `<= 4%` unrecovered) never triggers a clamp;
 /// - policer displacement or severe burst-chopping clamps to `POLICER_EXOGENOUS_CAP_R` when
 ///   `2% <= base <= 10%` and `asked > POLICER_EXOGENOUS_CAP_R`, and clamps to `0` when
 ///   `base < 2%`, `base > 10%`, `baseline.is_none()`, or `asked <= POLICER_EXOGENOUS_CAP_R`,
-///   always arming `POLICER_COOLDOWN_SOURCES`;
+///   always arming `POLICER_COOLDOWN_SOURCES` and resetting `prev_unpaying`;
+/// - a single sparse unpaying window (`4.0%` loss, `33.3` repairs/recovery, `d_unrec = 37 <= 6%`)
+///   sets `prev_unpaying` without clamping, whereas two consecutive sparse unpaying windows clamp
+///   straight to `0` across all `BaseClass`es including `Edge4`, arm `POLICER_COOLDOWN_SOURCES`,
+///   and reset `prev_unpaying`;
 /// - cooldown strictly decreases by each settled window (`>= POLICER_WINDOW`) and clears cleanly
-///   on volume expiry (D150, D169).
+///   on volume expiry (D150, D166, D169).
 #[test]
 fn model_check_fec_policer_guard_invariants() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1956,6 +1961,7 @@ fn model_check_fec_policer_guard_invariants() {
     struct Key {
         base: BaseClass,
         cooldown: Option<(u8, u64)>,
+        prev_unpaying: bool,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1968,6 +1974,9 @@ fn model_check_fec_policer_guard_invariants() {
         PolicerDisplaced(u8),
         /// Settled severe burst-chop window: `25%` raw loss, `14%` unrecovered, `R=24`.
         BurstChop,
+        /// Settled sparse unpaying window: `4.0%` raw loss, `3` recovered, `100` repairs (`33.3`
+        /// repairs/recovery, `d_unrec = 37 <= 6%`), so `burst_chop` and `displaced` do not fire.
+        SparseUnpaying,
     }
 
     fn key_of(g: &PolicerGuard) -> Key {
@@ -1980,6 +1989,7 @@ fn model_check_fec_policer_guard_invariants() {
         Key {
             base,
             cooldown: g.cooldown(),
+            prev_unpaying: g.prev_unpaying(),
         }
     }
 
@@ -1992,6 +2002,7 @@ fn model_check_fec_policer_guard_invariants() {
         Op::PolicerDisplaced(32),
         Op::PolicerDisplaced(POLICER_EXOGENOUS_CAP_R),
         Op::BurstChop,
+        Op::SparseUnpaying,
     ];
 
     let init = PolicerGuard::default();
@@ -2000,6 +2011,8 @@ fn model_check_fec_policer_guard_invariants() {
     let mut saw_zero_clamp = false;
     let mut saw_edge_clamp = false;
     let mut saw_stepdown_zero = false;
+    let mut saw_unpaying_clamp = false;
+    let mut saw_unpaying_clamp_from_edge4 = false;
     let mut saw_cooldown_expiry = false;
 
     while let Some((guard, arr, lost, rec, rep)) = queue.pop_front() {
@@ -2020,6 +2033,7 @@ fn model_check_fec_policer_guard_invariants() {
                     na += 1000 - dl;
                     nl += dl;
                     assert_eq!(next.observe(0, na, nl, nr, np), None);
+                    assert!(!next.prev_unpaying());
                 }
                 Op::Exogenous(asked, dl, drec, drep) => {
                     na += 1000 - dl;
@@ -2036,6 +2050,7 @@ fn model_check_fec_policer_guard_invariants() {
                             "non-displaced exogenous loss must never trigger PolicerGuard"
                         );
                     }
+                    assert!(!next.prev_unpaying());
                 }
                 Op::PolicerDisplaced(asked) => {
                     na += 690;
@@ -2066,6 +2081,7 @@ fn model_check_fec_policer_guard_invariants() {
                             assert_eq!(fired, None);
                         }
                     }
+                    assert!(!next.prev_unpaying());
                 }
                 Op::BurstChop => {
                     na += 750;
@@ -2082,6 +2098,26 @@ fn model_check_fec_policer_guard_invariants() {
                         next.cooldown(),
                         Some((expected_cap, POLICER_COOLDOWN_SOURCES))
                     );
+                    assert!(!next.prev_unpaying());
+                }
+                Op::SparseUnpaying => {
+                    na += 960;
+                    nl += 40;
+                    nr += 3;
+                    np += 100;
+                    let fired = next.observe(24, na, nl, nr, np);
+                    if guard.prev_unpaying() {
+                        assert_eq!(fired, Some(0));
+                        assert_eq!(next.cooldown(), Some((0, POLICER_COOLDOWN_SOURCES)));
+                        assert!(!next.prev_unpaying());
+                        saw_unpaying_clamp = true;
+                        if key_of(&guard).base == BaseClass::Edge4 {
+                            saw_unpaying_clamp_from_edge4 = true;
+                        }
+                    } else {
+                        assert_eq!(fired, None);
+                        assert!(next.prev_unpaying());
+                    }
                 }
             }
             if before_cd.is_some() && next.cooldown().is_none() {
@@ -2094,9 +2130,16 @@ fn model_check_fec_policer_guard_invariants() {
         }
     }
 
-    assert!(saw_zero_clamp && saw_edge_clamp && saw_stepdown_zero && saw_cooldown_expiry);
     assert!(
-        visited.len() >= 12 && POLICER_WINDOW == 512,
+        saw_zero_clamp
+            && saw_edge_clamp
+            && saw_stepdown_zero
+            && saw_unpaying_clamp
+            && saw_unpaying_clamp_from_edge4
+            && saw_cooldown_expiry
+    );
+    assert!(
+        visited.len() >= 24 && POLICER_WINDOW == 512,
         "unexpectedly small PolicerGuard graph: visited={}",
         visited.len()
     );

@@ -532,7 +532,8 @@ impl<'a> Control<'a> {
             peer_counts,
         })
         .await?;
-        flow.asked(repairs);
+        let remember = state.asked.is_some() && state.asked != Some(repairs);
+        flow.asked(repairs, remember);
         state.asked = Some(repairs);
         if let Some(peer) = peer_counts {
             state.note_peer_counts_reported(peer.lost, peer.recovered);

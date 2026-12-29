@@ -87,7 +87,7 @@ pub(crate) use gf::{
     add_mul as gf_add_mul, inverse as gf_inverse, mul as gf_mul, mul_into as gf_mul_into,
     scale_in_place as gf_scale_in_place,
 };
-pub(crate) use rule::{Fates, MOST, repairs};
+pub(crate) use rule::{Fates, MAX_AGE, MOST, REPAIRS_PER_RECOVERY, repairs};
 #[cfg(kani)]
 pub(crate) use rule::{PendingWindow, need as rule_need};
 #[cfg(kani)]

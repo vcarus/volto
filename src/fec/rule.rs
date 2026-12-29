@@ -14,7 +14,7 @@ const REORDER: u32 = 64;
 const KEPT: usize = 2048;
 
 /// The oldest fate the rule reads, so the answer follows a line whose loss changed.
-const MAX_AGE: Duration = Duration::from_secs(60);
+pub(crate) const MAX_AGE: Duration = Duration::from_secs(60);
 
 /// The fewest fates the rule answers from: with 256, one bad block decides among four.
 const MIN_FATES: usize = 512;
@@ -26,7 +26,7 @@ const TARGET_PERCENT: usize = 2;
 /// 32 sources this is 1 percent of loss fully recovered, so a cleaner line gets 0 without a floor
 /// of its own. At 32 repairs it asks repair to remove at least 8 points of loss, so loss that comes
 /// only in runs longer than a block's repairs gets 0 at every count, however the target reads.
-const REPAIRS_PER_RECOVERY: usize = 12;
+pub(crate) const REPAIRS_PER_RECOVERY: usize = 12;
 
 /// The most repairs per full burst: one per source.
 pub(crate) const MOST: u8 = 32;

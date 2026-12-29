@@ -167,7 +167,7 @@ async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
 #[tokio::test]
 async fn the_first_report_asks_for_what_the_tables_last_flow_asked() {
     let flows = Flows::for_tests();
-    flows.join(1, 0).expect("a free number").asked(7);
+    flows.join(1, 0).expect("a free number").asked(7, true);
     let (connection, _, mut server) = pair(true).await;
     let (first, ..) = first_report(&connection, &mut server, &flows).await;
     assert_eq!(

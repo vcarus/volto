@@ -125,6 +125,16 @@ pub(crate) const POLICER_EXOGENOUS_CAP_R: u8 = 4;
 /// downlink `(lost, recovered)` changed while requested `R` stayed steady (D171).
 pub(crate) const PEER_COUNTS_FLUSH_TICKS: u8 = 30;
 
+/// Minimum received repairs in one settled window before the unpaying-repair guard evaluates a
+/// window: one [`POLICER_WINDOW`] at the smallest non-zero candidate `R = 4` (D150).
+const UNPAYING_MIN_REPAIRS: u64 = (POLICER_WINDOW * 4) / 32;
+
+/// Maximum repairs received per recovered source tolerated before a settled window counts as
+/// unpaying: `4/3 * REPAIRS_PER_RECOVERY` (`16`), matching Condition (a)'s `4/3` variance margin
+/// with compile-time integer arithmetic and zero runtime 128-bit division (D150, D169).
+#[allow(clippy::as_conversions)]
+const UNPAYING_MAX_REPAIRS_PER_RECOVERY: u128 = (crate::fec::REPAIRS_PER_RECOVERY as u128 * 4) / 3;
+
 /// Shifts `(lost, sources)` right equally so `sources <= (1 << 55)` and `412 * l * s` never
 /// overflows `u128` across the full `u64` counter domain, with zero 128-bit division (D169).
 fn scale_pair(lost: u64, sources: u64) -> (u128, u128) {
@@ -137,9 +147,10 @@ fn scale_pair(lost: u64, sources: u64) -> (u128, u128) {
 /// Pure self-verifying policer / self-congestion guard for the receiver's FEC control loop.
 ///
 /// Checks the premise of `R > 0` over settled windows of at least [`POLICER_WINDOW`] sources:
-/// repairs must heal exogenous losses without inflating raw source loss or leaving heavy
-/// unrecovered burst chops. All ratio checks use `u128` cross-multiplication with zero 128-bit
-/// division so `overflow-checks = true` and Kani CBMC stay overflow-free (D169).
+/// repairs must heal exogenous losses without inflating raw source loss, leaving heavy unrecovered
+/// burst chops, or running two consecutive active windows where repairs fail to pay their own
+/// recovery cost. All ratio checks use `u128` cross-multiplication with zero 128-bit division so
+/// `overflow-checks = true` and Kani CBMC stay overflow-free (D150, D166, D169).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PolicerGuard {
     snap_arrived: u64,
@@ -147,16 +158,20 @@ pub(crate) struct PolicerGuard {
     snap_recovered: u64,
     snap_repairs: u64,
     /// Baseline `(lost, sources)` observed in a settled window with `d_repairs == 0` (or a lower
-    /// raw-loss active window), `None` until one window settles.
+    /// raw-loss paying active window), `None` until one window settles.
     baseline: Option<(u64, u64)>,
     /// Active clamp `(cap_r, remaining_sources)` capping requested `R` to `cap_r`.
     cooldown: Option<(u8, u64)>,
+    /// Whether the immediately preceding active window was unpaying; two consecutive unpaying
+    /// active windows clamp straight to `0` while single transient blackout holes do not (D150).
+    prev_unpaying: bool,
 }
 
 impl PolicerGuard {
     /// Evaluates cumulative receiver counters `(arrived, lost, recovered, repairs_received)` under
     /// currently requested repair count `asked`. Returns `Some(cap_r)` when policer
-    /// self-congestion is detected and the caller must clamp `R` to `cap_r` and reset `Fates`.
+    /// self-congestion or sustained unpaying repair waste is detected and the caller must clamp
+    /// `R` to `cap_r` and reset `Fates`.
     pub(crate) fn observe(
         &mut self,
         asked: u8,
@@ -187,6 +202,7 @@ impl PolicerGuard {
         }
 
         if asked == 0 || d_rep == 0 {
+            self.prev_unpaying = false;
             self.baseline = Some((d_lost, d_sources));
             return None;
         }
@@ -210,7 +226,17 @@ impl PolicerGuard {
             && u128::from(d_unrec) * 100 > u128::from(d_sources) * 6
             && u128::from(d_rec) * 3 < u128::from(d_lost) * 2;
 
+        // Condition (c): sustained unpaying repairs on sparse or blackout flows where `rule::replay`
+        // spans far longer than the encoder window; two consecutive active windows failing the
+        // `1/16` payback floor with `< 50%` recovery and `>= 16` unrecovered losses clamp straight
+        // to `0` so D166 dormancy takes over without wasting another window at `R = 4` (D150, D166).
+        let unpaying_window = d_rep >= UNPAYING_MIN_REPAIRS
+            && d_unrec >= 16
+            && u128::from(d_rec) * 2 < u128::from(d_lost)
+            && u128::from(d_rep) > u128::from(d_rec) * UNPAYING_MAX_REPAIRS_PER_RECOVERY;
+
         if displaced || burst_chop {
+            self.prev_unpaying = false;
             let cap_r = if asked <= POLICER_EXOGENOUS_CAP_R {
                 0
             } else {
@@ -228,8 +254,17 @@ impl PolicerGuard {
             return Some(cap_r);
         }
 
-        // Refresh baseline downward if active repairs saw lower raw loss than the stored baseline.
-        if let Some((bl, bs)) = self.baseline {
+        if unpaying_window && self.prev_unpaying {
+            self.prev_unpaying = false;
+            self.cooldown = Some((0, POLICER_COOLDOWN_SOURCES));
+            return Some(0);
+        }
+
+        self.prev_unpaying = unpaying_window;
+
+        // Refresh baseline downward if paying active repairs saw lower raw loss than the stored
+        // baseline; unpaying windows do not lower the baseline.
+        if !unpaying_window && let Some((bl, bs)) = self.baseline {
             let (sbl, sbs) = scale_pair(bl, bs);
             if nl * sbs < sbl * ns {
                 self.baseline = Some((d_lost, d_sources));
@@ -256,6 +291,12 @@ impl PolicerGuard {
     #[cfg(any(test, kani))]
     pub(crate) fn baseline(&self) -> Option<(u64, u64)> {
         self.baseline
+    }
+
+    /// Whether the previous active window was unpaying, for tests and formal model checks (D169).
+    #[cfg(any(test, kani))]
+    pub(crate) fn prev_unpaying(&self) -> bool {
+        self.prev_unpaying
     }
 }
 
@@ -728,5 +769,45 @@ mod tests {
             FramingAction::ResumeAndReady
         );
         assert_eq!(loop_state.clamp_repairs(24), 0);
+    }
+
+    #[test]
+    fn policer_guard_clamps_two_consecutive_unpaying_windows_to_zero() {
+        // Single transient unpaying blackout window on an Edge4 (4%) line sets `prev_unpaying`
+        // without clamping, and a subsequent paying window resets `prev_unpaying` without clamping.
+        let mut transient = PolicerGuard::default();
+        assert_eq!(transient.observe(0, 960, 40, 0, 0), None);
+        assert!(!transient.prev_unpaying());
+        assert_eq!(transient.observe(8, 1915, 85, 3, 100), None);
+        assert!(transient.prev_unpaying());
+        assert_eq!(transient.clamp(8), 8);
+        assert_eq!(transient.observe(8, 2875, 125, 39, 225), None);
+        assert!(!transient.prev_unpaying());
+        assert_eq!(transient.clamp(8), 8);
+        // Another single unpaying window after a paying window still must NOT clamp.
+        assert_eq!(transient.observe(8, 3830, 170, 42, 325), None);
+        assert!(transient.prev_unpaying());
+        assert_eq!(transient.clamp(8), 8);
+
+        // Two consecutive unpaying windows (4.5% loss, 33.3 repairs/recovery, < 50% recovered,
+        // d_unrec = 42 >= 16, d_rep = 100 >= 64) clamp straight to 0 even from an Edge4 baseline.
+        let mut sustained = PolicerGuard::default();
+        assert_eq!(sustained.observe(0, 960, 40, 0, 0), None);
+        assert_eq!(sustained.observe(24, 1915, 85, 3, 100), None);
+        assert!(sustained.prev_unpaying());
+        assert_eq!(sustained.observe(24, 2870, 130, 6, 200), Some(0));
+        assert!(!sustained.prev_unpaying());
+        assert_eq!(sustained.cooldown(), Some((0, POLICER_COOLDOWN_SOURCES)));
+        assert_eq!(sustained.clamp(24), 0);
+
+        // Clean-up window (d_lost = 4, d_rec = 4, d_unrec = 0, d_rep = 128) never sets
+        // `prev_unpaying`.
+        let mut cleanup = PolicerGuard::default();
+        assert_eq!(cleanup.observe(0, 996, 4, 0, 0), None);
+        assert_eq!(cleanup.observe(8, 1992, 8, 4, 128), None);
+        assert!(!cleanup.prev_unpaying());
+        assert_eq!(cleanup.observe(8, 2988, 12, 8, 256), None);
+        assert!(!cleanup.prev_unpaying());
+        assert_eq!(cleanup.clamp(8), 8);
     }
 }

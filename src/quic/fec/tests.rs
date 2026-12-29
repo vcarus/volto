@@ -2374,7 +2374,7 @@ async fn a_joined_flow_starts_with_the_counts_of_the_tables_last_flow() {
     let mut rng = Rng::new(40);
     let first = client.flows.join(1, SALT).expect("a free number");
     assert_eq!(start(&client, &first, SERVER, &mut rng), (0, 0));
-    first.asked(5);
+    first.asked(5, true);
     first.set_repairs(7);
     drop(first);
     let second = client.flows.join(2, SALT).expect("a free number");
@@ -2388,7 +2388,7 @@ async fn an_assigned_flow_starts_at_zero_whatever_the_last_one_did() {
     let server = End::new(SERVER, 1);
     let mut rng = Rng::new(41);
     let first = server.flows.assign().expect("a free number");
-    first.asked(5);
+    first.asked(5, true);
     first.set_repairs(7);
     assert_eq!(start(&server, &first, CLIENT, &mut rng), (0, 7));
     drop(first);
@@ -2975,7 +2975,7 @@ async fn tally_releases_shared_buffers_on_flow_drop_while_preserving_counts() {
     };
     link.carry(&client, &server);
     let _ = server.receive(16);
-    on_server.asked(8);
+    on_server.asked(8, true);
 
     let before = tally.counts();
     assert_eq!(before.sources_sent, 32);

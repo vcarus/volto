@@ -647,12 +647,13 @@ fn proof_fec_control_message_encode_decode_roundtrip_and_totality() {
 
 /// Proves with zero heap allocation and zero 128-bit division that `PolicerGuard::observe` is
 /// panic-free and overflow-free across the entire `u64` counter domain (`0..=u64::MAX`), never
-/// fires on exogenous-loss windows where `p_now <= p_base` and `unrecovered <= 4%`, always clamps
-/// to `0` or `POLICER_EXOGENOUS_CAP_R` with `POLICER_COOLDOWN_SOURCES` on severe burst chopping,
-/// and strictly bounds `clamp(r) <= r` (D150, D169).
+/// fires on a single exogenous-loss window where `p_now <= p_base` and `unrecovered <= 4%`, never
+/// fires across two consecutive non-displacing paying exogenous windows, always clamps straight to
+/// `0` with `POLICER_COOLDOWN_SOURCES` on two consecutive unpaying windows, and strictly bounds
+/// `clamp(r) <= r` (D150, D166, D169).
 #[kani::proof]
 fn proof_fec_policer_guard_bounds_and_regimes() {
-    match kani::any::<u8>() & 1 {
+    match kani::any::<u8>() % 3 {
         0 => {
             // Full u64 domain totality and overflow-freedom over two arbitrary ticks.
             let mut guard = PolicerGuard::default();
@@ -664,6 +665,7 @@ fn proof_fec_policer_guard_bounds_and_regimes() {
             let out1 = guard.observe(asked1, a1, l1, r1, p1);
             if let Some(cap) = out1 {
                 assert!(cap == 0 || cap == POLICER_EXOGENOUS_CAP_R);
+                assert!(!guard.prev_unpaying());
             }
 
             let asked2: u8 = kani::any();
@@ -675,13 +677,14 @@ fn proof_fec_policer_guard_bounds_and_regimes() {
             if let Some(cap) = out2 {
                 assert!(cap == 0 || cap == POLICER_EXOGENOUS_CAP_R);
                 assert!(guard.cooldown() == Some((cap, POLICER_COOLDOWN_SOURCES)));
+                assert!(!guard.prev_unpaying());
             }
             let req: u8 = kani::any();
             assert!(guard.clamp(req) <= req);
         }
-        _ => {
-            // Exogenous loss regime: baseline p_base in 0..=30%, active window has p_now <= p_base
-            // and unrecovered <= 4% -> must never fire.
+        1 => {
+            // Single exogenous-loss window after a zero-repair baseline: `prev_unpaying` starts
+            // false, so `p_now <= p_base` and `unrecovered <= 4%` never fire for any `repairs`.
             let mut guard = PolicerGuard::default();
             let sources: u64 = kani::any();
             kani::assume(sources >= POLICER_WINDOW && sources <= 4096);
@@ -712,6 +715,65 @@ fn proof_fec_policer_guard_bounds_and_regimes() {
             );
             assert!(res.is_none());
             assert!(guard.clamp(asked) == asked);
+        }
+        _ => {
+            // Two consecutive non-displacing, non-burst-chop active windows: paying windows and
+            // isolated unpaying windows never fire, whereas two consecutive unpaying windows always
+            // clamp straight to `0` with `POLICER_COOLDOWN_SOURCES`.
+            let mut guard = PolicerGuard::default();
+            let sources: u64 = kani::any();
+            kani::assume(sources >= POLICER_WINDOW && sources <= 4096);
+            let base_lost: u64 = kani::any();
+            kani::assume(base_lost <= sources / 3);
+            assert!(
+                guard
+                    .observe(0, sources - base_lost, base_lost, 0, 0)
+                    .is_none()
+            );
+
+            let active_lost1: u64 = kani::any();
+            kani::assume(active_lost1 <= base_lost);
+            let unrec1: u64 = kani::any();
+            kani::assume(unrec1 <= active_lost1 && unrec1 * 100 <= sources * 6);
+            let rec1 = active_lost1 - unrec1;
+            let asked1: u8 = kani::any();
+            kani::assume(asked1 >= 1 && asked1 <= MOST);
+            let rep1: u64 = kani::any();
+            kani::assume(rep1 >= 1 && rep1 <= sources);
+
+            let active_lost2: u64 = kani::any();
+            kani::assume(active_lost2 <= active_lost1);
+            let unrec2: u64 = kani::any();
+            kani::assume(unrec2 <= active_lost2 && unrec2 * 100 <= sources * 6);
+            let rec2 = active_lost2 - unrec2;
+            let asked2: u8 = kani::any();
+            kani::assume(asked2 >= 1 && asked2 <= MOST);
+            let rep2: u64 = kani::any();
+            kani::assume(rep2 >= 1 && rep2 <= sources);
+
+            let unpaying1 =
+                rep1 >= 64 && unrec1 >= 16 && rec1 * 2 < active_lost1 && rep1 > rec1 * 16;
+            let unpaying2 =
+                rep2 >= 64 && unrec2 >= 16 && rec2 * 2 < active_lost2 && rep2 > rec2 * 16;
+
+            let a1 = (sources - base_lost) + (sources - active_lost1);
+            let l1 = base_lost + active_lost1;
+            let res1 = guard.observe(asked1, a1, l1, rec1, rep1);
+            assert!(res1.is_none());
+            assert!(guard.prev_unpaying() == unpaying1);
+
+            let a2 = a1 + (sources - active_lost2);
+            let l2 = l1 + active_lost2;
+            let res2 = guard.observe(asked2, a2, l2, rec1 + rec2, rep1 + rep2);
+            if unpaying1 && unpaying2 {
+                assert!(res2 == Some(0));
+                assert!(!guard.prev_unpaying());
+                assert!(guard.cooldown() == Some((0, POLICER_COOLDOWN_SOURCES)));
+            } else {
+                assert!(res2.is_none());
+                assert!(guard.prev_unpaying() == unpaying2);
+                assert!(guard.clamp(asked2) == asked2);
+            }
         }
     }
 }
