@@ -438,6 +438,7 @@ fn model_check_fec_rule_repairs_and_expiry() {
         recent_bucket: u8,
         kept_bucket: u8,
         repairs: Option<u8>,
+        age_mix: u8,
         has_expired: bool,
         pending_full: bool,
         has_settled: bool,
@@ -467,12 +468,21 @@ fn model_check_fec_rule_repairs_and_expiry() {
 
     let key_of = |fates: &Fates, now: Instant| -> FatesKey {
         let recent_count = fates.recent(now).count();
+        let after_half = fates.recent(now + Duration::from_secs(30)).count();
+        let age_mix = if after_half == recent_count {
+            0
+        } else if after_half == 0 {
+            1
+        } else {
+            2
+        };
         let kept_len = fates.kept_len();
         let settled = fates.settled();
         FatesKey {
             recent_bucket: bucket(recent_count),
             kept_bucket: bucket(kept_len),
             repairs: repairs(fates.recent(now)),
+            age_mix,
             has_expired: recent_count < kept_len,
             pending_full: fates.pending_known() == REORDER,
             has_settled: settled.0 > 0 || settled.1 > 0,
@@ -554,6 +564,7 @@ fn model_check_fec_rule_repairs_and_expiry() {
     let mut seen_repairs: BTreeSet<Option<u8>> = BTreeSet::new();
     seen_repairs.insert(init_key.repairs);
     let mut saw_expiry = false;
+    let mut saw_partial_expiry = false;
     let mut saw_reset_preserving_settled = false;
     let mut saw_kept_cap = false;
     let mut transitions = 0usize;
@@ -578,6 +589,7 @@ fn model_check_fec_rule_repairs_and_expiry() {
 
             let before_settled = fates.settled();
             let before_kept = fates.kept_len();
+            let before_recent = fates.recent(now).count();
             apply_op(&mut fates, &mut seq, &mut now, op);
 
             fates.assert_invariants();
@@ -631,8 +643,12 @@ fn model_check_fec_rule_repairs_and_expiry() {
                 Op::AdvanceHalfAge => {
                     assert_eq!(after_settled, before_settled);
                     assert_eq!(fates.kept_len(), before_kept);
+                    assert!(recent_count <= before_recent);
                     if recent_count < fates.kept_len() {
                         saw_expiry = true;
+                    }
+                    if 0 < recent_count && recent_count < before_recent {
+                        saw_partial_expiry = true;
                     }
                 }
                 _ => {}
@@ -663,6 +679,10 @@ fn model_check_fec_rule_repairs_and_expiry() {
         );
     }
     assert!(saw_expiry, "BFS must cover MAX_AGE batch expiry");
+    assert!(
+        saw_partial_expiry,
+        "BFS must cover rolling partial MAX_AGE batch expiry across AdvanceHalfAge steps"
+    );
     assert!(
         saw_reset_preserving_settled,
         "BFS must cover reset_window preserving cumulative settled counts"
