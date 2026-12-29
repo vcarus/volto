@@ -104,10 +104,9 @@ jobs:
           fi
 
           ln -sfn "$cached_sysroot" "$bundle/toolchain"
-          mkdir -p "$HOME/.cargo/bin"
-          ln -sfn "$bundle/bin/kani-driver" "$HOME/.cargo/bin/cargo-kani"
-          ln -sfn "$bundle/bin/kani-driver" "$HOME/.cargo/bin/kani"
-          "$bundle/bin/kani-driver" --version
+          ln -sfn kani-driver "$bundle/bin/cargo-kani"
+          ln -sfn kani-driver "$bundle/bin/kani"
+          "$bundle/bin/cargo-kani" --version
           echo "KANI_HOME=${kani_home}" >> "$GITHUB_ENV"
           echo "${bundle}/bin" >> "$GITHUB_PATH"
 
@@ -121,9 +120,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: kani
+          cache-bin: false
 
       - name: Verify all Kani proof harnesses
         run: |
           set -euo pipefail
+          rm -f "$HOME/.cargo/bin/cargo-kani" "$HOME/.cargo/bin/kani"
+          cargo kani --version
           cargo kani --jobs 4 --output-format terse --lib | tee "$RUNNER_TEMP/kani.log"
           grep -q 'Complete - 90 successfully verified harnesses, 0 failures, 90 total' "$RUNNER_TEMP/kani.log"
