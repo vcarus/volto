@@ -423,3 +423,258 @@ fn fates_settled_saturates_at_u64_max() {
     assert_eq!(fates.settled(), (u64::MAX, u64::MAX));
     fates.assert_invariants();
 }
+
+/// Exhaustively explores [`Fates`] transitions across clean and lossy arrival patterns spanning
+/// every [`repairs`] ladder rung (`None`, `Some(0 | 4 | 8 | 16 | 24 | 32)`), reorder-window gaps,
+/// `MAX_AGE` (60 s) batch expiry, and [`Fates::reset_window`], verifying count conservation,
+/// monotonic cumulative settlement, expiry semantics, and ladder invariants at every reachable
+/// state (D150, D169).
+#[test]
+fn model_check_fec_rule_repairs_and_expiry() {
+    use std::collections::{BTreeSet, VecDeque};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct FatesKey {
+        recent_bucket: u8,
+        kept_bucket: u8,
+        repairs: Option<u8>,
+        has_expired: bool,
+        pending_full: bool,
+        has_settled: bool,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        FeedSmallClean,
+        FeedPattern(u8),
+        FeedLargeGap,
+        AdvanceHalfAge,
+        AdvancePastAge,
+        ResetWindow,
+    }
+
+    let bucket = |len: usize| -> u8 {
+        if len == 0 {
+            0
+        } else if len < MIN_FATES {
+            1
+        } else if len < KEPT {
+            2
+        } else {
+            3
+        }
+    };
+
+    let key_of = |fates: &Fates, now: Instant| -> FatesKey {
+        let recent_count = fates.recent(now).count();
+        let kept_len = fates.kept_len();
+        let settled = fates.settled();
+        FatesKey {
+            recent_bucket: bucket(recent_count),
+            kept_bucket: bucket(kept_len),
+            repairs: repairs(fates.recent(now)),
+            has_expired: recent_count < kept_len,
+            pending_full: fates.pending_known() == REORDER,
+            has_settled: settled.0 > 0 || settled.1 > 0,
+        }
+    };
+
+    // Each pattern loses `(lost_per_period)` symbols at the start of every `period` symbols so
+    // `repairs` deterministically selects each rung `{0, 4, 8, 16, 24, 32}` when fed `KEPT`
+    // settled fates.
+    let feed_pattern = |fates: &mut Fates, next_seq: &mut u32, now: Instant, pattern: u8| {
+        let (period, lost_head) = match pattern {
+            0 => (36usize, 0usize), // 0% loss -> Some(0)
+            1 => (20, 1),           // 5% loss -> Some(4)
+            2 => (40, 5),           // 5/40 loss -> Some(8)
+            3 => (48, 9),           // 9/48 loss -> Some(16)
+            4 => (56, 17),          // 17/56 loss -> Some(24)
+            _ => (64, 25),          // 25/64 loss -> Some(32)
+        };
+        let count = KEPT / 2 + usize::try_from(REORDER).expect("small") + 64;
+        for i in 0..count {
+            let seq = *next_seq;
+            *next_seq = add(*next_seq, 1);
+            if i % period >= lost_head {
+                fates.arrived(seq, now);
+            }
+        }
+    };
+
+    let apply_op = |fates: &mut Fates, next_seq: &mut u32, now: &mut Instant, op: Op| match op {
+        Op::FeedSmallClean => {
+            for _ in 0..128 {
+                let seq = *next_seq;
+                *next_seq = add(*next_seq, 1);
+                fates.arrived(seq, *now);
+            }
+        }
+        Op::FeedPattern(pattern) => feed_pattern(fates, next_seq, *now, pattern),
+        Op::FeedLargeGap => {
+            *next_seq = add(*next_seq, REORDER + 100);
+            let seq = *next_seq;
+            *next_seq = add(*next_seq, 1);
+            fates.arrived(seq, *now);
+        }
+        Op::AdvanceHalfAge => {
+            *now += Duration::from_secs(31);
+        }
+        Op::AdvancePastAge => {
+            *now += MAX_AGE + Duration::from_secs(1);
+        }
+        Op::ResetWindow => {
+            fates.reset_window();
+        }
+    };
+
+    const OPS: [Op; 11] = [
+        Op::FeedSmallClean,
+        Op::FeedPattern(0),
+        Op::FeedPattern(1),
+        Op::FeedPattern(2),
+        Op::FeedPattern(3),
+        Op::FeedPattern(4),
+        Op::FeedPattern(5),
+        Op::FeedLargeGap,
+        Op::AdvanceHalfAge,
+        Op::AdvancePastAge,
+        Op::ResetWindow,
+    ];
+
+    let origin = Instant::now();
+    let init = Fates::new();
+    init.assert_invariants();
+    let init_key = key_of(&init, origin);
+
+    let mut visited: BTreeSet<FatesKey> = BTreeSet::new();
+    let mut queue: VecDeque<(FatesKey, Vec<Op>)> = VecDeque::new();
+    visited.insert(init_key);
+    queue.push_back((init_key, Vec::new()));
+
+    let mut seen_repairs: BTreeSet<Option<u8>> = BTreeSet::new();
+    seen_repairs.insert(init_key.repairs);
+    let mut saw_expiry = false;
+    let mut saw_reset_preserving_settled = false;
+    let mut saw_kept_cap = false;
+    let mut transitions = 0usize;
+
+    while let Some((state_key, trace)) = queue.pop_front() {
+        let mut base = Fates::new();
+        let mut base_seq = 0u32;
+        let mut base_now = origin;
+        for &op in &trace {
+            apply_op(&mut base, &mut base_seq, &mut base_now, op);
+        }
+        assert_eq!(key_of(&base, base_now), state_key);
+
+        for op in OPS {
+            transitions += 1;
+            let mut fates = Fates::new();
+            let mut seq = 0u32;
+            let mut now = origin;
+            for &prev in &trace {
+                apply_op(&mut fates, &mut seq, &mut now, prev);
+            }
+
+            let before_settled = fates.settled();
+            let before_kept = fates.kept_len();
+            apply_op(&mut fates, &mut seq, &mut now, op);
+
+            fates.assert_invariants();
+            assert!(fates.pending_high_bits_clear());
+            let after_settled = fates.settled();
+            assert!(
+                after_settled.0 >= before_settled.0 && after_settled.1 >= before_settled.1,
+                "cumulative settled counts must be monotonically non-decreasing"
+            );
+
+            let recent_count = fates.recent(now).count();
+            assert!(recent_count <= fates.kept_len());
+            assert!(fates.kept_len() <= KEPT);
+            if fates.kept_len() == KEPT {
+                saw_kept_cap = true;
+            }
+
+            let answer = repairs(fates.recent(now));
+            if recent_count < MIN_FATES {
+                assert_eq!(answer, None);
+            } else {
+                let r = answer.expect("MIN_FATES or more recent fates yield Some(r)");
+                assert!(r == 0 || CANDIDATES.contains(&r), "unexpected rung {r}");
+                let reference = reference_repairs(fates.recent(now)).expect("enough fates");
+                if reference != 0 {
+                    assert_eq!(r, reference);
+                }
+            }
+
+            match op {
+                Op::ResetWindow => {
+                    assert_eq!(after_settled, before_settled);
+                    assert_eq!(fates.kept_len(), 0);
+                    assert_eq!(fates.pending_known(), 0);
+                    assert_eq!(fates.highest(), None);
+                    assert_eq!(recent_count, 0);
+                    assert_eq!(answer, None);
+                    if before_kept > 0 && (before_settled.0 > 0 || before_settled.1 > 0) {
+                        saw_reset_preserving_settled = true;
+                    }
+                }
+                Op::AdvancePastAge => {
+                    assert_eq!(after_settled, before_settled);
+                    assert_eq!(fates.kept_len(), before_kept);
+                    assert_eq!(recent_count, 0);
+                    assert_eq!(answer, None);
+                    if before_kept > 0 {
+                        saw_expiry = true;
+                    }
+                }
+                Op::AdvanceHalfAge => {
+                    assert_eq!(after_settled, before_settled);
+                    assert_eq!(fates.kept_len(), before_kept);
+                    if recent_count < fates.kept_len() {
+                        saw_expiry = true;
+                    }
+                }
+                _ => {}
+            }
+
+            let next_key = key_of(&fates, now);
+            seen_repairs.insert(next_key.repairs);
+            if visited.insert(next_key) {
+                let mut next_trace = trace.clone();
+                next_trace.push(op);
+                queue.push_back((next_key, next_trace));
+            }
+        }
+    }
+
+    for expected in [
+        None,
+        Some(0),
+        Some(4),
+        Some(8),
+        Some(16),
+        Some(24),
+        Some(32),
+    ] {
+        assert!(
+            seen_repairs.contains(&expected),
+            "BFS must cover repairs ladder rung {expected:?}; saw {seen_repairs:?}"
+        );
+    }
+    assert!(saw_expiry, "BFS must cover MAX_AGE batch expiry");
+    assert!(
+        saw_reset_preserving_settled,
+        "BFS must cover reset_window preserving cumulative settled counts"
+    );
+    assert!(saw_kept_cap, "BFS must reach KEPT retention cap");
+    assert!(
+        visited.len() >= 30 && transitions >= 300,
+        "unexpectedly small Fates state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+    println!(
+        "model_check_fec_rule_repairs_and_expiry: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}

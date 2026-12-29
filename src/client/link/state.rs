@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use super::super::sleep::SleepRule;
 use super::super::stall::StallRule;
 use crate::h3api::ClientConnection;
-use crate::quic::clocks::{MEASURABLE_SLEEP, Reading};
+use crate::quic::clocks::{ClockPoint, MEASURABLE_SLEEP, Reading};
 use crate::quicapi;
 
 /// The wait after a failed attempt before the next one, unless a path event has come since the
@@ -202,8 +202,19 @@ impl Retry {
     /// Whether the wait still holds when the endpoint's count of path events is `path_events` and
     /// the clocks read `now`.
     fn holds(&self, path_events: u64, now: Reading) -> bool {
-        self.path_events == path_events && self.began.slept_until(now) < MEASURABLE_SLEEP
+        retry_holds_points(self.path_events, path_events, self.began, now)
     }
+}
+
+/// Whether a failed-attempt retry wait recorded at `(retry_events, began)` still holds at
+/// `(current_events, now)` (D141, D169).
+fn retry_holds_points<R: ClockPoint>(
+    retry_events: u64,
+    current_events: u64,
+    began: R,
+    now: R,
+) -> bool {
+    retry_events == current_events && began.slept_until(now) < MEASURABLE_SLEEP
 }
 
 /// What asks the link for a connection.
@@ -312,5 +323,61 @@ mod tests {
                 .expect("FIRST_RETRY_DELAY fits in Instant")
         );
         assert!(saturating_deadline(now, Duration::MAX) > now);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use std::time::Duration;
+
+    use super::retry_holds_points;
+    use crate::quic::clocks::{ClockPoint, MEASURABLE_SLEEP, TickReading};
+
+    /// Proves across all `2^128` `(retry_events, current_events)` pairs (including `u64::MAX -> 0`
+    /// wraparound) and symbolic [`TickReading`] pairs that [`retry_holds_points`] holds iff
+    /// `retry_events == current_events` and `began.slept_until(now) < MEASURABLE_SLEEP` (D141,
+    /// D169).
+    #[kani::proof]
+    fn proof_retry_holds_path_events_wraparound_and_sleep_threshold() {
+        let retry_events: u64 = kani::any();
+        let current_events: u64 = kani::any();
+
+        let began_awake = Duration::from_nanos(kani::any());
+        let now_awake = Duration::from_nanos(kani::any());
+        let began_has_total: bool = kani::any();
+        let now_has_total: bool = kani::any();
+        let began_total = if began_has_total {
+            Some(Duration::from_nanos(kani::any()))
+        } else {
+            None
+        };
+        let now_total = if now_has_total {
+            Some(Duration::from_nanos(kani::any()))
+        } else {
+            None
+        };
+
+        let began = TickReading {
+            awake: began_awake,
+            total: began_total,
+        };
+        let now = TickReading {
+            awake: now_awake,
+            total: now_total,
+        };
+
+        let holds = retry_holds_points(retry_events, current_events, began, now);
+        let slept = began.slept_until(now);
+        assert!(holds == (retry_events == current_events && slept < MEASURABLE_SLEEP));
+
+        // Any single path-event increment (including `u64::MAX -> 0` wraparound) breaks the wait.
+        let bumped = retry_events.wrapping_add(1);
+        assert!(!retry_holds_points(retry_events, bumped, began, now));
+
+        // Without a sleep-counting clock on either reading, sleep is zero so event equality decides.
+        if began_total.is_none() || now_total.is_none() {
+            assert!(slept == Duration::ZERO);
+            assert!(holds == (retry_events == current_events));
+        }
     }
 }

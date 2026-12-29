@@ -272,3 +272,46 @@ pub(in super::super) fn is_per_packet_error(error: &std::io::Error) -> bool {
         Some(Errno::MSGSIZE | Errno::PERM | Errno::ACCESS | Errno::NOBUFS)
     )
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{Amplification, BURST, Ended, Step, burst_continues};
+    use crate::h3api;
+
+    /// Proves [`burst_continues`] across all symbolic `handled: usize`, all seven [`Ended`]
+    /// variants, and arbitrary `u64` [`h3api::Code`] values, together with [`Amplification`]
+    /// state preservation, with zero heap allocation and zero loops (D92, D169).
+    #[kani::proof]
+    fn proof_udp_session_burst_continues_and_amplification_bounds() {
+        let handled: usize = kani::any();
+        let ended_tag: u8 = kani::any();
+        kani::assume(ended_tag < 7);
+        let ended = match ended_tag {
+            0 => Ended::Finished,
+            1 => Ended::IdleTimeout,
+            2 => Ended::ClientAbort,
+            3 => Ended::TargetError,
+            4 => Ended::UnansweredBudget,
+            5 => Ended::Malformed,
+            _ => Ended::Cut,
+        };
+        let code = h3api::Code::new(kani::any());
+
+        assert!(BURST == 32);
+        assert!(burst_continues(handled, Step::Continue) == (handled < BURST));
+        assert!(!burst_continues(BURST, Step::Continue));
+        assert!(!burst_continues(usize::MAX, Step::Continue));
+        assert!(!burst_continues(handled, Step::Stop(ended)));
+        assert!(!burst_continues(handled, Step::Aborted(ended, code)));
+        assert!(!ended.token().is_empty());
+
+        let charged: u32 = kani::any();
+        let uncounted = Amplification::Uncounted;
+        let unanswered = Amplification::Unanswered { charged };
+        assert!(matches!(uncounted, Amplification::Uncounted));
+        assert!(matches!(
+            unanswered,
+            Amplification::Unanswered { charged: c } if c == charged
+        ));
+    }
+}

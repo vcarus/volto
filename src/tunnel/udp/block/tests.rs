@@ -329,3 +329,328 @@ async fn a_block_carries_what_its_arithmetic_says() {
              {blocks} blocks, over the {ceiling} that carrying {CARRIED} bytes each allows"
     );
 }
+
+/// Exhaustively explores [`PacketBlock::new`] (`keep_overflow = false`) and
+/// [`PacketBlock::with_capsule_room`] (`keep_overflow = true`) across empty, small, window-edge,
+/// replenishment-forcing, and overflow receives, `take`, `take_capsule`, and `discard`, verifying
+/// exact HTTP Datagram / DATAGRAM capsule byte fidelity, spill conservation, and block-size bounds
+/// at every reachable state (D169).
+#[test]
+fn model_check_packet_block_lifecycle_and_spill_conservation() {
+    use std::collections::{BTreeSet, VecDeque};
+
+    const QSID: u64 = 0x40;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct BlockKey {
+        keep_overflow: bool,
+        prepared: bool,
+        remaining_bucket: u8,
+        in_hand: u8,
+        holds_copy: bool,
+        has_packet: bool,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        RecvEmpty,
+        RecvSmall,
+        RecvBoundary,
+        RecvDrainStep,
+        RecvOverflow,
+        Take,
+        TakeCapsule,
+        Discard,
+    }
+
+    /// Mirrors [`PacketBlock::recv`] deterministically without socket I/O, exercising the exact
+    /// `prepare()`, `RECV_WINDOW` split, `OVERFLOW` thread-local buffer, and `keep_overflow` gate.
+    fn sim_recv(packets: &mut PacketBlock, data: &[u8]) {
+        if !packets.prepared {
+            packets.prepare();
+        }
+        let room = packets.room;
+        let keep_overflow = packets.keep_overflow;
+        let len = data.len();
+        let in_window = len.min(RECV_WINDOW);
+        let window = &mut packets.block[..room + RECV_WINDOW];
+        window[room..room + in_window].copy_from_slice(&data[..in_window]);
+        let spilled = OVERFLOW.with_borrow_mut(|overflow| {
+            if len > RECV_WINDOW {
+                overflow[..len - RECV_WINDOW].copy_from_slice(&data[RECV_WINDOW..]);
+            }
+            (keep_overflow && len > RECV_WINDOW).then(|| {
+                let mut whole = BytesMut::with_capacity(room + len);
+                whole.extend_from_slice(window);
+                whole.extend_from_slice(&overflow[..len - RECV_WINDOW]);
+                whole
+            })
+        });
+        packets.len = len;
+        packets.spilled = spilled;
+    }
+
+    let payload_for = |op: Op, step: usize| -> Vec<u8> {
+        match op {
+            Op::RecvEmpty => Vec::new(),
+            Op::RecvSmall => payload(step + 1, 64),
+            Op::RecvBoundary => payload(step + 2, RECV_WINDOW),
+            Op::RecvDrainStep => payload(step + 3, 1800),
+            Op::RecvOverflow => payload(step + 4, RECV_WINDOW + 257),
+            Op::Take | Op::TakeCapsule | Op::Discard => unreachable!(),
+        }
+    };
+
+    let key_of = |packets: &PacketBlock, has_packet: bool| -> BlockKey {
+        let rem = packets.block.len();
+        let remaining_bucket = if rem == 0 {
+            0
+        } else if rem < packets.room + RECV_WINDOW {
+            1
+        } else if rem < RECV_BLOCK_SIZE {
+            2
+        } else {
+            3
+        };
+        let in_hand = if !has_packet || packets.len == 0 {
+            0
+        } else if packets.len <= RECV_WINDOW {
+            1
+        } else {
+            2
+        };
+        BlockKey {
+            keep_overflow: packets.keep_overflow,
+            prepared: packets.prepared(),
+            remaining_bucket,
+            in_hand,
+            holds_copy: packets.holds_copy(),
+            has_packet,
+        }
+    };
+
+    let mut visited: BTreeSet<BlockKey> = BTreeSet::new();
+    let mut queue: VecDeque<(bool, BlockKey, Vec<Op>)> = VecDeque::new();
+    for keep_overflow in [false, true] {
+        let init = if keep_overflow {
+            PacketBlock::with_capsule_room(QSID)
+        } else {
+            PacketBlock::new(QSID)
+        };
+        let key = key_of(&init, false);
+        if visited.insert(key) {
+            queue.push_back((keep_overflow, key, Vec::new()));
+        }
+    }
+
+    let mut saw_replenish = false;
+    let mut saw_spill_take = false;
+    let mut saw_spill_take_capsule = false;
+    let mut saw_spill_discard = false;
+    let mut saw_unretained_overflow_discard = false;
+    let mut transitions = 0usize;
+
+    let replay = |keep_overflow: bool, trace: &[Op]| -> (PacketBlock, Vec<u8>, bool) {
+        let mut packets = if keep_overflow {
+            PacketBlock::with_capsule_room(QSID)
+        } else {
+            PacketBlock::new(QSID)
+        };
+        let mut current_payload = Vec::new();
+        let mut has_packet = false;
+        for (idx, &op) in trace.iter().enumerate() {
+            match op {
+                Op::RecvEmpty | Op::RecvSmall | Op::RecvBoundary | Op::RecvOverflow => {
+                    current_payload = payload_for(op, idx);
+                    sim_recv(&mut packets, &current_payload);
+                    has_packet = true;
+                }
+                Op::RecvDrainStep => {
+                    // Advance until the block has fewer than `room + RECV_WINDOW` bytes left,
+                    // proving replenishment triggers cleanly without losing payload fidelity.
+                    let mut sub = 0usize;
+                    while packets.block.len() >= packets.room + RECV_WINDOW || !packets.prepared() {
+                        current_payload = payload_for(Op::RecvDrainStep, idx + sub);
+                        sim_recv(&mut packets, &current_payload);
+                        let piece = packets.take();
+                        assert_eq!(piece, datagram::encode_udp_payload(QSID, &current_payload));
+                        sub += 1;
+                        if packets.block.len() < packets.room + RECV_WINDOW {
+                            break;
+                        }
+                    }
+                    current_payload.clear();
+                    has_packet = false;
+                }
+                Op::Take => {
+                    let _ = packets.take();
+                    current_payload.clear();
+                    has_packet = false;
+                }
+                Op::TakeCapsule => {
+                    let _ = packets.take_capsule();
+                    current_payload.clear();
+                    has_packet = false;
+                }
+                Op::Discard => {
+                    packets.discard();
+                    current_payload.clear();
+                    has_packet = false;
+                }
+            }
+        }
+        (packets, current_payload, has_packet)
+    };
+
+    while let Some((keep_overflow, state_key, trace)) = queue.pop_front() {
+        let mut ops = vec![
+            Op::RecvEmpty,
+            Op::RecvSmall,
+            Op::RecvBoundary,
+            Op::RecvDrainStep,
+            Op::RecvOverflow,
+            Op::Discard,
+        ];
+        // `take` and `take_capsule` are valid at most once per received packet whenever the
+        // in-hand packet was retained (not an unretained overflow on a datagram-only block).
+        let unretained_overflow = state_key.in_hand == 2 && !keep_overflow;
+        if state_key.has_packet && state_key.prepared && !unretained_overflow {
+            ops.push(Op::Take);
+            ops.push(Op::TakeCapsule);
+        }
+
+        for op in ops {
+            transitions += 1;
+            let (mut packets, mut expected_payload, mut has_packet) = replay(keep_overflow, &trace);
+            assert_eq!(key_of(&packets, has_packet), state_key);
+
+            let before_block_len = packets.block.len();
+            let before_spilled = packets.holds_copy();
+            let before_len = packets.len;
+            let before_prepared = packets.prepared();
+            let step_idx = trace.len();
+
+            match op {
+                Op::RecvEmpty | Op::RecvSmall | Op::RecvBoundary | Op::RecvOverflow => {
+                    expected_payload = payload_for(op, step_idx);
+                    sim_recv(&mut packets, &expected_payload);
+                    if !before_prepared && before_block_len < packets.room + RECV_WINDOW {
+                        assert_eq!(packets.block.len(), RECV_BLOCK_SIZE);
+                        if before_block_len > 0 {
+                            saw_replenish = true;
+                        }
+                    }
+                    assert!(packets.block.capacity() <= RECV_BLOCK_SIZE);
+                    assert_eq!(
+                        packets.encoded_len(),
+                        packets.prefix_len + expected_payload.len()
+                    );
+                    assert_eq!(
+                        packets.holds_copy(),
+                        keep_overflow && expected_payload.len() > RECV_WINDOW
+                    );
+                    if keep_overflow || expected_payload.len() <= RECV_WINDOW {
+                        assert_eq!(packets.payload(), &expected_payload[..]);
+                    }
+                    has_packet = true;
+                }
+                Op::RecvDrainStep => {
+                    let mut sub = 0usize;
+                    while packets.block.len() >= packets.room + RECV_WINDOW || !packets.prepared() {
+                        let data = payload_for(Op::RecvDrainStep, step_idx + sub);
+                        sim_recv(&mut packets, &data);
+                        let piece = packets.take();
+                        assert_eq!(piece, datagram::encode_udp_payload(QSID, &data));
+                        sub += 1;
+                        if packets.block.len() < packets.room + RECV_WINDOW {
+                            break;
+                        }
+                    }
+                    assert!(packets.block.capacity() <= RECV_BLOCK_SIZE);
+                    assert!(packets.block.len() < packets.room + RECV_WINDOW);
+                    has_packet = false;
+                }
+                Op::Take => {
+                    let piece = packets.take();
+                    assert_eq!(piece, datagram::encode_udp_payload(QSID, &expected_payload));
+                    assert!(!packets.holds_copy());
+                    if before_spilled {
+                        assert!(packets.prepared());
+                        assert_eq!(packets.block.len(), before_block_len);
+                        saw_spill_take = true;
+                    } else {
+                        assert!(!packets.prepared());
+                        assert_eq!(
+                            packets.block.len(),
+                            before_block_len - (packets.room + before_len)
+                        );
+                    }
+                    has_packet = false;
+                }
+                Op::TakeCapsule => {
+                    let frame = packets.take_capsule();
+                    assert_eq!(
+                        &frame[h3api::DATA_HEADER_ROOM..],
+                        &capsule::encode_datagram(
+                            datagram::CONTEXT_ID_UDP_PAYLOAD,
+                            &expected_payload,
+                        )[..]
+                    );
+                    assert!(!packets.holds_copy());
+                    if before_spilled {
+                        assert!(packets.prepared());
+                        assert_eq!(packets.block.len(), before_block_len);
+                        saw_spill_take_capsule = true;
+                    }
+                    has_packet = false;
+                }
+                Op::Discard => {
+                    packets.discard();
+                    assert!(!packets.holds_copy());
+                    assert_eq!(packets.encoded_len(), packets.prefix_len);
+                    if packets.prepared() {
+                        assert!(packets.payload().is_empty());
+                    }
+                    if before_spilled {
+                        saw_spill_discard = true;
+                    }
+                    if before_len > RECV_WINDOW && !keep_overflow {
+                        saw_unretained_overflow_discard = true;
+                    }
+                    has_packet = false;
+                }
+            }
+
+            let next_key = key_of(&packets, has_packet);
+            if visited.insert(next_key) {
+                let mut next_trace = trace.clone();
+                next_trace.push(op);
+                queue.push_back((keep_overflow, next_key, next_trace));
+            }
+        }
+    }
+
+    assert!(
+        saw_replenish,
+        "BFS must cover RECV_BLOCK_SIZE replenishment"
+    );
+    assert!(saw_spill_take, "BFS must cover spilled packet take()");
+    assert!(
+        saw_spill_take_capsule,
+        "BFS must cover spilled packet take_capsule()"
+    );
+    assert!(saw_spill_discard, "BFS must cover spilled packet discard()");
+    assert!(
+        saw_unretained_overflow_discard,
+        "BFS must cover unretained overflow discard on datagram-only block"
+    );
+    assert!(
+        visited.len() >= 18 && transitions >= 100,
+        "unexpectedly small PacketBlock state graph: visited={}, transitions={transitions}",
+        visited.len()
+    );
+    println!(
+        "model_check_packet_block_lifecycle_and_spill_conservation: visited={}, transitions={transitions}",
+        visited.len()
+    );
+}
