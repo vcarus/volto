@@ -661,6 +661,8 @@ const ACCOUNTED: &[Accounted] = &[
             "fec_repairs_received",
             "fec_asked",
             "fec_asked_most",
+            "fec_peer_lost",
+            "fec_peer_recovered",
         ],
         bound: Bound::BeforeAuthentication,
         reason: "The other end of the same pair: one per connection, carrying the \
@@ -712,6 +714,8 @@ const ACCOUNTED: &[Accounted] = &[
             "fec_repairs_received",
             "fec_asked",
             "fec_asked_most",
+            "fec_peer_lost",
+            "fec_peer_recovered",
         ],
         bound: Bound::BeforeAuthentication,
         reason: "The same line for a connection that ended badly -- one per \

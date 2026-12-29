@@ -10,7 +10,7 @@ use bytes::{Bytes, BytesMut};
 
 use crate::capsule::CapsuleDecoder;
 use crate::h3api::DATA_HEADER_ROOM;
-use crate::varint::{len_u64, peek_varint, put_varint, varint_len};
+use crate::varint::{VARINT_MAX, len_u64, peek_varint, put_varint, varint_len};
 
 /// The `:protocol` of the request that opens the stream.
 pub(crate) const PROTOCOL: &str = "volto-fec";
@@ -50,12 +50,14 @@ pub(crate) enum Message {
         dormant: bool,
     },
     /// From either end: the repairs per full burst this end asks of the other, 0 to 32 with a
-    /// larger count read as 32. A client's carries the ceiling it asks for what it receives and
-    /// whether it supports dormant unframed operation, both of which a server's leaves out.
+    /// larger count read as 32. A client's carries the ceiling it asks for what it receives,
+    /// whether it supports dormant unframed operation, and optionally its cumulative downlink
+    /// `(lost, recovered)` counts, all of which a server's leaves out (D150, D166, D171).
     Report {
         repairs: u8,
         ceiling: Option<Ceiling>,
         dormant: bool,
+        peer_counts: Option<PeerCounts>,
     },
     /// From either end when both negotiated dormant operation: coordinates pausing and resuming
     /// the 14-byte wire trailer without corrupting in-flight datagrams.
@@ -70,6 +72,14 @@ pub(crate) struct Ceiling {
     pub(crate) rate: u32,
 }
 
+/// Cumulative downlink source loss and FEC recovery counts echoed by `bauta` in a client
+/// [`Message::Report`] so the server's close log records what the client experienced (D171).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerCounts {
+    pub(crate) lost: u64,
+    pub(crate) recovered: u64,
+}
+
 /// Reads one QUIC varint from the front of `slice` without heap allocation, advancing it in place.
 fn take_varint_slice(slice: &mut &[u8]) -> Option<u64> {
     let (value, length) = peek_varint(slice)?;
@@ -79,11 +89,11 @@ fn take_varint_slice(slice: &mut &[u8]) -> Option<u64> {
 
 impl Message {
     /// Maximum wire length of any encoded [`Message`] capsule (4-byte type + 1-byte length + up to
-    /// 19 bytes of varint fields, bounded safely at 48 bytes).
+    /// 35 bytes of varint fields, bounded safely at 48 bytes).
     pub(crate) const MAX_CAPSULE_LEN: usize = 48;
 
     /// Encodes the capsule (type, length, and varint fields) straight into `out` without heap
-    /// allocation, returning the number of bytes written (D150, D169).
+    /// allocation, returning the number of bytes written (D150, D169, D171).
     ///
     /// # Panics
     ///
@@ -91,7 +101,7 @@ impl Message {
     /// [`crate::varint::VARINT_MAX`].
     pub(crate) fn encode_capsule_into(self, mut out: &mut [u8]) -> usize {
         let start_len = out.len();
-        let mut buf = [0u64; 4];
+        let mut buf = [0u64; 6];
         let (capsule_type, count) = match self {
             Self::Flow {
                 number,
@@ -111,17 +121,25 @@ impl Message {
                 repairs,
                 ceiling,
                 dormant,
+                peer_counts,
             } => {
                 buf[0] = u64::from(repairs);
                 let count = match ceiling {
                     Some(c) => {
                         buf[1] = u64::from(c.depth);
                         buf[2] = u64::from(c.rate);
-                        if dormant {
-                            buf[3] = 1;
-                            4
-                        } else {
-                            3
+                        match peer_counts {
+                            Some(peer) => {
+                                buf[3] = u64::from(dormant);
+                                buf[4] = peer.lost.min(VARINT_MAX);
+                                buf[5] = peer.recovered.min(VARINT_MAX);
+                                6
+                            }
+                            None if dormant => {
+                                buf[3] = 1;
+                                4
+                            }
+                            None => 3,
                         }
                     }
                     None => 1,
@@ -183,12 +201,23 @@ impl Message {
                         depth: saturated(depth),
                         rate: saturated(rate),
                     });
-                let dormant = ceiling.is_some()
-                    && take_varint_slice(&mut value).is_some_and(|flags| flags & 1 != 0);
+                let (dormant, peer_counts) = if ceiling.is_some() {
+                    let flags = take_varint_slice(&mut value);
+                    let dormant = flags.is_some_and(|f| f & 1 != 0);
+                    let peer_counts = flags.and_then(|_| {
+                        take_varint_slice(&mut value)
+                            .zip(take_varint_slice(&mut value))
+                            .map(|(lost, recovered)| PeerCounts { lost, recovered })
+                    });
+                    (dormant, peer_counts)
+                } else {
+                    (false, None)
+                };
                 Some(Self::Report {
                     repairs,
                     ceiling,
                     dormant,
+                    peer_counts,
                 })
             }
             FRAMING => {
@@ -229,17 +258,20 @@ impl Ceiling {
         .encode_capsule_into(out)
     }
 
-    /// Encodes a `Message::Report` into `out` via [`Message::encode_capsule_into`] (D150, D169).
+    /// Encodes a `Message::Report` into `out` via [`Message::encode_capsule_into`] (D150, D169,
+    /// D171).
     pub(crate) fn kani_encode_report(
         repairs: u8,
         ceiling: Option<Self>,
         dormant: bool,
+        peer_counts: Option<(u64, u64)>,
         out: &mut [u8],
     ) -> usize {
         Message::Report {
             repairs,
             ceiling,
             dormant,
+            peer_counts: peer_counts.map(|(lost, recovered)| PeerCounts { lost, recovered }),
         }
         .encode_capsule_into(out)
     }
@@ -256,30 +288,38 @@ impl Ceiling {
     }
 
     /// Decodes a capsule value slice via [`Message::decode_slice`] into a flat tuple
-    /// `(tag, a, b, ceiling, dormant)` where `tag` is `0` (`Flow`), `1` (`Report`), or `2`
-    /// (`Framing`) (D150, D169).
+    /// `(tag, a, b, ceiling, dormant, peer_counts)` where `tag` is `0` (`Flow`), `1` (`Report`), or
+    /// `2` (`Framing`) (D150, D169, D171).
     pub(crate) fn kani_decode_slice(
         capsule_type: u64,
         value: &[u8],
-    ) -> Option<(u8, u64, u64, Option<Self>, bool)> {
+    ) -> Option<(u8, u64, u64, Option<Self>, bool, Option<(u64, u64)>)> {
         match Message::decode_slice(capsule_type, value)? {
             Message::Flow {
                 number,
                 salt,
                 dormant,
-            } => Some((0, number, salt, None, dormant)),
+            } => Some((0, number, salt, None, dormant, None)),
             Message::Report {
                 repairs,
                 ceiling,
                 dormant,
-            } => Some((1, u64::from(repairs), 0, ceiling, dormant)),
+                peer_counts,
+            } => Some((
+                1,
+                u64::from(repairs),
+                0,
+                ceiling,
+                dormant,
+                peer_counts.map(|p| (p.lost, p.recovered)),
+            )),
             Message::Framing(framing) => {
                 let code = match framing {
                     Framing::Paused => 0,
                     Framing::Wake => 1,
                     Framing::Ready => 2,
                 };
-                Some((2, code, 0, None, false))
+                Some((2, code, 0, None, false, None))
             }
         }
     }

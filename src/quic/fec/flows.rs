@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -180,6 +180,8 @@ impl Flows {
             receiver: Mutex::new(Receiver::new()),
             sending_framed: AtomicBool::new(true),
             receiving_framed: AtomicBool::new(true),
+            peer_lost: AtomicU64::new(0),
+            peer_recovered: AtomicU64::new(0),
             opened: Notify::new(),
             #[cfg(test)]
             wakes: AtomicUsize::new(0),
@@ -468,7 +470,7 @@ impl Flow {
     }
 
     /// Cumulative receiver counters `(arrived, lost, recovered, repairs_received)` under the
-    /// receiver lock alone, for `PolicerGuard`.
+    /// receiver lock alone, for `PolicerGuard` and peer count feedback (D150, D171).
     pub(crate) fn recv_counters(&self) -> (u64, u64, u64, u64) {
         let receiver = self.shared.receiver();
         let (arrived, lost) = receiver.fates.settled();
@@ -478,6 +480,15 @@ impl Flow {
             receiver.counts.recovered,
             receiver.counts.repairs_received,
         )
+    }
+
+    /// Records cumulative downlink `(lost, recovered)` counts reported by the peer in
+    /// `Message::Report`, keeping monotonic maxima without taking any lock (D171).
+    pub(crate) fn record_peer_counts(&self, lost: u64, recovered: u64) {
+        self.shared.peer_lost.fetch_max(lost, Ordering::Relaxed);
+        self.shared
+            .peer_recovered
+            .fetch_max(recovered, Ordering::Relaxed);
     }
 
     /// What the flow did so far, read when the caller asks and still readable after the flow ends.
@@ -593,6 +604,8 @@ fn snapshot_counts(shared: &Shared) -> Counts {
         repairs_received: receiver.counts.repairs_received,
         asked: receiver.counts.asked,
         asked_most: receiver.counts.asked_most,
+        peer_lost: shared.peer_lost.load(Ordering::Relaxed),
+        peer_recovered: shared.peer_recovered.load(Ordering::Relaxed),
     }
 }
 
@@ -650,6 +663,11 @@ pub(crate) struct Counts {
     pub(crate) asked: u8,
     /// The most repairs per full burst this end asked for.
     pub(crate) asked_most: u8,
+    // What the peer reported about what this end sent.
+    /// Cumulative sources the peer settled as lost on this end's outbound direction (D171).
+    pub(crate) peer_lost: u64,
+    /// Cumulative sources the peer recovered from this end's repairs (D171).
+    pub(crate) peer_recovered: u64,
 }
 
 /// A flow as the layers and its timer reach it.
@@ -672,6 +690,9 @@ pub(super) struct Shared {
     sending_framed: AtomicBool,
     /// Whether this flow currently counts toward `Table::active_receivers`.
     receiving_framed: AtomicBool,
+    /// Cumulative downlink source loss and FEC recovery counts reported by the peer (D171).
+    peer_lost: AtomicU64,
+    peer_recovered: AtomicU64,
     /// Woken when a burst opens, so that the timer closes it on time.
     opened: Notify,
     /// How often the timer was woken, for the tests.

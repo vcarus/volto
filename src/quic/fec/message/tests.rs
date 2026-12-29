@@ -51,16 +51,37 @@ fn each_message_round_trips() {
             repairs: 0,
             ceiling: Some(ceiling),
             dormant: false,
+            peer_counts: None,
         },
         Message::Report {
             repairs: 8,
             ceiling: Some(ceiling),
             dormant: true,
+            peer_counts: None,
+        },
+        Message::Report {
+            repairs: 4,
+            ceiling: Some(ceiling),
+            dormant: false,
+            peer_counts: Some(PeerCounts {
+                lost: 12,
+                recovered: 11,
+            }),
+        },
+        Message::Report {
+            repairs: 16,
+            ceiling: Some(ceiling),
+            dormant: true,
+            peer_counts: Some(PeerCounts {
+                lost: VARINT_MAX,
+                recovered: 99,
+            }),
         },
         Message::Report {
             repairs: 32,
             ceiling: None,
             dormant: false,
+            peer_counts: None,
         },
         Message::Framing(Framing::Paused),
         Message::Framing(Framing::Wake),
@@ -110,8 +131,24 @@ fn fields_past_the_known_ones_are_ignored() {
                 rate: 10,
             }),
             dormant: false,
+            peer_counts: None,
         })
     );
+    // Legacy 4-varint REPORT with dormant bit set decodes with `peer_counts: None`.
+    let (kind, value) = capsule(REPORT, &[8, 100, 10, 1]);
+    assert_eq!(
+        Message::decode(kind, value),
+        Some(Message::Report {
+            repairs: 8,
+            ceiling: Some(Ceiling {
+                depth: 100,
+                rate: 10,
+            }),
+            dormant: true,
+            peer_counts: None,
+        })
+    );
+    // Orphan 5th varint without its pair leaves `peer_counts: None`.
     let (kind, value) = capsule(REPORT, &[8, 100, 10, 2, 99]);
     assert_eq!(
         Message::decode(kind, value),
@@ -122,6 +159,7 @@ fn fields_past_the_known_ones_are_ignored() {
                 rate: 10,
             }),
             dormant: false,
+            peer_counts: None,
         })
     );
     let (kind, value) = capsule(REPORT, &[8, 100, 10, 99, 5]);
@@ -134,8 +172,51 @@ fn fields_past_the_known_ones_are_ignored() {
                 rate: 10,
             }),
             dormant: true,
+            peer_counts: None,
         })
     );
+    // 6-varint REPORT with trailing 7th unknown varint preserves `peer_counts` and ignores 7th.
+    let (kind, value) = capsule(REPORT, &[8, 100, 10, 1, 42, 39, 777]);
+    assert_eq!(
+        Message::decode(kind, value),
+        Some(Message::Report {
+            repairs: 8,
+            ceiling: Some(Ceiling {
+                depth: 100,
+                rate: 10,
+            }),
+            dormant: true,
+            peer_counts: Some(PeerCounts {
+                lost: 42,
+                recovered: 39,
+            }),
+        })
+    );
+    // Rolling-upgrade check: a 6-varint REPORT's first four varints carry the exact
+    // `(repairs, depth, rate, dormant)` prefix that an older 4-varint decoder expects (D171).
+    let encoded_six = Message::Report {
+        repairs: 8,
+        ceiling: Some(Ceiling {
+            depth: 100,
+            rate: 10,
+        }),
+        dormant: true,
+        peer_counts: Some(PeerCounts {
+            lost: 42,
+            recovered: 39,
+        }),
+    }
+    .encode();
+    let (_, expected_six) = capsule(REPORT, &[8, 100, 10, 1, 42, 39]);
+    assert_eq!(
+        &encoded_six[DATA_HEADER_ROOM..],
+        raw_capsule(REPORT, &[8, 100, 10, 1, 42, 39]).as_ref()
+    );
+    let mut prefix = expected_six.as_ref();
+    assert_eq!(take_varint_slice(&mut prefix), Some(8));
+    assert_eq!(take_varint_slice(&mut prefix), Some(100));
+    assert_eq!(take_varint_slice(&mut prefix), Some(10));
+    assert_eq!(take_varint_slice(&mut prefix), Some(1));
     let (kind, value) = capsule(FRAMING, &[1, 99]);
     assert_eq!(
         Message::decode(kind, value),
@@ -174,6 +255,7 @@ fn a_short_value_is_ignored_and_a_large_count_is_32() {
             repairs: 32,
             ceiling: None,
             dormant: false,
+            peer_counts: None,
         })
     );
     let (kind, value) = capsule(REPORT, &[1, 1 << 40, 7]);
@@ -186,6 +268,7 @@ fn a_short_value_is_ignored_and_a_large_count_is_32() {
                 rate: 7,
             }),
             dormant: false,
+            peer_counts: None,
         })
     );
 }
@@ -213,16 +296,20 @@ fn fec_messages_keeps_framing_and_dormant_flags() {
         raw_capsule(REPORT, &[4, 100, 200, 1]),
         raw_capsule(REPORT, &[4, 100, 200, 2, 88]),
         raw_capsule(REPORT, &[4, 100, 200, 3, 88]),
+        raw_capsule(REPORT, &[4, 100, 200, 0, 12, 10]),
+        raw_capsule(REPORT, &[4, 100, 200, 1, 12, 10, 999]),
         raw_capsule(FRAMING, &[0]),
         raw_capsule(FRAMING, &[1, 55]),
         raw_capsule(FRAMING, &[2]),
         raw_capsule(FRAMING, &[3]),
     ];
     let decoded = fec_messages(inputs);
-    assert_eq!(decoded.len(), 13, "unknown FRAMING code 3 is dropped");
-    assert_eq!(decoded[10], raw_capsule(FRAMING, &[0]));
-    assert_eq!(decoded[11], raw_capsule(FRAMING, &[1]));
-    assert_eq!(decoded[12], raw_capsule(FRAMING, &[2]));
+    assert_eq!(decoded.len(), 15, "unknown FRAMING code 3 is dropped");
+    assert_eq!(decoded[10], raw_capsule(REPORT, &[4, 100, 200, 0, 12, 10]));
+    assert_eq!(decoded[11], raw_capsule(REPORT, &[4, 100, 200, 1, 12, 10]));
+    assert_eq!(decoded[12], raw_capsule(FRAMING, &[0]));
+    assert_eq!(decoded[13], raw_capsule(FRAMING, &[1]));
+    assert_eq!(decoded[14], raw_capsule(FRAMING, &[2]));
     assert_eq!(
         fec_messages(decoded.iter().cloned()),
         decoded,
@@ -259,14 +346,41 @@ fn encode_pre_sizes_capacity_with_exact_wire_parity() {
                     rate: u32::MAX,
                 }),
                 dormant: true,
+                peer_counts: None,
             },
             raw_capsule(REPORT, &[16, u64::from(u32::MAX), u64::from(u32::MAX), 1]),
+        ),
+        (
+            Message::Report {
+                repairs: 16,
+                ceiling: Some(Ceiling {
+                    depth: u32::MAX,
+                    rate: u32::MAX,
+                }),
+                dormant: true,
+                peer_counts: Some(PeerCounts {
+                    lost: VARINT_MAX,
+                    recovered: VARINT_MAX,
+                }),
+            },
+            raw_capsule(
+                REPORT,
+                &[
+                    16,
+                    u64::from(u32::MAX),
+                    u64::from(u32::MAX),
+                    1,
+                    VARINT_MAX,
+                    VARINT_MAX,
+                ],
+            ),
         ),
         (
             Message::Report {
                 repairs: 0,
                 ceiling: None,
                 dormant: false,
+                peer_counts: None,
             },
             raw_capsule(REPORT, &[0]),
         ),
@@ -315,8 +429,8 @@ fn model_check_fec_message_capsule_stream_and_chunk_splits() {
         ),
         // Unknown capsule type skipped by `CapsuleDecoder::keeping(TYPES)`.
         (raw_capsule(0x5555, &[11, 22, 33]), None),
-        // Over-limit repair count clamped to 32, over-u32 depth saturated to `u32::MAX`, trailing
-        // extension varint ignored.
+        // Over-limit repair count clamped to 32, over-u32 depth saturated to `u32::MAX`, orphan
+        // 5th varint ignored.
         (
             raw_capsule(REPORT, &[100, 1 << 40, 7, 3, 55]),
             Some(Message::Report {
@@ -326,6 +440,23 @@ fn model_check_fec_message_capsule_stream_and_chunk_splits() {
                     rate: 7,
                 }),
                 dormant: true,
+                peer_counts: None,
+            }),
+        ),
+        // 6-varint REPORT with `peer_counts` and a trailing 7th extension varint ignored (D171).
+        (
+            raw_capsule(REPORT, &[12, 4096, 512, 1, 30, 27, 999]),
+            Some(Message::Report {
+                repairs: 12,
+                ceiling: Some(Ceiling {
+                    depth: 4096,
+                    rate: 512,
+                }),
+                dormant: true,
+                peer_counts: Some(PeerCounts {
+                    lost: 30,
+                    recovered: 27,
+                }),
             }),
         ),
         // Truncated ceiling (depth without rate) yields `ceiling: None`.
@@ -335,6 +466,7 @@ fn model_check_fec_message_capsule_stream_and_chunk_splits() {
                 repairs: 8,
                 ceiling: None,
                 dormant: false,
+                peer_counts: None,
             }),
         ),
         (

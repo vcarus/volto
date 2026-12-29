@@ -455,6 +455,9 @@ async fn both_ends_on_protect_the_connection_both_ways() {
     // A tick of each loop, then a REPORT on the wire.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     echo_through(&bauta, tcp, 1_500_000).await;
+    // Allow one PERIOD tick so `bauta`'s peer-count feedback reaches the server even if R stayed
+    // steady across the second transfer (D171).
+    tokio::time::sleep(Duration::from_millis(1200)).await;
 
     let up = trailers(&record, Leg::FromClient);
     let down = trailers(&record, Leg::FromServer);
@@ -482,6 +485,14 @@ async fn both_ends_on_protect_the_connection_both_ways() {
         assert!(numeric_field(line, "fec_repairs_received") > 0, "{both}");
         assert!(numeric_field(line, "fec_lost") > 0, "{both}");
     }
+    let peer_lost = numeric_field(&server_line, "fec_peer_lost");
+    let peer_recovered = numeric_field(&server_line, "fec_peer_recovered");
+    assert!(peer_lost > 0 && peer_recovered > 0, "{both}");
+    assert!(peer_lost <= numeric_field(&client, "fec_lost"), "{both}");
+    assert!(
+        peer_recovered <= numeric_field(&client, "fec_recovered"),
+        "{both}"
+    );
 }
 
 /// With both ends on, a download long enough for the server's search for the path's MTU to end:
@@ -763,4 +774,9 @@ async fn clean_line_enters_dormant_mode_wakes_on_loss_and_returns_to_dormancy() 
         assert!(numeric_field(line, "fec_repairs_sent") > 0, "{both}");
         assert!(numeric_field(line, "fec_recovered") > 0, "{both}");
     }
+    assert!(numeric_field(&server_line, "fec_peer_lost") > 0, "{both}");
+    assert!(
+        numeric_field(&server_line, "fec_peer_recovered") > 0,
+        "{both}"
+    );
 }

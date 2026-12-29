@@ -228,6 +228,8 @@ pub(super) fn log_connection_closed(
     let fec_repairs_received = fec_field(|c| c.repairs_received);
     let fec_asked = fec_field(|c| u64::from(c.asked));
     let fec_asked_most = fec_field(|c| u64::from(c.asked_most));
+    let fec_peer_lost = fec_field(|c| c.peer_lost);
+    let fec_peer_recovered = fec_field(|c| c.peer_recovered);
     // The receive count at the first authentication and its three readings, in the unit of the
     // receive budget, for judging `UNAUTHENTICATED_RECEIVE_FLOOR` against real clients.
     let auth_count = at_first.map(Received::count);
@@ -294,6 +296,8 @@ pub(super) fn log_connection_closed(
                 fec_repairs_received,
                 fec_asked,
                 fec_asked_most,
+                fec_peer_lost,
+                fec_peer_recovered,
                 "connection closed"
             );
         }
@@ -338,6 +342,8 @@ pub(super) fn log_connection_closed(
                 fec_repairs_received,
                 fec_asked,
                 fec_asked_most,
+                fec_peer_lost,
+                fec_peer_recovered,
                 "connection closed with error"
             );
         }

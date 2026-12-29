@@ -514,15 +514,16 @@ fn proof_fec_tinymt32_and_encoder_counts_in_bounds() {
 /// `quic::fec::message::Message` variants (`Flow`, `Report`, `Framing`) that stack
 /// `encode_capsule_into` never panics or exceeds 48 bytes, reading `(capsule_type, len)` back via
 /// `peek_varint` consumes the entire encoded slice (`5`-byte header) and `decode_slice` recovers
-/// the exact canonicalized message (clamping `repairs > 32` to `32` and clearing `dormant` when
+/// the exact canonicalized message (clamping `repairs > 32` to `32`, clamping `peer_counts` fields
+/// above `VARINT_MAX` to `VARINT_MAX`, and clearing `dormant` and `peer_counts` when
 /// `ceiling.is_none()`), and that `decode_slice` over arbitrary symbolic `(capsule_type: u64,
-/// raw: [u8; 5], raw_len <= 5)` is total and panic-free while rejecting unknown `Framing` codes
-/// `>= 3`, truncated `Flow`, and unknown `capsule_type` (D150, D169).
+/// raw: [u8; 7], raw_len <= 7)` is total and panic-free while rejecting unknown `Framing` codes
+/// `>= 3`, truncated `Flow`, and unknown `capsule_type` (D150, D169, D171).
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(8)]
 fn proof_fec_control_message_encode_decode_roundtrip_and_totality() {
     let (flow_type, report_type, framing_type) = Ceiling::kani_capsule_types();
-    let mut buf = [0u8; 26];
+    let mut buf = [0u8; 48];
 
     match kani::any::<u8>() & 3 {
         0 => {
@@ -540,7 +541,7 @@ fn proof_fec_control_message_encode_decode_roundtrip_and_totality() {
             assert!(l_used == 1 && 5 + usize::try_from(vlen).unwrap_or(0) == written);
 
             match Ceiling::kani_decode_slice(flow_type, &buf[5..written]) {
-                Some((0, got_num, got_salt, None, got_dormant)) => {
+                Some((0, got_num, got_salt, None, got_dormant, None)) => {
                     assert!(got_num == number && got_salt == salt && got_dormant == dormant);
                 }
                 _ => panic!("Flow capsule must round-trip"),
@@ -552,10 +553,15 @@ fn proof_fec_control_message_encode_decode_roundtrip_and_totality() {
             let depth: u32 = kani::any();
             let rate: u32 = kani::any();
             let dormant: bool = kani::any();
+            let has_peer_counts: bool = kani::any();
+            let peer_lost: u64 = kani::any();
+            let peer_recovered: u64 = kani::any();
             let ceiling = has_ceiling.then_some(Ceiling { depth, rate });
+            let peer_counts = has_peer_counts.then_some((peer_lost, peer_recovered));
 
-            let written = Ceiling::kani_encode_report(repairs, ceiling, dormant, &mut buf);
-            assert!(written >= 6 && written <= 24);
+            let written =
+                Ceiling::kani_encode_report(repairs, ceiling, dormant, peer_counts, &mut buf);
+            assert!(written >= 6 && written <= 40);
 
             let (ctype, c_used) = peek_varint(&buf[..5]).expect("capsule type");
             assert!(c_used == 4 && ctype == report_type);
@@ -564,13 +570,23 @@ fn proof_fec_control_message_encode_decode_roundtrip_and_totality() {
 
             let expected_repairs = u64::from(repairs.min(MOST));
             let expected_dormant = has_ceiling && dormant;
+            let expected_peer = if has_ceiling {
+                peer_counts.map(|(l, r)| (l.min(VARINT_MAX), r.min(VARINT_MAX)))
+            } else {
+                None
+            };
             match Ceiling::kani_decode_slice(report_type, &buf[5..written]) {
-                Some((1, got_repairs, 0, got_ceiling, got_dormant)) => {
+                Some((1, got_repairs, 0, got_ceiling, got_dormant, got_peer)) => {
                     assert!(got_repairs == expected_repairs && got_dormant == expected_dormant);
                     match (got_ceiling, has_ceiling) {
                         (Some(c), true) => assert!(c.depth == depth && c.rate == rate),
                         (None, false) => {}
                         _ => panic!("Report ceiling presence mismatch"),
+                    }
+                    match (got_peer, expected_peer) {
+                        (Some((gl, gr)), Some((el, er))) => assert!(gl == el && gr == er),
+                        (None, None) => {}
+                        _ => panic!("Report peer_counts mismatch"),
                     }
                 }
                 _ => panic!("Report capsule must round-trip"),
@@ -589,13 +605,13 @@ fn proof_fec_control_message_encode_decode_roundtrip_and_totality() {
             assert!(l_used == 1 && vlen == 1);
 
             match Ceiling::kani_decode_slice(framing_type, &buf[5..6]) {
-                Some((2, got_code, 0, None, false)) => assert!(got_code == u64::from(code)),
+                Some((2, got_code, 0, None, false, None)) => assert!(got_code == u64::from(code)),
                 _ => panic!("Framing capsule must round-trip"),
             }
         }
         _ => {
             let capsule_type: u64 = kani::any();
-            let raw: [u8; 5] = kani::any();
+            let raw: [u8; 7] = kani::any();
             let raw_len: usize = kani::any();
             kani::assume(raw_len <= raw.len());
             let slice = &raw[..raw_len];
@@ -607,16 +623,22 @@ fn proof_fec_control_message_encode_decode_roundtrip_and_totality() {
                     && capsule_type != framing_type)
             {
                 assert!(decoded.is_none());
-            } else if let Some((tag, a, _, ceiling, dormant)) = decoded {
+            } else if let Some((tag, a, _, ceiling, dormant, peer_counts)) = decoded {
                 if capsule_type == flow_type {
-                    assert!(tag == 0 && ceiling.is_none());
+                    assert!(tag == 0 && ceiling.is_none() && peer_counts.is_none());
                 } else if capsule_type == report_type {
                     assert!(tag == 1 && a <= u64::from(MOST));
                     if ceiling.is_none() {
-                        assert!(!dormant);
+                        assert!(!dormant && peer_counts.is_none());
                     }
                 } else {
-                    assert!(tag == 2 && a <= 2 && ceiling.is_none() && !dormant);
+                    assert!(
+                        tag == 2
+                            && a <= 2
+                            && ceiling.is_none()
+                            && !dormant
+                            && peer_counts.is_none()
+                    );
                 }
             }
         }

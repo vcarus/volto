@@ -121,6 +121,10 @@ pub(crate) const POLICER_COOLDOWN_SOURCES: u64 = 4096;
 /// (`>= 2%`, e.g. `4%` sub-capacity edge loss on Host A).
 pub(crate) const POLICER_EXOGENOUS_CAP_R: u8 = 4;
 
+/// Number of [`PERIOD`] (1 s) ticks between counter-only client `Message::Report` refreshes when
+/// downlink `(lost, recovered)` changed while requested `R` stayed steady (D171).
+pub(crate) const PEER_COUNTS_FLUSH_TICKS: u8 = 30;
+
 /// Shifts `(lost, sources)` right equally so `sources <= (1 << 55)` and `412 * l * s` never
 /// overflows `u128` across the full `u64` counter domain, with zero 128-bit division (D169).
 fn scale_pair(lost: u64, sources: u64) -> (u128, u128) {
@@ -264,6 +268,10 @@ pub(crate) struct LoopState {
     dormancy: Dormancy,
     epoch: Epoch,
     policer: PolicerGuard,
+    /// Cumulative `(lost, recovered)` counts last sent in a client `Message::Report` (D171).
+    reported_peer_counts: (u64, u64),
+    /// Number of [`PERIOD`] ticks elapsed since the last client `Message::Report` was sent (D171).
+    ticks_since_peer_counts_flush: u8,
 }
 
 impl LoopState {
@@ -292,6 +300,8 @@ impl LoopState {
             dormancy,
             epoch: Epoch::Settling { last: None },
             policer: PolicerGuard::default(),
+            reported_peer_counts: (0, 0),
+            ticks_since_peer_counts_flush: 0,
         }
     }
 
@@ -435,6 +445,41 @@ impl LoopState {
         }
     }
 
+    /// Records that a client `Message::Report` carried `(lost, recovered)` and resets the
+    /// counter-only refresh cooldown (D171).
+    pub(crate) fn note_peer_counts_reported(&mut self, lost: u64, recovered: u64) {
+        self.reported_peer_counts = (lost, recovered);
+        self.ticks_since_peer_counts_flush = 0;
+    }
+
+    /// Advances the 1 s counter-only refresh timer on a [`PERIOD`] tick when no `Message::Report`
+    /// was already sent on this tick, returning `Some(repairs)` to echo when `(lost, recovered)`
+    /// changed and either `lost` or `recovered` just became non-zero or [`PEER_COUNTS_FLUSH_TICKS`]
+    /// ticks have elapsed since the last report (D171).
+    pub(crate) fn poll_peer_counts_flush(&mut self, lost: u64, recovered: u64) -> Option<u8> {
+        self.ticks_since_peer_counts_flush = self
+            .ticks_since_peer_counts_flush
+            .saturating_add(1)
+            .min(PEER_COUNTS_FLUSH_TICKS);
+        if (lost, recovered) == self.reported_peer_counts {
+            return None;
+        }
+        let repairs = self.asked.unwrap_or(0);
+        // Never emit a counter-only `Report(0)` when dormant operation is enabled: D166 allows at
+        // most one settled `Report(0)` per epoch (`report_to_send`), because an unsolicited second
+        // `Report(0)` during `RecvMode::Draining` could race an in-flight `Framing::Wake` from a
+        // `SendMode::Waking` server and revert it to `SendMode::Dormant` (D166, D171).
+        if repairs == 0 && matches!(self.dormancy, Dormancy::Enabled { .. }) {
+            return None;
+        }
+        let first_nonzero = (self.reported_peer_counts.0 == 0 && lost > 0)
+            || (self.reported_peer_counts.1 == 0 && recovered > 0);
+        if first_nonzero || self.ticks_since_peer_counts_flush >= PEER_COUNTS_FLUSH_TICKS {
+            return Some(repairs);
+        }
+        None
+    }
+
     /// Applies an incoming `Message::Report` to dormant-mode state and returns the action to run.
     pub(crate) fn on_report(
         &mut self,
@@ -520,6 +565,8 @@ impl LoopState {
             dormancy,
             epoch,
             policer: PolicerGuard::default(),
+            reported_peer_counts: (0, 0),
+            ticks_since_peer_counts_flush: 0,
         }
     }
 }

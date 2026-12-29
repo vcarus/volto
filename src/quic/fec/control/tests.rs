@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
-use super::state::settling;
+use super::state::{PEER_COUNTS_FLUSH_TICKS, settling};
 use super::*;
 use crate::h3api::{Connection, Status};
 use crate::quic::SEND_WINDOW;
@@ -134,6 +134,10 @@ async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
             repairs: 0,
             ceiling: Some(CEILING),
             dormant: true,
+            peer_counts: Some(PeerCounts {
+                lost: 0,
+                recovered: 0,
+            }),
         }
     );
     assert!(flows.join(5, 0).is_none(), "the client holds flow 5");
@@ -172,6 +176,10 @@ async fn the_first_report_asks_for_what_the_tables_last_flow_asked() {
             repairs: 7,
             ceiling: Some(CEILING),
             dormant: true,
+            peer_counts: Some(PeerCounts {
+                lost: 0,
+                recovered: 0,
+            }),
         }
     );
 }
@@ -508,6 +516,7 @@ async fn only_a_held_number_is_asked_for_again() {
         repairs: 0,
         ceiling: None,
         dormant: false,
+        peer_counts: None,
     };
     let beyond = |number| Message::Flow {
         number,
@@ -752,6 +761,7 @@ async fn the_server_frames_nothing_before_the_clients_first_report() {
                 repairs: 0,
                 ceiling: None,
                 dormant: false,
+                peer_counts: None,
             }
             .encode(),
         )
@@ -788,6 +798,7 @@ async fn report_coalesced_behind_flow_is_applied_immediately() {
         repairs: 16,
         ceiling: None,
         dormant: false,
+        peer_counts: None,
     }
     .encode();
     both.extend_from_slice(&report[crate::h3api::DATA_HEADER_ROOM..]);
@@ -848,6 +859,10 @@ async fn legacy_peer_without_dormant_flag_stays_framed_at_zero_repairs() {
             repairs: 0,
             ceiling: Some(CEILING),
             dormant: true,
+            peer_counts: Some(PeerCounts {
+                lost: 0,
+                recovered: 0,
+            }),
         }
     );
     writer
@@ -856,6 +871,7 @@ async fn legacy_peer_without_dormant_flag_stays_framed_at_zero_repairs() {
                 repairs: 0,
                 ceiling: None,
                 dormant: false,
+                peer_counts: None,
             }
             .encode(),
         )
@@ -898,6 +914,7 @@ async fn legacy_peer_without_dormant_flag_stays_framed_at_zero_repairs() {
         repairs: 0,
         ceiling: Some(CEILING),
         dormant: false,
+        peer_counts: None,
     };
     // Initial setup REPORT plus a second settled REPORT(0), both without the dormant bit.
     for _ in 0..2 {
@@ -961,6 +978,10 @@ async fn dormant_pause_drain_and_wake_ready_handshake() {
             repairs: 0,
             ceiling: Some(CEILING),
             dormant: true,
+            peer_counts: Some(PeerCounts {
+                lost: 0,
+                recovered: 0,
+            }),
         }
     );
 
@@ -974,6 +995,10 @@ async fn dormant_pause_drain_and_wake_ready_handshake() {
             repairs: 0,
             ceiling: Some(CEILING),
             dormant: true,
+            peer_counts: Some(PeerCounts {
+                lost: 0,
+                recovered: 0,
+            }),
         }
     );
 
@@ -984,6 +1009,7 @@ async fn dormant_pause_drain_and_wake_ready_handshake() {
                 repairs: 0,
                 ceiling: None,
                 dormant: false,
+                peer_counts: None,
             }
             .encode(),
         )
@@ -1047,6 +1073,7 @@ async fn dormant_pause_drain_and_wake_ready_handshake() {
                 repairs: 8,
                 ceiling: None,
                 dormant: false,
+                peer_counts: None,
             }
             .encode(),
         )
@@ -1110,6 +1137,7 @@ async fn the_server_reports_a_settled_zero_again_after_a_wake() {
                 repairs: 0,
                 ceiling: Some(CEILING),
                 dormant: true,
+                peer_counts: None,
             }
             .encode(),
         )
@@ -1119,6 +1147,7 @@ async fn the_server_reports_a_settled_zero_again_after_a_wake() {
         repairs: 0,
         ceiling: None,
         dormant: false,
+        peer_counts: None,
     };
     let mut decoder = CapsuleDecoder::keeping(TYPES);
     let first = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
@@ -1215,6 +1244,7 @@ async fn dormant_tick_does_not_consume_open_silence_ticket() {
                 repairs: 0,
                 ceiling: None,
                 dormant: false,
+                peer_counts: None,
             }
             .encode(),
         )
@@ -1306,12 +1336,17 @@ async fn unframed_dormant_receiver_does_not_poll_stale_fates() {
     let settled = tokio::time::timeout(TIMEOUT, next(&mut server_reader, &mut decoder))
         .await
         .expect("settled zero REPORT");
+    let expected_lost = flow.recv_counters().1;
     assert_eq!(
         settled,
         Message::Report {
             repairs: 0,
             ceiling: Some(CEILING),
             dormant: true,
+            peer_counts: Some(PeerCounts {
+                lost: expected_lost,
+                recovered: 0,
+            }),
         }
     );
 
@@ -1347,6 +1382,155 @@ async fn unframed_dormant_receiver_does_not_poll_stale_fates() {
     task.abort();
     drop(connection);
     drop(server);
+}
+
+/// Counter-only peer-count refreshes send zero extra reports on lossless or unchanged ticks,
+/// flush on the first `PERIOD` tick once `lost` or `recovered` becomes non-zero, enforce a strict
+/// [`PEER_COUNTS_FLUSH_TICKS`] cooldown under steady `R`, reset that cooldown when an `R`-change
+/// report carries fresh counts, and never emit a premature `Report(0)` while settling (D171).
+#[test]
+fn peer_counts_flush_is_silent_on_lossless_and_throttled_under_steady_r() {
+    // 1. Lossless / unchanged across 100 PERIOD ticks sends zero extra reports.
+    let mut state = LoopState::client(true);
+    state.asked = Some(4);
+    for _ in 0..100 {
+        assert_eq!(state.poll_peer_counts_flush(0, 0), None);
+    }
+
+    // 2. First non-zero `(lost, recovered)` transition from `(0, 0)` flushes on the 1st tick,
+    // followed by a strict 30-tick cooldown before any second counter-only flush under steady R.
+    let mut state = LoopState::client(true);
+    state.asked = Some(8);
+    assert_eq!(state.poll_peer_counts_flush(5, 4), Some(8));
+    state.note_peer_counts_reported(5, 4);
+    for tick in 1..PEER_COUNTS_FLUSH_TICKS {
+        assert_eq!(
+            state.poll_peer_counts_flush(5 + u64::from(tick), 4 + u64::from(tick)),
+            None,
+            "must not flush before cooldown elapses (tick {tick})"
+        );
+    }
+    assert_eq!(state.poll_peer_counts_flush(40, 39), Some(8));
+    state.note_peer_counts_reported(40, 39);
+    // Unchanged counters stay silent even past cooldown.
+    for _ in 0..100 {
+        assert_eq!(state.poll_peer_counts_flush(40, 39), None);
+    }
+
+    // 3. First non-zero `recovered` after `(lost, 0)` was already reported flushes once on the
+    // 1st PERIOD tick so short lossy bursts still report recovery before closing.
+    let mut state = LoopState::client(true);
+    state.asked = Some(8);
+    state.note_peer_counts_reported(10, 0);
+    assert_eq!(state.poll_peer_counts_flush(12, 2), Some(8));
+    state.note_peer_counts_reported(12, 2);
+    assert_eq!(state.poll_peer_counts_flush(13, 3), None);
+
+    // 4. An R-change report calling `note_peer_counts_reported` resets the 30-tick cooldown.
+    let mut state = LoopState::client(true);
+    state.asked = Some(8);
+    state.note_peer_counts_reported(10, 8);
+    for tick in 1u8..15 {
+        assert_eq!(
+            state.poll_peer_counts_flush(10 + u64::from(tick), 8 + u64::from(tick)),
+            None
+        );
+    }
+    state.asked = Some(12);
+    state.note_peer_counts_reported(25, 22);
+    for tick in 1..PEER_COUNTS_FLUSH_TICKS {
+        assert_eq!(
+            state.poll_peer_counts_flush(25 + u64::from(tick), 22 + u64::from(tick)),
+            None,
+            "R-change report must reset the 30-tick cooldown (tick {tick})"
+        );
+    }
+    assert_eq!(state.poll_peer_counts_flush(60, 55), Some(12));
+
+    // 5. Under `Dormancy::Enabled`, counter-only refreshes never emit `Report(0)` even after
+    // `zero_reported == true` (so a late drain-tick delta cannot race an in-flight `Framing::Wake`
+    // and abort a server `SendMode::Waking` transition); under `Dormancy::Disabled`, echoing `0`
+    // remains allowed because neither end pauses framing.
+    let mut settling_zero = LoopState::client(true);
+    settling_zero.asked = Some(0);
+    assert_eq!(settling_zero.poll_peer_counts_flush(3, 0), None);
+
+    let mut settled_zero = LoopState::from_parts(
+        Dormancy::Enabled {
+            send: SendMode::Active,
+            recv: RecvMode::Draining(1),
+        },
+        Epoch::Settled {
+            zero_reported: true,
+        },
+        Some(0),
+    );
+    assert_eq!(settled_zero.poll_peer_counts_flush(3, 0), None);
+
+    let mut legacy_zero = LoopState::client(false);
+    legacy_zero.asked = Some(0);
+    assert_eq!(legacy_zero.poll_peer_counts_flush(3, 0), Some(0));
+}
+
+/// Server `on_report` is idempotent when receiving a counter-only refresh `Message::Report` with
+/// unchanged `repairs` in both active (`repairs > 0`) and dormant (`repairs == 0`) states, and
+/// `Flow::record_peer_counts` keeps monotonic maxima (D171).
+#[tokio::test]
+async fn server_on_report_is_idempotent_on_counter_only_refresh() {
+    let mut server = LoopState::server();
+    assert_eq!(server.on_report(4, true, || (0, 0)), ReportAction::None);
+    assert_eq!(
+        server.dormancy(),
+        Dormancy::Enabled {
+            send: SendMode::Active,
+            recv: RecvMode::Framed,
+        }
+    );
+    // Duplicate active `Report(4)` returns `None` and stays `SendMode::Active`.
+    assert_eq!(server.on_report(4, true, || (10, 0)), ReportAction::None);
+    assert_eq!(
+        server.dormancy(),
+        Dormancy::Enabled {
+            send: SendMode::Active,
+            recv: RecvMode::Framed,
+        }
+    );
+    // Settled `Report(0)` pauses once and records path stats baseline `(100, 0)`.
+    assert_eq!(
+        server.on_report(0, true, || (100, 0)),
+        ReportAction::PauseSending
+    );
+    assert_eq!(
+        server.dormancy(),
+        Dormancy::Enabled {
+            send: SendMode::Dormant {
+                base_sent: 100,
+                base_lost: 0,
+            },
+            recv: RecvMode::Framed,
+        }
+    );
+    // Duplicate dormant `Report(0)` returns `None` and preserves the original baseline without
+    // re-emitting `Framing::Paused`.
+    assert_eq!(server.on_report(0, true, || (999, 99)), ReportAction::None);
+    assert_eq!(
+        server.dormancy(),
+        Dormancy::Enabled {
+            send: SendMode::Dormant {
+                base_sent: 100,
+                base_lost: 0,
+            },
+            recv: RecvMode::Framed,
+        }
+    );
+
+    // Monotonic maxima on `Flow::record_peer_counts`.
+    let flows = Flows::for_tests();
+    let flow = flows.assign().expect("free flow");
+    flow.record_peer_counts(12, 10);
+    flow.record_peer_counts(8, 15);
+    let counts = flow.tally().counts();
+    assert_eq!((counts.peer_lost, counts.peer_recovered), (12, 15));
 }
 
 mod formal_tests {
@@ -1654,6 +1838,32 @@ mod formal_tests {
                     Vec::new(),
                     state.r_to_s.clone(),
                 ));
+            }
+
+            // 6. Client counter-only `poll_peer_counts_flush` on a 1 s PERIOD tick while still
+            // receiving framed datagrams (D171). Verifies no duplicate `Report(0)` is ever
+            // emitted under `Dormancy::Enabled` (including while `S2R::Wake` is in flight from
+            // `SendMode::Waking`).
+            if state.receiving_framed && state.s_to_r.len() + state.r_to_s.len() < MAX_CHAN {
+                let (sender, mut receiver) = state.to_loops();
+                if let Some(repairs) = receiver.poll_peer_counts_flush(10, 8) {
+                    assert_ne!(
+                        repairs, 0,
+                        "counter-only flush must never emit Report(0) under Dormancy::Enabled"
+                    );
+                    receiver.asked = Some(repairs);
+                    receiver.note_peer_counts_reported(10, 8);
+                    let mut r_to_s = state.r_to_s.clone();
+                    r_to_s.push(R2S::Report(repairs));
+                    push_next(PairState::from_loops(
+                        &sender,
+                        &receiver,
+                        state.sending_framed,
+                        state.receiving_framed,
+                        state.s_to_r.clone(),
+                        r_to_s,
+                    ));
+                }
             }
         }
 

@@ -82,6 +82,7 @@ Clients that do not negotiate the private FEC setting see no behavioral change (
 | `fec_repairs_sent=`, `fec_repairs_extra=`, `fec_repairs_refused=` | Outbound repair packets accepted by the socket, extra small-burst/quiet-tail repairs beyond `ceil(R * k / 32)`, and repairs refused by the socket |
 | `fec_arrived=`, `fec_lost=`, `fec_recovered=`, `fec_repairs_received=` | Inbound client source datagrams received, lost, reconstructed by FEC, and inbound repair packets received |
 | `fec_asked=`, `fec_asked_most=` | Final and peak repair count per 32-datagram burst requested from the client |
+| `fec_peer_lost=`, `fec_peer_recovered=` | Cumulative outbound source datagrams the client reported as lost and reconstructed by FEC in its control reports |
 
 ## `[auth]`
 

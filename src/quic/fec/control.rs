@@ -46,7 +46,7 @@ use tracing::{debug, info};
 use super::ceiling::{MOST_DEPTH, MOST_RATE};
 use super::flows::{Flow, Flows};
 pub(crate) use super::message::PROTOCOL;
-use super::message::{Ceiling, Framing, Message, TYPES};
+use super::message::{Ceiling, Framing, Message, PeerCounts, TYPES};
 use super::trailer::FLOWS;
 use crate::capsule::CapsuleDecoder;
 use crate::h3api::{ClientConnection, Code, Fields, Reader, StreamError, Writer};
@@ -347,10 +347,7 @@ impl<'a> Control<'a> {
         };
         let mut tick = ticks(Instant::now(), PERIOD);
         if let End::Client(_) = end {
-            if let Err(ended) = self
-                .report(end, flow, flow.first_ask(), &mut state.asked)
-                .await
-            {
+            if let Err(ended) = self.report(end, flow, flow.first_ask(), &mut state).await {
                 return ended;
             }
             if let Err(ended) = self.drain_messages(end, flow, &mut state, &mut tick).await {
@@ -385,17 +382,19 @@ impl<'a> Control<'a> {
                     }
                     if state.is_receiving_framed() {
                         let (arrived, lost, recovered, repairs_received) = flow.recv_counters();
+                        let mut sent_report = false;
                         if let Some(cap_r) =
                             state.observe_policer(arrived, lost, recovered, repairs_received)
                         {
                             flow.reset_fates_window();
                             if state.asked.is_some_and(|asked| asked > cap_r) {
                                 if let Err(ended) =
-                                    self.report(end, flow, cap_r, &mut state.asked).await
+                                    self.report(end, flow, cap_r, &mut state).await
                                 {
                                     return ended;
                                 }
                                 state.note_settled_report(cap_r);
+                                sent_report = true;
                             }
                         } else {
                             let reading = flow.reading();
@@ -407,12 +406,21 @@ impl<'a> Control<'a> {
                             }
                             if let Some(repairs) = state.report_to_send(clamped) {
                                 if let Err(ended) =
-                                    self.report(end, flow, repairs, &mut state.asked).await
+                                    self.report(end, flow, repairs, &mut state).await
                                 {
                                     return ended;
                                 }
                                 state.note_settled_report(repairs);
+                                sent_report = true;
                             }
+                        }
+                        if matches!(end, End::Client(_))
+                            && tick.period() == PERIOD
+                            && !sent_report
+                            && let Some(repairs) = state.poll_peer_counts_flush(lost, recovered)
+                            && let Err(ended) = self.report(end, flow, repairs, &mut state).await
+                        {
+                            return ended;
                         }
                     }
                 }
@@ -452,9 +460,13 @@ impl<'a> Control<'a> {
                     repairs,
                     ceiling,
                     dormant,
+                    peer_counts,
                 } => {
                     reported = true;
                     apply(end, flow, repairs, ceiling);
+                    if let (End::Server, Some(peer)) = (end, peer_counts) {
+                        flow.record_peer_counts(peer.lost, peer.recovered);
+                    }
                     match state.on_report(repairs, dormant, || {
                         crate::congestion::stats_if_no_open_ticket(self.quic)
                             .map_or((u64::MAX, u64::MAX), |stats| {
@@ -497,24 +509,34 @@ impl<'a> Control<'a> {
     }
 
     /// Asks the peer for `repairs` per full burst in a REPORT from `end`'s side of `flow`, and
-    /// records it in `flow` and in `asked`. The error is the reason the stream ended.
+    /// records it in `flow` and in `state`. On the client side, also piggybacks cumulative
+    /// downlink `(lost, recovered)` counts so the server's close log records what the client
+    /// experienced (D171). The error is the reason the stream ended.
     async fn report(
         &mut self,
         end: End,
         flow: &Flow,
         repairs: u8,
-        asked: &mut Option<u8>,
+        state: &mut LoopState,
     ) -> Result<(), &'static str> {
         let ceiling = end.ceiling();
         let dormant = ceiling.is_some();
+        let peer_counts = ceiling.map(|_| {
+            let (_, lost, recovered, _) = flow.recv_counters();
+            PeerCounts { lost, recovered }
+        });
         self.send(Message::Report {
             repairs,
             ceiling,
             dormant,
+            peer_counts,
         })
         .await?;
         flow.asked(repairs);
-        *asked = Some(repairs);
+        state.asked = Some(repairs);
+        if let Some(peer) = peer_counts {
+            state.note_peer_counts_reported(peer.lost, peer.recovered);
+        }
         Ok(())
     }
 
