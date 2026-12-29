@@ -287,6 +287,13 @@ impl ClientSettings {
         self.randomized_hello_padding = true;
         self
     }
+
+    /// Sets `randomized_hello_padding` explicitly so a `SIGHUP` reload matches the running
+    /// endpoint's startup masking mode even if `server.obfuscation_key` was edited in the file.
+    pub(crate) fn with_randomized_padding_set(mut self, enabled: bool) -> Self {
+        self.randomized_hello_padding = enabled;
+        self
+    }
 }
 
 /// Builds a client configuration from `settings`, ready for `Endpoint::set_default_client_config`.

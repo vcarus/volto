@@ -220,8 +220,8 @@ fn is_reloadable_key(key: &str) -> bool {
     )
 }
 
-/// Secret-safe snapshot of every setting outside `[log]`, used on `SIGHUP` to partition hot-reloaded
-/// settings from startup-only settings that require a restart (D22).
+/// Secret-safe snapshot of every setting outside `[log]`, used on `SIGHUP` to partition
+/// hot-reloaded settings from startup-only settings that require a restart (D22).
 ///
 /// Not `Debug`: holds the encoded credentials and obfuscation key in zeroizing buffers for
 /// constant-time comparison.

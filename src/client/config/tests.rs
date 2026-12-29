@@ -1103,9 +1103,14 @@ fn startup_stamp_partition_changes_and_advance_reloaded_separate_reloadable_from
         .replace("password = \"s3cret\"", "password = \"rotated-pw\"")
         .replace("127.0.0.1:1080", "127.0.0.1:1081")
         .replace(&format!("obfuscation_key = \"{obf_key}\"\n"), "")
-        // Removing obfuscation_key requires fec = false, which also exercises startup-only server.fec.
+        // Removing obfuscation_key requires fec = false, exercising startup-only server.fec too.
         .replace("fec = true\nfec_burst_mb = 8\nfec_rate_mbps = 16\n", "");
-    let edited = load(&edited_text).stamp;
+    let loaded_edited = load(&edited_text);
+    // `tls_for_mask` rebuilds a `ClientConfig` matching the running endpoint's startup masking
+    // mode when a mixed reload also edited startup-only `server.obfuscation_key` (Fresh-Eyes M-2).
+    assert!(loaded_edited.config.tls_for_mask(true).is_ok());
+    assert!(loaded_edited.config.tls_for_mask(false).is_ok());
+    let edited = loaded_edited.stamp;
 
     let (reloaded, startup_only) = active.partition_changes(&edited);
     assert_eq!(

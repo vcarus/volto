@@ -387,6 +387,10 @@ impl<'a> Control<'a> {
                             state.observe_policer(arrived, lost, recovered, repairs_received)
                         {
                             flow.reset_fates_window();
+                            if tick.period() != PERIOD {
+                                let now = Instant::now();
+                                tick = ticks(saturating_add_instant(now, PERIOD), PERIOD);
+                            }
                             if state.asked.is_some_and(|asked| asked > cap_r) {
                                 if let Err(ended) =
                                     self.report(end, flow, cap_r, &mut state).await

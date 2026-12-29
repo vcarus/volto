@@ -240,6 +240,9 @@ pub struct Config {
     /// The client's TLS: the certificate pin, ALPN `h3`, and ECH when the file gives an
     /// ECHConfigList.
     pub(crate) tls: quicapi::ClientConfig,
+    /// Decoded TLS settings retained so a mixed `SIGHUP` reload touching startup-only
+    /// `server.obfuscation_key` can rebuild `tls` with the running endpoint's `HelloPadding` mode.
+    pub(crate) tls_settings: Option<ClientSettings>,
     /// What carries the packets to the server.
     pub(crate) datapath: Datapath,
     /// The key that masks every datagram to and from the server, or none.
@@ -404,6 +407,7 @@ impl Loaded {
             }
             None => None,
         };
+        let tls_settings = settings.clone();
         if server.obfuscation_key.is_some() {
             settings = settings.with_randomized_hello_padding();
         }
@@ -561,6 +565,7 @@ impl Loaded {
                 server: address,
                 sni: server.sni,
                 tls,
+                tls_settings: Some(tls_settings),
                 datapath,
                 obfuscation_key: server.obfuscation_key,
                 fec,
@@ -586,6 +591,20 @@ impl Config {
     #[cfg(test)]
     fn parse(path: &Path, text: &str) -> Result<Self> {
         Ok(Loaded::parse(path, text)?.config)
+    }
+
+    /// Returns a [`quicapi::ClientConfig`] whose `HelloPadding` mode matches `masked`, reusing
+    /// [`Self::tls`] directly unless a mixed `SIGHUP` edit changed startup-only
+    /// `server.obfuscation_key`.
+    pub(crate) fn tls_for_mask(&self, masked: bool) -> Result<quicapi::ClientConfig> {
+        if self.obfuscation_key.is_some() == masked {
+            return Ok(self.tls.clone());
+        }
+        let Some(settings) = &self.tls_settings else {
+            return Ok(self.tls.clone());
+        };
+        crate::tls::client_config(settings.clone().with_randomized_padding_set(masked))
+            .context("the TLS configuration cannot be built from [server]")
     }
 }
 

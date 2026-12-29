@@ -264,8 +264,8 @@ impl Link {
     /// Applies reloadable settings on the QUIC endpoint first, then swaps [`LinkConfig`] so an
     /// endpoint error leaves the running link unchanged (D22).
     pub(super) fn reload_endpoint_and_link(&self, config: &super::config::Config) -> Result<()> {
-        self.endpoint
-            .reload(config.tls.clone(), config.initial_rtt)?;
+        let tls = config.tls_for_mask(self.endpoint.is_masked())?;
+        self.endpoint.reload(tls, config.initial_rtt)?;
         self.reload(config);
         Ok(())
     }

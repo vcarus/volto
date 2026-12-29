@@ -406,6 +406,7 @@ async fn bauta_opens_the_socket_a_failed_fallback_left_out_at_its_next_attempt()
         server: Address::Ip(address),
         sni: "localhost".to_owned(),
         tls: client_config,
+        tls_settings: None,
         datapath: Datapath::NetworkFramework,
         obfuscation_key: None,
         fec: None,

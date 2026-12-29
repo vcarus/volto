@@ -226,10 +226,11 @@ impl PolicerGuard {
             && u128::from(d_unrec) * 100 > u128::from(d_sources) * 6
             && u128::from(d_rec) * 3 < u128::from(d_lost) * 2;
 
-        // Condition (c): sustained unpaying repairs on sparse or blackout flows where `rule::replay`
-        // spans far longer than the encoder window; two consecutive active windows failing the
-        // `1/16` payback floor with `< 50%` recovery and `>= 16` unrecovered losses clamp straight
-        // to `0` so D166 dormancy takes over without wasting another window at `R = 4` (D150, D166).
+        // Condition (c): sustained unpaying repairs on sparse or blackout flows where
+        // `rule::replay` spans far longer than the encoder window; two consecutive active windows
+        // failing the `1/16` payback floor with `< 50%` recovery and `>= 16` unrecovered losses
+        // clamp straight to `0` so D166 dormancy takes over without wasting a window at `R = 4`
+        // (D150, D166).
         let unpaying_window = d_rep >= UNPAYING_MIN_REPAIRS
             && d_unrec >= 16
             && u128::from(d_rec) * 2 < u128::from(d_lost)
@@ -271,6 +272,12 @@ impl PolicerGuard {
             }
         }
         None
+    }
+
+    /// Clears any single-window `prev_unpaying` latch on [`Framing::Wake`] while preserving active
+    /// `cooldown` and `baseline` state across dormancy (D150, D166).
+    pub(crate) fn on_wake(&mut self) {
+        self.prev_unpaying = false;
     }
 
     /// Clamps a rule repair request to the active cooldown ceiling, if any.
@@ -479,11 +486,13 @@ impl LoopState {
         })
     }
 
-    /// Records that a settled `Message::Report` carrying `repairs` was sent in this epoch.
+    /// Records that a settled `Message::Report` carrying `repairs` was sent in this epoch,
+    /// transitioning [`Epoch::Settling`] to [`Epoch::Settled`] even when [`PolicerGuard`] clamped
+    /// before [`Self::tick_period`] ran so no duplicate `Report(0)` leaves during draining (D166).
     pub(crate) fn note_settled_report(&mut self, repairs: u8) {
-        if let Epoch::Settled { zero_reported } = &mut self.epoch {
-            *zero_reported = repairs == 0;
-        }
+        self.epoch = Epoch::Settled {
+            zero_reported: repairs == 0,
+        };
     }
 
     /// Records that a client `Message::Report` carried `(lost, recovered)` and resets the
@@ -575,6 +584,7 @@ impl LoopState {
             Framing::Wake => {
                 *recv = RecvMode::Framed;
                 self.epoch = Epoch::Settling { last: None };
+                self.policer.on_wake();
                 FramingAction::ResumeAndReady
             }
             Framing::Ready => {
@@ -809,5 +819,32 @@ mod tests {
         assert_eq!(cleanup.observe(8, 2988, 12, 8, 256), None);
         assert!(!cleanup.prev_unpaying());
         assert_eq!(cleanup.clamp(8), 8);
+
+        // Framing::Wake clears a half-armed `prev_unpaying` latch while preserving `cooldown`, and
+        // `note_settled_report(0)` from `Epoch::Settling` marks `zero_reported: true` so draining
+        // cannot emit a second `Report(0)` in the same epoch (Fresh-Eyes M-1, L-1).
+        let mut wake_state = LoopState::client(true);
+        wake_state.asked = Some(16);
+        assert_eq!(wake_state.observe_policer(960, 40, 0, 0), None);
+        assert_eq!(wake_state.observe_policer(1915, 85, 3, 100), None);
+        assert!(wake_state.policer.prev_unpaying());
+        assert_eq!(
+            wake_state.on_framing(Framing::Wake),
+            FramingAction::ResumeAndReady
+        );
+        assert!(!wake_state.policer.prev_unpaying());
+
+        let mut settle_on_clamp = LoopState::client(true);
+        settle_on_clamp.asked = Some(24);
+        assert!(matches!(settle_on_clamp.epoch(), Epoch::Settling { .. }));
+        settle_on_clamp.note_settled_report(0);
+        settle_on_clamp.asked = Some(0);
+        assert_eq!(
+            settle_on_clamp.epoch(),
+            Epoch::Settled {
+                zero_reported: true
+            }
+        );
+        assert_eq!(settle_on_clamp.report_to_send(Some(0)), None);
     }
 }

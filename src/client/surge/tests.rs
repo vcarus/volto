@@ -427,6 +427,59 @@ esac"#,
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn clear_during_in_flight_lookup_prevents_stale_writeback() {
+    let dir = ScriptDir::new("cache-clear-race");
+    let started_flag = dir.0.join("started");
+    let release_flag = dir.0.join("release");
+    let mode = dir.0.join("mode");
+    std::fs::write(&mode, "slow_ok").expect("write initial mode");
+    let cli = dir.write_cli(
+        r#"dir="$(dirname "$0")"
+mode="$(cat "$dir/mode")"
+case "$mode:$*" in
+  "slow_ok:dns lookup example.com")
+    : > "$dir/started"
+    i=0
+    while [ ! -e "$dir/release" ]; do
+      i=$((i + 1))
+      [ "$i" -ge 200 ] && exit 1
+      sleep 0.01
+    done
+    printf 'Domain: example.com\nA: 192.0.2.44\nAAAA: (none)\n' ;;
+  "slow_ok:dump summary")
+    printf 'Network Configuration:\n  Primary IPv4 interface: lo0\n' ;;
+  "fail:dns lookup example.com")
+    echo "Error: [Network is not ready]" >&2; exit 1 ;;
+  "fail:dump summary")
+    printf 'Network Configuration:\n  Primary IPv4 interface: lo0\n' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+
+    let cache = std::sync::Arc::new(RouteCache::default());
+    let cache_bg = cache.clone();
+    let cli_bg = cli.clone();
+    let inflight = tokio::spawn(async move { cache_bg.route(&cli_bg, "example.com").await });
+
+    while !started_flag.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cache.clear();
+    std::fs::write(&release_flag, "").expect("release slow lookup");
+    let (resolved, _) = inflight.await.expect("join").expect("in-flight lookup ok");
+    assert_eq!(resolved.address, "192.0.2.44".parse::<IpAddr>().unwrap());
+
+    // Because `clear()` ran after the in-flight lookup started, its generation fence must have
+    // blocked writing `192.0.2.44` into the cache.
+    std::fs::write(&mode, "fail").expect("switch to failing lookup");
+    assert!(
+        cache.route(&cli, "example.com").await.is_err(),
+        "stale pre-clear lookup must not repopulate RouteCache"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn route_cache_ignores_stale_interface_that_no_longer_exists() {
     let dir = ScriptDir::new("cache-stale-iface");
     let mode = dir.0.join("mode");

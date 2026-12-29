@@ -360,6 +360,11 @@ impl ClientEndpoint {
         self.under.endpoint.connect_with(config, addr, server_name)
     }
 
+    /// Whether this endpoint masks its wire datagrams (`server.obfuscation_key` set at startup).
+    pub(crate) fn is_masked(&self) -> bool {
+        self.under.sockets.keys.is_some()
+    }
+
     /// Replaces the TLS and `initial_rtt` configuration for subsequent QUIC handshakes without
     /// affecting active connections (D22). Builds and validates the transport configuration before
     /// mutating state so any error leaves the running endpoint unchanged.

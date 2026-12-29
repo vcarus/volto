@@ -56,33 +56,41 @@ pub(super) struct Route {
 /// [`crate::quic::interface_index`] still resolves it on the host and never falls back to an
 /// unbound route.
 #[derive(Default)]
-pub(super) struct RouteCache(Mutex<Option<Route>>);
+pub(super) struct RouteCache(Mutex<(u64, Option<Route>)>);
 
 impl RouteCache {
-    /// Drops any cached route so the next attempt requires a fresh Surge answer.
+    /// Drops any cached route and advances the generation counter so an in-flight lookup started
+    /// before a `SIGHUP` reload or handshake failure cannot repopulate the cleared cache.
     pub(super) fn clear(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = None;
     }
 
     /// Resolves `name` via `cli`, returning the route and whether the cached route contributed.
     #[cfg(target_os = "macos")]
     pub(super) async fn route(&self, cli: &Path, name: &str) -> Result<(Route, bool)> {
-        let cached = {
+        let (generation, cached) = {
             let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            match guard.as_ref() {
+            let generation = guard.0;
+            let cached = match guard.1.as_ref() {
                 Some(prev) if interface_usable(&prev.interface) => Some(prev.clone()),
                 Some(_) => {
-                    *guard = None;
+                    guard.1 = None;
                     None
                 }
                 None => None,
-            }
+            };
+            (generation, cached)
         };
         let (resolved, used_cache) = match cached {
             None => (route(cli, name).await?, false),
             Some(prev) => route_with_cache(cli, name, prev).await?,
         };
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(resolved.clone());
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.0 == generation {
+            guard.1 = Some(resolved.clone());
+        }
         Ok((resolved, used_cache))
     }
 

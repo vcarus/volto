@@ -360,6 +360,7 @@ mod tests {
             server: config::Address::Ip((Ipv4Addr::LOCALHOST, 9).into()),
             sni: "localhost".to_owned(),
             tls,
+            tls_settings: None,
             datapath: Datapath::Socket,
             obfuscation_key: None,
             fec: None,
