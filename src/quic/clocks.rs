@@ -192,8 +192,8 @@ impl Clocks for SystemClocks {
     }
 }
 
-/// The clock that runs while the machine sleeps, on macOS.
-#[cfg(target_os = "macos")]
+/// The clock that runs while the machine sleeps, on Apple platforms.
+#[cfg(target_vendor = "apple")]
 fn counts_sleep() -> Option<Duration> {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     Duration::try_from(now).ok()
@@ -207,7 +207,7 @@ fn counts_sleep() -> Option<Duration> {
 }
 
 /// No clock is read on another system, so no sleep is ever seen there.
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
 fn counts_sleep() -> Option<Duration> {
     None
 }

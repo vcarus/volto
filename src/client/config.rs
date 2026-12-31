@@ -59,10 +59,10 @@ use crate::quicapi;
 use crate::tls::ClientSettings;
 
 /// The bytes in a megabyte of `server.fec_burst_mb`.
-const MEGABYTE: u32 = 1_000_000;
+pub(super) const MEGABYTE: u32 = 1_000_000;
 
 /// The bytes a second in a megabit a second of `server.fec_rate_mbps`.
-const MEGABIT_PER_SECOND: u32 = 125_000;
+pub(super) const MEGABIT_PER_SECOND: u32 = 125_000;
 
 /// Where Surge installs its command line program.
 const DEFAULT_SURGE_CLI: &str = "/Applications/Surge.app/Contents/Applications/surge-cli";
@@ -430,7 +430,7 @@ impl Loaded {
             (written, None) => {
                 let datapath = written.unwrap_or_default();
                 ensure!(
-                    cfg!(target_os = "macos") || datapath == Datapath::Socket,
+                    cfg!(target_vendor = "apple") || datapath == Datapath::Socket,
                     "server.datapath = \"{datapath}\" needs macOS, the only system with \
                      Network.framework. Give \"socket\" or leave the key out"
                 );
@@ -657,7 +657,7 @@ fn fec_ceiling(server: &Server) -> Result<Option<Ceiling>> {
 
 /// `address` with an IPv4-mapped IPv6 address rewritten to the IPv4 address it carries. The plain
 /// socket for an IPv6 address takes IPv6 only, so it would receive nothing on IPv4.
-fn canonical_socket_addr(address: SocketAddr) -> SocketAddr {
+pub(super) fn canonical_socket_addr(address: SocketAddr) -> SocketAddr {
     match address.ip().to_canonical() {
         IpAddr::V4(ip) => SocketAddr::new(ip.into(), address.port()),
         IpAddr::V6(_) => address,
@@ -760,16 +760,33 @@ fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// The `proxy-authorization` field of HTTP Basic (RFC 7617) for `auth`.
-fn basic_credentials(auth: &Auth, warnings: &mut Vec<String>) -> Result<Fields> {
-    ensure!(!auth.username.is_empty(), "auth.username must not be empty");
-    ensure!(!auth.password.is_empty(), "auth.password must not be empty");
+/// Encodes HTTP Basic credentials (RFC 7617) into a `proxy-authorization` field section.
+pub(super) fn encode_basic_credentials(username: &str, password: &str) -> Result<Fields> {
+    ensure!(!username.is_empty(), "auth.username must not be empty");
+    ensure!(!password.is_empty(), "auth.password must not be empty");
     //= https://www.rfc-editor.org/rfc/rfc7617#section-2
     //# User-ids containing colons cannot be encoded in user-pass strings.
     ensure!(
-        !auth.username.contains(':'),
+        !username.contains(':'),
         "auth.username contains a colon, which HTTP Basic does not allow in a user-id"
     );
+    let mut raw =
+        zeroize::Zeroizing::new(String::with_capacity(username.len() + 1 + password.len()));
+    raw.push_str(username);
+    raw.push(':');
+    raw.push_str(password);
+    let token = zeroize::Zeroizing::new(crate::base64::encode(raw.as_bytes()));
+    let mut header = zeroize::Zeroizing::new(Vec::with_capacity("Basic ".len() + token.len()));
+    header.extend_from_slice(b"Basic ");
+    header.extend_from_slice(token.as_bytes());
+    let value = FieldValue::from_vec(std::mem::take(&mut *header))
+        .context("the credentials do not form a field value")?;
+    Ok(Fields::from_iter([("proxy-authorization", value)]))
+}
+
+/// The `proxy-authorization` field of HTTP Basic (RFC 7617) for `auth`.
+fn basic_credentials(auth: &Auth, warnings: &mut Vec<String>) -> Result<Fields> {
+    let fields = encode_basic_credentials(&auth.username, &auth.password)?;
     if auth.password == crate::config::EXAMPLE_PLACEHOLDER_PASSWORD {
         warnings.push(
             "auth.password still carries the placeholder password shipped in \
@@ -787,17 +804,5 @@ fn basic_credentials(auth: &Auth, warnings: &mut Vec<String>) -> Result<Fields> 
             crate::logfmt::MAX_TOKEN
         ));
     }
-    let mut raw = zeroize::Zeroizing::new(String::with_capacity(
-        auth.username.len() + 1 + auth.password.len(),
-    ));
-    raw.push_str(&auth.username);
-    raw.push(':');
-    raw.push_str(&auth.password);
-    let token = zeroize::Zeroizing::new(crate::base64::encode(raw.as_bytes()));
-    let mut header = zeroize::Zeroizing::new(Vec::with_capacity("Basic ".len() + token.len()));
-    header.extend_from_slice(b"Basic ");
-    header.extend_from_slice(token.as_bytes());
-    let value = FieldValue::from_vec(std::mem::take(&mut *header))
-        .context("the credentials do not form a field value")?;
-    Ok(Fields::from_iter([("proxy-authorization", value)]))
+    Ok(fields)
 }

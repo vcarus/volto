@@ -207,28 +207,30 @@ dns-lookup = "4.0.2"
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
 # One socket call on each system that neither rustix nor socket2 makes, and
 # `src/` writes no `unsafe` outside the TLS provider (`lib.rs`). On Linux,
 # `IP_BIND_ADDRESS_NO_PORT`, on the socket with which `src/net/host.rs` asks
 # whether this host holds a target address, so that the probe needs no
-# ephemeral port. On macOS, `if_nametoindex`, for the interface `bauta` binds
-# its socket to when the server address is a host name: `IP_BOUND_IF` takes an
-# index, Surge names the interface, and rustix's `name_to_index` is Linux only.
-# Only macOS accepts a name there. It adds `nix` and `memoffset` to the lock
+# ephemeral port. On Apple platforms, `if_nametoindex`, for the interface the
+# client binds its socket to (`IP_BOUND_IF` takes an index, and rustix's
+# `name_to_index` is Linux only). It adds `nix` and `memoffset` to the lock
 # file; its other dependencies are there.
 nix = { version = "0.32", default-features = false, features = ["net"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Only `bauta` on macOS spawns `surge-cli` (`src/client/surge.rs`), so Linux
-# builds of `volto` do not compile Tokio's subprocess/SIGCHLD driver.
+# Only `bauta` on macOS spawns `surge-cli` (`src/client/surge.rs`), so Linux,
+# iOS and tvOS builds do not compile Tokio's subprocess/SIGCHLD driver.
 tokio = { version = "1.50", default-features = false, features = ["process"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
 # The client's Network.framework datapath: QUIC datagrams through
 # Network.framework flows in place of a UDP socket (`src/quic/nw.rs`), chosen by
-# `[server] datapath` in bauta's file. The crate also holds `sendmsg_x`, with
-# which `src/client/udp.rs` writes a UDP association's replies several per
-# system call. It holds the FFI and the C shim, so `src/` gains no `unsafe` and
-# no build script. macOS only, so no Linux build compiles it.
+# `[server] datapath` in bauta's file or by an in-process Apple client. On
+# macOS the crate also probes `sendmsg_x`, with which `src/client/udp.rs` writes
+# a UDP association's replies several per system call. It holds the FFI and the
+# C shim, so `src/` gains no `unsafe` and no build script. Apple platforms only,
+# so no Linux build compiles it.
 volto-nwflow = { path = "nwflow" }
 
 # The volto half of the QPACK/Huffman differential oracle: a filter that turns

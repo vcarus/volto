@@ -1,24 +1,242 @@
-//! The client's endpoint and what carries its datagrams: a plain UDP socket, or Network.framework
-//! flows on macOS, each masked when the client masks, and protected under the mask when the client
-//! asks for forward error correction.
+//! The client's endpoint and what carries its datagrams: a plain UDP socket, Network.framework
+//! flows on Apple platforms, or an in-process [`DatagramTransport`], each masked when the client
+//! masks, and protected under the mask when the client asks for forward error correction.
 
 use std::fmt;
+use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::pin::Pin;
 use std::sync::{Arc, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use tokio::sync::watch;
 
 use super::clocks::{Clocks, SystemClocks};
 use super::fec::Flows;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use super::nw;
 use super::received::{self, Received};
 use super::socket::SocketBuffers;
 use super::{obfuscation, transport, unbatch};
 use crate::quicapi;
+
+/// Readiness poller for outbound sends on a [`DatagramTransport`].
+///
+/// Each QUIC connection on an endpoint creates its own poller so concurrent connections (for
+/// example, a draining connection after `GOAWAY` alongside its replacement) never clobber one
+/// another's waker.
+pub trait DatagramPoller: fmt::Debug + Send + Sync {
+    /// Polls until the underlying [`DatagramTransport`] can accept a [`try_send`] call.
+    ///
+    /// [`try_send`]: DatagramTransport::try_send
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+}
+
+/// Zero-sized [`DatagramPoller`] that always reports ready, for non-blocking [`DatagramTransport`]
+/// implementations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadyDatagramPoller;
+
+impl DatagramPoller for ReadyDatagramPoller {
+    fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Custom datagram carrier under an in-process QUIC client endpoint (D172).
+///
+/// Implementations carry raw QUIC UDP payloads (already masked and FEC-framed by `volto` when
+/// configured) over an arbitrary outer tunnel such as an upstream UDP relay or chained proxy flow,
+/// without opening a dummy OS UDP socket or exposing `quinn` types across the crate boundary
+/// (D129).
+pub trait DatagramTransport: fmt::Debug + Send + Sync + 'static {
+    /// Outer framing overhead in bytes deducted from the client's QUIC MTU upper bound and
+    /// advertised `max_udp_payload_size` so inner packets never exceed the outer path ceiling.
+    fn mtu_overhead(&self) -> u16;
+
+    /// Polls until [`Self::try_send`] can accept a datagram, for transports whose readiness wake
+    /// mechanism supports multiple concurrent waiters.
+    ///
+    /// Transports backed by a single-waiter primitive should override [`Self::create_poller`] so
+    /// each QUIC connection owns an independent waker slot.
+    fn poll_send_ready(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    /// Creates a per-connection [`DatagramPoller`] for outbound backpressure.
+    ///
+    /// Return `None` (the default) to fall back to [`Self::poll_send_ready`].
+    fn create_poller(&self) -> Option<Pin<Box<dyn DatagramPoller>>> {
+        None
+    }
+
+    /// Sends one QUIC datagram without blocking, returning `io::ErrorKind::WouldBlock` when the
+    /// outer transport's send queue is full.
+    fn try_send(&self, datagram: &[u8]) -> io::Result<()>;
+
+    /// Polls for the next inbound QUIC datagram, copying it into `buf` and returning its length.
+    fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
+}
+
+impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
+    fn mtu_overhead(&self) -> u16 {
+        (**self).mtu_overhead()
+    }
+
+    fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        (**self).poll_send_ready(cx)
+    }
+
+    fn create_poller(&self) -> Option<Pin<Box<dyn DatagramPoller>>> {
+        (**self).create_poller()
+    }
+
+    fn try_send(&self, datagram: &[u8]) -> io::Result<()> {
+        (**self).try_send(datagram)
+    }
+
+    fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        (**self).poll_recv(cx, buf)
+    }
+}
+
+/// Default [`DatagramPoller`] delegating to [`DatagramTransport::poll_send_ready`] for
+/// `Arc<dyn DatagramTransport>`.
+struct DynTransportPoller(Arc<dyn DatagramTransport>);
+
+impl fmt::Debug for DynTransportPoller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DynTransportPoller").field(&self.0).finish()
+    }
+}
+
+impl DatagramPoller for DynTransportPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.poll_send_ready(cx)
+    }
+}
+
+/// Adapts a [`DatagramPoller`] to `quicapi::UdpPoller`.
+struct CustomUdpPoller(Pin<Box<dyn DatagramPoller>>);
+
+impl fmt::Debug for CustomUdpPoller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CustomUdpPoller").field(&self.0).finish()
+    }
+}
+
+impl quicapi::UdpPoller for CustomUdpPoller {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.as_mut().poll_writable(cx)
+    }
+}
+
+/// Adapts an [`Arc<dyn DatagramTransport>`] to `quicapi::AsyncUdpSocket` with a stable synthetic
+/// peer address so rebinding to a replacement transport preserves open QUIC connections.
+struct CustomTransportSocket {
+    transport: Arc<dyn DatagramTransport>,
+    quinn_peer: SocketAddr,
+}
+
+impl CustomTransportSocket {
+    fn new(transport: Arc<dyn DatagramTransport>, quinn_peer: SocketAddr) -> Self {
+        Self {
+            transport,
+            quinn_peer,
+        }
+    }
+}
+
+impl fmt::Debug for CustomTransportSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomTransportSocket")
+            .field("transport", &self.transport)
+            .field("quinn_peer", &self.quinn_peer)
+            .finish()
+    }
+}
+
+impl quicapi::AsyncUdpSocket for CustomTransportSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quicapi::UdpPoller>> {
+        let poller = self
+            .transport
+            .create_poller()
+            .unwrap_or_else(|| Box::pin(DynTransportPoller(self.transport.clone())));
+        Box::pin(CustomUdpPoller(poller))
+    }
+
+    fn try_send(&self, transmit: &quicapi::udp::Transmit) -> io::Result<()> {
+        match transmit.segment_size {
+            Some(seg) if !transmit.contents.is_empty() => {
+                for chunk in transmit.contents.chunks(seg.max(1)) {
+                    self.transport.try_send(chunk)?;
+                }
+                Ok(())
+            }
+            _ => self.transport.try_send(transmit.contents),
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [quicapi::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let limit = bufs.len().min(metas.len());
+        if limit == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let first_len =
+            std::task::ready!(self.transport.poll_recv(cx, &mut bufs[0]))?.min(bufs[0].len());
+        metas[0] = quicapi::udp::RecvMeta {
+            addr: self.quinn_peer,
+            len: first_len,
+            stride: first_len,
+            ecn: None,
+            dst_ip: None,
+        };
+        let mut handed = 1;
+        while handed < limit {
+            match self.transport.poll_recv(cx, &mut bufs[handed]) {
+                Poll::Ready(Ok(raw_len)) => {
+                    let len = raw_len.min(bufs[handed].len());
+                    metas[handed] = quicapi::udp::RecvMeta {
+                        addr: self.quinn_peer,
+                        len,
+                        stride: len,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    handed += 1;
+                }
+                // Deliver already-copied datagrams now; the next driver poll surfaces any error or
+                // re-parks on slot 0.
+                Poll::Pending | Poll::Ready(Err(_)) => break,
+            }
+        }
+        Poll::Ready(Ok(handed))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0))
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        1
+    }
+
+    fn may_fragment(&self) -> bool {
+        false
+    }
+}
 
 /// A QUIC client endpoint for a server at `server`, or for a server named by a host name when it is
 /// `None`, with the client's transport parameters, of which `initial_rtt` is the one a file sets,
@@ -44,9 +262,33 @@ pub(crate) fn client_endpoint(
     proxy_overhead: u16,
 ) -> Result<ClientEndpoint> {
     client_endpoint_with_options(ClientEndpointOptions {
-        server,
+        mode: EndpointMode::Direct { server, datapath },
         tls,
-        datapath,
+        obfuscation,
+        fec,
+        initial_rtt,
+        proxy_overhead,
+        clocks: SystemClocks::shared(),
+    })
+}
+
+/// Builds a QUIC client endpoint directly over `transport` without opening an OS UDP socket,
+/// sizing MTU limits from `transport.mtu_overhead()` and addressing packets to `quinn_peer` (D172).
+pub(crate) fn client_endpoint_with_transport(
+    transport: Arc<dyn DatagramTransport>,
+    quinn_peer: SocketAddr,
+    tls: quicapi::ClientConfig,
+    obfuscation: Option<&crate::config::ObfuscationKey>,
+    fec: bool,
+    initial_rtt: Duration,
+) -> Result<ClientEndpoint> {
+    let proxy_overhead = transport.mtu_overhead();
+    client_endpoint_with_options(ClientEndpointOptions {
+        mode: EndpointMode::Custom {
+            transport,
+            quinn_peer,
+        },
+        tls,
         obfuscation,
         fec,
         initial_rtt,
@@ -67,9 +309,8 @@ pub(crate) fn client_endpoint_reading(
     clocks: Arc<dyn Clocks>,
 ) -> Result<ClientEndpoint> {
     client_endpoint_with_options(ClientEndpointOptions {
-        server,
+        mode: EndpointMode::Direct { server, datapath },
         tls,
-        datapath,
         obfuscation,
         fec,
         initial_rtt,
@@ -78,11 +319,22 @@ pub(crate) fn client_endpoint_reading(
     })
 }
 
+/// How the initial abstract socket and carrier of a [`ClientEndpoint`] are constructed.
+enum EndpointMode {
+    Direct {
+        server: Option<SocketAddr>,
+        datapath: Datapath,
+    },
+    Custom {
+        transport: Arc<dyn DatagramTransport>,
+        quinn_peer: SocketAddr,
+    },
+}
+
 /// Internal parameter bundle for building a [`ClientEndpoint`].
 struct ClientEndpointOptions<'a> {
-    server: Option<SocketAddr>,
+    mode: EndpointMode,
     tls: quicapi::ClientConfig,
-    datapath: Datapath,
     obfuscation: Option<&'a crate::config::ObfuscationKey>,
     fec: bool,
     initial_rtt: Duration,
@@ -92,19 +344,14 @@ struct ClientEndpointOptions<'a> {
 
 fn client_endpoint_with_options(options: ClientEndpointOptions<'_>) -> Result<ClientEndpoint> {
     let ClientEndpointOptions {
-        server,
+        mode,
         mut tls,
-        datapath,
         obfuscation,
         fec,
         initial_rtt,
         proxy_overhead,
         clocks,
     } = options;
-    let bound = Binding {
-        ipv6: server.is_some_and(|server| server.is_ipv6()),
-        interface: None,
-    };
     let keys = obfuscation.map(|key| Arc::new(obfuscation::Keys::new(key)));
     // FEC requires obfuscation; resolve the effective flag once so every MTU calculation agrees.
     let fec = keys.is_some() && fec;
@@ -120,7 +367,40 @@ fn client_endpoint_with_options(options: ClientEndpointOptions<'_>) -> Result<Cl
     let sockets = ClientSockets::new(keys, flows, clocks)?;
     let max_udp_payload = (fec || proxy_overhead > 0).then_some(upper_bound);
     let config = endpoint_config(sockets.keys.as_deref(), max_udp_payload)?;
-    let socket = sockets.open(bound)?;
+    enum CarrierSeed {
+        Direct {
+            #[cfg(target_vendor = "apple")]
+            server: Option<SocketAddr>,
+            datapath: Datapath,
+            bound: Binding,
+        },
+        Custom(SocketAddr),
+    }
+
+    let (socket, carrier_seed) = match mode {
+        EndpointMode::Direct { server, datapath } => {
+            let bound = Binding {
+                ipv6: server.is_some_and(|server| server.is_ipv6()),
+                interface: None,
+            };
+            (
+                sockets.open(bound)?,
+                CarrierSeed::Direct {
+                    #[cfg(target_vendor = "apple")]
+                    server,
+                    datapath,
+                    bound,
+                },
+            )
+        }
+        EndpointMode::Custom {
+            transport,
+            quinn_peer,
+        } => {
+            let custom = Arc::new(CustomTransportSocket::new(transport, quinn_peer));
+            (sockets.wrap(custom), CarrierSeed::Custom(quinn_peer))
+        }
+    };
     let endpoint =
         quicapi::Endpoint::new_with_abstract_socket(config, None, socket, sockets.runtime.clone())
             .context("failed to build the client's QUIC endpoint")?;
@@ -147,15 +427,32 @@ fn client_endpoint_with_options(options: ClientEndpointOptions<'_>) -> Result<Cl
     });
     let under = Under { endpoint, sockets };
     let path_events = watch::Sender::new(0);
-    let carrier = match datapath {
-        Datapath::Socket => Carrier::Socket(std::sync::Mutex::new(bound)),
-        #[cfg(target_os = "macos")]
-        Datapath::NetworkFramework => Carrier::Flows(
+    let carrier = match carrier_seed {
+        CarrierSeed::Direct {
+            datapath: Datapath::Socket,
+            bound,
+            ..
+        } => Carrier::Socket(std::sync::Mutex::new(bound)),
+        #[cfg(target_vendor = "apple")]
+        CarrierSeed::Direct {
+            server,
+            datapath: Datapath::NetworkFramework,
+            ..
+        } => Carrier::Flows(
             nw::Flows::new(&under, &path_events, server)
                 .context("failed to open the client's first Network.framework flow")?,
         ),
-        #[cfg(not(target_os = "macos"))]
-        Datapath::NetworkFramework => anyhow::bail!("the Network.framework datapath needs macOS"),
+        #[cfg(not(target_vendor = "apple"))]
+        CarrierSeed::Direct {
+            datapath: Datapath::NetworkFramework,
+            ..
+        } => {
+            anyhow::bail!("the Network.framework datapath needs macOS")
+        }
+        CarrierSeed::Custom(quinn_peer) => Carrier::Custom {
+            quinn_peer,
+            startup_overhead: proxy_overhead,
+        },
     };
     Ok(ClientEndpoint {
         under,
@@ -260,11 +557,11 @@ impl ClientSockets {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Datapath {
-    /// Network.framework flows (`nw.rs`), on macOS only, and its default.
-    #[cfg_attr(target_os = "macos", default)]
+    /// Network.framework flows (`nw.rs`), on Apple platforms only, and their default.
+    #[cfg_attr(target_vendor = "apple", default)]
     NetworkFramework,
     /// A plain UDP socket, the default everywhere else.
-    #[cfg_attr(not(target_os = "macos"), default)]
+    #[cfg_attr(not(target_vendor = "apple"), default)]
     Socket,
 }
 
@@ -316,8 +613,13 @@ enum Carrier {
     /// A plain UDP socket, bound as this says.
     Socket(std::sync::Mutex<Binding>),
     /// Network.framework flows (`nw.rs`).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Flows(nw::Flows),
+    /// Custom in-process [`DatagramTransport`] with fixed synthetic peer and MTU budget.
+    Custom {
+        quinn_peer: SocketAddr,
+        startup_overhead: u16,
+    },
 }
 
 impl ClientEndpoint {
@@ -412,16 +714,42 @@ impl ClientEndpoint {
                 }
                 Ok(())
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Carrier::Flows(flows) => flows.retarget(target).await,
+            Carrier::Custom { .. } => Ok(()),
         }
+    }
+
+    /// Replaces the custom [`DatagramTransport`] under an endpoint built with
+    /// [`client_endpoint_with_transport`], preserving open QUIC connections and advancing
+    /// `path_events` when `notify` is set.
+    pub(crate) fn rebind_transport(
+        &self,
+        transport: Arc<dyn DatagramTransport>,
+        notify: bool,
+    ) -> Result<()> {
+        let Carrier::Custom {
+            quinn_peer,
+            startup_overhead,
+        } = self.carrier
+        else {
+            anyhow::bail!("rebind_transport requires an endpoint built with a DatagramTransport");
+        };
+        let next_overhead = transport.mtu_overhead();
+        ensure!(
+            next_overhead <= startup_overhead,
+            "replacement transport mtu_overhead ({next_overhead} B) exceeds startup budget \
+             ({startup_overhead} B)"
+        );
+        let socket = Arc::new(CustomTransportSocket::new(transport, quinn_peer));
+        self.proxy_rebinder().rebind(socket, notify)
     }
 
     /// What carries the endpoint's packets now: the socket after a fallback from Network.framework.
     pub(crate) fn datapath(&self) -> Datapath {
         match &self.carrier {
-            Carrier::Socket(_) => Datapath::Socket,
-            #[cfg(target_os = "macos")]
+            Carrier::Socket(_) | Carrier::Custom { .. } => Datapath::Socket,
+            #[cfg(target_vendor = "apple")]
             Carrier::Flows(flows) => flows.datapath(),
         }
     }
@@ -628,7 +956,7 @@ fn open_client_udp(
 }
 
 /// The index of the network interface called `name`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn interface_index(name: &str) -> Result<NonZeroU32> {
     nix::net::if_::if_nametoindex(name)
         .ok()
@@ -636,9 +964,8 @@ pub(crate) fn interface_index(name: &str) -> Result<NonZeroU32> {
         .with_context(|| format!("this host has no network interface called {name}"))
 }
 
-/// Never called: only macOS accepts a server address that is a host name, which is what an
-/// interface is looked up for.
-#[cfg(not(target_os = "macos"))]
+/// Never called on non-Apple systems, where interface-name route resolution is not used.
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) fn interface_index(name: &str) -> Result<NonZeroU32> {
     anyhow::bail!("looking up the network interface {name} needs macOS")
 }

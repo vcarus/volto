@@ -42,6 +42,7 @@
 mod flights;
 mod state;
 
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -118,13 +119,56 @@ pub(super) struct LinkConfig {
     pub(super) surge_cli: Option<PathBuf>,
 }
 
+/// How a [`Link`] addresses and routes to its server across `bauta` and [`super::InProcessClient`].
+pub(super) enum LinkTarget {
+    /// Configured `bauta` address (`Address::Ip`, `Address::Name`, or `Address::Proxied`).
+    Config(Address),
+    /// Direct OS datapath resolved per connection attempt by an injected [`RouteResolver`].
+    ///
+    /// [`RouteResolver`]: super::inprocess::RouteResolver
+    DirectResolver {
+        label: String,
+        port: u16,
+        resolver: Arc<dyn super::inprocess::RouteResolver>,
+    },
+    /// Custom in-process [`DatagramTransport`](crate::quic::DatagramTransport) with a fixed
+    /// synthetic QUIC peer address.
+    CustomTransport {
+        label: String,
+        port: u16,
+        peer: SocketAddr,
+    },
+}
+
+impl LinkTarget {
+    fn port(&self) -> u16 {
+        match self {
+            Self::Config(address) => address.port(),
+            Self::DirectResolver { port, .. } | Self::CustomTransport { port, .. } => *port,
+        }
+    }
+}
+
+impl fmt::Display for LinkTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(address) => address.fmt(f),
+            Self::DirectResolver { label, .. } | Self::CustomTransport { label, .. } => {
+                f.write_str(label)
+            }
+        }
+    }
+}
+
 /// The connection to the server.
 pub(super) struct Link {
     endpoint: ClientEndpoint,
     proxy_carrier: Option<super::proxy::Proxy>,
-    server: Address,
+    server: LinkTarget,
     /// Cached formatted `server` label cloned into per-connection background tasks.
     server_label: Arc<str>,
+    /// Whether HTTP/3 handshakes advertise connection-level session authentication.
+    session_auth: bool,
     /// Hot-reloadable settings swapped atomically on `SIGHUP` (D22).
     config: RwLock<Arc<LinkConfig>>,
     /// Empty fields for CONNECT requests once connection-level session authentication is active.
@@ -204,17 +248,38 @@ impl Link {
         credentials: Fields,
         fec: Option<Ceiling>,
     ) -> Self {
+        Self::new_with_target(
+            endpoint,
+            LinkTarget::Config(server),
+            sni,
+            credentials,
+            fec,
+            true,
+        )
+    }
+
+    /// Builds a [`Link`] for [`super::InProcessClient`] with explicit `session_auth` control.
+    pub(super) fn new_with_target(
+        endpoint: ClientEndpoint,
+        server: LinkTarget,
+        sni: String,
+        credentials: Fields,
+        fec: Option<Ceiling>,
+        session_auth: bool,
+    ) -> Self {
         let proxy_carrier = match &server {
-            Address::Proxied { target, proxy } => Some(super::proxy::Proxy::new(
-                endpoint.proxy_rebinder(),
-                *proxy,
-                target,
-            )),
-            Address::Ip(_) | Address::Name { .. } => None,
+            LinkTarget::Config(Address::Proxied { target, proxy }) => Some(
+                super::proxy::Proxy::new(endpoint.proxy_rebinder(), *proxy, target),
+            ),
+            LinkTarget::Config(Address::Ip(_) | Address::Name { .. })
+            | LinkTarget::DirectResolver { .. }
+            | LinkTarget::CustomTransport { .. } => None,
         };
         let surge_cli = match &server {
-            Address::Name { cli, .. } => Some(cli.clone()),
-            Address::Ip(_) | Address::Proxied { .. } => None,
+            LinkTarget::Config(Address::Name { cli, .. }) => Some(cli.clone()),
+            LinkTarget::Config(Address::Ip(_) | Address::Proxied { .. })
+            | LinkTarget::DirectResolver { .. }
+            | LinkTarget::CustomTransport { .. } => None,
         };
         let empty_fields = Fields::new();
         let udp_session_fields = udp::request_fields(&empty_fields);
@@ -235,6 +300,7 @@ impl Link {
             udp_session_fields,
             server,
             server_label,
+            session_auth,
             state: Arc::default(),
             failures: AtomicU64::new(0),
             udp_flows: Arc::new(udp::Permits::new(super::MAX_UDP_FLOWS)),
@@ -268,6 +334,48 @@ impl Link {
         self.endpoint.reload(tls, config.initial_rtt)?;
         self.reload(config);
         Ok(())
+    }
+
+    /// Whether the underlying QUIC endpoint masks wire datagrams.
+    pub(super) fn is_masked(&self) -> bool {
+        self.endpoint.is_masked()
+    }
+
+    /// Hot-reloads TLS, `initial_rtt`, `sni`, `credentials`, and `fec` ceilings for an
+    /// [`super::InProcessClient`] without dropping active connections (D22, D172).
+    pub(super) fn reload_inprocess(
+        &self,
+        tls: quicapi::ClientConfig,
+        initial_rtt: Duration,
+        sni: String,
+        credentials: Fields,
+        fec: Option<Ceiling>,
+    ) -> Result<()> {
+        self.endpoint.reload(tls, initial_rtt)?;
+        let mut guard = self.config.write().unwrap_or_else(PoisonError::into_inner);
+        let effective_fec = match (guard.fec, fec) {
+            (Some(_), Some(next)) => Some(next),
+            (prev_fec, _) => prev_fec,
+        };
+        *guard = Arc::new(LinkConfig {
+            proxy: format!("{sni}:{}", self.server.port()),
+            udp_fields: udp::request_fields(&credentials),
+            sni,
+            credentials,
+            fec: effective_fec,
+            surge_cli: guard.surge_cli.clone(),
+        });
+        Ok(())
+    }
+
+    /// Replaces the custom [`crate::quic::DatagramTransport`] under the QUIC endpoint while
+    /// preserving live QUIC connections.
+    pub(super) fn rebind_transport(
+        &self,
+        transport: Arc<dyn crate::quic::DatagramTransport>,
+        notify: bool,
+    ) -> Result<()> {
+        self.endpoint.rebind_transport(transport, notify)
     }
 
     /// Swaps reloadable link settings, preserving startup-only `server.fec` presence and
@@ -726,26 +834,55 @@ impl Link {
     ) -> Result<ClientConnection> {
         let cfg = self.config();
         let progress = || progress.lock().unwrap_or_else(PoisonError::into_inner);
-        let (remote, route, used_cached_route) = match &self.server {
-            Address::Ip(address) => (*address, None, false),
-            Address::Name { name, port, cli } => {
-                let cli = cfg.surge_cli.as_deref().unwrap_or(cli.as_path());
-                let (route, used_cache) = self.route_cache.route(cli, name).await?;
-                (
-                    SocketAddr::new(route.address, *port),
-                    Some(route),
-                    used_cache,
-                )
-            }
-            Address::Proxied { .. } => {
-                let peer = self
-                    .proxy_carrier
-                    .as_ref()
-                    .expect("Address::Proxied builds a proxy carrier")
-                    .quinn_peer();
-                (peer, None, false)
-            }
-        };
+        let (remote, direct_target, diag_address, diag_interface, used_cached_route) =
+            match &self.server {
+                LinkTarget::Config(Address::Ip(address)) => (
+                    *address,
+                    Some(Target {
+                        remote: *address,
+                        interface: None,
+                    }),
+                    None,
+                    None,
+                    false,
+                ),
+                LinkTarget::Config(Address::Name { name, port, cli }) => {
+                    let cli = cfg.surge_cli.as_deref().unwrap_or(cli.as_path());
+                    let (route, used_cache) = self.route_cache.route(cli, name).await?;
+                    let remote = SocketAddr::new(route.address, *port);
+                    let interface = Some(crate::quic::interface_index(&route.interface)?);
+                    (
+                        remote,
+                        Some(Target { remote, interface }),
+                        Some(route.address),
+                        Some(route.interface),
+                        used_cache,
+                    )
+                }
+                LinkTarget::Config(Address::Proxied { .. }) => {
+                    let peer = self
+                        .proxy_carrier
+                        .as_ref()
+                        .expect("Address::Proxied builds a proxy carrier")
+                        .quinn_peer();
+                    (peer, None, None, None, false)
+                }
+                LinkTarget::DirectResolver { resolver, .. } => {
+                    let resolved = resolver.resolve().await?;
+                    let remote = super::config::canonical_socket_addr(resolved.remote);
+                    (
+                        remote,
+                        Some(Target {
+                            remote,
+                            interface: resolved.interface,
+                        }),
+                        Some(remote.ip()),
+                        resolved.interface_name,
+                        false,
+                    )
+                }
+                LinkTarget::CustomTransport { peer, .. } => (*peer, None, None, None, false),
+            };
         let mut clear_cache = ClearRouteOnFailure {
             cache: &self.route_cache,
             armed: used_cached_route,
@@ -753,14 +890,11 @@ impl Link {
         progress().step = Step::Retarget;
         if let Some(carrier) = &self.proxy_carrier {
             carrier.ensure_associated().await?;
-        } else {
-            let interface = route
-                .as_ref()
-                .map(|route| crate::quic::interface_index(&route.interface))
-                .transpose()?;
-            // For an IP address the target never changes. On Network.framework, an endpoint whose
-            // fallback could not open its socket opens it here; otherwise this moves nothing.
-            self.endpoint.retarget(Target { remote, interface }).await?;
+        } else if let Some(target) = direct_target {
+            // For a static IP address the target never changes. On Network.framework, an endpoint
+            // whose fallback could not open its socket opens it here; otherwise this moves
+            // nothing.
+            self.endpoint.retarget(target).await?;
         }
         // A flow of an older connection to `remote` may be one the server process there no
         // longer holds, which would then read nothing of this handshake framed under it.
@@ -787,7 +921,7 @@ impl Link {
             Arc::default(),
             h3api::Extensions {
                 fec: self.endpoint.fec().is_some(),
-                session: true,
+                session: self.session_auth,
             },
         )
         .await
@@ -798,8 +932,8 @@ impl Link {
         info!(
             log_id = "rz70dow1",
             server = %self.server,
-            address = %or_dash(route.as_ref().map(|route| route.address)),
-            interface = %or_dash(route.as_ref().map(|route| &route.interface)),
+            address = %or_dash(diag_address),
+            interface = %or_dash(diag_interface.as_deref()),
             datapath = %self.endpoint.datapath(),
             handshake_ms = started.elapsed().as_millis(),
             ech = handshake.as_ref().is_some_and(|data| data.ech_accepted),

@@ -151,6 +151,15 @@ impl Permit {
         self.used.store(self.permits.since_origin(now), Relaxed);
     }
 
+    /// Returns the timestamp of the flow's opening or most recent [`Self::touch`].
+    pub(crate) fn last_used(&self) -> Instant {
+        let nanos = self.used.load(Relaxed);
+        self.permits
+            .origin
+            .checked_add(std::time::Duration::from_nanos(nanos))
+            .unwrap_or(self.permits.origin)
+    }
+
     /// Checks whether this permit is still held and refreshes its timestamp to `now` under the
     /// permits lock so another association cannot steal it as oldest before the new flow opens.
     pub(crate) fn reuse(&self, now: Instant) -> bool {

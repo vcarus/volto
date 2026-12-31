@@ -1,5 +1,5 @@
 //! The client's QUIC socket over Network.framework, the datapath
-//! `[server] datapath = "network-framework"` chooses, which is macOS's default.
+//! `[server] datapath = "network-framework"` chooses, which is the default on Apple platforms.
 //!
 //! An [`NwSocket`] is one flow to a [`Target`] for its whole life: the server's address, and the
 //! interface the flow is held to, if any. A flow held to no interface is kept off the loopback
@@ -49,15 +49,15 @@
 //! * [`decide`]: the supervisor's decisions.
 
 pub(crate) mod decide;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod socket;
 
-#[cfg(all(target_os = "macos", test))]
+#[cfg(all(target_vendor = "apple", test))]
 pub(crate) use volto_nwflow::Error;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) use volto_nwflow::{Event, Path};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 mod platform_types {
     use std::net::SocketAddr;
 
@@ -84,7 +84,7 @@ mod platform_types {
         ReceiveError(Option<Error>),
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) use platform_types::{Error, Event, Path};
 
 pub(crate) type FlowId = u64;
@@ -100,7 +100,7 @@ pub(crate) enum Report {
     Broken(&'static str),
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use std::{
     io,
     net::SocketAddr,
@@ -109,27 +109,27 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use anyhow::{Context as _, anyhow};
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::AbortHandle,
 };
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use tracing::{debug, warn};
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use self::decide::{Action, Decide, FIRST_FLOW};
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use self::socket::NwSocket;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use crate::logfmt::or_dash;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use crate::quic::{Binding, Datapath, Target, Under};
 
 /// Where a flow is between the framework's ready and waiting states.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// Neither state has come yet.
@@ -140,16 +140,16 @@ enum Phase {
 
 /// The channel to the supervisor. A send never blocks, and fails only once the supervisor has
 /// fallen back or ended, when nobody needs the report.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 type Reports = mpsc::UnboundedSender<(FlowId, Report)>;
 
 /// A target for the supervisor, and where its answer goes.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 type Retarget = (Target, oneshot::Sender<anyhow::Result<()>>);
 
 /// The Network.framework datapath of a client endpoint: the supervisor, once the endpoint is on a
 /// first flow.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) struct Flows {
     under: Under,
     /// The endpoint's count of path events, which the supervisor advances.
@@ -157,7 +157,7 @@ pub(super) struct Flows {
     supervised: Mutex<Option<Supervised>>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Flows {
     /// The datapath of `under`'s endpoint, on a first flow to `server` at once. For a server named
     /// by a host name, `None`, the endpoint stays on its plain socket until the first
@@ -227,7 +227,7 @@ impl Flows {
 
 /// The supervisor's task, aborted when this is dropped: it holds a clone of the endpoint, so it
 /// would otherwise keep the endpoint open.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 struct Supervised {
     targets: mpsc::UnboundedSender<Retarget>,
     task: AbortHandle,
@@ -235,7 +235,7 @@ struct Supervised {
     fallen_back: Arc<AtomicBool>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Drop for Supervised {
     fn drop(&mut self) {
         self.task.abort();
@@ -244,7 +244,7 @@ impl Drop for Supervised {
 
 /// Moves the endpoint to a first flow to `target`, and starts the supervisor that moves it from
 /// then on and advances `path_events`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn supervise(
     under: &Under,
     path_events: &watch::Sender<u64>,
@@ -262,7 +262,7 @@ fn supervise(
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Under {
     /// Moves the endpoint to `flow`.
     fn flow(&self, flow: &Arc<NwSocket>) -> io::Result<()> {
@@ -272,7 +272,7 @@ impl Under {
 }
 
 /// The task that carries out [`Decide`]'s actions.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 struct Supervisor {
     under: Under,
     reports: Reports,
@@ -286,7 +286,7 @@ struct Supervisor {
     path_events: watch::Sender<u64>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Supervisor {
     /// Moves the endpoint to a first flow to `target`, whose socket reports to `reports`.
     fn new(
@@ -486,7 +486,7 @@ impl Supervisor {
 
 /// The endpoint after the fallback: on a plain UDP socket bound for the target, or still on the
 /// last flow when no socket could be opened.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 struct Fallen {
     under: Under,
     /// The binding of the plain socket under the endpoint, `None` while there is none.
@@ -494,7 +494,7 @@ struct Fallen {
     fallen_back: Arc<AtomicBool>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Fallen {
     /// Moves the endpoint to a plain socket for `target`, as on the plain datapath. With no socket
     /// under the endpoint yet, because the fallback could not open one, it opens one now, also for
@@ -510,5 +510,5 @@ impl Fallen {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 mod tests;

@@ -185,10 +185,10 @@ fn opens_tunnel(status: &Status, fields: &Fields) -> bool {
 }
 
 /// A payload from the server, for the association to pass on.
-pub(super) struct Reply {
+pub(in crate::client) struct Reply {
     /// The target the flow is for, which the reply's header names.
-    pub(super) target: Arc<Address>,
-    pub(super) payload: Bytes,
+    pub(in crate::client) target: Arc<Address>,
+    pub(in crate::client) payload: Bytes,
 }
 
 /// How a flow ended.
@@ -228,7 +228,7 @@ fn refusal(status: &Status) -> Outcome {
 ///
 /// A request refused after a GOAWAY is sent once more, on the connection `Link::after_rejection`
 /// gives, as the module documentation says. Once, not in a loop.
-pub(super) async fn run(
+pub(in crate::client) async fn run(
     link: Arc<Link>,
     target: Arc<Address>,
     mut queue: mpsc::Receiver<UdpPayloadBuf>,

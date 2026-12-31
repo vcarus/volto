@@ -48,13 +48,17 @@ use crate::datagram::{Count, MAX_UDP_PAYLOAD, UdpPayloadBuf};
 pub(crate) use flow::Outcome;
 #[cfg(not(test))]
 use flow::Outcome;
-use flow::Reply;
-pub(super) use flow::request_fields;
+pub(super) use flow::{Outcome as FlowOutcome, Reply, request_fields, run as run_flow};
+use permits::Evictions;
+pub(super) use permits::Owner;
 #[cfg(test)]
 pub(crate) use permits::Permit;
+#[cfg(not(test))]
+pub(super) use permits::Permit;
 pub(crate) use permits::Permits;
-use permits::{Evictions, Owner};
 use table::Delivery;
+#[cfg(not(test))]
+pub(super) use table::RETRY_AFTER;
 #[cfg(not(test))]
 use table::Table;
 #[cfg(test)]
@@ -72,7 +76,7 @@ pub(crate) const FLOW_TIMEOUT: Duration =
 /// waits on the server's flow control. 64 holds the first flight of many QUIC handshakes at once,
 /// and at most about 4 MB of payloads of the largest size, each with 9 bytes of room in front
 /// ([`UdpPayloadBuf`]). A full queue drops, and the drop is counted.
-const QUEUE: usize = 64;
+pub(super) const QUEUE: usize = 64;
 
 /// The most replies written at one wake of the association: the one the channel yields and up to 7
 /// more already queued. The other arms of its `select!` are served between batches.

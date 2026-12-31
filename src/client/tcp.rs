@@ -49,7 +49,7 @@ use crate::tunnel::tcp::{RELAY_BUF_SIZE, ready_for_read};
 /// so it is held for about one round trip to the server, or for the tunnel's life when the client
 /// sends nothing after its first flight. With the server's default of 256 tunnels on a connection,
 /// the copies come to 4 MiB at most.
-const MAX_UNANSWERED: usize = 16 * 1024;
+pub(super) const MAX_UNANSWERED: usize = 16 * 1024;
 
 /// The most buffered HTTP/3 body chunks gathered into one vectored write on the local socket.
 const WRITE_BATCH_PIECES: usize = 64;
@@ -439,7 +439,7 @@ impl<B: ReplayStorage> Replay<B> {
 
 /// Builds one `DATA` frame buffer for `bytes` with [`DATA_HEADER_ROOM`] leading zero bytes so
 /// `writer.send_data_in_place` can seal the frame header in place.
-fn frame_data_block(bytes: &[u8]) -> BytesMut {
+pub(super) fn frame_data_block(bytes: &[u8]) -> BytesMut {
     let mut block = BytesMut::with_capacity(bytes.len().saturating_add(DATA_HEADER_ROOM));
     block.resize(DATA_HEADER_ROOM, 0);
     block.extend_from_slice(bytes);
@@ -469,7 +469,7 @@ fn prepare_initial_upload(
 /// already been told it succeeded. So the link is asked once more, and `connection` becomes the one
 /// it gives. That happens once, not in a loop. A request the server itself rejected is sent again
 /// by [`Tunnel::carry`], and one it refused or reset in any other way is not sent again.
-async fn send_connect(
+pub(super) async fn send_connect(
     connection: &mut Arc<ClientConnection>,
     link: &Link,
     authority: &str,

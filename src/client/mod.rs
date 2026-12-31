@@ -20,6 +20,7 @@
 mod as_client;
 pub mod config;
 mod handshake;
+mod inprocess;
 mod link;
 mod proxy;
 mod quiet;
@@ -43,7 +44,14 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
+pub use crate::quic::{DatagramPoller, DatagramTransport, ReadyDatagramPoller};
 use config::Config;
+pub use inprocess::{
+    BasicCredentials, FecSettings, InProcessCarrier, InProcessClient, InProcessConfig,
+    InProcessDatapath, InProcessReload, InProcessTcpStream, InProcessTls, InProcessUdpFlow,
+    ResolvedRoute, RouteResolver, StaticRouteResolver, TargetHost, TcpConnectError, UdpFlowError,
+    UdpFlowOutcome, UdpOpenError, UdpTrySendError,
+};
 use link::Link;
 #[cfg(test)]
 pub(crate) use link::{

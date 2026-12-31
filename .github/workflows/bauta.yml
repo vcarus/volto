@@ -50,6 +50,7 @@ on:
       - tests/it_bauta_tcp/**
       - tests/it_bauta_udp.rs
       - tests/it_fec.rs
+      - tests/it_inprocess_client.rs
       - tests/it_props.rs
       - tests/it_reload.rs
       - .github/actions/bauta-universal/**
@@ -71,6 +72,7 @@ on:
       - tests/fixtures/**
       - tests/it_bauta_tcp/**
       - tests/it_bauta_udp.rs
+      - tests/it_inprocess_client.rs
       - .github/actions/bauta-universal/**
       - .github/workflows/bauta.yml
   workflow_dispatch:
@@ -125,7 +127,7 @@ jobs:
       - run: cargo test --manifest-path nwflow/Cargo.toml
       # The unit tests, and each test file that drives the client. A test in
       # tests/it_release_assets/ fails on such a file that is not listed.
-      - run: cargo test --locked --lib --test it_bauta_tcp --test it_bauta_udp --test it_fec --test it_props --test it_reload
+      - run: cargo test --locked --lib --test it_bauta_tcp --test it_bauta_udp --test it_fec --test it_inprocess_client --test it_props --test it_reload
       # The build, the join, the ad hoc signature and their checks.
       # bauta-release.yml calls the same action on a `bauta-v*` tag. No
       # release, SHA256SUMS or signature covers the artifact of this run.

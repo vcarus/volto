@@ -12,6 +12,7 @@
 
 #include <Block.h>
 #include <Network/Network.h>
+#include <TargetConditionals.h>
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -231,9 +232,12 @@ nwshim *nwshim_open(const char *remote_ip, uint16_t remote_port, unsigned interf
     }
     /* With no network the framework puts a flow that requires no interface on the loopback
      * interface, reports it ready and viable, and never moves it off when the network returns.
-     * Without loopback such a flow waits. */
-    if (!interface && !is_loopback(remote_ip))
+     * Prohibiting loopback makes such a flow wait, and prohibiting `other` keeps non-loopback
+     * server flows out of virtual tunnel (`utun`) interfaces. */
+    if (!interface && !is_loopback(remote_ip)) {
         nw_parameters_prohibit_interface_type(params, nw_interface_type_loopback);
+        nw_parameters_prohibit_interface_type(params, nw_interface_type_other);
+    }
     nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(params);
     if (!stack) {
         nw_release(params);
@@ -353,10 +357,12 @@ void nwshim_close(nwshim *s) {
     dispatch_release(s->q);
 }
 
+#if TARGET_OS_OSX
 /* struct msghdr_x and sendmsg_x are declared in XNU's bsd/sys/socket_private.h, which the SDK does
  * not ship. This copy is from there. quinn-udp 0.5.16's src/unix.rs declares the same fields in the
  * same order. The header asks for msg_name, msg_namelen, msg_control, msg_controllen, msg_flags
- * and msg_datalen to be 0 on input. */
+ * and msg_datalen to be 0 on input. Probed on macOS only so iOS and tvOS binaries never look up
+ * undocumented symbols. */
 struct msghdr_x {
     void *msg_name;
     socklen_t msg_namelen;
@@ -421,3 +427,14 @@ ssize_t nwshim_sendmsg_x(int fd, const struct iovec *iov, unsigned count) {
     }
     return sent;
 }
+#else
+int nwshim_sendmsg_x_usable(void) { return 0; }
+
+ssize_t nwshim_sendmsg_x(int fd, const struct iovec *iov, unsigned count) {
+    (void)fd;
+    (void)iov;
+    (void)count;
+    errno = ENOSYS;
+    return -1;
+}
+#endif

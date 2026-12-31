@@ -8,7 +8,7 @@ pub(crate) mod clocks;
 mod close;
 pub(crate) mod drivers;
 pub(crate) mod fec;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 pub(crate) mod nw;
 #[cfg(kani)]
 pub(crate) mod obfuscation;
@@ -27,8 +27,11 @@ mod unbatch;
 #[cfg(test)]
 pub(crate) use client::client_endpoint_reading;
 pub(crate) use client::{
-    ClientEndpoint, Datapath, ProxyRebinder, Target, client_endpoint, interface_index,
+    ClientEndpoint, Datapath, ProxyRebinder, Target, client_endpoint,
+    client_endpoint_with_transport, interface_index,
 };
+#[doc(hidden)]
+pub use client::{DatagramPoller, DatagramTransport, ReadyDatagramPoller};
 pub(crate) use close::client_ending;
 #[doc(hidden)]
 pub use fec::{FecFlow, FecReceiving, FecRoom, fec_messages};
@@ -69,9 +72,9 @@ pub(crate) use unbatch::Held;
 pub(crate) use unbatch::unbatched;
 
 // For `nw`, and for the tests of `obfuscation`, which name them through here.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 use client::Binding;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use client::Under;
 
 /// Read-only operational budgets derived purely from a [`crate::config::Config`] without binding

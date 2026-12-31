@@ -132,6 +132,14 @@ pub fn nameless_crypto() -> Arc<dyn quicapi::crypto::ServerConfig> {
     )
 }
 
+/// A `quicapi::ClientConfig` built on rustls trusting `ca` with the `h3` ALPN.
+pub fn rustls_quic_client_config(ca: &CertificateDer<'static>) -> quicapi::ClientConfig {
+    let crypto = rustls_client(&Offer::Plain, None, roots_of(ca), &["h3"]);
+    quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(crypto).expect("quic tls"),
+    ))
+}
+
 /// A QUIC client endpoint that trusts `ca` and offers `alpn`.
 pub fn client_endpoint(ca: &CertificateDer<'static>, alpn: &[&str]) -> quicapi::Endpoint {
     client_endpoint_with(ca, alpn, None)
