@@ -205,7 +205,7 @@ dns-lookup = "4.0.2"
 # crate vendors. `secure` (guard pages and encrypted free lists) stays off. It
 # adds CPU cost, and CPU cost is the reason this dependency exists.
 [target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
 # One socket call on each system that neither rustix nor socket2 makes, and
