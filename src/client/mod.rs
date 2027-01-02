@@ -495,6 +495,11 @@ mod tests {
         .expect("the client runs");
 
         tokio::time::sleep(MID_DRAIN).await;
+        // Resume the clock across real loopback I/O: under `tokio::time::pause()`, a task parked
+        // on kqueue/epoll lets the runtime auto-advance past `quiet_sleep` or QUIC timers before
+        // the handshake finishes.
+        tokio::time::resume();
+        let before_touch = Instant::now();
         // Open and immediately close a second SOCKS5 connection mid-drain; accepting it touches
         // `Activity` and closing it triggers `tunnels.join_next()`, cancelling and re-entering
         // `quiet_for_using` with the same pinned `quiet_sleep`.
@@ -511,21 +516,26 @@ mod tests {
             .await
             .expect("read mid-drain method");
         drop(transient);
-        let second_touch = Instant::now();
+        // Let the loopback FIN reach `handshake::serve` so `tunnels.join_next()` reaps it while
+        // still mid-drain.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let after_touch = Instant::now();
+        tokio::time::pause();
 
         assert_eq!(
             run.await.expect("the run ends"),
             crate::quic::Stopped::Shutdown
         );
         let since_start = start.elapsed();
-        let since_touch = second_touch.elapsed();
+        let since_before = before_touch.elapsed();
+        let since_after = after_touch.elapsed();
         assert!(
             since_start >= MID_DRAIN + SILENCE,
             "exited before full silence after mid-drain activity: {since_start:?}"
         );
         assert!(
-            since_touch >= SILENCE && since_touch <= SILENCE + Duration::from_millis(5),
-            "unexpected wait after mid-drain activity: {since_touch:?}"
+            since_before >= SILENCE && since_after <= SILENCE + Duration::from_millis(5),
+            "unexpected wait after mid-drain activity: before={since_before:?}, after={since_after:?}"
         );
     }
 
